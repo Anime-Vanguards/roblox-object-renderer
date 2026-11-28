@@ -1413,7 +1413,7 @@ impl Renderer {
 						let drawn = match &members[0].1.kind {
 							// Roblox's own GUI, a batch of its own: none from a rur without it (its report says so)
 							GuiKind::Chrome(chrome) => {
-								let request = rur::Chrome { fixture: members[0].2.as_slice(), canvas: first.canvas(), scale: first.scale(), device: chrome.device.name(), display_name: &chrome.name };
+								let request = rur::Chrome { fixture: members[0].2.as_slice(), canvas: first.canvas(), scale: first.scale(), device: chrome.device.name() };
 								match rur::render_chrome(&rur, &request, &directory, offline) {
 									Ok((Some(image), report)) => Ok((vec![image], report)),
 									Ok((None, report)) => {

@@ -702,13 +702,12 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 
 /// Roblox's own GUI over a recording of play, for rur to draw ([`render_chrome`]): the fixture that puts the
 /// recording's state in a play-mode client (scene::chrome::Chrome::fixture), the view in GUI pixels, the device pixels
-/// per GUI pixel, the client's device and the local player's DisplayName.
+/// per GUI pixel and the client's device.
 pub struct Chrome<'a> {
 	pub fixture: &'a [u8],
 	pub canvas: [f32; 2],
 	pub scale: f32,
 	pub device: &'a str,
-	pub display_name: &'a str,
 }
 
 /// What a render's report says when the rur it found draws no Roblox GUI in play mode (rur v0.14.0 and older): the
@@ -767,7 +766,7 @@ pub fn render_chrome(rur: &Path, chrome: &Chrome, base: &Path, offline: bool) ->
 		empty: &empty,
 		out: &out,
 		offline,
-		play: Some(Play { device: chrome.device, display_name: chrome.display_name }),
+		play: Some(Play { device: chrome.device }),
 	};
 	let call = Instant::now();
 	let (summary, pixels, how) = match direct::render(rur, &run) {
@@ -830,12 +829,10 @@ struct Atlas<'a> {
 	play: Option<Play<'a>>,
 }
 
-/// A play-mode run (Roblox's own GUI over a recording of play): the client's device and the local player's
-/// DisplayName (rur reads it from `RUR_PLAYER_DISPLAY`).
+/// A play-mode run (Roblox's own GUI over a recording of play): the client's device.
 #[derive(Clone, Copy)]
 struct Play<'a> {
 	device: &'a str,
-	display_name: &'a str,
 }
 
 /// The fixture's frame a play-mode run draws ([`render_chrome`]): `--time 1`, 60 frames after its mount
@@ -889,9 +886,6 @@ fn render_through_node(rur: &Path, atlas: &Atlas) -> Result<serde_json::Value> {
 		.stderr(Stdio::piped());
 	if atlas.offline {
 		command.arg("--offline");
-	}
-	if let Some(play) = atlas.play {
-		command.env("RUR_PLAYER_DISPLAY", play.display_name);
 	}
 	// the Vulkan drivers a render service was started with are its own (service::RememberedGpu): rur
 	// chooses its GPU among all of them, as always
@@ -1106,10 +1100,7 @@ mod direct {
 			return None;
 		}
 		let argv = engine_argv(rur, atlas);
-		let mut env: serde_json::Map<String, serde_json::Value> = ENGINE_ENV.iter().filter_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()).map(|value| (name.to_string(), value.into()))).collect();
-		if let Some(play) = atlas.play {
-			env.insert("RUR_PLAYER_DISPLAY".into(), play.display_name.into());
-		}
+		let env: serde_json::Map<String, serde_json::Value> = ENGINE_ENV.iter().filter_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()).map(|value| (name.to_string(), value.into()))).collect();
 		let body = serde_json::json!({"argv": argv, "out": atlas.out.to_string_lossy(), "png": true, "pixels": "rgba", "offline": atlas.offline, "env": env});
 		let started = Instant::now();
 		let answer = http::request_typed(found.port, "POST", "/render", "X-RUR: 1", body.to_string().as_bytes(), Duration::from_secs(600));
@@ -1306,7 +1297,7 @@ mod tests {
 	#[test]
 	fn a_play_run_asks_rur_for_its_fixture_in_play_mode() {
 		let (fixture, empty, out) = (Path::new("chrome.luau"), Path::new("project"), Path::new("out"));
-		let run = Atlas { model: fixture, viewport: "1280x720".into(), scale: "1".into(), glyph_scale: None, empty, out, offline: false, play: Some(Play { device: "gamepad", display_name: "Player" }) };
+		let run = Atlas { model: fixture, viewport: "1280x720".into(), scale: "1".into(), glyph_scale: None, empty, out, offline: false, play: Some(Play { device: "gamepad" }) };
 		let pairs = |args: &[String]| args.windows(2).map(|pair| (pair[0].clone(), pair[1].clone())).collect::<Vec<_>>();
 		for args in [run.draw_args(), direct::engine_argv(Path::new("rur"), &run)] {
 			let pairs = pairs(&args);

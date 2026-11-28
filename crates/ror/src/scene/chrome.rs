@@ -196,15 +196,18 @@ impl Chrome {
 
 	/// The fixture rur runs to draw it: a play-mode client whose engine is put in the state [`WINDOW`] frames before the
 	/// moment at its mount (frame 0: drawn as settled), then given each frame's changes in the frame a client made them,
-	/// so that the frame rur draws at `--time 1` is the moment. The device and name head it as comments, so that the content says all rur is given.
+	/// so that the frame rur draws at `--time 1` is the moment. The device heads it as a comment, so that the content says
+	/// all rur is given. The DisplayName is written by the fixture: rur's engine environment (`RUR_PLAYER_DISPLAY`) is its
+	/// service's for life, and a run with another is drawn by a process of its own, a second each.
 	pub fn fixture(&self) -> String {
 		let mut lines = vec![
 			"-- Roblox's own GUI at a moment of a recording of play, drawn by rur for ror (render::rur::render_chrome)".to_string(),
-			format!("-- device {}, DisplayName {}", self.device.name(), luau_string(&self.name)),
+			format!("-- device {}", self.device.name()),
 			"return function()".into(),
 			"\tlocal Players = game:GetService(\"Players\")".into(),
 			"\tlocal StarterGui = game:GetService(\"StarterGui\")".into(),
 			"\tlocal Player = Players.LocalPlayer".into(),
+			format!("\tPlayer.DisplayName = {}", luau_string(&self.name)),
 		];
 		for (switch, on) in Switch::ALL.into_iter().zip(self.switches) {
 			if !on {
@@ -539,7 +542,7 @@ mod tests {
 		chrome.humanoid = Some(Humanoid { start: (100.0, 100.0), changes: vec![Change { before: 20, from: 100.0, health: 75.0, max: 100.0, kind: ChangeKind::FirstHit }], seen: Vec::new() });
 		chrome.turns = vec![(10, Switch::PlayerList, false)];
 		let fixture = chrome.fixture();
-		assert!(fixture.contains("-- device desktop, DisplayName \"The \\\"Rival\\\"\""), "{fixture}");
+		assert!(fixture.contains("-- device desktop\n") && fixture.contains("\tPlayer.DisplayName = \"The \\\"Rival\\\"\"\n"), "{fixture}");
 		assert!(fixture.contains("StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, false)"), "{fixture}");
 		assert!(fixture.contains("StarterGui:SetCore(\"TopbarEnabled\", false)"), "{fixture}");
 		assert!(!fixture.contains("CoreGuiType.Health, false"), "{fixture}");
