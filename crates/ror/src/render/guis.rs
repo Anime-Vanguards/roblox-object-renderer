@@ -499,12 +499,18 @@ impl GuiPipelines {
 		let scene = SAMPLE_COUNTS
 			.iter()
 			.map(|&samples| {
+				// a SurfaceGui lies in its face's plane (gui.wgsl GUI_DEPTH_BIAS draws it over the face), but its quad
+				// reaches past the face by its margins, so the two are made of other vertices: thousands of studs from
+				// the origin their f32 transforms tilt one against the other by a few ulps, and seen at a grazing angle
+				// the face won over a third of the canvas (fixtures/world-guis.luau "sampling" P-fine-a75, a 300 x 300
+				// canvas 6,000 studs out at 75 degrees, its margins a thousandth of a stud wider); a pixel's own depth
+				// slope more keeps it over its face, and moves what crosses it by at most a pixel
 				let depth = wgpu::DepthStencilState {
 					format: DEPTH_FORMAT,
 					depth_write_enabled: false,
 					depth_compare: wgpu::CompareFunction::GreaterEqual,
 					stencil: Default::default(),
-					bias: Default::default(),
+					bias: wgpu::DepthBiasState { constant: 0, slope_scale: 1.0, clamp: 0.0 },
 				};
 				(samples, pipeline("gui", "fs_gui", samples, HDR_FORMAT, Some(depth)))
 			})
@@ -3090,6 +3096,24 @@ mod tests {
 		assert!(levels.len() <= 5, "each pixel shows 0-4 quarters of a line, as 4x MSAA samples of geometry do: {levels:?}");
 		// (a pixel 1.8 texels wide holds the four samples over two of them: one to three quarters of a line)
 		assert!(levels.len() >= 2, "lines of the image show: {levels:?}");
+
+		// a white SurfaceGui that does not clip (its quad reaching past the face by its margins) on a black part 6,000
+		// studs out, seen at 75 degrees from near and far: drawn over the whole face (the face won over a third of it,
+		// its f32 transforms tilted against the quad's: fixtures/world-guis.luau "sampling" P-fine-a75)
+		let mut model = ModelBuilder::new("Far");
+		let centre = Vec3::new(100.0, 20.0, 6000.0);
+		let part = model.part(&PartSpec { name: "Board".into(), cframe: glam::Affine3A::from_translation(centre), size: Vec3::new(6.0, 6.0, 0.5), color: [0, 0, 0], material: 272, ..Default::default() });
+		surface(&mut model, part, [300.0, 300.0], 0.0);
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		lighting(&mut scene, 0.0, false);
+		let toward = Vec3::new(75f32.to_radians().sin(), 0.0, -75f32.to_radians().cos());
+		for distance in [12.5, 18.7, 41.6] {
+			let request = ViewRequest { width: 1644, height: 1116, camera: CameraSpec::LookAt { eye: (centre + toward * distance).into(), target: centre.into(), fov: 30.0 }, background: super::super::Background::Color([0.0, 0.0, 0.0]), bloom: false, ..Default::default() };
+			let image = draw(&scene, &request, &white);
+			// the face's near side (canvas u from 0.03 to 0.3, its middle row): the canvas runs along -X
+			let dark: Vec<f32> = [0.03f32, 0.1, 0.2, 0.3].iter().map(|u| level(&image, &request, centre + Vec3::new((0.5 - u) * 6.0, 0.0, -0.25))).filter(|level| *level < 150.0).collect();
+			assert!(dark.is_empty(), "{distance} studs off at 75 degrees: the face shows through the GUI's near side ({dark:?})");
+		}
 
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
