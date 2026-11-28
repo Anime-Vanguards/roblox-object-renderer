@@ -12,7 +12,8 @@
 //!
 //! [`Assets::fetch_transcode`] fetches the pack files of an image or TexturePack asset's KTX2
 //! texture transcode instead (what Roblox clients draw; see [`Transcode`]), cached apart from the
-//! uploaded image.
+//! uploaded image, and [`Assets::fetch_mesh`] a mesh's level-of-detail representation (what they
+//! draw of a mesh: its upload with the chain of levels Roblox made for it).
 //!
 //! Every network fetch is cached on disk (shared by every process using the same state dir, written
 //! atomically, by other state dirs through hard links: [`AssetConfig::shared`], and by every state
@@ -63,7 +64,7 @@ use serde::{Deserialize, Serialize};
 
 pub use sniff::sniff_kind;
 pub use stamp::{FileSnapshot, FileStamp};
-pub use transcode::{Transcode, TranscodeTarget};
+pub use transcode::{Transcode, TranscodeTarget, TranscodeVersion};
 pub use uri::{ContentId, Thumbnail, ThumbnailKind};
 pub use warm::{BATCH, Download, WarmReport};
 
@@ -125,6 +126,13 @@ pub struct AssetConfig {
 	/// The GPU formats [`Assets::fetch_transcode`] and [`Assets::warm`] ask texture transcodes for:
 	/// a desktop's BC1 / BC3 (the default) or a phone's ETC2. Each is cached under its own keys.
 	pub transcode_target: TranscodeTarget,
+	/// The version of the texture transcodes asked for ([`TranscodeVersion`]); each is cached under
+	/// its own keys. Where a version-8 transcode cannot be had (still being made, not cached offline)
+	/// a cached 7rdo one of the same pack stands in.
+	pub transcode_version: TranscodeVersion,
+	/// Whether [`Assets::fetch_mesh`] asks for a mesh's level-of-detail representation (the default:
+	/// what clients draw) or only its upload.
+	pub mesh_lods: bool,
 }
 
 impl AssetConfig {
@@ -144,6 +152,8 @@ impl AssetConfig {
 			shared: Vec::new(),
 			store: None,
 			transcode_target: TranscodeTarget::Desktop,
+			transcode_version: TranscodeVersion::default(),
+			mesh_lods: true,
 		}
 	}
 }
@@ -153,6 +163,32 @@ impl Default for AssetConfig {
 	fn default() -> AssetConfig {
 		AssetConfig::new(".cache")
 	}
+}
+
+/// One pack of one transcode of an asset, at whatever version.
+struct TranscodeRequest {
+	canonical: String,
+	asset: u64,
+	version: Option<u64>,
+	transcode: Transcode,
+	pack: u32,
+	target: TranscodeTarget,
+}
+
+/// How long a representation (a version-8 transcode, a mesh's levels) that failed for a reason that may pass
+/// ([`transient`]) is not asked for again where something stands in for it: a server that does not answer
+/// takes minutes of timeouts and retries per file, and the upload or an older file is drawn meanwhile.
+const TRANSIENT_TTL: u64 = 10 * 60;
+
+/// Whether `error` may pass: no answer or a server error.
+fn transient(error: &AssetError) -> bool {
+	matches!(error, AssetError::Network { .. } | AssetError::Http { status: 500..=599, .. })
+}
+
+/// Whether a version-8 transcode's failure leaves its 7rdo one to stand in: it is being made, not cached
+/// offline, or not found (the asset has no version-8 one).
+fn stands_in(error: &AssetError) -> bool {
+	matches!(error, AssetError::Offline { .. } | AssetError::Http { status: 406, .. } | AssetError::NotFound(_))
 }
 
 /// How long a refused download is remembered, by HTTP status: an asset the API will not give (not
@@ -637,7 +673,10 @@ impl Assets {
 	/// cached under its own key, apart from the uploaded image. Errors with
 	/// [`AssetError::NoTranscode`] for content that is not an asset id; a transcode that is still
 	/// being made (assetdelivery's 406) is waited for (30 s in all), then reported as HTTP 406. The
-	/// transcode is the one made for [`AssetConfig::transcode_target`].
+	/// transcode is the one made for [`AssetConfig::transcode_target`] at
+	/// [`AssetConfig::transcode_version`]; a version-8 pack that cannot be had (being made, not cached
+	/// offline, no such representation) is fetched at 7rdo instead, as a client asking `[8, 7rdo]` is
+	/// answered, and not waited for.
 	pub fn fetch_transcode(&self, uri: &str, transcode: Transcode, pack: u32) -> Result<Arc<Fetched>, AssetError> {
 		let id = ContentId::parse(uri)?;
 		let ContentId::Asset { id: asset, version } = id else {
@@ -646,14 +685,80 @@ impl Assets {
 		if pack >= transcode::MAX_PACKS {
 			return Err(AssetError::NoTranscode(format!("{uri} pack {pack}")));
 		}
-		let key = transcode.cache_key(&id.canonical(), pack, self.inner.config.transcode_target);
+		let at = TranscodeRequest { canonical: id.canonical(), asset, version, transcode, pack, target: self.inner.config.transcode_target };
+		// a version-8 transcode is had or not as one: pack 0's refusal (being made, not found) is the others'
+		let mut wanted = self.inner.config.transcode_version;
+		if pack > 0 && let Some(older) = wanted.fallback() {
+			let first = transcode.cache_key(&at.canonical, 0, at.target, wanted);
+			let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+			if !self.inner.config.refresh && !self.inner.disk.contains(&first) && self.inner.disk.read_refusal(&first, now).is_some() {
+				wanted = older;
+			}
+		}
+		match (self.fetch_transcode_at(uri, &at, wanted), wanted.fallback()) {
+			(Err(error), Some(older)) if stands_in(&error) => self.fetch_transcode_at(uri, &at, older).or(Err(error)),
+			// no answer: the cached 7rdo pack, else the failure
+			(Err(error), Some(older)) if transient(&error) => {
+				self.remember_transient(&transcode.cache_key(&at.canonical, at.pack, at.target, wanted));
+				let key = transcode.cache_key(&at.canonical, at.pack, at.target, older);
+				match self.inner.disk.read(&key) {
+					Some(bytes) => Ok(Arc::new(Fetched { uri: uri.to_string(), bytes, source: Source::DiskCache })),
+					None => Err(error),
+				}
+			}
+			(result, _) => result,
+		}
+	}
+
+	/// Remembers that `key` failed for a reason that may pass ([`TRANSIENT_TTL`]), offline aside.
+	fn remember_transient(&self, key: &str) {
+		if !self.offline {
+			let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+			let _ = self.inner.disk.write_refusal(key, &Refusal { status: 503, until: now + TRANSIENT_TTL, reason: None, since: None });
+		}
+	}
+
+	/// One pack of a transcode at `version`, with what `[8, 7rdo]` does for it left to the caller.
+	fn fetch_transcode_at(&self, uri: &str, at: &TranscodeRequest, version: TranscodeVersion) -> Result<Arc<Fetched>, AssetError> {
+		let key = at.transcode.cache_key(&at.canonical, at.pack, at.target, version);
 		self.fetch_keyed(&key, uri, None, || {
 			self.load_disk_or_network(&key, uri, || {
-				// one still being made when last asked (and waited for then) is asked once more, not waited for again
-				let waits: &[u64] = if self.inner.disk.last_refusal(&key).is_some_and(|last| last.status == 406) { &[] } else { &TRANSCODE_WAITS_MS };
-				self.download_transcode(asset, version, transcode, pack, uri, waits)
+				// waited for only where nothing stands in meanwhile; one still being made when last asked
+				// (and waited for then) is asked once more, not waited for again
+				let refused = self.inner.disk.last_refusal(&key).is_some_and(|last| last.status == 406);
+				let waits: &[u64] = if refused || version.fallback().is_some() { &[] } else { &TRANSCODE_WAITS_MS };
+				self.download_transcode(at, version, uri, waits)
 			})
 		})
+	}
+
+	/// Fetches a mesh as Roblox clients draw it (blocking): its level-of-detail representation, the
+	/// upload as FileMesh 7.00 with the chain of levels Roblox made for it (a mesh uploaded with a chain
+	/// comes back byte for byte; one without, or with a chain older than 4.00, gains five levels; the
+	/// full detail is the upload's), cached apart from the upload. The upload where the representation
+	/// cannot be had (not an asset id, refused, not cached offline, [`AssetConfig::mesh_lods`] off): its
+	/// full detail is the same. One being made is not waited for (a client asks for it on every mesh it
+	/// draws, so meshes that were ever drawn have it); one the servers do not answer about (an error, a
+	/// timeout) is not asked for again for ten minutes.
+	pub fn fetch_mesh(&self, uri: &str) -> Result<Arc<Fetched>, AssetError> {
+		let id = ContentId::parse(uri)?;
+		let ContentId::Asset { id: asset, version } = id else {
+			return self.fetch(uri);
+		};
+		if !self.inner.config.mesh_lods {
+			return self.fetch(uri);
+		}
+		let key = transcode::mesh_cache_key(&id.canonical());
+		let lods = self.fetch_keyed(&key, uri, None, || self.load_disk_or_network(&key, uri, || self.download_mesh_lods(asset, version, uri)));
+		match lods {
+			Ok(fetched) => Ok(fetched),
+			Err(error) => {
+				if transient(&error) {
+					self.remember_transient(&key);
+				}
+				self.fetch(uri)
+			}
+		}
 	}
 
 	/// Remembers that the download of `key` was refused with `status` ([`refusal_ttl`]). A transcode
@@ -856,7 +961,7 @@ impl Assets {
 	/// key, then with the cookie or through the account broker, each on an authorisation error: [`Assets::find_location`]),
 	/// then the CDN location without any. Returns (bytes, CDN host).
 	fn download_asset(&self, id: u64, version: Option<u64>, uri: &str) -> Result<(Vec<u8>, String), AssetError> {
-		let location = self.find_location(id, version, None, uri, &[])?;
+		let location = self.find_location(id, version, None, uri, &[], http::MAX_ATTEMPTS)?;
 		let reply = self.get(&location, None, "*/*", uri)?;
 		if reply.status != 200 {
 			return Err(http(uri, reply.status, None));
@@ -868,8 +973,11 @@ impl Assets {
 	/// `contentRepresentationPriorityList`, without falling back to the uploaded image (the routes of
 	/// [`Assets::find_location`], the same query on each; while the transcode is being made, asked again
 	/// after each of `waits`), then the CDN location without a credential. Returns (KTX2 bytes, CDN host).
-	fn download_transcode(&self, id: u64, version: Option<u64>, transcode: Transcode, pack: u32, uri: &str, waits: &[u64]) -> Result<(Vec<u8>, String), AssetError> {
-		let location = self.find_location(id, version, Some(&transcode_query(transcode, pack, self.inner.config.transcode_target)), uri, waits)?;
+	fn download_transcode(&self, at: &TranscodeRequest, version: TranscodeVersion, uri: &str, waits: &[u64]) -> Result<(Vec<u8>, String), AssetError> {
+		let query = transcode_query(at.transcode, at.pack, at.target, version);
+		// an ask that has a stand-in gets one attempt at a server that does not answer
+		let patience = if version.fallback().is_some() { 1 } else { http::MAX_ATTEMPTS };
+		let location = self.find_location(at.asset, at.version, Some((&query, transcode::FORMAT)), uri, waits, patience)?;
 		let reply = self.get(&location, None, "*/*", uri)?;
 		if reply.status != 200 {
 			return Err(http(uri, reply.status, None));
@@ -881,25 +989,43 @@ impl Assets {
 		Ok((body, reply.host))
 	}
 
-	/// Where an asset's file is (with a transcode's `query`: only a reply naming its representation
-	/// counts, waited for while it is being made, `waits`), asking each route while it is refused: the
-	/// public route, then Open Cloud's with the API key, then assetdelivery's with the account's
-	/// credential ([`Assets::next_route`]). The key's route failing otherwise (not found to it, rate
-	/// limited, down) leaves the account's to try as well.
-	fn find_location(&self, id: u64, version: Option<u64>, query: Option<&str>, uri: &str, waits: &[u64]) -> Result<String, AssetError> {
+	/// assetdelivery `GET /v1/assetId/{id}[/version/{v}]` naming the mesh's level-of-detail
+	/// representation (the routes of [`Assets::find_location`], not waited for while being made), then
+	/// the CDN location without a credential. Returns (FileMesh bytes, CDN host).
+	fn download_mesh_lods(&self, id: u64, version: Option<u64>, uri: &str) -> Result<(Vec<u8>, String), AssetError> {
+		let location = self.find_location(id, version, Some((&mesh_lods_query(), transcode::MESH_FORMAT)), uri, &[], 1)?;
+		let reply = self.get(&location, None, "*/*", uri)?;
+		if reply.status != 200 {
+			return Err(http(uri, reply.status, None));
+		}
+		let body = gunzip_if_needed(reply.body, uri)?;
+		if !sniff_kind(&body).starts_with("mesh") {
+			return Err(AssetError::NoTranscode(uri.to_string()));
+		}
+		Ok((body, reply.host))
+	}
+
+	/// Where an asset's file is (with a representation's query and the format its reply must name: only
+	/// a reply naming it counts, waited for while it is being made, `waits`), asking each route while it
+	/// is refused: the public route, then Open Cloud's with the API key, then assetdelivery's with the
+	/// account's credential ([`Assets::next_route`]). The key's route failing otherwise (not found to it,
+	/// rate limited, down) leaves the account's to try as well. `patience` is how many attempts a server
+	/// that does not answer gets.
+	fn find_location(&self, id: u64, version: Option<u64>, representation: Option<(&str, &str)>, uri: &str, waits: &[u64], patience: u32) -> Result<String, AssetError> {
 		let mut route = Route::Public;
 		// the public route's refusal: the answer when the key's route has none and nothing follows it
 		let mut refusal = (401, None);
 		let mut waits = waits.iter();
+		let query = representation.map(|(query, _)| query);
 		loop {
 			let (url, credential) = match route {
 				Route::Public => (self.assetdelivery_url(id, version, query), None),
 				Route::Key(key) => (self.key_url(id, version, query), Some(key)),
 				Route::Account(account) => (self.assetdelivery_url(id, version, query), Some(account)),
 			};
-			let located = match query {
-				Some(_) => self.transcode_location(&url, credential, uri),
-				None => self.asset_location(&url, credential, uri),
+			let located = match representation {
+				Some((_, format)) => self.transcode_location(&url, credential, uri, format, patience),
+				None => self.asset_location(&url, credential, uri, patience),
 			};
 			// not found to the key, which the public route said needs authentication: that refusal
 			let after_key = |error: AssetError, refusal: &(u16, Option<RefusalReason>)| match error {
@@ -931,15 +1057,15 @@ impl Assets {
 		}
 	}
 
-	/// A transcode's location: only a reply naming the requested representation counts (without one
-	/// the location is the uploaded image's).
-	fn transcode_location(&self, url: &str, credential: Option<&Credential>, uri: &str) -> Result<Located, AssetError> {
-		let reply = self.get(url, credential, "application/json", uri)?;
+	/// A representation's location (a transcode's, `format` `ktx2`; a mesh's levels, `fmd`): only a reply
+	/// naming the requested format counts (without one the location is the upload's).
+	fn transcode_location(&self, url: &str, credential: Option<&Credential>, uri: &str, format: &str, patience: u32) -> Result<Located, AssetError> {
+		let reply = self.get_patient(url, credential, "application/json", uri, patience)?;
 		let parsed: Option<TranscodeLocation> = serde_json::from_slice(&reply.body).ok();
 		if let Some(parsed) = parsed.as_ref()
 			&& let Some(location) = parsed.location.as_ref().filter(|l| !l.is_empty())
 		{
-			let named = parsed.specifier.as_ref().is_some_and(|s| s.format.as_deref() == Some(transcode::FORMAT));
+			let named = parsed.specifier.as_ref().is_some_and(|s| s.format.as_deref() == Some(format));
 			return if named { Ok(Located::Url(location.clone())) } else { Err(AssetError::NoTranscode(uri.to_string())) };
 		}
 		let (status, reason) = error_status(parsed.as_ref().and_then(|p| p.errors.as_deref()), reply.status);
@@ -952,8 +1078,8 @@ impl Assets {
 		}
 	}
 
-	fn asset_location(&self, url: &str, credential: Option<&Credential>, uri: &str) -> Result<Located, AssetError> {
-		let reply = self.get(url, credential, "application/json", uri)?;
+	fn asset_location(&self, url: &str, credential: Option<&Credential>, uri: &str, patience: u32) -> Result<Located, AssetError> {
+		let reply = self.get_patient(url, credential, "application/json", uri, patience)?;
 		let parsed: Option<AssetLocation> = serde_json::from_slice(&reply.body).ok();
 		if let Some(location) = parsed.as_ref().and_then(|p| p.location.clone()).filter(|l| !l.is_empty()) {
 			return Ok(Located::Url(location));
@@ -1039,7 +1165,13 @@ impl Assets {
 	/// does what an account broker refused itself, in its words: that is not Roblox's answer about
 	/// the asset, so it is never read or remembered as one.
 	fn get(&self, url: &str, credential: Option<&Credential>, accept: &str, uri: &str) -> Result<Reply, AssetError> {
-		let reply = self.inner.client.get_retrying(url, credential, accept).map_err(|f| AssetError::Network { uri: uri.to_string(), detail: f.describe() })?;
+		self.get_patient(url, credential, accept, uri, http::MAX_ATTEMPTS)
+	}
+
+	/// [`Assets::get`] waiting for a server that does not answer only `patience` attempts (a download
+	/// something stands in for, [`Assets::fetch_mesh`]).
+	fn get_patient(&self, url: &str, credential: Option<&Credential>, accept: &str, uri: &str, patience: u32) -> Result<Reply, AssetError> {
+		let reply = self.inner.client.get_retrying(url, credential, accept, patience).map_err(|f| AssetError::Network { uri: uri.to_string(), detail: f.describe() })?;
 		match &reply.broker_error {
 			Some(said) => Err(AssetError::Network { uri: uri.to_string(), detail: format!("account broker: {said} (HTTP {})", reply.status) }),
 			None => Ok(reply),
@@ -1059,9 +1191,15 @@ fn route_url(base: &str, id: u64, version: Option<u64>, query: Option<&str>) -> 
 	}
 }
 
-/// The query naming a transcode's pack made for `target`, without falling back to the uploaded image.
-fn transcode_query(transcode: Transcode, pack: u32, target: TranscodeTarget) -> String {
-	format!("contentRepresentationPriorityList={}&doNotFallbackToBaselineRepresentation=true", transcode::query_escape(&transcode.priority_list(pack, target)))
+/// The query naming a transcode's pack made for `target` at `version`, without falling back to the
+/// uploaded image.
+fn transcode_query(transcode: Transcode, pack: u32, target: TranscodeTarget, version: TranscodeVersion) -> String {
+	format!("contentRepresentationPriorityList={}&doNotFallbackToBaselineRepresentation=true", transcode::query_escape(&transcode.priority_list(pack, target, version)))
+}
+
+/// The query naming a mesh's level-of-detail representation, without falling back to the upload.
+fn mesh_lods_query() -> String {
+	format!("contentRepresentationPriorityList={}&doNotFallbackToBaselineRepresentation=true", transcode::query_escape(&transcode::mesh_priority_list()))
 }
 
 /// A refusal's reason, but for a message from the API key's route that could echo the key

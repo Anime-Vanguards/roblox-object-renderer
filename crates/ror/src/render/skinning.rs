@@ -369,7 +369,8 @@ impl Renderer {
 					}
 				}
 			}
-			None => match self.assets.fetch(uri) {
+			// the file Renderer::load_mesh draws, whose vertices these weights follow
+			None => match self.assets.fetch_mesh(uri) {
 				Ok(fetched) => (fetched, StampProof::Remote, true),
 				Err(error) => return Err(LoadError::Cached(anyhow!("{error}"))),
 			},

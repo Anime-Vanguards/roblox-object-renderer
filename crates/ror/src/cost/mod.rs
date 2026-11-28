@@ -54,7 +54,7 @@ const DISTANCE_BANDS: [f32; 2] = [600.0, 1200.0];
 /// The level of detail an item draws from a camera at `eye` with a vertical field of view of `fov`
 /// degrees, and its triangles there (crate::lod: by the distance to its box, Performance taking its
 /// whole chain, Automatic its high-quality levels; a Performance mesh without a chain the levels
-/// Roblox makes at run time). Roblox's cloud levels of detail (Workspace
+/// Roblox made for it, where its level-of-detail representation did not load). Roblox's cloud levels of detail (Workspace
 /// MeshStreamingAndImprovedLods) replace this where enabled; many live places have it Disabled.
 fn item_level(item: &Item, eye: Vec3, fov: f32) -> (usize, u64) {
 	level_under(item, item.lod, eye, fov)

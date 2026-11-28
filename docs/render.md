@@ -49,7 +49,7 @@ By default, `ror` renders every part and every mesh at full detail (LOD 0). Pass
 - **`--lod roblox[:QUALITY]`:** Selects each `MeshPart`'s LOD level based on FOV-scaled camera distance (`d * tan(fov/2) / tan(35°)`: LOD 0 under 250 studs, then switch points at 500, 2,000, and 3,000) and `RenderFidelity` (`Performance` uses all chain levels; `Automatic` uses high-quality levels; `Precise` uses full detail; shadows always stay full detail). Also applies graphics-quality culling for tiny or distant parts (300 studs at quality 1–3, 700 at quality 10; quality defaults to 21). See [cost.md](cost.md#levels-of-detail).
 - **`--lod levels`:** Switches mesh LOD levels without distance/size culling (for A/B comparisons against full detail).
 
-`summary.json` records per-view LOD counts under `lod` (`levels`, per-mesh `meshes`, `culled` count, and `unchained` count for `Performance` meshes lacking a stored LOD chain, which `ror` renders at full detail). `ror video`, `ror compare`, and render jobs (`"lod": "roblox:21"`) accept `--lod` as well.
+`summary.json` records per-view LOD counts under `lod` (`levels`, per-mesh `meshes`, `culled` count, and `unchained` count for `Performance` meshes whose level-of-detail file did not load, which `ror` renders at full detail). `ror video`, `ror compare`, and render jobs (`"lod": "roblox:21"`) accept `--lod` as well.
 
 ## Graphics quality levels (`--quality`)
 

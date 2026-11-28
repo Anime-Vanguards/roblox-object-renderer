@@ -83,7 +83,7 @@ pub mod texture_pack;
 pub mod trails;
 mod transcode;
 mod voxel_field;
-pub use transcode::{downloads, transcode_packs, transcode_target};
+pub use transcode::{downloads, mesh_lods, transcode_packs, transcode_target, transcode_version};
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -2951,7 +2951,8 @@ impl Renderer {
 						}
 					}
 				}
-				None => match self.assets.fetch(source) {
+				// as Roblox clients draw it: with the levels Roblox made for it (ror_assets::Assets::fetch_mesh)
+				None => match self.assets.fetch_mesh(source) {
 					Ok(fetched) => (fetched, StampProof::Remote, true),
 					Err(error) => return Err(LoadError::Cached(anyhow!("{error}"))),
 				},
@@ -8723,8 +8724,11 @@ mod camera_reuse_tests {
 		std::fs::write(entry(raw_uri, "bin"), &png_bytes).unwrap();
 		std::fs::write(entry(raw_uri, "json"), serde_json::json!({"uri": raw_uri, "fetched_at": 1, "source_host": "test", "size": png_bytes.len(), "kind": "png"}).to_string()).unwrap();
 		let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-		let pack0 = format!("{raw_uri}#ktx2/7rdo/{}", ror_assets::Transcode::Image.fidelity(0));
-		std::fs::write(entry(&pack0, "refused"), serde_json::json!({"status": 406, "until": now + 600, "since": now}).to_string()).unwrap();
+		// neither version is to be had (both being made): the upload stands in
+		for version in ["8", "7rdo"] {
+			let pack0 = format!("{raw_uri}#ktx2/{version}/{}", ror_assets::Transcode::Image.fidelity(0));
+			std::fs::write(entry(&pack0, "refused"), serde_json::json!({"status": 406, "until": now + 600, "since": now}).to_string()).unwrap();
+		}
 
 		let key = super::transcode::image_key(raw_uri);
 		let texture = renderer.load_texture(&key, TextureUse::Color).expect("the upload in its place");

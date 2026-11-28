@@ -129,7 +129,7 @@ fn id_of(build: &str, _offline: bool, environment: impl Iterator<Item = (String,
 /// things, how long a service lasts, what it logs) leave a service shareable; a job's own go with the job
 /// ([`crate::CALLER_SETTINGS`], `ROR_PARTICLE_SALT`).
 fn changes_output(name: &str) -> bool {
-	const NAMES: [&str; 12] = ["ROR_BACKEND", "ROR_CALIBRATE_SOURCE", "ROR_CLIP_GEOMETRY", "ROR_FRAME_REUSE", "ROR_GPU_ROOM_PERCENT", "ROR_MAIN_DEPTH", "ROR_ORGANIC_OFFSETS", "ROR_RESIDENCY", "ROR_SCENE_REUSE", "ROR_TRANSCODES", "ROR_VIDEO_ENCODER", "ROR_VIDEO_X264"];
+	const NAMES: [&str; 14] = ["ROR_BACKEND", "ROR_CALIBRATE_SOURCE", "ROR_CLIP_GEOMETRY", "ROR_FRAME_REUSE", "ROR_GPU_ROOM_PERCENT", "ROR_MAIN_DEPTH", "ROR_MESH_LODS", "ROR_ORGANIC_OFFSETS", "ROR_RESIDENCY", "ROR_SCENE_REUSE", "ROR_TRANSCODES", "ROR_TRANSCODE_VERSION", "ROR_VIDEO_ENCODER", "ROR_VIDEO_X264"];
 	NAMES.contains(&name) || (name != "ROR_NO_SERVICE" && ["ROR_TUNE_", "ROR_NO_", "ROR_AO_", "ROR_COST_"].iter().any(|prefix| name.starts_with(prefix)))
 }
 

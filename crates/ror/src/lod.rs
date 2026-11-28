@@ -11,10 +11,12 @@
 //!   quality level; no hysteresis, one frame late).
 //! - RenderFidelity Performance takes every level the file has; Automatic only its high-quality
 //!   levels (the header's count: uploads that mark one stay at full detail); Precise, and
-//!   SpecialMeshes, full detail (l12, l13, l15). A Performance mesh without a chain gets levels made at
-//!   run time (8,192 triangles: 4,016 / 1,962 / 812 / 394), which ror cannot make: it draws those at
-//!   full detail and says so. Shadows are drawn at full detail whatever level the view draws a mesh
-//!   at (render::levels keeps the shadow maps on the shared preparation).
+//!   SpecialMeshes, full detail (l12, l13, l15). The file is the one a client draws: the mesh's
+//!   level-of-detail representation (ror_assets::Assets::fetch_mesh), which gives a mesh uploaded
+//!   without a chain, or with a chain older than FileMesh 4.00, five levels Roblox made and their
+//!   high-quality count (the sim client drew those triangle for triangle: notes/cost.md "Levels of
+//!   detail"). Shadows are drawn at full detail whatever level the view draws a mesh at
+//!   (render::levels keeps the shadow maps on the shared preparation).
 //! - Below quality 19 a part farther from the camera than the quality's view distance (to its box,
 //!   whatever the field of view) is not drawn, and at every quality a part too small on screen is
 //!   not: its Size's length over the distance to its centre times tan(fov / 2) under (28 - quality)
@@ -31,8 +33,9 @@ pub const PERFORMANCE: u32 = 2;
 /// Where the levels change, in studs from the camera to the part's box at a 70° field of view.
 pub const LEVEL_DISTANCES: [f32; 4] = [250.0, 500.0, 2000.0, 3000.0];
 
-/// The share of its triangles a Performance mesh without a chain keeps at each level Roblox makes for
-/// it at run time (l12: 8,192 triangles drawn as 4,016, 1,962, 812, 394).
+/// The share of its triangles a Performance mesh without a chain keeps at each level Roblox made for it
+/// (l12: 8,192 triangles drawn as 4,016, 1,962, 812, 394, its level-of-detail representation's
+/// chain): what `ror cost` counts where that file did not load (offline without it).
 pub const RUNTIME_LEVELS: [f32; 5] = [1.0, 4016.0 / 8192.0, 1962.0 / 8192.0, 812.0 / 8192.0, 394.0 / 8192.0];
 
 /// Roblox client 10-bar `SavedQualityLevel` (bars 1–10) mapped to engine `EditQualityLevel` (1–21),

@@ -97,7 +97,7 @@ Measured in Studio 0.742 with `Workspace.MeshStreamingAndImprovedLods = Disabled
   - `>= 3,000`: LOD 4 (fifth level)
   - No hysteresis; switches occur one frame late.
 - **RenderFidelity behavior:**
-  - `Performance`: uses all LOD levels in the mesh file. If a `Performance` mesh has no stored LOD chain, Roblox generates levels at runtime; `ror` cannot generate them, draws full detail, and reports them as unchained.
+  - `Performance`: uses all LOD levels of the mesh as Roblox clients draw it (a mesh uploaded without levels gets the five Roblox generates, which `ror` downloads: see [assets.md](assets.md)). Where that file could not be downloaded, `ror` draws full detail and reports the mesh as unchained.
   - `Automatic`: uses only the file's high-quality LOD levels.
   - `Precise` (and all `SpecialMesh`es): always full detail.
   - Shadows always render at full detail.

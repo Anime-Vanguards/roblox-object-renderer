@@ -28,7 +28,7 @@ use crate::ratelimit::{self, RateLimit};
 /// Largest accepted response body.
 const MAX_BODY: u64 = 1 << 30;
 const MAX_REDIRECTS: usize = 5;
-const MAX_ATTEMPTS: u32 = 5;
+pub(crate) const MAX_ATTEMPTS: u32 = 5;
 const USER_AGENT: &str = "ror-assets/0.1 (Roblox object renderer)";
 
 /// Service origins (scheme://host[:port], no trailing slash).
@@ -402,21 +402,22 @@ impl Client {
 	}
 
 	/// [`Client::post_json`] with [`Client::get_retrying`]'s retries.
-	pub(crate) fn post_json_retrying(&self, url: &str, body: &[u8], credential: Option<&Credential>) -> Result<Reply, Failure> {
-		self.retrying(None, || self.post_json(url, body, credential))
+	pub(crate) fn post_json_retrying(&self, url: &str, body: &[u8], credential: Option<&Credential>, patience: u32) -> Result<Reply, Failure> {
+		self.retrying(None, patience, || self.post_json(url, body, credential))
 	}
 
 	/// [`Client::get`] with retries: 429 and 5xx responses and transport failures are retried with
-	/// exponential backoff (0.25 s doubling, `Retry-After` honoured up to 30 s), 5 attempts. What a
+	/// exponential backoff (0.25 s doubling, `Retry-After` honoured up to 30 s), 5 attempts; `patience`
+	/// caps the attempts a 5xx or a transport failure gets (1: the first failure is the answer). What a
 	/// broker refuses itself is the answer at once (a signed-out account stays signed out), but for
 	/// its rate limit. Requests with an API key go at the pace of its rate limit ([`crate::ratelimit`]),
 	/// which a 429 sets for all of them.
-	pub(crate) fn get_retrying(&self, url: &str, credential: Option<&Credential>, accept: &str) -> Result<Reply, Failure> {
+	pub(crate) fn get_retrying(&self, url: &str, credential: Option<&Credential>, accept: &str, patience: u32) -> Result<Reply, Failure> {
 		let limit = credential.and_then(Credential::api_key).map(|_| &self.key_limit);
-		self.retrying(limit, || self.get(url, credential, accept))
+		self.retrying(limit, patience, || self.get(url, credential, accept))
 	}
 
-	fn retrying(&self, limit: Option<&RateLimit>, request: impl Fn() -> Result<Reply, Failure>) -> Result<Reply, Failure> {
+	fn retrying(&self, limit: Option<&RateLimit>, patience: u32, request: impl Fn() -> Result<Reply, Failure>) -> Result<Reply, Failure> {
 		let mut attempt = 0u32;
 		loop {
 			attempt += 1;
@@ -436,7 +437,9 @@ impl Client {
 			let Some(retry_after) = retry_after else {
 				return result;
 			};
-			if attempt >= MAX_ATTEMPTS {
+			// a rate limit passes on its own; a server that does not answer is waited for as long as `patience` says
+			let attempts = if matches!(&result, Ok(reply) if reply.status == 429) { MAX_ATTEMPTS } else { patience };
+			if attempt >= attempts {
 				return result;
 			}
 			// the rate limit's pause is the wait (limit.wait above), shared by every request with the key

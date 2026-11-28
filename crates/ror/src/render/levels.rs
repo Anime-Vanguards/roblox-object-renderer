@@ -34,8 +34,9 @@ pub struct LodView {
 	pub levels: [usize; 5],
 	/// Parts the quality's view distance or size cull leaves out
 	pub culled: usize,
-	/// Performance MeshParts past full detail whose mesh has no chain: Roblox makes their levels at run
-	/// time, ror draws them at full detail
+	/// Performance MeshParts past full detail whose mesh has no chain: the file drawn is the upload, its
+	/// level-of-detail representation (which holds the levels Roblox made) did not load, and ror draws
+	/// them at full detail
 	pub unchained: usize,
 	/// Per mesh (its content URI) whose copies step: copies at each level and left out (the sixth)
 	pub meshes: BTreeMap<String, [usize; 6]>,

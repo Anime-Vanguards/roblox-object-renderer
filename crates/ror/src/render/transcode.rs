@@ -12,16 +12,35 @@
 //!   with the emissive mask in blue (notes/materials.md "Transcodes").
 
 use anyhow::{Result, anyhow};
-use ror_assets::{Transcode, TranscodeTarget};
+use ror_assets::{Transcode, TranscodeTarget, TranscodeVersion};
 
 use super::resources::TextureUse;
 use super::{MaterialKey, Renderer};
 use crate::scene::{Geometry, Scene};
 
-/// Material texture keys of a TexturePack's layers: `ror-transcode:<layer>:<pack URI>`, a phone's
-/// `ror-transcode:<layer>@phone:<pack URI>`.
+/// Material texture keys of a TexturePack's layers: `ror-transcode:<layer>@<version>:<pack URI>`, a
+/// phone's `ror-transcode:<layer>@phone@<version>:<pack URI>`.
 const LAYER_PREFIX: &str = "ror-transcode:";
 const PHONE: &str = "@phone";
+
+/// `ROR_TRANSCODE_VERSION`: the version of the transcodes drawn (`8` or `7rdo`; unset, ror-assets'
+/// default, [`TranscodeVersion`]), as ror's asset fetching asks for them (`output::asset_config`).
+pub fn transcode_version() -> TranscodeVersion {
+	static VERSION: std::sync::OnceLock<TranscodeVersion> = std::sync::OnceLock::new();
+	*VERSION.get_or_init(|| match std::env::var("ROR_TRANSCODE_VERSION").map(|value| value.trim().to_ascii_lowercase()) {
+		Ok(value) if value == "8" => TranscodeVersion::V8,
+		Ok(value) if value == "7rdo" => TranscodeVersion::V7rdo,
+		_ => TranscodeVersion::default(),
+	})
+}
+
+/// `ROR_MESH_LODS=0`: meshes drawn from their uploads, not from the level-of-detail representation
+/// Roblox clients draw (its chain of levels: notes/assets.md "Mesh levels of detail"), as ror's asset
+/// fetching asks for them (`output::asset_config`).
+pub fn mesh_lods() -> bool {
+	static LODS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*LODS.get_or_init(|| std::env::var("ROR_MESH_LODS").map_or(true, |value| value.trim() != "0"))
+}
 
 /// `ROR_TRANSCODES`: unset, the transcodes a desktop draws; `0` the uploaded images instead (the path
 /// before transcodes, for comparisons); `phone` the transcodes a phone draws (ETC2, decoded on the CPU).
@@ -54,10 +73,11 @@ fn layer_name(layer: Transcode) -> &'static str {
 	}
 }
 
-/// The material texture key of a TexturePack's layer (a phone's apart: their texture files differ).
+/// The material texture key of a TexturePack's layer (a phone's and each version's apart: their
+/// texture files differ).
 pub(super) fn layer_key(layer: Transcode, pack: &str) -> String {
 	let phone = if transcode_target() == TranscodeTarget::Phone { PHONE } else { "" };
-	format!("{LAYER_PREFIX}{}{phone}:{pack}", layer_name(layer))
+	format!("{LAYER_PREFIX}{}{phone}@{}:{pack}", layer_name(layer), transcode_version().name())
 }
 
 /// Why `asset`'s upload is drawn in place of its image transcode, which failed with `error`, as a
@@ -88,7 +108,8 @@ pub(super) fn image_key(uri: &str) -> String {
 /// (layer, pack URI) of a [`layer_key`].
 pub(super) fn parse_layer_key(key: &str) -> Option<(Transcode, &str)> {
 	let (name, pack) = key.strip_prefix(LAYER_PREFIX)?.split_once(':')?;
-	let name = name.strip_suffix(PHONE).unwrap_or(name);
+	// the layer, before its target and version
+	let name = name.split_once('@').map_or(name, |(name, _)| name);
 	let layer = [Transcode::Image, Transcode::PackColor, Transcode::PackNormal, Transcode::PackMetalnessRoughness].into_iter().find(|&layer| layer_name(layer) == name)?;
 	Some((layer, pack))
 }
@@ -109,8 +130,9 @@ pub fn downloads(scene: &Scene) -> Vec<ror_assets::Download> {
 	};
 	for part in &scene.parts {
 		match &part.geometry {
-			Geometry::MeshPart { mesh, .. } => out.push(Download::Asset(mesh.clone())),
-			Geometry::Special { mesh: Some(mesh), .. } => out.push(Download::Asset(mesh.clone())),
+			// as Roblox clients draw them, with the levels Roblox made (Renderer::load_mesh)
+			Geometry::MeshPart { mesh, .. } => out.push(Download::Mesh(mesh.clone())),
+			Geometry::Special { mesh: Some(mesh), .. } => out.push(Download::Mesh(mesh.clone())),
 			Geometry::Union { asset: Some(asset), .. } => out.push(Download::Asset(asset.clone())),
 			_ => {}
 		}

@@ -1,9 +1,10 @@
-//! Roblox's GPU texture transcodes: the `ktx2` content representation (version `7rdo`) of image and
-//! TexturePack assets, BC1 / BC3 blocks with Roblox's own mips, split into progressive packs. Roblox
-//! clients draw these, never the uploaded PNG (notes/assets.md "Texture transcodes").
+//! Roblox's GPU texture transcodes: the `ktx2` content representation of image and TexturePack
+//! assets, BC1 / BC3 blocks with Roblox's own mips, split into progressive packs, in two versions
+//! ([`TranscodeVersion`]). Roblox clients draw these, never the uploaded PNG (notes/assets.md "Texture
+//! transcodes").
 //!
 //! assetdelivery returns one when the request names it in `contentRepresentationPriorityList` (base64
-//! of the JSON `[{"format":"ktx2","majorVersion":"7rdo","fidelity":...}]`) with
+//! of the JSON `[{"format":"ktx2","majorVersion":"8","fidelity":...}]`) with
 //! `doNotFallbackToBaselineRepresentation=true`; the reply then carries `contentRepresentationSpecifier`
 //! and the location of one pack file. The fidelity names what the texture is used as and which pack
 //! (bit fields read from the first byte's most significant bit):
@@ -55,9 +56,60 @@ const IMAGE_ETC2: u8 = 0x20;
 /// A layer fidelity's option bit asking for ETC2 (`CEA=` colour pack 0).
 const LAYER_ETC2: u8 = 0x08;
 
-/// The representation's format and version (`FStringTextureTranscode7Version` in Studio's settings).
+/// The representation's format.
 pub const FORMAT: &str = "ktx2";
-pub const VERSION: &str = "7rdo";
+
+/// Which version of the transcodes to ask for (`majorVersion`): each is its own representation, made
+/// by its own encoder (notes/assets.md "Versions 7rdo and 8"), and cached under its own keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TranscodeVersion {
+	/// `8`: what Studio 0.746-0.748 and the Player ask for first (`FStringTextureTranscodeRollout` on
+	/// every platform), and what clients draw (a client's GPU textures hold the version-8 pack files
+	/// byte for byte: notes/assets.md "Versions 7rdo and 8").
+	#[default]
+	V8,
+	/// `7rdo`: what Studio 0.741 asked for, the capture Studio's references were drawn from.
+	V7rdo,
+}
+
+impl TranscodeVersion {
+	/// As `majorVersion` names it.
+	pub fn name(self) -> &'static str {
+		match self {
+			TranscodeVersion::V8 => "8",
+			TranscodeVersion::V7rdo => "7rdo",
+		}
+	}
+
+	/// The version whose transcode stands in for this one's when this one cannot be had (being made,
+	/// not cached offline): a client asking `[8, 7rdo]` is answered with 7rdo meanwhile.
+	pub fn fallback(self) -> Option<TranscodeVersion> {
+		match self {
+			TranscodeVersion::V8 => Some(TranscodeVersion::V7rdo),
+			TranscodeVersion::V7rdo => None,
+		}
+	}
+}
+
+/// A mesh's level-of-detail representation (`DFStringMeshLODTranscodeDefaultFormat` and
+/// `...MajorVersion` in every platform's client settings): the mesh as FileMesh 7.00 with the chain
+/// of levels Roblox made for it, what clients draw (notes/assets.md "Mesh levels of detail"). A mesh
+/// uploaded with a chain comes back byte for byte; one without a chain, or with a pre-4.00 one, with
+/// five levels Roblox made, its full detail unchanged.
+pub const MESH_FORMAT: &str = "fmd";
+pub const MESH_VERSION: &str = "1.0.1";
+pub const MESH_FIDELITY: &str = "ALL";
+
+/// `contentRepresentationPriorityList` naming a mesh's level-of-detail representation.
+pub(crate) fn mesh_priority_list() -> String {
+	base64(format!(r#"[{{"format":"{MESH_FORMAT}","majorVersion":"{MESH_VERSION}","fidelity":"{MESH_FIDELITY}"}}]"#).as_bytes())
+}
+
+/// The cache key of a mesh's level-of-detail representation (of the content with canonical URI
+/// `canonical`): never the upload's key.
+pub(crate) fn mesh_cache_key(canonical: &str) -> String {
+	format!("{canonical}#{MESH_FORMAT}/{MESH_VERSION}/{MESH_FIDELITY}")
+}
 
 /// Packs a fidelity can name (a 3-bit pack + 1).
 pub const MAX_PACKS: u32 = 7;
@@ -81,16 +133,16 @@ impl Transcode {
 		base64(&[(layer << 5) | if phone { LAYER_ETC2 } else { 0 } | (next >> 2), (next & 3) << 6])
 	}
 
-	/// `contentRepresentationPriorityList` naming `pack` of this transcode only.
-	pub(crate) fn priority_list(self, pack: u32, target: TranscodeTarget) -> String {
-		let json = format!(r#"[{{"format":"{FORMAT}","majorVersion":"{VERSION}","fidelity":"{}"}}]"#, self.fidelity_for(pack, target));
+	/// `contentRepresentationPriorityList` naming `pack` of this transcode (at `version`) only.
+	pub(crate) fn priority_list(self, pack: u32, target: TranscodeTarget, version: TranscodeVersion) -> String {
+		let json = format!(r#"[{{"format":"{FORMAT}","majorVersion":"{}","fidelity":"{}"}}]"#, version.name(), self.fidelity_for(pack, target));
 		base64(json.as_bytes())
 	}
 
-	/// The cache key of `pack` of this transcode (made for `target`) of the content with canonical URI
-	/// `canonical`: never the uploaded image's key.
-	pub(crate) fn cache_key(self, canonical: &str, pack: u32, target: TranscodeTarget) -> String {
-		format!("{canonical}#{FORMAT}/{VERSION}/{}", self.fidelity_for(pack, target))
+	/// The cache key of `pack` of this transcode (made for `target`, at `version`) of the content with
+	/// canonical URI `canonical`: never the uploaded image's key.
+	pub(crate) fn cache_key(self, canonical: &str, pack: u32, target: TranscodeTarget, version: TranscodeVersion) -> String {
+		format!("{canonical}#{FORMAT}/{}/{}", version.name(), self.fidelity_for(pack, target))
 	}
 }
 
@@ -149,12 +201,17 @@ mod tests {
 		assert_eq!(Transcode::PackMetalnessRoughness.fidelity_for(0, phone), "SEA=");
 		assert_eq!(Transcode::PackColor.fidelity_for(3, phone), "CQA=");
 		assert_eq!(Transcode::Image.fidelity_for(2, TranscodeTarget::Desktop), Transcode::Image.fidelity(2));
-		assert_ne!(Transcode::Image.cache_key("rbxassetid://5", 0, phone), Transcode::Image.cache_key("rbxassetid://5", 0, TranscodeTarget::Desktop));
+		let v8 = TranscodeVersion::V8;
+		assert_ne!(Transcode::Image.cache_key("rbxassetid://5", 0, phone, v8), Transcode::Image.cache_key("rbxassetid://5", 0, TranscodeTarget::Desktop, v8));
 	}
 
 	#[test]
 	fn priority_list_is_base64_json() {
-		assert_eq!(Transcode::Image.priority_list(0, TranscodeTarget::Desktop), "W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjdyZG8iLCJmaWRlbGl0eSI6Ii8vLy8vQUU9In1d");
+		assert_eq!(Transcode::Image.priority_list(0, TranscodeTarget::Desktop, TranscodeVersion::V7rdo), "W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjdyZG8iLCJmaWRlbGl0eSI6Ii8vLy8vQUU9In1d");
+		assert_eq!(Transcode::Image.priority_list(0, TranscodeTarget::Desktop, TranscodeVersion::V8), base64(br#"[{"format":"ktx2","majorVersion":"8","fidelity":"/////AE="}]"#));
+		// what Studio 0.746's MeshContentProvider logs asking for
+		assert_eq!(mesh_priority_list(), base64(br#"[{"format":"fmd","majorVersion":"1.0.1","fidelity":"ALL"}]"#));
+		assert_eq!(mesh_cache_key("rbxassetid://5"), "rbxassetid://5#fmd/1.0.1/ALL");
 		assert_eq!(query_escape("a+b/c="), "a%2Bb%2Fc%3D");
 		assert_eq!(base64(b"ab"), "YWI=");
 		assert_eq!(base64(b"a"), "YQ==");
@@ -164,9 +221,12 @@ mod tests {
 	#[test]
 	fn cache_keys_differ_from_the_image() {
 		let desktop = TranscodeTarget::Desktop;
-		let key = Transcode::PackColor.cache_key("rbxassetid://5", 1, desktop);
+		let (v8, v7) = (TranscodeVersion::V8, TranscodeVersion::V7rdo);
+		let key = Transcode::PackColor.cache_key("rbxassetid://5", 1, desktop, v7);
 		assert_eq!(key, "rbxassetid://5#ktx2/7rdo/AIA=");
-		assert_ne!(key, Transcode::PackColor.cache_key("rbxassetid://5", 0, desktop));
-		assert_ne!(Transcode::Image.cache_key("rbxassetid://5", 0, desktop), Transcode::PackColor.cache_key("rbxassetid://5", 0, desktop));
+		assert_eq!(Transcode::PackColor.cache_key("rbxassetid://5", 1, desktop, v8), "rbxassetid://5#ktx2/8/AIA=");
+		assert_ne!(key, Transcode::PackColor.cache_key("rbxassetid://5", 0, desktop, v7));
+		assert_ne!(Transcode::Image.cache_key("rbxassetid://5", 0, desktop, v8), Transcode::PackColor.cache_key("rbxassetid://5", 0, desktop, v8));
+		assert_eq!((v8.fallback(), v7.fallback()), (Some(v7), None));
 	}
 }

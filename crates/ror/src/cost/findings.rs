@@ -686,7 +686,7 @@ fn levels_of_detail(inputs: &Inputs) -> Vec<Finding> {
 			edit: Edit::Set { targets: vec![format!("mesh:{id}")], classes: vec!["MeshPart".into()], properties: [("RenderFidelity".to_string(), json!("Performance"))].into_iter().collect() },
 			look: "changes",
 			basis: "batches",
-			note: Some("a mesh without a level-of-detail chain gets levels Roblox makes at run time, which ror cannot draw: check those in Studio".into()),
+			note: Some("the levels are those of the file Roblox clients draw (the mesh's level-of-detail representation, levels Roblox made included)".into()),
 		});
 	}
 	found

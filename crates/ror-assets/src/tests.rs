@@ -797,9 +797,9 @@ fn transcodes_are_requested_and_cached_apart_from_the_image() {
 			return Reply::status(400);
 		}
 		// packs 0 and 1 of the image transcode exist, nothing else yet
-		let pack = if query.contains(&query_escape(&Transcode::Image.priority_list(0, crate::TranscodeTarget::Desktop))) {
+		let pack = if query.contains(&query_escape(&Transcode::Image.priority_list(0, crate::TranscodeTarget::Desktop, crate::TranscodeVersion::default()))) {
 			0
-		} else if query.contains(&query_escape(&Transcode::Image.priority_list(1, crate::TranscodeTarget::Desktop))) {
+		} else if query.contains(&query_escape(&Transcode::Image.priority_list(1, crate::TranscodeTarget::Desktop, crate::TranscodeVersion::default()))) {
 			1
 		} else {
 			return Reply::json(r#"{"errors":[{"code":406,"message":"Asset content representation is being generated","customErrorCode":21}]}"#);
@@ -812,7 +812,7 @@ fn transcodes_are_requested_and_cached_apart_from_the_image() {
 	let pack0 = a.fetch_transcode("rbxassetid://5", Transcode::Image, 0).unwrap();
 	assert_eq!((pack0.bytes.as_slice(), pack0.source), (KTX2, Source::Network));
 	assert_eq!(a.fetch_transcode("rbxassetid://5", Transcode::Image, 1).unwrap().bytes, KTX2);
-	assert!(a.inner.disk.paths("rbxassetid://5#ktx2/7rdo//////AE=").0.is_file());
+	assert!(a.inner.disk.paths(&format!("rbxassetid://5#ktx2/{}//////AE=", crate::TranscodeVersion::default().name())).0.is_file());
 	assert!(a.inner.disk.paths("rbxassetid://5").0.is_file());
 
 	// Another instance: both from the disk cache, still apart
@@ -825,7 +825,7 @@ fn transcodes_are_requested_and_cached_apart_from_the_image() {
 	// Still being made: retried a few times, then 406
 	let error = again.fetch_transcode("rbxassetid://5", Transcode::PackColor, 0).unwrap_err();
 	assert!(matches!(error, AssetError::Http { status: 406, .. }), "{error:?}");
-	assert_eq!(ad.requests().len(), requests + 5);
+	assert_eq!(ad.requests().len(), requests + 6, "version 8 once, then 7rdo with its waits");
 
 	// Remembered: another instance answers at once
 	let requests = ad.requests().len();
@@ -833,7 +833,7 @@ fn transcodes_are_requested_and_cached_apart_from_the_image() {
 	assert!(matches!(third.fetch_transcode("rbxassetid://5", Transcode::PackColor, 0), Err(AssetError::Http { status: 406, .. })));
 	assert_eq!(ad.requests().len(), requests);
 	// Expired after being made for an hour: asked once more without waiting, then remembered as long again
-	let key = Transcode::PackColor.cache_key(&crate::uri::ContentId::parse("rbxassetid://5").unwrap().canonical(), 0, crate::TranscodeTarget::Desktop);
+	let key = Transcode::PackColor.cache_key(&crate::uri::ContentId::parse("rbxassetid://5").unwrap().canonical(), 0, crate::TranscodeTarget::Desktop, crate::TranscodeVersion::default());
 	let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
 	third.inner.disk.write_refusal(&key, &crate::cache::Refusal { status: 406, until: now - 1, reason: None, since: Some(now - 3600) }).unwrap();
 	let fourth = assets(AssetConfig::new(&state), endpoints(&ad, &cdn), false);
@@ -868,6 +868,128 @@ fn transcodes_need_the_representation_named() {
 	assert_eq!(requests[1].header("Cookie"), Some(format!(".ROBLOSECURITY={TEST_COOKIE}").as_str()));
 	assert!(cdn.requests().is_empty());
 	no_cookie_anywhere(&[&cdn]);
+}
+
+#[test]
+fn meshes_are_fetched_as_their_levels_representation() {
+	use crate::transcode::{mesh_priority_list, query_escape};
+	const LODS: &[u8] = b"version 7.00\nmesh with its levels";
+	let cdn = MockServer::start(|r| match r.path.as_str() {
+		"/upload" => Reply::bytes(MESH),
+		"/lods" => Reply::bytes(LODS),
+		_ => Reply::status(404),
+	});
+	let (upload, lods) = (cdn.url("/upload"), cdn.url("/lods"));
+	// asset 5 has the representation, 6 is not found in it (the upload is still there)
+	let ad = MockServer::start(move |r| {
+		let (path, query) = r.path.split_once('?').unwrap_or((r.path.as_str(), ""));
+		if query.is_empty() {
+			return Reply::json(&format!("{{\"location\":\"{upload}\"}}"));
+		}
+		if !query.contains(&query_escape(&mesh_priority_list())) || !query.ends_with("&doNotFallbackToBaselineRepresentation=true") {
+			return Reply::status(400);
+		}
+		match path {
+			"/v1/assetId/5" => Reply::json(&format!(r#"{{"location":"{lods}","contentRepresentationSpecifier":{{"format":"fmd","majorVersion":"1.0.1","fidelity":"ALL"}}}}"#)),
+			_ => Reply::json(r#"{"errors":[{"code":404,"message":"Request asset was not found","customErrorCode":15}]}"#),
+		}
+	});
+	let state = temp_state("mesh-lods");
+	let a = assets(AssetConfig::new(&state), endpoints(&ad, &cdn), false);
+	let fetched = a.fetch_mesh("rbxassetid://5").unwrap();
+	assert_eq!((fetched.bytes.as_slice(), fetched.source), (LODS, Source::Network));
+	assert!(a.inner.disk.paths("rbxassetid://5#fmd/1.0.1/ALL").0.is_file(), "cached apart from the upload");
+	assert_eq!(a.fetch("rbxassetid://5").unwrap().bytes, MESH, "the upload stays the upload");
+	// without the representation: the upload
+	assert_eq!(a.fetch_mesh("rbxassetid://6").unwrap().bytes, MESH);
+	// switched off: the upload, the representation never asked for
+	let asked = ad.requests().len();
+	let plain = assets(AssetConfig { mesh_lods: false, ..AssetConfig::new(temp_state("mesh-lods-off")) }, endpoints(&ad, &cdn), false);
+	assert_eq!(plain.fetch_mesh("rbxassetid://5").unwrap().bytes, MESH);
+	assert_eq!(ad.requests().len(), asked + 1);
+	// offline: the representation from disk, else the cached upload
+	let offline = assets(AssetConfig { offline: true, ..AssetConfig::new(&state) }, endpoints(&ad, &cdn), false);
+	assert_eq!(offline.fetch_mesh("rbxassetid://5").unwrap().bytes, LODS);
+	assert_eq!(offline.fetch_mesh("rbxassetid://6").unwrap().bytes, MESH);
+	// local files as they are
+	let file = state.join("local.mesh");
+	std::fs::write(&file, MESH).unwrap();
+	assert_eq!(offline.fetch_mesh(&file.to_string_lossy()).unwrap().bytes, MESH);
+	no_cookie_anywhere(&[&ad, &cdn]);
+}
+
+#[test]
+fn a_server_that_does_not_answer_is_not_asked_again_where_something_stands_in() {
+	use crate::{TranscodeTarget, TranscodeVersion};
+	let cdn = MockServer::start(|r| if r.path == "/upload" { Reply::bytes(MESH) } else { Reply::status(404) });
+	let upload = cdn.url("/upload");
+	// every representation is a server error, the upload is there
+	let ad = MockServer::start(move |r| if r.path.contains('?') { Reply::status(500) } else { Reply::json(&format!("{{\"location\":\"{upload}\"}}")) });
+	let state = temp_state("no-answer");
+	let a = assets(AssetConfig::new(&state), endpoints(&ad, &cdn), false);
+	// a mesh: its upload, one ask (not five), then none for a while
+	assert_eq!(a.fetch_mesh("rbxassetid://5").unwrap().bytes, MESH);
+	let asked = ad.requests().iter().filter(|r| r.path.contains('?')).count();
+	assert_eq!(asked, 1, "one attempt: the upload stands in");
+	assert_eq!(assets(AssetConfig::new(&state), endpoints(&ad, &cdn), false).fetch_mesh("rbxassetid://5").unwrap().bytes, MESH);
+	assert_eq!(ad.requests().iter().filter(|r| r.path.contains('?')).count(), asked, "not asked again by another process");
+	// a transcode: the cached 7rdo pack, one ask, then none
+	let older = assets(AssetConfig { transcode_version: TranscodeVersion::V7rdo, offline: true, ..AssetConfig::new(&state) }, endpoints(&ad, &cdn), false);
+	let key = Transcode::PackColor.cache_key("rbxassetid://7", 0, TranscodeTarget::Desktop, TranscodeVersion::V7rdo);
+	let meta = crate::cache::Meta { uri: key.clone(), fetched_at: 0, source_host: String::new(), size: KTX2.len(), kind: "ktx2".into() };
+	older.inner.disk.write(&key, KTX2, &meta).unwrap();
+	for _ in 0..2 {
+		let fetched = a.fetch_transcode("rbxassetid://7", Transcode::PackColor, 0).unwrap();
+		assert_eq!((fetched.bytes.as_slice(), fetched.source), (KTX2, Source::DiskCache));
+	}
+	assert_eq!(ad.requests().iter().filter(|r| r.path.contains('?')).count(), asked + 1, "one attempt, then remembered");
+	// nothing standing in: the failure
+	assert!(matches!(a.fetch_transcode("rbxassetid://8", Transcode::PackColor, 0), Err(AssetError::Http { status: 500, .. })));
+}
+
+#[test]
+fn version_8_transcodes_are_asked_for_and_a_cached_7rdo_pack_stands_in() {
+	use crate::transcode::query_escape;
+	use crate::{TranscodeTarget, TranscodeVersion};
+	const V8: &[u8] = b"\xabKTX 20\xbb\r\n\x1a\nversion 8";
+	let cdn = MockServer::start(|r| if r.path == "/v8" { Reply::bytes(V8) } else { Reply::status(404) });
+	let v8 = cdn.url("/v8");
+	// pack 0 exists at version 8; pack 1 is still being made there
+	let ad = MockServer::start(move |r| {
+		let query = r.path.split_once('?').map_or("", |(_, query)| query);
+		let named = |pack, version| query.contains(&query_escape(&Transcode::PackColor.priority_list(pack, TranscodeTarget::Desktop, version)));
+		if named(0, TranscodeVersion::V8) {
+			Reply::json(&format!(r#"{{"location":"{v8}","contentRepresentationSpecifier":{{"format":"ktx2","majorVersion":"8"}}}}"#))
+		} else if named(1, TranscodeVersion::V8) {
+			Reply::json(r#"{"errors":[{"code":406,"message":"Asset content representation is being generated","customErrorCode":21}]}"#)
+		} else {
+			Reply::status(400)
+		}
+	});
+	let state = temp_state("transcode-v8");
+	let canonical = "rbxassetid://5";
+	// a state dir that holds 7rdo packs from before
+	let old = assets(AssetConfig { transcode_version: TranscodeVersion::V7rdo, offline: true, ..AssetConfig::new(&state) }, endpoints(&ad, &cdn), false);
+	for pack in 0..2 {
+		let key = Transcode::PackColor.cache_key(canonical, pack, TranscodeTarget::Desktop, TranscodeVersion::V7rdo);
+		let meta = crate::cache::Meta { uri: key.clone(), fetched_at: 0, source_host: String::new(), size: KTX2.len(), kind: "ktx2".into() };
+		old.inner.disk.write(&key, KTX2, &meta).unwrap();
+	}
+	let a = assets(AssetConfig { transcode_version: TranscodeVersion::V8, ..AssetConfig::new(&state) }, endpoints(&ad, &cdn), false);
+	let pack0 = a.fetch_transcode(canonical, Transcode::PackColor, 0).unwrap();
+	assert_eq!((pack0.bytes.as_slice(), pack0.source), (V8, Source::Network), "version 8, not the cached 7rdo pack");
+	assert!(a.inner.disk.paths("rbxassetid://5#ktx2/8/AEA=").0.is_file());
+	assert!(a.inner.disk.paths("rbxassetid://5#ktx2/7rdo/AEA=").0.is_file(), "the 7rdo pack is kept");
+	// being made at version 8: the cached 7rdo pack meanwhile
+	let pack1 = a.fetch_transcode(canonical, Transcode::PackColor, 1).unwrap();
+	assert_eq!((pack1.bytes.as_slice(), pack1.source), (KTX2, Source::DiskCache));
+	// offline: version 8 where cached, else 7rdo
+	let offline = assets(AssetConfig { transcode_version: TranscodeVersion::V8, offline: true, ..AssetConfig::new(&state) }, endpoints(&ad, &cdn), false);
+	assert_eq!(offline.fetch_transcode(canonical, Transcode::PackColor, 0).unwrap().bytes, V8);
+	assert_eq!(offline.fetch_transcode(canonical, Transcode::PackColor, 1).unwrap().bytes, KTX2);
+	assert!(matches!(offline.fetch_transcode(canonical, Transcode::PackColor, 2), Err(AssetError::Offline { .. })));
+	// 7rdo never stands in for 7rdo, nor for a refusal
+	assert!(matches!(old.fetch_transcode(canonical, Transcode::PackColor, 2), Err(AssetError::Offline { .. })));
 }
 
 // --- warm: the batch endpoint ---------------------------------------------------------------------
@@ -947,6 +1069,99 @@ fn warm_follows_transcode_packs() {
 }
 
 #[test]
+fn warm_takes_7rdo_packs_while_version_8_is_being_made() {
+	let cdn = MockServer::start(|r| if r.path.starts_with("/cdn/") { Reply::bytes(KTX2) } else { Reply::status(404) });
+	let origin = cdn.origin();
+	// version 8 is still being made, 7rdo's packs exist
+	let ad = MockServer::start(move |r| {
+		let requests: Vec<serde_json::Value> = serde_json::from_slice(&r.body).unwrap_or_default();
+		let replies: Vec<serde_json::Value> = requests
+			.iter()
+			.map(|request| {
+				let request_id = request["requestId"].clone();
+				let list = request["contentRepresentationPriorityList"].as_str().unwrap_or("");
+				let decoded = String::from_utf8(decode_b64(list)).unwrap_or_default();
+				if decoded.contains("\"8\"") {
+					serde_json::json!({ "requestId": request_id, "errors": [{ "code": 406, "message": "being generated", "customErrorCode": 21 }] })
+				} else {
+					serde_json::json!({ "requestId": request_id, "location": format!("{origin}/cdn/{}", request["assetId"]), "contentRepresentationSpecifier": { "format": "ktx2" } })
+				}
+			})
+			.collect();
+		Reply::json(&serde_json::to_string(&replies).unwrap())
+	});
+	let a = assets(AssetConfig { transcode_version: crate::TranscodeVersion::V8, ..AssetConfig::new(temp_state("warm-v8")) }, endpoints(&ad, &cdn), false);
+	// pack 0 lists two packs
+	let started = Instant::now();
+	let report = a.warm(&[crate::Download::Transcode("rbxassetid://7".into(), Transcode::Image)], &|_| 2);
+	assert_eq!((report.downloaded, report.failed), (2, 0), "the 7rdo pack 0, then pack 1");
+	assert!(started.elapsed() < Duration::from_secs(5), "version 8 is not waited for");
+	let asked = ad.requests().len();
+	for pack in 0..2 {
+		let fetched = a.fetch_transcode("rbxassetid://7", Transcode::Image, pack).unwrap();
+		assert_eq!((fetched.bytes.as_slice(), fetched.source), (KTX2, Source::DiskCache), "pack {pack} from the 7rdo files");
+	}
+	assert_eq!(ad.requests().len(), asked, "the version-8 refusal is remembered");
+	// a second warm asks nothing (the stand-in is cached, the refusal remembered)
+	let again = a.warm(&[crate::Download::Transcode("rbxassetid://7".into(), Transcode::Image)], &|_| 2);
+	assert_eq!((again.downloaded, again.batches), (0, 0));
+}
+
+/// Standard base64, decoded (a request's contentRepresentationPriorityList).
+fn decode_b64(text: &str) -> Vec<u8> {
+	const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	let mut out = Vec::new();
+	let digits: Vec<u32> = text.bytes().filter(|b| *b != b'=').filter_map(|b| ALPHABET.iter().position(|&a| a == b).map(|i| i as u32)).collect();
+	for chunk in digits.chunks(4) {
+		let n = chunk.iter().fold(0u32, |n, d| n << 6 | d) << (6 * (4 - chunk.len()));
+		out.extend_from_slice(&n.to_be_bytes()[1..chunk.len()]);
+	}
+	out
+}
+
+#[test]
+fn warm_takes_meshes_levels_or_their_uploads() {
+	const LODS: &[u8] = b"version 7.00\nmesh with its levels";
+	let cdn = MockServer::start(|r| match r.path.as_str() {
+		"/cdn/1/lods" => Reply::bytes(LODS),
+		"/cdn/1" | "/cdn/2" => Reply::bytes(MESH),
+		_ => Reply::status(404),
+	});
+	let origin = cdn.origin();
+	// mesh 1 has its levels' representation, mesh 2 is not found in it
+	let ad = MockServer::start(move |r| {
+		let requests: Vec<serde_json::Value> = serde_json::from_slice(&r.body).unwrap_or_default();
+		let replies: Vec<serde_json::Value> = requests
+			.iter()
+			.map(|request| {
+				let (id, request_id) = (request["assetId"].as_u64().unwrap_or(0), request["requestId"].clone());
+				match (request["contentRepresentationPriorityList"].as_str(), id) {
+					(Some(list), 1) if list == crate::transcode::mesh_priority_list() => {
+						serde_json::json!({ "requestId": request_id, "location": format!("{origin}/cdn/1/lods"), "contentRepresentationSpecifier": { "format": "fmd" } })
+					}
+					(Some(_), _) => serde_json::json!({ "requestId": request_id, "errors": [{ "code": 404, "message": "Request asset was not found" }] }),
+					(None, _) => serde_json::json!({ "requestId": request_id, "location": format!("{origin}/cdn/{id}") }),
+				}
+			})
+			.collect();
+		Reply::json(&serde_json::to_string(&replies).unwrap())
+	});
+	let a = assets(AssetConfig::new(temp_state("warm-meshes")), endpoints(&ad, &cdn), false);
+	let downloads = [crate::Download::Mesh("rbxassetid://1".into()), crate::Download::Mesh("rbxassetid://2".into())];
+	let report = a.warm(&downloads, &|_| 0);
+	assert_eq!((report.downloaded, report.failed), (2, 1), "mesh 1's levels, mesh 2's upload after its refusal");
+	let asked = ad.requests().len();
+	let one = a.fetch_mesh("rbxassetid://1").unwrap();
+	assert_eq!((one.bytes.as_slice(), one.source), (LODS, Source::DiskCache));
+	let two = a.fetch_mesh("rbxassetid://2").unwrap();
+	assert_eq!((two.bytes.as_slice(), two.source), (MESH, Source::DiskCache));
+	assert_eq!(ad.requests().len(), asked, "fetches read the disk");
+	// again: mesh 2's refusal remembered, its upload cached
+	let again = a.warm(&downloads, &|_| 0);
+	assert_eq!((again.downloaded, again.batches), (0, 0));
+}
+
+#[test]
 fn warm_takes_an_images_upload_without_a_transcode() {
 	let cdn = MockServer::start(|r| if r.path == "/cdn/9" { Reply::bytes(b"\x89PNG\r\n\x1a\nimage") } else { Reply::status(404) });
 	let ad = batch_server(cdn.origin(), Vec::new(), Vec::new());
@@ -986,7 +1201,8 @@ fn warm_waits_for_a_transcode_being_made() {
 			.collect();
 		Reply::json(&serde_json::to_string(&replies).unwrap())
 	});
-	let a = assets(AssetConfig::new(temp_state("warm-being-made")), endpoints(&ad, &cdn), true);
+	// 7rdo: what a version-8 transcode waits for when nothing stands in
+	let a = assets(AssetConfig { transcode_version: crate::TranscodeVersion::V7rdo, ..AssetConfig::new(temp_state("warm-being-made")) }, endpoints(&ad, &cdn), true);
 	let downloads = [11, 12].map(|id| crate::Download::Transcode(format!("rbxassetid://{id}"), Transcode::Image));
 	let report = a.warm(&downloads, &|_| 0);
 	assert_eq!(report.downloaded, 2, "11's transcode once made, 12's upload");
@@ -1011,7 +1227,7 @@ fn phone_transcodes_are_asked_for_and_cached_apart() {
 	let (desktop, phone) = (cdn.url("/desktop"), cdn.url("/phone"));
 	let ad = MockServer::start(move |r| {
 		let query = r.path.split_once('?').map_or("", |(_, query)| query);
-		let named = |target| query.contains(&crate::transcode::query_escape(&Transcode::PackColor.priority_list(0, target)));
+		let named = |target| query.contains(&crate::transcode::query_escape(&Transcode::PackColor.priority_list(0, target, crate::TranscodeVersion::default())));
 		let location = if named(crate::TranscodeTarget::Desktop) {
 			&desktop
 		} else if named(crate::TranscodeTarget::Phone) {
@@ -1027,8 +1243,8 @@ fn phone_transcodes_are_asked_for_and_cached_apart() {
 	assert_eq!(on_desktop.fetch_transcode("rbxassetid://5", Transcode::PackColor, 0).unwrap().bytes, KTX2);
 	let fetched = on_phone.fetch_transcode("rbxassetid://5", Transcode::PackColor, 0).unwrap();
 	assert_eq!((fetched.bytes.as_slice(), fetched.source), (&b"\xabKTX 20\xbb\r\n\x1a\nphone transcode"[..], Source::Network), "not the desktop's from the shared state dir");
-	assert!(on_phone.inner.disk.paths("rbxassetid://5#ktx2/7rdo/CEA=").0.is_file());
-	assert!(ad.requests().iter().any(|r| r.path.contains(&crate::transcode::query_escape(&Transcode::PackColor.priority_list(0, crate::TranscodeTarget::Phone)))));
+	assert!(on_phone.inner.disk.paths(&format!("rbxassetid://5#ktx2/{}/CEA=", crate::TranscodeVersion::default().name())).0.is_file());
+	assert!(ad.requests().iter().any(|r| r.path.contains(&crate::transcode::query_escape(&Transcode::PackColor.priority_list(0, crate::TranscodeTarget::Phone, crate::TranscodeVersion::default())))));
 }
 
 #[test]
@@ -1384,7 +1600,7 @@ fn the_keys_route_keeps_the_transcode_query() {
 		let Some((path, query)) = r.path.split_once('?') else {
 			return Reply::status(400);
 		};
-		let named = query == format!("contentRepresentationPriorityList={}&doNotFallbackToBaselineRepresentation=true", query_escape(&Transcode::Image.priority_list(0, crate::TranscodeTarget::Desktop)));
+		let named = query == format!("contentRepresentationPriorityList={}&doNotFallbackToBaselineRepresentation=true", query_escape(&Transcode::Image.priority_list(0, crate::TranscodeTarget::Desktop, crate::TranscodeVersion::default())));
 		if path == format!("{}/version/2", key_path("6")) && named && r.header("x-api-key") == Some(TEST_KEY) {
 			Reply::json(&format!(r#"{{"location":"{ktx_url}","contentRepresentationSpecifier":{{"format":"ktx2","majorVersion":"7rdo"}}}}"#))
 		} else {

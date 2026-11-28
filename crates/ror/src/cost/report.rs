@@ -73,8 +73,8 @@ pub struct LevelGain {
 	pub triangles: u64,
 	/// Batches its levels would add.
 	pub batches: u64,
-	/// It has no chain: the triangles are those of the levels Roblox makes for it at run time
-	/// ([`crate::lod::RUNTIME_LEVELS`]), which ror cannot draw.
+	/// It has no chain (its level-of-detail representation, which holds the levels Roblox made, did not
+	/// load): the triangles are estimated ([`crate::lod::RUNTIME_LEVELS`]).
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub estimated: bool,
 }
@@ -616,7 +616,7 @@ fn level_lines(report: &CostReport) -> Vec<String> {
 		if costs > 0 { format!(", and on {costs} would add more batches (copies on both sides of 250 studs draw apart) than its triangles are worth") } else { String::new() }
 	)];
 	for (mesh, (triangles, batches, estimated)) in pays.iter().take(10) {
-		let note = if *estimated { " (no chain: Roblox makes its levels at run time, ror cannot draw them; triangles estimated)" } else { "" };
+		let note = if *estimated { " (no chain loaded: its levels' file did not load; triangles estimated)" } else { "" };
 		lines.push(format!("  {:>8} triangles {:+.1} draws per view  {mesh}{note}", format!("-{}", thousands(*triangles as u64)), batches));
 	}
 	lines

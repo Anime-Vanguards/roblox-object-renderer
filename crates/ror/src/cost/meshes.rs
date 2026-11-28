@@ -121,7 +121,8 @@ impl Meshes {
 							let len = fetched.bytes.len() as u64;
 							ror_mesh::decode_union(&fetched.bytes).map(|mesh| (mesh, len)).map_err(|error| error.to_string())
 						}),
-						Geometry::MeshPart { mesh, .. } | Geometry::Special { mesh: Some(mesh), .. } => assets.fetch(mesh).map_err(|error| error.to_string()).and_then(|fetched| {
+						// the file Roblox clients draw, with the levels Roblox made for it
+						Geometry::MeshPart { mesh, .. } | Geometry::Special { mesh: Some(mesh), .. } => assets.fetch_mesh(mesh).map_err(|error| error.to_string()).and_then(|fetched| {
 							let len = fetched.bytes.len() as u64;
 							ror_mesh::decode_mesh(&fetched.bytes).map(|mesh| (mesh, len)).map_err(|error| error.to_string())
 						}),
