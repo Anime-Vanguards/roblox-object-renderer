@@ -646,7 +646,7 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 		eprintln!("profile: rur atlas {width}x{height} of {} GUIs built in {:.1} ms", requests.len(), started.elapsed().as_secs_f64() * 1000.0);
 	}
 	let call = Instant::now();
-	let atlas = Atlas { model: &model_path, viewport: format!("{logical_width}x{logical_height}"), scale: format!("{scale}"), glyph_scale: glyph_scale.map(|glyph_scale| format!("{glyph_scale}")), empty: &empty, out: &out, offline };
+	let atlas = Atlas { model: &model_path, viewport: format!("{logical_width}x{logical_height}"), scale: format!("{scale}"), glyph_scale: glyph_scale.map(|glyph_scale| format!("{glyph_scale}")), empty: &empty, out: &out, offline, play: None };
 	let (summary, pixels, how) = match direct::render(rur, &atlas) {
 		Some((summary, pixels)) => (summary, pixels, "service"),
 		None => {
@@ -700,6 +700,114 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 	Ok((images, report))
 }
 
+/// Roblox's own GUI over a recording of play, for rur to draw ([`render_chrome`]): the fixture that puts the
+/// recording's state in a play-mode client (scene::chrome::Chrome::fixture), the view in GUI pixels, the device pixels
+/// per GUI pixel, the client's device and the local player's DisplayName.
+pub struct Chrome<'a> {
+	pub fixture: &'a [u8],
+	pub canvas: [f32; 2],
+	pub scale: f32,
+	pub device: &'a str,
+	pub display_name: &'a str,
+}
+
+/// What a render's report says when the rur it found draws no Roblox GUI in play mode (rur v0.14.0 and older): the
+/// recording's picture is drawn without it, as before.
+pub const OLD_RUR_CHROME: &str = "draws no Roblox GUI in play mode (rur v0.14.0 or older): the top bar, player list and health bar a Roblox client shows over a game are left out of recordings of play (update rur)";
+
+/// The rur builds found drawing no Roblox GUI in play mode (their [`revision`]): not asked again in this process.
+static WITHOUT_CHROME: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether the scene rur wrote for a play-mode run (its `scene.json`) holds Roblox's own GUI: a rur that draws it
+/// exports its ScreenGuis' layers with `roblox: true`; an older one has none.
+fn draws_roblox_gui(scene: &[u8]) -> bool {
+	#[derive(serde::Deserialize)]
+	struct Scene {
+		#[serde(default)]
+		layers: Vec<Layer>,
+	}
+	#[derive(serde::Deserialize)]
+	struct Layer {
+		#[serde(default)]
+		roblox: bool,
+	}
+	serde_json::from_slice::<Scene>(scene).is_ok_and(|scene| scene.layers.iter().any(|layer| layer.roblox))
+}
+
+/// Roblox's own GUI drawn by rur as a play-mode client running `chrome`'s fixture draws it, alone over a transparent
+/// background: the image of the view (`canvas` at `scale`, straight alpha). `None` with a rur that draws none in play
+/// mode (the report says so: [`OLD_RUR_CHROME`]). `base` holds the work directories (`<base>/work`).
+pub fn render_chrome(rur: &Path, chrome: &Chrome, base: &Path, offline: bool) -> Result<(Option<Image>, Report)> {
+	let started = Instant::now();
+	let mut report = Report::default();
+	let old = || format!("rur at {} {OLD_RUR_CHROME}", rur.display());
+	let build = revision(rur);
+	if build != "unbuilt" && WITHOUT_CHROME.lock().contains(&build) {
+		report.warnings.push(old());
+		return Ok((None, report));
+	}
+	let slot = Slot::take();
+	let work = plain(&slot.directory(base));
+	std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
+	let fixture = work.join("chrome.luau");
+	std::fs::write(&fixture, chrome.fixture)?;
+	let out = work.join("chrome");
+	for stale in ["render.png", "scene.json", "manifest.json"] {
+		let _ = std::fs::remove_file(out.join(stale));
+	}
+	let empty = plain(&crate::output::state_dir().join("guis").join("project"));
+	std::fs::create_dir_all(&empty)?;
+	let (width, height) = image_size(chrome.canvas, chrome.scale, [0, 0]);
+	let scale = chrome.scale as f64;
+	let run = Atlas {
+		model: &fixture,
+		viewport: format!("{}x{}", width as f64 / scale, height as f64 / scale),
+		scale: format!("{}", chrome.scale),
+		glyph_scale: None,
+		empty: &empty,
+		out: &out,
+		offline,
+		play: Some(Play { device: chrome.device, display_name: chrome.display_name }),
+	};
+	let call = Instant::now();
+	let (summary, pixels, how) = match direct::render(rur, &run) {
+		Some((summary, pixels)) => (summary, pixels, "service"),
+		None => {
+			let summary = render_through_node(rur, &run)?;
+			direct::found_after_node(rur);
+			(summary, None, "node")
+		}
+	};
+	if std::env::var_os("ROR_PROFILE").is_some() {
+		eprintln!("profile: rur chrome {width}x{height} {:.1} ms ({how}) seconds {}", call.elapsed().as_secs_f64() * 1000.0, summary["seconds"]);
+	}
+	if !std::fs::read(out.join("scene.json")).is_ok_and(|scene| draws_roblox_gui(&scene)) {
+		let build = revision(rur);
+		if build != "unbuilt" {
+			WITHOUT_CHROME.lock().push(build);
+		}
+		report.warnings.push(old());
+		return Ok((None, report));
+	}
+	for (key, label) in [("missingImages", "missing image"), ("missingFonts", "missing font"), ("renderErrors", "render error")] {
+		for entry in summary[key].as_array().into_iter().flatten() {
+			report.warnings.push(format!("rur: {label}: {}", entry.as_str().map(str::to_string).unwrap_or_else(|| entry.to_string())));
+		}
+	}
+	if summary["scriptErrors"].as_u64().unwrap_or(0) > 0 {
+		report.warnings.push(format!("rur: {} script errors in Roblox's own GUI", summary["scriptErrors"]));
+	}
+	let (drawn_width, drawn_height, rgba) = match pixels {
+		Some(pixels) => pixels,
+		None => crate::output::decode_png(&out.join("render.png")).context("rur's render.png")?,
+	};
+	if (drawn_width, drawn_height) != (width, height) {
+		bail!("rur drew Roblox's own GUI at {drawn_width}x{drawn_height}, expected {width}x{height}");
+	}
+	report.milliseconds = started.elapsed().as_secs_f64() * 1000.0;
+	Ok((Some(Image { width, height, rgba, stable: true }), report))
+}
+
 /// Keeps the rur services this process drew GUIs with from going idle while it runs (the render
 /// service calls this every few minutes): rur's service exits after 15 minutes without a request,
 /// and the GUIs of a render after that waited 4-5 s for a new one.
@@ -708,8 +816,9 @@ pub fn keep_alive() {
 }
 
 /// One atlas for rur: the model, its logical viewport, scale and glyph scale, the empty project and the
-/// output directory.
+/// output directory; or, with `play`, a play-mode run of a fixture ([`render_chrome`]).
 struct Atlas<'a> {
+	/// The model (`--model`), or with `play` the fixture (`--fixture`).
 	model: &'a Path,
 	viewport: String,
 	scale: String,
@@ -718,18 +827,41 @@ struct Atlas<'a> {
 	empty: &'a Path,
 	out: &'a Path,
 	offline: bool,
+	play: Option<Play<'a>>,
 }
+
+/// A play-mode run (Roblox's own GUI over a recording of play): the client's device and the local player's
+/// DisplayName (rur reads it from `RUR_PLAYER_DISPLAY`).
+#[derive(Clone, Copy)]
+struct Play<'a> {
+	device: &'a str,
+	display_name: &'a str,
+}
+
+/// The fixture's frame a play-mode run draws ([`render_chrome`]): `--time 1`, 60 frames after its mount
+/// (scene::chrome::WINDOW).
+const CHROME_TIME: &str = "1";
 
 impl Atlas<'_> {
 	/// The arguments that say how it is drawn, the same through Node (`rur render`) and to the service
-	/// (`engine`): its viewport, scale and glyph scale, at time 0 over a transparent background.
+	/// (`engine`): its viewport, scale and glyph scale, at time 0 over a transparent background; a play-mode
+	/// run at [`CHROME_TIME`] as a client of its device.
 	fn draw_args(&self) -> Vec<String> {
 		let mut args = vec!["--viewport".to_string(), self.viewport.clone(), "--scale".to_string(), self.scale.clone()];
 		if let Some(glyph_scale) = &self.glyph_scale {
 			args.extend(["--glyph-scale".to_string(), glyph_scale.clone()]);
 		}
-		args.extend(["--time", "0", "--background", "transparent"].map(str::to_string));
+		let time = if self.play.is_some() { CHROME_TIME } else { "0" };
+		args.extend(["--time", time, "--background", "transparent"].map(str::to_string));
+		if let Some(play) = self.play {
+			args.extend(["--mode", "play", "--device", play.device].map(str::to_string));
+		}
 		args
+	}
+
+	/// How rur takes its source: a model, or a play-mode run's fixture.
+	fn source_flag(&self) -> &'static str {
+		if self.play.is_some() { "--fixture" } else { "--model" }
 	}
 }
 
@@ -742,7 +874,7 @@ fn render_through_node(rur: &Path, atlas: &Atlas) -> Result<serde_json::Value> {
 	command
 		.arg(rur.join("cli").join("rur.mjs"))
 		.arg("render")
-		.arg("--model")
+		.arg(atlas.source_flag())
 		.arg(atlas.model)
 		.args(atlas.draw_args())
 		.arg("--roots")
@@ -757,6 +889,9 @@ fn render_through_node(rur: &Path, atlas: &Atlas) -> Result<serde_json::Value> {
 		.stderr(Stdio::piped());
 	if atlas.offline {
 		command.arg("--offline");
+	}
+	if let Some(play) = atlas.play {
+		command.env("RUR_PLAYER_DISPLAY", play.display_name);
 	}
 	// the Vulkan drivers a render service was started with are its own (service::RememberedGpu): rur
 	// chooses its GPU among all of them, as always
@@ -971,7 +1106,10 @@ mod direct {
 			return None;
 		}
 		let argv = engine_argv(rur, atlas);
-		let env: serde_json::Map<String, serde_json::Value> = ENGINE_ENV.iter().filter_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()).map(|value| (name.to_string(), value.into()))).collect();
+		let mut env: serde_json::Map<String, serde_json::Value> = ENGINE_ENV.iter().filter_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()).map(|value| (name.to_string(), value.into()))).collect();
+		if let Some(play) = atlas.play {
+			env.insert("RUR_PLAYER_DISPLAY".into(), play.display_name.into());
+		}
 		let body = serde_json::json!({"argv": argv, "out": atlas.out.to_string_lossy(), "png": true, "pixels": "rgba", "offline": atlas.offline, "env": env});
 		let started = Instant::now();
 		let answer = http::request_typed(found.port, "POST", "/render", "X-RUR: 1", body.to_string().as_bytes(), Duration::from_secs(600));
@@ -1022,7 +1160,7 @@ mod direct {
 
 	/// The engine arguments cli/rur.mjs builds for `rur render --model` of `atlas`.
 	pub(super) fn engine_argv(rur: &Path, atlas: &Atlas) -> Vec<String> {
-		let mut argv: Vec<String> = ["engine".to_string(), "--repo".to_string(), rur.to_string_lossy().into_owned(), "--roots".to_string(), atlas.empty.to_string_lossy().into_owned(), "--model".to_string(), atlas.model.to_string_lossy().into_owned()].into();
+		let mut argv: Vec<String> = ["engine".to_string(), "--repo".to_string(), rur.to_string_lossy().into_owned(), "--roots".to_string(), atlas.empty.to_string_lossy().into_owned(), atlas.source_flag().to_string(), atlas.model.to_string_lossy().into_owned()].into();
 		argv.extend(atlas.draw_args());
 		argv
 	}
@@ -1148,7 +1286,7 @@ mod tests {
 	#[test]
 	fn an_atlas_passes_its_glyph_scale_to_rur_both_ways() {
 		let (model, empty, out) = (Path::new("atlas.rbxm"), Path::new("project"), Path::new("out"));
-		let atlas = |glyph_scale: Option<&str>| Atlas { model, viewport: "64x40".into(), scale: "6".into(), glyph_scale: glyph_scale.map(str::to_string), empty, out, offline: false };
+		let atlas = |glyph_scale: Option<&str>| Atlas { model, viewport: "64x40".into(), scale: "6".into(), glyph_scale: glyph_scale.map(str::to_string), empty, out, offline: false, play: None };
 		let pairs = |args: &[String]| args.windows(2).map(|pair| (pair[0].clone(), pair[1].clone())).collect::<Vec<_>>();
 		let glyphs = atlas(Some("1"));
 		for args in [glyphs.draw_args(), direct::engine_argv(Path::new("rur"), &glyphs)] {
@@ -1161,6 +1299,31 @@ mod tests {
 			assert!(pairs(&args).contains(&("--background".into(), "transparent".into())), "{args:?}");
 		}
 		assert_eq!(&direct::engine_argv(Path::new("rur"), &plain)[..7], ["engine", "--repo", "rur", "--roots", "project", "--model", "atlas.rbxm"]);
+	}
+
+	/// Roblox's own GUI is a play-mode run of its fixture as the recording's device, at the fixture's frame 60, through Node
+	/// and the service alike.
+	#[test]
+	fn a_play_run_asks_rur_for_its_fixture_in_play_mode() {
+		let (fixture, empty, out) = (Path::new("chrome.luau"), Path::new("project"), Path::new("out"));
+		let run = Atlas { model: fixture, viewport: "1280x720".into(), scale: "1".into(), glyph_scale: None, empty, out, offline: false, play: Some(Play { device: "gamepad", display_name: "Player" }) };
+		let pairs = |args: &[String]| args.windows(2).map(|pair| (pair[0].clone(), pair[1].clone())).collect::<Vec<_>>();
+		for args in [run.draw_args(), direct::engine_argv(Path::new("rur"), &run)] {
+			let pairs = pairs(&args);
+			for pair in [("--mode", "play"), ("--device", "gamepad"), ("--time", "1"), ("--background", "transparent")] {
+				assert!(pairs.contains(&(pair.0.into(), pair.1.into())), "{pair:?} in {args:?}");
+			}
+		}
+		assert_eq!(&direct::engine_argv(Path::new("rur"), &run)[5..7], ["--fixture", "chrome.luau"]);
+	}
+
+	/// rur that draws Roblox's own GUI exports its layers marked `roblox`; an older one has none.
+	#[test]
+	fn a_scene_tells_whether_rur_drew_roblox_gui() {
+		assert!(draws_roblox_gui(br#"{"background":null,"layers":[{"displayOrder":0,"root":1},{"displayOrder":6,"roblox":true,"root":9}]}"#));
+		assert!(!draws_roblox_gui(br#"{"background":null,"layers":[{"displayOrder":0,"root":1}]}"#));
+		assert!(!draws_roblox_gui(br#"{"background":null,"nodes":[]}"#));
+		assert!(!draws_roblox_gui(b"not json"));
 	}
 
 	/// A glyph-scaled atlas starts every GUI on a whole pixel of its layout (a SurfaceGui drawn at 6 at glyph scale 1: every

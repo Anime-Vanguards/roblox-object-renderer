@@ -245,6 +245,9 @@ pub enum GuiKind {
 	Screen(ScreenGui),
 	/// A Humanoid's name and health over its head ([`NameTag`]).
 	NameTag(NameTag),
+	/// Roblox's own GUI over a recording of play (top bar, player list, health bar: [`super::chrome`]), drawn over every
+	/// ScreenGui; its content is the fixture rur runs to draw it.
+	Chrome(super::chrome::Chrome),
 }
 
 /// A Humanoid's name, and its health bar, over its head as a Roblox client draws them (0.747,
@@ -615,6 +618,27 @@ pub fn name_tag(document: &Document, referent: Ref, instance: &Instance, warning
 		z_index_behavior: 1,
 		viewports: Vec::new(),
 	})
+}
+
+/// Roblox's own GUI as a GUI the view draws over every other ([`GuiKind::Chrome`]): its content the fixture rur runs.
+pub fn chrome(chrome: super::chrome::Chrome) -> Gui {
+	let content = chrome.fixture().into_bytes();
+	let hash = fnv1a(&content);
+	Gui {
+		path: "CoreGui".into(),
+		kind: GuiKind::Chrome(chrome),
+		content: Arc::new(content),
+		base_content_hash: hash,
+		content_hash: hash,
+		local_files: Vec::new(),
+		light_influence: 0.0,
+		brightness: 1.0,
+		always_on_top: true,
+		max_distance: 0.0,
+		clips: true,
+		z_index_behavior: 1,
+		viewports: Vec::new(),
+	}
 }
 
 /// The parts a ray can hit at and under `roots` (CanCollide, or CanQuery), for the scene's name tags

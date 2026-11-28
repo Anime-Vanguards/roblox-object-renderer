@@ -94,6 +94,10 @@ pub struct Playback {
 	/// points by their distance from it ([`Resolved::apply_history`]). None: as from up close.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub trail_eye: Option<[f32; 3]>,
+	/// What kind of device the recorded client ran on (a recording's `summary.json` beside its playback: its client
+	/// profile's `device.kind`), `None` when the recording does not say (a desktop's: [`super::chrome::Device`]).
+	#[serde(skip)]
+	pub device: Option<String>,
 	/// Draws every emitter's random stream anew, as another cast of the same effect would show (how far
 	/// one draw strays from another: notes/render.md "Particles"); empty: the streams of every other render.
 	/// In the job, not the environment, so it reaches whichever service runs it.
@@ -713,6 +717,13 @@ fn quantize(frames: &[f32], time: f32) -> f32 {
 fn quantize_step(frames: &[f32], time: f32) -> f32 {
 	let index = frames.partition_point(|&frame| frame < time - 1e-5);
 	if index < frames.len() { frames[index.saturating_sub(1)] } else { time }
+}
+
+/// The client's device a recording says it ran on: its folder's `summary.json` (`ree record` writes it with the recording)
+/// holds the client profile it ran with, when it had one.
+fn recorded_device(folder: &std::path::Path) -> Option<String> {
+	let summary: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join("summary.json")).ok()?).ok()?;
+	summary["clientProfile"]["profile"]["device"]["kind"].as_str().map(str::to_string)
 }
 
 /// A JSON value as the Variant of the type `existing` has (the property's current value or default):
@@ -1912,7 +1923,9 @@ impl Playback {
 	/// Reads a playback JSON file from disk.
 	pub fn load_file(path: &std::path::Path) -> Result<Self> {
 		let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-		serde_json::from_slice(&bytes).with_context(|| format!("--playback {}", path.display()))
+		let mut playback: Self = serde_json::from_slice(&bytes).with_context(|| format!("--playback {}", path.display()))?;
+		playback.device = path.parent().and_then(recorded_device);
+		Ok(playback)
 	}
 
 	/// Applies CLI overrides (`--emit`, `--enable`, `--disable`, `--set`, `--tween`, `--parent`,
@@ -2719,6 +2732,24 @@ impl Resolved<'_> {
 		self.time
 	}
 
+	/// The frame the moment shows: the last of the playback's frames at or before it, as its events wait for them (a
+	/// moment a few microseconds before a frame, its time rounded, still shows the frame before).
+	pub fn frame_time(&self) -> f32 {
+		match self.grid.partition_point(|&frame| frame <= self.time + 1e-6) {
+			0 => self.time,
+			count => self.grid[count - 1],
+		}
+	}
+
+	/// The kind of device the recorded client ran on (a desktop's unless its recording says otherwise).
+	pub fn device(&self) -> super::chrome::Device {
+		match self.playback.device.as_deref() {
+			Some("touch" | "phone" | "tablet") => super::chrome::Device::Touch,
+			Some("gamepad" | "console") => super::chrome::Device::Gamepad,
+			_ => super::chrome::Device::Desktop,
+		}
+	}
+
 	/// Moves to the moment `time` of the same document, as resolving it there gives, when its frames
 	/// are those this one waits for (false: resolve again).
 	pub fn at(&mut self, time: f32) -> bool {
@@ -3004,6 +3035,29 @@ impl Resolved<'_> {
 	/// The channel of one property of one instance, if anything changes it.
 	fn channel(&self, referent: Ref, property: &str) -> Option<&Channel<'_>> {
 		self.channel_by_key.get(&(referent, property)).map(|&index| &self.channels[index])
+	}
+
+	/// What the playback last set or tweened a property to by `time` (events of the frame at `time` included); `None`
+	/// before its first change, or when the playback never changes it.
+	pub fn changed_value(&self, referent: Ref, property: &str, time: f32) -> Option<serde_json::Value> {
+		self.channel(referent, property)?.at(time)
+	}
+
+	/// Every value the playback sets a property to, with its time, oldest first (a tween's pieces left out).
+	pub fn change_times(&self, referent: Ref, property: &str) -> Vec<(f32, serde_json::Value)> {
+		let states = self.channel(referent, property).map(|channel| channel.states.as_slice()).unwrap_or_default();
+		states
+			.iter()
+			.filter_map(|(time, state)| match state {
+				ChannelState::Value(Some(value)) => Some((*time, value.clone())),
+				_ => None,
+			})
+			.collect()
+	}
+
+	/// The value a property the playback changes holds in the file (or its class's default, when the file has none).
+	pub fn file_value(&self, referent: Ref, property: &str) -> Option<serde_json::Value> {
+		self.channel(referent, property)?.initial.clone()
 	}
 
 	/// Whether all it changes over time is the Lighting, what is in it, the Terrain's Clouds, and the
@@ -3572,6 +3626,10 @@ impl Resolved<'_> {
 			}
 			beam.texture_offset = final_offset.rem_euclid(1.0) as f32;
 		}
+		// a client's own GUI over the game's, last of the GUIs (a recording of play: a client's view)
+		if let Some(chrome) = super::chrome::read(document, self, self.device()) {
+			scene.guis.push(super::guis::chrome(chrome));
+		}
 		HistoryStats { particle_ms, particle_substeps: particle_substeps.load(std::sync::atomic::Ordering::Relaxed) }
 	}
 }
@@ -3867,6 +3925,33 @@ mod tests {
 		let dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("ImageLabel").with_property("Size", UDim2::new(UDim::new(0.2, 4), UDim::new(0.2, 4))));
 		assert_eq!(authored(dom.root(), "Size"), Some(serde_json::json!([0.2f32, 4, 0.2f32, 4])));
 		assert_eq!(lerp_value(&serde_json::json!([0.0, 0, 0.0, 0]), &serde_json::json!([1.0, 10, 1.0, 10]), 0.5), serde_json::json!([0.5, 5.0, 0.5, 5.0]));
+	}
+
+	/// A recording says the device its client ran on in its summary.json (a client profile's `device.kind`); the playback is
+	/// read with it, for the pieces of Roblox's own GUI a touch screen or a gamepad shows.
+	#[test]
+	fn a_recordings_device_is_read_from_its_summary() {
+		use super::super::chrome::Device;
+		let folder = std::env::temp_dir().join(format!("ror-device-{}", std::process::id()));
+		std::fs::create_dir_all(&folder).unwrap();
+		std::fs::write(folder.join("playback.json"), br#"{"play": true, "actions": []}"#).unwrap();
+		for (summary, device) in [
+			(None, Device::Desktop),
+			(Some(r#"{"clientProfile": {"profile": {"device": {"kind": "touch"}}}}"#), Device::Touch),
+			(Some(r#"{"clientProfile": {"profile": {"device": {"kind": "gamepad"}}}}"#), Device::Gamepad),
+			(Some(r#"{"frames": 3}"#), Device::Desktop),
+			(Some("not json"), Device::Desktop),
+		] {
+			match summary {
+				Some(text) => std::fs::write(folder.join("summary.json"), text).unwrap(),
+				None => {
+					let _ = std::fs::remove_file(folder.join("summary.json"));
+				}
+			}
+			let playback = Playback::load_file(&folder.join("playback.json")).unwrap();
+			assert_eq!(playback.resolve_at(&crate::scene::build::ModelBuilder::new("Scene").into_document(), 0.0).unwrap().device(), device, "{summary:?}");
+		}
+		let _ = std::fs::remove_dir_all(&folder);
 	}
 
 	#[test]

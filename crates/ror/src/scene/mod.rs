@@ -9,6 +9,7 @@ pub mod bones;
 pub mod beams;
 pub mod build;
 pub mod character;
+pub mod chrome;
 pub mod collision;
 pub mod environment;
 pub mod extract;

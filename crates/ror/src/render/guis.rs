@@ -670,6 +670,12 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 	let up = Vec3::from(camera.world.y_axis).normalize_or(Vec3::Y);
 	let back = Vec3::from(camera.world.z_axis).normalize_or(Vec3::Z);
 	let tan = (camera.fov.to_radians() * 0.5).tan().max(1e-4);
+	// where the top bar's band starts: after Roblox's buttons as the recording's client had them (chat off, a gamepad),
+	// else a client's default
+	let band = scene.guis.iter().find_map(|gui| match &gui.kind {
+		GuiKind::Chrome(chrome) => Some(chrome.band_start()),
+		_ => None,
+	});
 	let mut draws = Vec::new();
 	for (index, gui) in scene.guis.iter().enumerate() {
 		match &gui.kind {
@@ -798,7 +804,7 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 				let layout = match screen.area {
 					ScreenArea::BelowTopBar if scene.play => [0.0, bar, view[0], view[1] - bar],
 					ScreenArea::TopBar if scene.play => {
-						let left = crate::scene::guis::top_bar_buttons_end(scene.play).min(view[0]);
+						let left = band.unwrap_or_else(|| crate::scene::guis::top_bar_buttons_end(scene.play)).min(view[0]);
 						[left, 0.0, view[0] - left, bar]
 					}
 					_ => [0.0, 0.0, view[0], view[1]],
@@ -921,6 +927,32 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 						tag: Some((size, part)),
 					});
 				}
+			}
+			GuiKind::Chrome(_) => {
+				// Roblox's own GUI: the view in GUI pixels, as a ScreenGui's, drawn 1:1 over every ScreenGui (a client
+				// draws it in the CoreGui pass, after the PlayerGui's whatever their DisplayOrder; the scene holds it
+				// last, so a ScreenGui of DisplayOrder 2^31 - 1 stays under it too)
+				let gui_scale = (request.gui_scale.filter(|scale| *scale > 0.0).unwrap_or(height as f32 / REFERENCE_HEIGHT) * 1024.0).floor().max(1.0) / 1024.0;
+				let view = [width as f32 / gui_scale, height as f32 / gui_scale];
+				let key = GuiKey::within(gui.base_content_hash, view, gui_scale, true, MAX_SCREEN_TEXTURE);
+				let [canvas_width, canvas_height] = key.canvas().map(|size| size * gui_scale);
+				let focal = height as f32 * 0.5 / tan;
+				let depth = (camera.near * 4.0).max(10.0);
+				let corner = |px: f32, py: f32| camera.eye - back * depth + right * ((px - width as f32 * 0.5) * depth / focal) + up * ((height as f32 * 0.5 - py) * depth / focal);
+				draws.push(GuiDraw {
+					gui: index,
+					key,
+					local_snaps: Arc::from([]),
+					corners: [corner(0.0, 0.0), corner(canvas_width, 0.0), corner(0.0, canvas_height), corner(canvas_width, canvas_height)],
+					normal: back,
+					params: [0.0, 1.0, 0.0, 0.0],
+					center: camera.eye - back * depth,
+					z_offset: 0.0,
+					overlay: true,
+					screen: Some(i32::MAX),
+					framed: Vec::new(),
+					tag: None,
+				});
 			}
 		}
 	}
@@ -1168,7 +1200,11 @@ fn frame_batches<'a>(guis: Vec<(usize, GuiKey, &'a Gui, &'a Arc<Vec<u8>>, &'a Gu
 		let (width, height) = rur::image_size(key.canvas(), key.scale(), key.margin());
 		let pixels = width as u64 * height as u64;
 		let scales = (key.scale, key.glyphs);
-		let fits = |batch: &BatchScales, members: &Members, total: &u64| *batch == scales && (*total + pixels <= BATCH_PIXELS || (*total + pixels <= 2 * BATCH_PIXELS && members.iter().all(|(_, other, _, _)| std::ptr::eq(*other, gui))));
+		// (Roblox's own GUI is a run of its own: rur::render_chrome)
+		let alone = |gui: &Gui| matches!(gui.kind, GuiKind::Chrome(_));
+		let fits = |batch: &BatchScales, members: &Members, total: &u64| {
+			*batch == scales && !alone(gui) && !members.iter().any(|(_, other, _, _)| alone(other)) && (*total + pixels <= BATCH_PIXELS || (*total + pixels <= 2 * BATCH_PIXELS && members.iter().all(|(_, other, _, _)| std::ptr::eq(*other, gui))))
+		};
 		match batches[current.1..].iter_mut().find(|(batch, members, total)| fits(batch, members, total)) {
 			Some((_, members, total)) => {
 				members.push((key, gui, content, snaps));
@@ -1366,13 +1402,32 @@ impl Renderer {
 						let Some((_, members, _)) = batches.get(index) else {
 							break;
 						};
-						let requests: Vec<rur::Request> = members
-							.iter()
-							.map(|(key, gui, content, snaps)| rur::Request { content: laid_out(key, content), canvas: key.canvas(), margin: key.margin(), z_index_behavior: gui.z_index_behavior, local_snaps: (*snaps).clone() })
-							.collect();
 						// (one batch, one scale and glyph scale: its first member's)
 						let first = members[0].0;
-						match rur::render(&rur, &requests, first.scale(), first.glyph_scale(), &directory, offline) {
+						let drawn = match &members[0].1.kind {
+							// Roblox's own GUI, a batch of its own: none from a rur without it (its report says so)
+							GuiKind::Chrome(chrome) => {
+								let request = rur::Chrome { fixture: members[0].2.as_slice(), canvas: first.canvas(), scale: first.scale(), device: chrome.device.name(), display_name: &chrome.name };
+								match rur::render_chrome(&rur, &request, &directory, offline) {
+									Ok((Some(image), report)) => Ok((vec![image], report)),
+									Ok((None, report)) => {
+										let reason = report.warnings.first().cloned().unwrap_or_default();
+										problems.lock().extend(report.warnings);
+										key_errors.lock().push((first, reason));
+										continue;
+									}
+									Err(error) => Err(error),
+								}
+							}
+							_ => {
+								let requests: Vec<rur::Request> = members
+									.iter()
+									.map(|(key, gui, content, snaps)| rur::Request { content: laid_out(key, content), canvas: key.canvas(), margin: key.margin(), z_index_behavior: gui.z_index_behavior, local_snaps: (*snaps).clone() })
+									.collect();
+								rur::render(&rur, &requests, first.scale(), first.glyph_scale(), &directory, offline)
+							}
+						};
+						match drawn {
 							Ok((pieces, report)) => {
 								// rur may have rebuilt itself for these: its images go with its new build's (a folder
 								// that may not be there yet)
