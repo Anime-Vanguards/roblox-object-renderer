@@ -56,6 +56,7 @@ fn noted(document: &Document, mut scene: Scene) -> Scene {
 		let occluders = Arc::new(super::guis::occluders(document, &document.roots));
 		let viewer = super::guis::viewer(document).map(Arc::new);
 		for gui in &mut scene.guis {
+			super::guis::tag_team(document, gui, &mut scene.warnings);
 			if let super::guis::GuiKind::NameTag(tag) = &mut gui.kind {
 				tag.occluders = occluders.clone();
 				tag.viewer = viewer.clone();

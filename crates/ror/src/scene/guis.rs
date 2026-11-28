@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use glam::{Affine3A, Vec3};
-use rbx_dom_weak::types::{ContentType, Ref, Variant};
+use rbx_dom_weak::types::{BrickColor, ContentType, Ref, Variant};
 use rbx_dom_weak::{Instance, InstanceBuilder, WeakDom};
 use serde::Serialize;
 
@@ -280,6 +280,9 @@ pub struct NameTag {
 	/// What rur draws at each text size, without the bar then with it (when `health` is some): each
 	/// content and its FNV-1a.
 	pub contents: Vec<(Arc<Vec<u8>>, u64)>,
+	/// Its text and the colour it is drawn in: white, or a player's TeamColor while on a team ([`tag_team`]).
+	pub text: String,
+	pub color: [f32; 3],
 	/// The parts a ray can hit (CanCollide or CanQuery) in the scene, shared by its name tags.
 	pub occluders: Arc<Vec<Occluder>>,
 }
@@ -287,8 +290,8 @@ pub struct NameTag {
 /// The local player a client draws name tags for (a recording's `~Players`: a root Players holding the
 /// Player, its Character a reference a playback sets over time; [`viewer`]). A client measures each
 /// tag's distances from its character's Head, takes the viewer's NameDisplayDistance and
-/// HealthDisplayDistance for DisplayDistanceType Viewer, hides names behind parts only when its
-/// Humanoid's NameOcclusion is OccludeAll, and never shows its character's own name (0.747,
+/// HealthDisplayDistance for DisplayDistanceType Viewer, hides names behind parts as its Humanoid's
+/// NameOcclusion says ([`Occlusion`]), and never shows its character's own name (0.747,
 /// fixtures/name-tags.luau "viewer"; notes/render.md "Names over heads").
 #[derive(Clone, Debug, PartialEq)]
 pub struct Viewer {
@@ -300,28 +303,113 @@ pub struct Viewer {
 	/// Its Humanoid's NameDisplayDistance and HealthDisplayDistance (a default Humanoid's 100 without one).
 	pub name_distance: f32,
 	pub health_distance: f32,
-	/// Its Humanoid's NameOcclusion is OccludeAll (the default): NoOcclusion shows a name through a part,
-	/// and so does EnemyOcclusion, a recorded rig being no enemy player's (teams not measured).
-	pub occludes: bool,
+	/// Its Humanoid's NameOcclusion (OccludeAll, the default, without one).
+	pub occlusion: Occlusion,
+	/// Its team ([`Side`]).
+	pub side: Side,
+	/// The other players' characters in the world and their teams (a recording keeps every player since ree R1).
+	pub others: Vec<(Ref, Side)>,
+}
+
+/// Which names a viewer's NameOcclusion hides behind a part a ray can hit (fixtures/name-tags.luau "viewer").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Occlusion {
+	/// NoOcclusion: none.
+	None,
+	/// EnemyOcclusion: an enemy player's character's ([`Side::enemies`]); a rig no player has is no enemy's.
+	Enemies,
+	/// OccludeAll: every name.
+	All,
+}
+
+/// A player's team as a client tells enemies and names' colours by: Neutral, else its TeamColor (a BrickColor number).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Side {
+	pub neutral: bool,
+	pub team_color: u16,
+}
+
+impl Side {
+	/// Whether two players are enemies (a 0.747 client, the other Player made by a script rather than joined: teams of
+	/// different colours; or one Neutral and one on a team; not two Neutral ones, nor two on teams of one colour).
+	pub fn enemies(self, other: Side) -> bool {
+		self.neutral != other.neutral || (!self.neutral && self.team_color != other.team_color)
+	}
+
+	/// Its team's colour (0..1 components) in a name; none while Neutral.
+	pub fn color(self) -> Option<[f32; 3]> {
+		if self.neutral {
+			return None;
+		}
+		let rgb = BrickColor::from_number(self.team_color)?.to_color3uint8();
+		Some([rgb.r, rgb.g, rgb.b].map(|value| value as f32 / 255.0))
+	}
+
+	fn of(player: &Instance) -> Side {
+		let team_color = match player.properties.get(&rbx_dom_weak::ustr("TeamColor")) {
+			Some(Variant::BrickColor(color)) => *color as u16,
+			Some(Variant::Int32(number)) => *number as u16,
+			Some(Variant::Int64(number)) => *number as u16,
+			// (a playback sets it as a number)
+			Some(Variant::Float32(number)) => *number as u16,
+			Some(Variant::Float64(number)) => *number as u16,
+			_ => 194,
+		};
+		Side { neutral: props::bool(player, "Neutral", true), team_color }
+	}
+}
+
+/// The Players under a root Players (a client's recording: its first the local one).
+fn recorded_players(document: &Document) -> Vec<&Instance> {
+	let dom = &document.dom;
+	let players = dom.root().children().iter().copied().find(|&child| dom.get_by_ref(child).is_some_and(|instance| instance.class == "Players"));
+	let children = players.and_then(|players| dom.get_by_ref(players)).map(|players| players.children().to_vec()).unwrap_or_default();
+	children.into_iter().filter_map(|child| dom.get_by_ref(child)).filter(|instance| instance.class == "Player").collect()
+}
+
+/// The team of the player whose character `model` is.
+fn player_side(document: &Document, model: Ref) -> Option<Side> {
+	recorded_players(document).into_iter().find(|player| props::reference(player, "Character") == Some(model)).map(Side::of)
+}
+
+impl Viewer {
+	/// Whether a part on the camera's line hides the name of the Humanoid in `model`.
+	pub fn occludes(&self, model: Ref) -> bool {
+		match self.occlusion {
+			Occlusion::None => false,
+			Occlusion::All => true,
+			Occlusion::Enemies => self.others.iter().any(|&(character, side)| character == model && side.enemies(self.side)),
+		}
+	}
 }
 
 /// The local player's viewer at the document's moment, if the document names one: the first Player in
-/// a root Players (a client's recording keeps it as `~Players`), its Character if drawn in the world.
+/// a root Players (a client's recording keeps it as `~Players`), its Character if drawn in the world,
+/// and the other Players' characters with their teams.
 pub fn viewer(document: &Document) -> Option<Viewer> {
 	let dom = &document.dom;
-	let players = dom.root().children().iter().copied().find(|&child| dom.get_by_ref(child).is_some_and(|instance| instance.class == "Players"))?;
-	let player = dom.get_by_ref(players)?.children().iter().copied().find(|&child| dom.get_by_ref(child).is_some_and(|instance| instance.class == "Player"))?;
-	let character = props::reference(dom.get_by_ref(player)?, "Character").filter(|&model| beams::drawn(document, model));
+	let mut all = recorded_players(document).into_iter();
+	let player = all.next()?;
+	let character = props::reference(player, "Character").filter(|&model| beams::drawn(document, model));
 	let holder = character.and_then(|model| dom.get_by_ref(model));
 	let child = |test: &dyn Fn(&Instance) -> bool| holder.and_then(|holder| holder.children().iter().filter_map(|&child| dom.get_by_ref(child)).find(|child| test(child)));
 	let head = child(&|child| child.name == "Head" && props::is_a(child, "BasePart")).and_then(part_box).map(|(centre, _)| centre);
 	let humanoid = child(&|child| child.class == "Humanoid");
 	// Enum.NameOcclusion: NoOcclusion 0, EnemyOcclusion 1, OccludeAll 2
-	let (name_distance, health_distance, occludes) = match humanoid {
-		Some(humanoid) => (props::f32(humanoid, "NameDisplayDistance", 100.0), props::f32(humanoid, "HealthDisplayDistance", 100.0), props::enum_value(humanoid, "NameOcclusion", 2) == 2),
-		None => (100.0, 100.0, true),
+	let (name_distance, health_distance, occlusion) = match humanoid {
+		Some(humanoid) => (
+			props::f32(humanoid, "NameDisplayDistance", 100.0),
+			props::f32(humanoid, "HealthDisplayDistance", 100.0),
+			match props::enum_value(humanoid, "NameOcclusion", 2) {
+				0 => Occlusion::None,
+				1 => Occlusion::Enemies,
+				_ => Occlusion::All,
+			},
+		),
+		None => (100.0, 100.0, Occlusion::All),
 	};
-	Some(Viewer { model: character.unwrap_or_else(Ref::none), head, name_distance, health_distance, occludes })
+	let others = all.filter_map(|other| Some((props::reference(other, "Character").filter(|&model| beams::drawn(document, model))?, Side::of(other)))).collect();
+	Some(Viewer { model: character.unwrap_or_else(Ref::none), head, name_distance, health_distance, occlusion, side: Side::of(player), others })
 }
 
 /// What of a name tag a draw shows ([`NameTag::content`]).
@@ -469,11 +557,22 @@ fn name_canvas(name: &str, size: f32) -> [f32; 2] {
 	[(width / 2.0).ceil() * 2.0, 2.0 * (2.0 * size + 10.0)]
 }
 
-/// The name's edge: a dark grey text stroke, part transparent (fixtures/name-tags.luau: the edge reads
-/// 91-105 of 255 before a white wall at 224, a faint 16-47 halo on black; a stroke of grey g at opacity a
-/// gives 224 (1 - a) + g a and g a there).
-const NAME_STROKE_TRANSPARENCY: f32 = 0.27;
-const NAME_STROKE_GREY: f32 = 41.0 / 255.0;
+/// The name's edge: a text stroke, part transparent (fixtures/name-tags.luau), fitted to the client's pixels on a black
+/// and on a white wall for a white, a blue and a red name at 18 pixels: 0.45 and grey 49 of 255 leave 1.5-1.6 of 255
+/// rms, 0.27 (read off the edge's extremes before) 6.9. A 24-pixel name on white, not fitted on, goes from 22.0 to 4.3
+/// rms; 12 pixels not measured.
+const NAME_STROKE_TRANSPARENCY: f32 = 0.45;
+const NAME_STROKE_GREY: f32 = 49.0 / 255.0;
+
+/// A name's edge: a dark grey one ([`NAME_STROKE_GREY`]), or a light one (227 of 255) under a dark text, its team's
+/// colour: where R + 0.8 G + 0.3 B (0..1) is under 0.794. Weights and bound were fitted on the 128 colours of
+/// BrickColor.palette in a 0.747 client and then told the edge of all 80 other BrickColors too; the client's own formula
+/// is not known.
+fn name_edge(color: [f32; 3]) -> f32 {
+	if color[0] + 0.8 * color[1] + 0.3 * color[2] < 0.794 { NAME_EDGE_LIGHT } else { NAME_STROKE_GREY }
+}
+
+const NAME_EDGE_LIGHT: f32 = 227.0 / 255.0;
 
 /// How far above the point over the head the name's line ends (GUI pixels): its baseline lands 6 / 5 / 4
 /// pixels above the point at 24 / 18 / 12 (fixtures/name-tags.luau), the bar's top a pixel above it.
@@ -484,11 +583,12 @@ const NAME_LINE_GAP: i32 = 2;
 /// health-coloured rim with rounded ends, a dark inside with grey ends, the health's share of it filled
 /// two pixels tall; fixtures/name-tags.luau, the same pixels at every size but its width, 4 x size + 6);
 /// without `text`, the bar alone on the same canvas.
-fn name_content(name: &str, size: f32, health: Option<f32>, text: bool) -> Result<Vec<u8>, rbx_binary::EncodeError> {
+fn name_content(name: &str, size: f32, health: Option<f32>, text: bool, color: [f32; 3]) -> Result<Vec<u8>, rbx_binary::EncodeError> {
 	use rbx_dom_weak::types::{Color3, Enum, Font, FontStyle, FontWeight, UDim, UDim2, Vector2};
 	let canvas = name_canvas(name, size);
 	let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
 	let root = dom.root_ref();
+	let edge = name_edge(color);
 	let gui = dom.insert(root, InstanceBuilder::new("BillboardGui").with_name("NameTag").with_property("Size", UDim2::new(UDim::new(0.0, canvas[0] as i32), UDim::new(0.0, canvas[1] as i32))));
 	let middle = (canvas[1] / 2.0) as i32;
 	if text {
@@ -503,8 +603,8 @@ fn name_content(name: &str, size: f32, health: Option<f32>, text: bool) -> Resul
 				.with_property("Text", name.to_string())
 				.with_property("FontFace", Font::new("rbxasset://fonts/families/SourceSansPro.json", FontWeight::Regular, FontStyle::Normal))
 				.with_property("TextSize", size)
-				.with_property("TextColor3", Color3::new(1.0, 1.0, 1.0))
-				.with_property("TextStrokeColor3", Color3::new(NAME_STROKE_GREY, NAME_STROKE_GREY, NAME_STROKE_GREY))
+				.with_property("TextColor3", Color3::new(color[0], color[1], color[2]))
+				.with_property("TextStrokeColor3", Color3::new(edge, edge, edge))
 				.with_property("TextStrokeTransparency", NAME_STROKE_TRANSPARENCY)
 				// Enum.TextYAlignment.Bottom
 				.with_property("TextYAlignment", Enum::from_u32(2)),
@@ -546,6 +646,43 @@ fn name_content(name: &str, size: f32, health: Option<f32>, text: bool) -> Resul
 	Ok(bytes)
 }
 
+/// A name tag's contents ([`NameTag::contents`]) at each text size.
+fn tag_contents(name: &str, share: Option<f32>, color: [f32; 3]) -> Result<Vec<(Arc<Vec<u8>>, u64)>, rbx_binary::EncodeError> {
+	let mut contents = Vec::new();
+	for size in NAME_SIZES {
+		// the name, then with the bar, then the bar alone ([`NameTag::content`])
+		let parts: &[(Option<f32>, bool)] = if share.is_some() { &[(None, true), (share, true), (share, false)] } else { &[(None, true)] };
+		for &(bar, text) in parts {
+			let bytes = name_content(name, size, bar, text, color)?;
+			let hash = fnv1a(&bytes);
+			contents.push((Arc::new(bytes), hash));
+		}
+	}
+	Ok(contents)
+}
+
+/// Draws a player's name in its team's colour ([`Side::color`]): the tags of the scene's characters whose player the
+/// document names, at the document's moment (the players' roots are read apart from the characters': the tags are
+/// recoloured once extracted).
+pub fn tag_team(document: &Document, gui: &mut Gui, warnings: &mut Vec<String>) {
+	let GuiKind::NameTag(tag) = &mut gui.kind else {
+		return;
+	};
+	let color = player_side(document, tag.model).and_then(Side::color).unwrap_or([1.0; 3]);
+	if color == tag.color {
+		return;
+	}
+	match tag_contents(&tag.text, tag.health, color) {
+		Ok(contents) => {
+			(gui.content, gui.base_content_hash) = contents[0].clone();
+			gui.content_hash = gui.base_content_hash;
+			tag.color = color;
+			tag.contents = contents;
+		}
+		Err(error) => warnings.push(format!("{}: could not make its name tag in its team's colour: {error}", gui.path)),
+	}
+}
+
 /// A Humanoid's name tag, as a client draws one over its head ([`NameTag`]), or `None` when it shows
 /// none: DisplayDistanceType None, no Head part beside it, a model outside the world.
 pub fn name_tag(document: &Document, referent: Ref, instance: &Instance, warnings: &mut Vec<String>) -> Option<Gui> {
@@ -567,15 +704,17 @@ pub fn name_tag(document: &Document, referent: Ref, instance: &Instance, warning
 	let (name_distance, health_distance) = if subject { (props::f32(instance, "NameDisplayDistance", 100.0), props::f32(instance, "HealthDisplayDistance", 100.0)) } else { (100.0, 100.0) };
 	let display = props::string(instance, "DisplayName").filter(|name| !name.is_empty()).unwrap_or_else(|| holder.name.to_string());
 	let max_health = props::f32(instance, "MaxHealth", 100.0);
-	// Health as a file keeps it (a place or model saved by Studio: Health_XML); a recording of play does not
-	// keep the live Health (ree's scene.rbxm writes Health_XML 0 whatever a script set), so its Humanoids
-	// are drawn at full health
+	// Health as the file keeps it (a place or model saved by Studio: Health_XML) or a playback sets it (Health): a
+	// client's recording keeps the live Health (Health_XML the Health at its first frame, a set of Health where it
+	// changes) since it keeps a root ~StarterGui (ree R1); an older one wrote the engine's default 0 whatever a script set,
+	// and its Humanoids are drawn at full health
 	let held = |name: &str| match instance.properties.get(&rbx_dom_weak::ustr(name)) {
 		Some(Variant::Float32(value)) => Some(*value),
 		Some(Variant::Float64(value)) => Some(*value as f32),
 		_ => None,
 	};
-	let health = if document.play { max_health } else { held("Health").or_else(|| held("Health_XML")).unwrap_or(max_health) };
+	let live = !document.play || super::chrome::keeps_live_health(document);
+	let health = if live { held("Health").or_else(|| held("Health_XML")).unwrap_or(max_health) } else { max_health };
 	// DisplayWhenDamaged 0, AlwaysOn 1, AlwaysOff 2
 	let shown = match props::enum_value(instance, "HealthDisplayType", 0) {
 		1 => true,
@@ -584,28 +723,20 @@ pub fn name_tag(document: &Document, referent: Ref, instance: &Instance, warning
 	};
 	let share = shown.then(|| if max_health > 0.0 { (health / max_health).clamp(0.0, 1.0) } else { 0.0 });
 	let path = document.path_of(referent);
-	let mut contents = Vec::new();
-	for size in NAME_SIZES {
-		// the name, then with the bar, then the bar alone ([`NameTag::content`])
-		let parts: &[(Option<f32>, bool)] = if share.is_some() { &[(None, true), (share, true), (share, false)] } else { &[(None, true)] };
-		for &(bar, text) in parts {
-			match name_content(&display, size, bar, text) {
-				Ok(bytes) => {
-					let hash = fnv1a(&bytes);
-					contents.push((Arc::new(bytes), hash));
-				}
-				Err(error) => {
-					warnings.push(format!("{path}: could not make its name tag (not drawn): {error}"));
-					return None;
-				}
-			}
+	// (white; its team's colour once it is known whose it is: [`tag_team`])
+	let color = [1.0; 3];
+	let contents = match tag_contents(&display, share, color) {
+		Ok(contents) => contents,
+		Err(error) => {
+			warnings.push(format!("{path}: could not make its name tag (not drawn): {error}"));
+			return None;
 		}
-	}
+	};
 	let canvases = NAME_SIZES.map(|size| name_canvas(&display, size));
 	let (content, base_content_hash) = contents[0].clone();
 	Some(Gui {
 		path,
-		kind: GuiKind::NameTag(NameTag { head: centre, name_distance, health_distance, subject, viewer: None, health: share, model, canvases, contents, occluders: Arc::new(Vec::new()) }),
+		kind: GuiKind::NameTag(NameTag { head: centre, name_distance, health_distance, subject, viewer: None, health: share, model, canvases, contents, text: display.clone(), color, occluders: Arc::new(Vec::new()) }),
 		content,
 		base_content_hash,
 		content_hash: base_content_hash,
@@ -1365,7 +1496,7 @@ mod tests {
 	use rbx_dom_weak::InstanceBuilder;
 	use rbx_dom_weak::types::{Enum, UDim, UDim2, Vector2, Vector3};
 
-	use super::GuiKind;
+	use super::{GuiKind, NAME_EDGE_LIGHT, NAME_STROKE_GREY, Occlusion, Side, Viewer, name_edge};
 	use crate::scene::build::{ModelBuilder, PartSpec, cframe};
 	use std::sync::Arc;
 
@@ -1459,6 +1590,49 @@ mod tests {
 		assert!(scene.skipped_guis.iter().any(|entry| entry.path.ends_with("Stray") && entry.reason == "ScreenGui outside PlayerGui"), "{:?}", scene.skipped_guis);
 		assert!(scene.warnings.is_empty(), "{:?}", scene.warnings);
 		assert_eq!((super::top_bar_inset(true), super::top_bar_inset(false)), (58.0, 0.0));
+	}
+
+	/// A player's name is in its team's colour, white while Neutral and for a rig no player has; its edge is light for a
+	/// dark colour, dark else; and which names EnemyOcclusion hides is told by the teams (0.747 client).
+	#[test]
+	fn a_players_name_takes_its_teams_colour() {
+		use rbx_dom_weak::types::Variant;
+		// the two palette colours nearest the bound on either side
+		assert_eq!(name_edge([108.0, 88.0, 75.0].map(|value| value / 255.0)), NAME_EDGE_LIGHT);
+		assert_eq!(name_edge([136.0, 62.0, 62.0].map(|value| value / 255.0)), NAME_STROKE_GREY);
+		assert_eq!(name_edge([13.0, 105.0, 172.0].map(|value| value / 255.0)), NAME_EDGE_LIGHT);
+		assert_eq!(name_edge([1.0; 3]), NAME_STROKE_GREY);
+		let mut model = ModelBuilder::new("Scene");
+		let rig = model.child(model.model, InstanceBuilder::new("Model").with_name("Seen"));
+		let head = model.part(&PartSpec { name: "Head".into(), ..Default::default() });
+		model.dom.transfer_within(head, rig);
+		model.child(rig, InstanceBuilder::new("Humanoid"));
+		let root = model.dom.root_ref();
+		let players = model.dom.insert(root, InstanceBuilder::new("Players").with_name("~Players"));
+		model.dom.insert(players, InstanceBuilder::new("Player").with_name("Me"));
+		let team = |neutral: bool, color: u16| InstanceBuilder::new("Player").with_name("Rival").with_property("Character", Variant::Ref(rig)).with_property("Neutral", neutral).with_property("TeamColor", Variant::BrickColor(rbx_dom_weak::types::BrickColor::from_number(color).unwrap()));
+		let rival = model.dom.insert(players, team(false, 23));
+		let mut document = model.into_document();
+		document.play = true;
+		let color_of = |document: &crate::scene::load::Document| -> [f32; 3] {
+			let scene = crate::scene::extract::extract(document);
+			let tag = scene.guis.iter().find_map(|gui| match &gui.kind {
+				GuiKind::NameTag(tag) => Some(tag),
+				_ => None,
+			});
+			tag.expect("its tag").color
+		};
+		assert_eq!(color_of(&document), [13.0 / 255.0, 105.0 / 255.0, 172.0 / 255.0], "the team's Bright blue");
+		document.dom.get_by_ref_mut(rival).unwrap().properties.insert(rbx_dom_weak::ustr("Neutral"), Variant::Bool(true));
+		assert_eq!(color_of(&document), [1.0; 3], "white while Neutral");
+		// the enemy rule: teams of different colours, or one Neutral; not two Neutral ones, nor two of one colour
+		let side = |neutral: bool, team_color: u16| Side { neutral, team_color };
+		assert!(side(false, 21).enemies(side(false, 23)) && side(true, 21).enemies(side(false, 23)) && side(false, 21).enemies(side(true, 23)));
+		assert!(!side(true, 21).enemies(side(true, 23)) && !side(false, 21).enemies(side(false, 21)));
+		let viewer = |occlusion: Occlusion, other: Side| Viewer { model: rbx_dom_weak::types::Ref::none(), head: None, name_distance: 100.0, health_distance: 100.0, occlusion, side: side(false, 21), others: vec![(rig, other)] };
+		assert!(viewer(Occlusion::Enemies, side(false, 23)).occludes(rig) && !viewer(Occlusion::Enemies, side(false, 21)).occludes(rig));
+		assert!(!viewer(Occlusion::None, side(false, 23)).occludes(rig) && viewer(Occlusion::All, side(false, 21)).occludes(rig));
+		assert!(!viewer(Occlusion::Enemies, side(false, 23)).occludes(rbx_dom_weak::types::Ref::none()), "a rig no player has is no enemy's");
 	}
 
 	#[test]

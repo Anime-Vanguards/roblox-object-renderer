@@ -878,7 +878,7 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 						let from = viewer.head.unwrap_or(camera.eye).distance(tag.head);
 						let (name_limit, health_limit) = if tag.subject { (tag.name_distance, tag.health_distance) } else { (viewer.name_distance, viewer.health_distance) };
 						let bar = if tag.health.is_some() { NameTag::viewer_fade(from, health_limit) } else { 0.0 };
-						(NameTag::viewer_fade(from, name_limit), bar, viewer.occludes)
+						(NameTag::viewer_fade(from, name_limit), bar, viewer.occludes(tag.model))
 					}
 				};
 				if name <= 0.0 && bar <= 0.0 {
