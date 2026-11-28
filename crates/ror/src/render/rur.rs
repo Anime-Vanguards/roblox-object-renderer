@@ -1,5 +1,6 @@
 //! rur, the offline Roblox UI renderer, draws SurfaceGui and BillboardGui content for render::guis
-//! (notes/render.md "GUIs"). The GUIs a render misses go into one atlas model per GUI scale: a
+//! (notes/render.md "GUIs"). The GUIs a render misses go into one atlas model per GUI scale and glyph
+//! scale (SurfaceGuis are laid out at their canvas's pixels: `--glyph-scale`, render::guis): a
 //! ScreenGui per GUI (keeping its ZIndexBehavior) holding a Frame the size of its canvas at whole
 //! device pixels of the atlas, with the GUI's children in it. rur draws the atlas with a transparent
 //! background, and it is cut back into one image per GUI.
@@ -215,21 +216,47 @@ fn udim(length: f64, parent: f64) -> UDim {
 	UDim::new(((length - whole) / parent) as f32, whole as i32)
 }
 
-/// Shelf packing, tallest first: each image's top-left corner and the atlas's size.
-fn pack(sizes: &[(u32, u32)]) -> (Vec<(u32, u32)>, u32, u32) {
+/// The step in device pixels at which a GUI drawn at `scale` and laid out at `glyph_scale` starts on a whole pixel of its
+/// layout: the smallest whole number of device pixels that is a whole number of layout pixels (scale 6 at glyph scale 1:
+/// 6; 1.5: 3), else 1 (none up to 1024, or no glyph scale). rur lays an atlas out on the layout's pixel grid from its
+/// origin, so a canvas starting between two of its pixels has its text's pens and rasters off its own grid (at 6 device
+/// pixels a canvas pixel, a canvas two device pixels in: its text a third of a canvas pixel off and brighter than a
+/// client's, fixtures/world-guis.luau "text" rows 0.11 rms against 0.008 on the grid).
+pub fn alignment(scale: f32, glyph_scale: Option<f32>) -> u32 {
+	glyph_scale.and_then(|glyph_scale| layout_step(scale, glyph_scale)).unwrap_or(1)
+}
+
+/// [`alignment`]'s step for a glyph scale; `None` when no step up to 1024 device pixels is a whole number of layout
+/// pixels (a scale capped to a texture in 1/1024 steps: render::guis keeps glyph-scaled keys off those).
+pub fn layout_step(scale: f32, glyph_scale: f32) -> Option<u32> {
+	if !(glyph_scale > 0.0 && scale > 0.0) {
+		return None;
+	}
+	let per_pixel = glyph_scale as f64 / scale as f64;
+	(1..=1024u32).find(|&step| {
+		let layout = step as f64 * per_pixel;
+		(layout - layout.round()).abs() < 1e-6
+	})
+}
+
+/// Shelf packing, tallest first: each image's top-left corner and the atlas's size; corners on multiples of `align`
+/// device pixels ([`alignment`]).
+fn pack(sizes: &[(u32, u32)], align: u32) -> (Vec<(u32, u32)>, u32, u32) {
+	let up = |value: u32| value.div_ceil(align) * align;
 	let mut order: Vec<usize> = (0..sizes.len()).collect();
 	order.sort_by_key(|&index| std::cmp::Reverse(sizes[index].1));
 	let mut cells = vec![(0u32, 0u32); sizes.len()];
-	let (mut x, mut y, mut row_height, mut width) = (GAP, GAP, 0u32, 0u32);
+	let start = up(GAP);
+	let (mut x, mut y, mut row_height, mut width) = (start, start, 0u32, 0u32);
 	for &index in &order {
 		let (w, h) = sizes[index];
-		if x > GAP && x + w + GAP > ATLAS_WIDTH {
-			x = GAP;
-			y += row_height + GAP;
+		if x > start && x + w + GAP > ATLAS_WIDTH {
+			x = start;
+			y = up(y + row_height + GAP);
 			row_height = 0;
 		}
 		cells[index] = (x, y);
-		x += w + GAP;
+		x = up(x + w + GAP);
 		width = width.max(x);
 		row_height = row_height.max(h);
 	}
@@ -267,22 +294,49 @@ impl Drop for Slot {
 }
 
 /// Draws `requests` at `scale` device pixels per GUI pixel in one rur render (or, when they do not
-/// fit one atlas, in several one after another); one image per request. `base` holds the work
-/// directories (`<base>/work`).
-pub fn render(rur: &Path, requests: &[Request], scale: f32, base: &Path, offline: bool) -> Result<(Vec<Image>, Report)> {
+/// fit one atlas, in several one after another); one image per request. With a `glyph_scale`, rur lays
+/// the GUIs out and rasterises their text at that scale and draws the text magnified to `scale`, frames
+/// sharp at it (`--glyph-scale`), as a Roblox client draws a SurfaceGui; a rur without the option draws
+/// as without it, and the report says so ([`OLD_RUR_GLYPHS`]). `base` holds the work directories
+/// (`<base>/work`).
+pub fn render(rur: &Path, requests: &[Request], scale: f32, glyph_scale: Option<f32>, base: &Path, offline: bool) -> Result<(Vec<Image>, Report)> {
 	let sizes: Vec<(u32, u32)> = requests.iter().map(|request| image_size(request.canvas, scale, request.margin)).collect();
-	let (cells, width, height) = pack(&sizes);
+	let (cells, width, height) = pack(&sizes, alignment(scale, glyph_scale));
 	if height > ATLAS_HEIGHT && requests.len() > 1 {
 		let (first, second) = requests.split_at(requests.len() / 2);
-		let (mut images, mut report) = render(rur, first, scale, base, offline)?;
-		let (more, more_report) = render(rur, second, scale, base, offline)?;
+		let (mut images, mut report) = render(rur, first, scale, glyph_scale, base, offline)?;
+		let (more, more_report) = render(rur, second, scale, glyph_scale, base, offline)?;
 		images.extend(more);
-		report.warnings.extend(more_report.warnings);
+		for warning in more_report.warnings {
+			if !report.warnings.contains(&warning) {
+				report.warnings.push(warning);
+			}
+		}
 		report.milliseconds += more_report.milliseconds;
 		return Ok((images, report));
 	}
 	let slot = Slot::take();
-	render_atlas(rur, requests, &sizes, &cells, (width, height), scale, &slot.directory(base), offline)
+	render_atlas(rur, requests, &sizes, &cells, (width, height), (scale, glyph_scale), &slot.directory(base), offline)
+}
+
+/// What a render's report says when the rur it found has no `--glyph-scale` (rur v0.14.0 and older):
+/// SurfaceGuis' text is then laid out and rasterised at the image's scale, as before.
+pub const OLD_RUR_GLYPHS: &str = "has no --glyph-scale (rur v0.14.0 or older): SurfaceGui text is laid out and rasterised at the image's scale rather than at the canvas's, as a Roblox client draws it (update rur)";
+
+/// Whether the scene rur wrote for a call (its `scene.json`) was laid out at a glyph scale: a rur with
+/// `--glyph-scale` writes `viewport.glyphScale` beside `scale`; an older one skips the unknown option
+/// and writes none.
+fn laid_out_at_glyph_scale(scene: &[u8]) -> bool {
+	#[derive(serde::Deserialize)]
+	struct Scene {
+		viewport: Option<Viewport>,
+	}
+	#[derive(serde::Deserialize)]
+	struct Viewport {
+		#[serde(rename = "glyphScale")]
+		glyph_scale: Option<f64>,
+	}
+	serde_json::from_slice::<Scene>(scene).ok().and_then(|scene| scene.viewport).and_then(|viewport| viewport.glyph_scale).is_some_and(|scale| scale > 0.0)
 }
 
 /// Stages every unique local file referenced by `requests` into `<work>/local/<len>-<hex>.<ext>`
@@ -569,7 +623,7 @@ fn atlas_model(requests: &[Request], cells: &[(u32, u32)], (width, height): (u32
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &[(u32, u32)], (width, height): (u32, u32), scale: f32, work: &Path, offline: bool) -> Result<(Vec<Image>, Report)> {
+fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &[(u32, u32)], (width, height): (u32, u32), (scale, glyph_scale): (f32, Option<f32>), work: &Path, offline: bool) -> Result<(Vec<Image>, Report)> {
 	let started = Instant::now();
 	let (logical_width, logical_height) = (width as f64 / scale as f64, height as f64 / scale as f64);
 	std::fs::create_dir_all(work).with_context(|| format!("creating {}", work.display()))?;
@@ -592,7 +646,7 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 		eprintln!("profile: rur atlas {width}x{height} of {} GUIs built in {:.1} ms", requests.len(), started.elapsed().as_secs_f64() * 1000.0);
 	}
 	let call = Instant::now();
-	let atlas = Atlas { model: &model_path, viewport: format!("{logical_width}x{logical_height}"), scale: format!("{scale}"), empty: &empty, out: &out, offline };
+	let atlas = Atlas { model: &model_path, viewport: format!("{logical_width}x{logical_height}"), scale: format!("{scale}"), glyph_scale: glyph_scale.map(|glyph_scale| format!("{glyph_scale}")), empty: &empty, out: &out, offline };
 	let (summary, pixels, how) = match direct::render(rur, &atlas) {
 		Some((summary, pixels)) => (summary, pixels, "service"),
 		None => {
@@ -605,6 +659,10 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 		eprintln!("profile: rur call {:.1} ms ({how}) seconds {} phases {}", call.elapsed().as_secs_f64() * 1000.0, summary["seconds"], summary["phases"]);
 	}
 	let mut report = Report::default();
+	// a rur without --glyph-scale skips it (its service and its CLI alike) and draws as without it
+	if atlas.glyph_scale.is_some() && !std::fs::read(out.join("scene.json")).is_ok_and(|scene| laid_out_at_glyph_scale(&scene)) {
+		report.warnings.push(format!("rur at {} {OLD_RUR_GLYPHS}", rur.display()));
+	}
 	for (key, label) in [("missingImages", "missing image"), ("missingFonts", "missing font"), ("renderErrors", "render error")] {
 		for entry in summary[key].as_array().into_iter().flatten() {
 			report.warnings.push(format!("rur: {label}: {}", entry.as_str().map(str::to_string).unwrap_or_else(|| entry.to_string())));
@@ -649,15 +707,30 @@ pub fn keep_alive() {
 	direct::keep_alive();
 }
 
-/// One atlas for rur: the model, its logical viewport and scale, the empty project and the output
-/// directory.
+/// One atlas for rur: the model, its logical viewport, scale and glyph scale, the empty project and the
+/// output directory.
 struct Atlas<'a> {
 	model: &'a Path,
 	viewport: String,
 	scale: String,
+	/// `--glyph-scale`: the scale its GUIs are laid out and their text rasterised at (none: `scale`).
+	glyph_scale: Option<String>,
 	empty: &'a Path,
 	out: &'a Path,
 	offline: bool,
+}
+
+impl Atlas<'_> {
+	/// The arguments that say how it is drawn, the same through Node (`rur render`) and to the service
+	/// (`engine`): its viewport, scale and glyph scale, at time 0 over a transparent background.
+	fn draw_args(&self) -> Vec<String> {
+		let mut args = vec!["--viewport".to_string(), self.viewport.clone(), "--scale".to_string(), self.scale.clone()];
+		if let Some(glyph_scale) = &self.glyph_scale {
+			args.extend(["--glyph-scale".to_string(), glyph_scale.clone()]);
+		}
+		args.extend(["--time", "0", "--background", "transparent"].map(str::to_string));
+		args
+	}
 }
 
 /// `rur render --model` through Node (which starts or replaces rur's render service as needed); the
@@ -671,14 +744,7 @@ fn render_through_node(rur: &Path, atlas: &Atlas) -> Result<serde_json::Value> {
 		.arg("render")
 		.arg("--model")
 		.arg(atlas.model)
-		.arg("--viewport")
-		.arg(&atlas.viewport)
-		.arg("--scale")
-		.arg(&atlas.scale)
-		.arg("--background")
-		.arg("transparent")
-		.arg("--time")
-		.arg("0")
+		.args(atlas.draw_args())
 		.arg("--roots")
 		.arg(atlas.empty)
 		.arg("--no-snapshots")
@@ -904,26 +970,7 @@ mod direct {
 			forget(rur);
 			return None;
 		}
-		let argv: Vec<String> = [
-			"engine",
-			"--repo",
-			&rur.to_string_lossy(),
-			"--roots",
-			&atlas.empty.to_string_lossy(),
-			"--model",
-			&atlas.model.to_string_lossy(),
-			"--viewport",
-			&atlas.viewport,
-			"--scale",
-			&atlas.scale,
-			"--time",
-			"0",
-			"--background",
-			"transparent",
-		]
-		.iter()
-		.map(|arg| arg.to_string())
-		.collect();
+		let argv = engine_argv(rur, atlas);
 		let env: serde_json::Map<String, serde_json::Value> = ENGINE_ENV.iter().filter_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()).map(|value| (name.to_string(), value.into()))).collect();
 		let body = serde_json::json!({"argv": argv, "out": atlas.out.to_string_lossy(), "png": true, "pixels": "rgba", "offline": atlas.offline, "env": env});
 		let started = Instant::now();
@@ -971,6 +1018,13 @@ mod direct {
 			"phases": result["phases"],
 		});
 		Some((summary, Some((width, height, rows))))
+	}
+
+	/// The engine arguments cli/rur.mjs builds for `rur render --model` of `atlas`.
+	pub(super) fn engine_argv(rur: &Path, atlas: &Atlas) -> Vec<String> {
+		let mut argv: Vec<String> = ["engine".to_string(), "--repo".to_string(), rur.to_string_lossy().into_owned(), "--roots".to_string(), atlas.empty.to_string_lossy().into_owned(), "--model".to_string(), atlas.model.to_string_lossy().into_owned()].into();
+		argv.extend(atlas.draw_args());
+		argv
 	}
 
 	/// The Content-Type of a render answered with its pixels.
@@ -1087,6 +1141,62 @@ mod tests {
 		assert_eq!(frame.properties.get(&rbx_dom_weak::ustr("Position")), Some(&Variant::UDim2(UDim2::new(UDim::new(0.0, 164), UDim::new(0.0, 0)))));
 		assert_eq!(frame.properties.get(&rbx_dom_weak::ustr("Size")), Some(&Variant::UDim2(UDim2::new(UDim::new(1.0, -164), UDim::new(0.0, 58)))));
 		assert_eq!(frame.properties.get(&rbx_dom_weak::ustr("ClipsDescendants")), Some(&Variant::Bool(false)));
+	}
+
+	/// A SurfaceGui atlas asks rur for its glyph scale the same way through Node and its service, beside the scale;
+	/// other atlases ask for none.
+	#[test]
+	fn an_atlas_passes_its_glyph_scale_to_rur_both_ways() {
+		let (model, empty, out) = (Path::new("atlas.rbxm"), Path::new("project"), Path::new("out"));
+		let atlas = |glyph_scale: Option<&str>| Atlas { model, viewport: "64x40".into(), scale: "6".into(), glyph_scale: glyph_scale.map(str::to_string), empty, out, offline: false };
+		let pairs = |args: &[String]| args.windows(2).map(|pair| (pair[0].clone(), pair[1].clone())).collect::<Vec<_>>();
+		let glyphs = atlas(Some("1"));
+		for args in [glyphs.draw_args(), direct::engine_argv(Path::new("rur"), &glyphs)] {
+			let pairs = pairs(&args);
+			assert!(pairs.contains(&("--scale".into(), "6".into())) && pairs.contains(&("--glyph-scale".into(), "1".into())), "{args:?}");
+		}
+		let plain = atlas(None);
+		for args in [plain.draw_args(), direct::engine_argv(Path::new("rur"), &plain)] {
+			assert!(!args.iter().any(|arg| arg == "--glyph-scale"), "{args:?}");
+			assert!(pairs(&args).contains(&("--background".into(), "transparent".into())), "{args:?}");
+		}
+		assert_eq!(&direct::engine_argv(Path::new("rur"), &plain)[..7], ["engine", "--repo", "rur", "--roots", "project", "--model", "atlas.rbxm"]);
+	}
+
+	/// A glyph-scaled atlas starts every GUI on a whole pixel of its layout (a SurfaceGui drawn at 6 at glyph scale 1: every
+	/// 6 device pixels; at 1.5: every 3); other atlases pack as before.
+	#[test]
+	fn a_glyph_scaled_atlas_starts_each_gui_on_its_layout_grid() {
+		assert_eq!([alignment(1.5, Some(1.0)), alignment(3.0, Some(1.0)), alignment(6.0, Some(1.0)), alignment(48.0, Some(1.0))], [3, 3, 6, 48]);
+		assert_eq!(alignment(6.0, None), 1);
+		// a scale capped to a texture (in 1/1024 steps) with no whole step up to 1024: as before
+		assert_eq!(alignment(1535.0 / 1024.0, Some(1.0)), 1);
+		let sizes = [(97, 61), (40, 40), (4000, 10), (13, 70)];
+		for align in [3, 6, 48] {
+			let (cells, width, height) = pack(&sizes, align);
+			assert!(cells.iter().all(|(x, y)| x % align == 0 && y % align == 0), "{align}: {cells:?}");
+			// apart by at least GAP, inside the atlas
+			for (index, &(x, y)) in cells.iter().enumerate() {
+				let (w, h) = sizes[index];
+				assert!(x + w <= width && y + h <= height, "{align}: {cells:?} in {width} x {height}");
+				for (other, &(ox, oy)) in cells.iter().enumerate().filter(|(other, _)| *other != index) {
+					let (ow, oh) = sizes[other];
+					assert!(x + w + GAP <= ox || ox + ow + GAP <= x || y + h + GAP <= oy || oy + oh + GAP <= y, "{align}: {cells:?} overlap");
+				}
+			}
+		}
+		// unaligned: the shelf packing as it was
+		assert_eq!(pack(&sizes, 1), (vec![(17, 2), (116, 2), (2, 74), (2, 2)], 4004, 86));
+	}
+
+	/// rur with `--glyph-scale` says so in its scene's viewport; an older rur skips the option and writes no glyph scale
+	/// there (a text's own raster scale is not the option's).
+	#[test]
+	fn a_scene_tells_whether_rur_laid_it_out_at_a_glyph_scale() {
+		assert!(laid_out_at_glyph_scale(br#"{"background":null,"nodes":[],"viewport":{"glyphScale":1,"height":40,"scale":6,"width":64}}"#));
+		assert!(!laid_out_at_glyph_scale(br#"{"background":null,"nodes":[{"text":{"glyphScale":2}}],"viewport":{"height":40,"scale":6,"width":64}}"#));
+		assert!(!laid_out_at_glyph_scale(br#"{"viewport":{"glyphScale":0,"scale":6}}"#));
+		assert!(!laid_out_at_glyph_scale(b"not json"));
 	}
 
 	#[test]

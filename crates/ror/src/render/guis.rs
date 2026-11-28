@@ -6,11 +6,12 @@
 //! transparent geometry (`shaders/gui.wgsl`), and AlwaysOnTop ones are a layer laid over the
 //! finished image, Highlights included.
 //!
-//! Sizes in GUI pixels follow Studio's capture viewport: SurfaceGui content is drawn at 1.5 device
-//! pixels per canvas pixel (the scale Studio snaps and rasterises it at here), and a BillboardGui's
-//! pixel offsets, text and lines scale with the image height, `height / 744` device pixels per GUI
-//! pixel (744 GUI pixels is the capture viewport's height at DPI 144, so a 1116 px tall render is
-//! Studio's 1.5), unless a view sets `guiScale`.
+//! A SurfaceGui is laid out at its canvas's pixels and its text drawn from glyphs of one texel a canvas
+//! pixel, as a Roblox client draws it, into an image of a whole number of texels a canvas pixel by how
+//! much the view magnifies it ([`surface_scale`], [`SURFACE_GLYPH_SCALE`]). Sizes in GUI pixels follow
+//! Studio's capture viewport otherwise: a BillboardGui's pixel offsets, text and lines scale with the
+//! image height, `height / 744` device pixels per GUI pixel (744 GUI pixels is the capture viewport's
+//! height at DPI 144, so a 1116 px tall render is Studio's 1.5), unless a view sets `guiScale`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -36,26 +37,40 @@ use crate::scene::guis::{GRADIENT_KEYS, Gui, GuiKind, ScreenArea, ViewportKind};
 const COMMON: &str = include_str!("../../shaders/common.wgsl");
 const GUI: &str = include_str!("../../shaders/gui.wgsl");
 
-/// Device pixels per canvas pixel of SurfaceGui content: Studio snaps its rects to 1/1.5 canvas pixel
-/// and rasterises its glyphs at 1.5 x TextSize (gui-surface-basics: magnified, one-pixel frames
-/// come out 0.67 or 1.33 canvas pixels).
+/// Device pixels per canvas pixel of Studio's SurfaceGui images: its edit viewport snaps a SurfaceGui's rects to 1/1.5
+/// canvas pixel and rasterises its glyphs at 1.5 x TextSize (gui-surface-basics: magnified, one-pixel frames come out
+/// 0.67 or 1.33 canvas pixels). A Roblox client lays a SurfaceGui out at its canvas's pixels ([`SURFACE_GLYPH_SCALE`]);
+/// ror's images of magnified ones are doublings of this ([`surface_scale`]).
 pub const SURFACE_SCALE: f32 = 1.5;
 
+/// The scale a SurfaceGui is laid out and its text rasterised at, whatever its image's scale: a Roblox client lays a
+/// SurfaceGui out at its canvas's pixels (TextBounds, line breaks, AutomaticSize) and draws its text from glyphs of one
+/// texel a canvas pixel, magnified bilinearly with the view, its frames as geometry (fixtures/world-guis.luau "text",
+/// 1 to 20 device pixels a canvas pixel: text rows 0.19-0.29 rms of white from a client's when laid out at the image's
+/// scale, 0.001-0.032 so).
+pub const SURFACE_GLYPH_SCALE: f32 = 1.0;
+
 /// Device pixels per canvas pixel a SurfaceGui's image is drawn at, from its canvas's corners projected into the view's
-/// pixels (top-left, top-right, bottom-left, bottom-right; `None` behind the camera): SURFACE_SCALE, or where the view
-/// magnifies the canvas past it, the doubling of it at or past the most a canvas pixel covers on screen, so that its
-/// frames keep an edge a pixel wide as a client's do (fixtures/world-guis.luau "sampling" in a Roblox client: a 32 x 24
-/// canvas seen at 32 device pixels a canvas pixel draws its frames as geometry, one-pixel frames whole canvas pixels,
-/// where the image at 1.5 ramped over 21 pixels). The texture's size limit caps it ([`GuiKey::new`]).
+/// pixels (top-left, top-right, bottom-left, bottom-right; `None` behind the camera), by the most a canvas pixel covers
+/// on screen: 1 at one device pixel or less, 2 up to two, else the doubling of SURFACE_SCALE at or past it (3, 6, 12...).
+/// Each a whole number, so that the edges of the canvas's pixels are its texels' edges and the four 4x-MSAA reads
+/// (gui.wgsl `gui_sample`) show a frame's coverage as a client's geometry does (fixtures/world-guis.luau "sampling": the
+/// fine board's one-pixel lines 2 to 5.6 times smaller 67-79 -> 98-100 % within 2 of a client's, and at 1.01 device
+/// pixels a canvas pixel 83 -> 99.5 %, where an image at 1.5 put every other edge inside a texel), and a canvas the view
+/// magnifies keeps edges a pixel wide (a 32 x 24 canvas at 32 device pixels a canvas pixel: frames as geometry, where
+/// an image at 1.5 ramped over 21 pixels). The texture's size limit caps it ([`GuiKey::new`]).
 fn surface_scale(canvas: [f32; 2], corners: [Option<glam::Vec2>; 4]) -> f32 {
 	let [Some(a), Some(b), Some(c), Some(d)] = corners else {
-		return SURFACE_SCALE;
+		return 2.0;
 	};
 	let across = a.distance(b).max(c.distance(d)) / canvas[0].max(1e-3);
 	let down = a.distance(c).max(b.distance(d)) / canvas[1].max(1e-3);
 	let shown = across.max(down);
-	if shown.is_nan() || shown <= SURFACE_SCALE {
-		return SURFACE_SCALE;
+	if shown.is_nan() || shown <= 1.0 {
+		return 1.0;
+	}
+	if shown <= 2.0 {
+		return 2.0;
 	}
 	// (at most 2^10 times: a canvas pixel over 1,500 device pixels wide)
 	SURFACE_SCALE * 2f32.powf((shown / SURFACE_SCALE).log2().ceil().min(10.0))
@@ -120,8 +135,9 @@ impl GuiVertex {
 }
 
 /// What a GUI's texture holds: its content, canvas size (1/1024 GUI pixel), scale (1/1024) and
-/// whether it clips (else the texture keeps margins for what overflows the canvas), and where in the
-/// canvas the GUI is laid out (a ScreenGui below the top bar or in its band: [`GuiKey::laid_out_in`]).
+/// whether it clips (else the texture keeps margins for what overflows the canvas), where in the
+/// canvas the GUI is laid out (a ScreenGui below the top bar or in its band: [`GuiKey::laid_out_in`]),
+/// and the scale it is laid out and its text rasterised at ([`GuiKey::with_glyph_scale`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GuiKey {
 	content: u64,
@@ -131,6 +147,8 @@ pub struct GuiKey {
 	clips: bool,
 	/// The layout's rect in the canvas (x, y, width, height, 1/1024 GUI pixel); all zero: the canvas.
 	inner: [u32; 4],
+	/// The glyph scale (1/1024); zero: laid out at `scale`.
+	glyphs: u32,
 }
 
 impl GuiKey {
@@ -148,7 +166,30 @@ impl GuiKey {
 		let quantize = |value: f32, steps: f32| (value * steps).round().clamp(1.0, u32::MAX as f32) as u32;
 		// the scale rounded down, so a capped one stays within the limit
 		let scale = (scale * 1024.0).floor().max(1.0) as u32;
-		Self { content, width: quantize(canvas[0], 1024.0), height: quantize(canvas[1], 1024.0), scale, clips, inner: [0; 4] }
+		Self { content, width: quantize(canvas[0], 1024.0), height: quantize(canvas[1], 1024.0), scale, clips, inner: [0; 4], glyphs: 0 }
+	}
+
+	/// The key with its GUI laid out and its text rasterised at `glyph_scale` device pixels per GUI pixel, its
+	/// image still drawn at its scale: the text magnified (or minified) from those rasters, the frames sharp at
+	/// the scale (rur's `--glyph-scale`; a SurfaceGui's [`SURFACE_GLYPH_SCALE`]).
+	/// A scale capped to the texture ([`GuiKey::within`]) is lowered to the nearest multiple of half the glyph
+	/// scale (or, below that, a halving of it), whose device pixels fall on the layout's grid (rur::layout_step;
+	/// a 64 x 40 canvas that does not clip, seen at 15 device pixels a canvas pixel, was capped to 18.26: its
+	/// text off its canvas's grid in rur's atlas, rows 0.05 rms from a client's).
+	fn with_glyph_scale(self, glyph_scale: f32) -> Self {
+		let mut key = Self { glyphs: (glyph_scale * 1024.0).round().max(1.0) as u32, ..self };
+		let (scale, glyph_scale) = (key.scale(), key.glyphs as f32 / 1024.0);
+		if rur::layout_step(scale, glyph_scale).is_none() {
+			let half = glyph_scale * 0.5;
+			let lowered = if scale >= half { (scale / half).floor() * half } else { glyph_scale / 2f32.powf((glyph_scale / scale).log2().ceil()) };
+			key.scale = (lowered * 1024.0).floor().max(1.0) as u32;
+		}
+		key
+	}
+
+	/// The scale the GUI is laid out and its text rasterised at, when not its image's ([`GuiKey::with_glyph_scale`]).
+	fn glyph_scale(&self) -> Option<f32> {
+		(self.glyphs != 0).then(|| self.glyphs as f32 / 1024.0)
 	}
 
 	/// The key with its GUI laid out in `layout` (x, y, width, height in GUI pixels of the canvas) and
@@ -182,12 +223,20 @@ impl GuiKey {
 	}
 
 	/// Device pixels kept on each side of a canvas that does not clip: Studio draws what overflows it
-	/// (gui-surface-misc: overflow), here up to a quarter of the canvas and 8 GUI pixels.
+	/// (gui-surface-misc: overflow), here up to a quarter of the canvas and 8 GUI pixels; with a glyph scale,
+	/// whole pixels of its layout (rur::alignment, so the canvas starts on its layout's grid in rur's atlas)
+	/// while that keeps the image within the largest texture.
 	fn margin(&self) -> [u32; 2] {
 		if self.clips {
 			return [0, 0];
 		}
-		self.canvas().map(|size| ((size * 0.25 + 8.0) * self.scale()).ceil() as u32)
+		let align = rur::alignment(self.scale(), self.glyph_scale());
+		self.canvas().map(|size| {
+			let margin = ((size * 0.25 + 8.0) * self.scale()).ceil() as u32;
+			let aligned = margin.div_ceil(align) * align;
+			let drawn = rur::image_size([size, size], self.scale(), [aligned, aligned]).0;
+			if drawn as f32 <= MAX_TEXTURE { aligned } else { margin }
+		})
 	}
 
 	/// The image's extent in canvas fractions: (left, top, right, bottom), beyond 0..1 by the margins.
@@ -204,7 +253,8 @@ impl GuiKey {
 
 	fn stem(&self) -> String {
 		let inset = if self.inner == [0; 4] { String::new() } else { format!("-in{}_{}_{}_{}", self.inner[0], self.inner[1], self.inner[2], self.inner[3]) };
-		format!("{:016x}-{}x{}-{}{}{inset}", self.content, self.width, self.height, self.scale, if self.clips { "" } else { "-overflow" })
+		let glyphs = if self.glyphs == 0 { String::new() } else { format!("-g{}", self.glyphs) };
+		format!("{:016x}-{}x{}-{}{}{inset}{glyphs}", self.content, self.width, self.height, self.scale, if self.clips { "" } else { "-overflow" })
 	}
 }
 
@@ -638,7 +688,7 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 					(depth > camera.near).then(|| glam::Vec2::new(relative.dot(across) / depth, relative.dot(upward) / depth) * focal)
 				};
 				let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(u, v)| project(surface.point(u, v)));
-				let key = GuiKey::new(content_hash, surface.canvas, surface_scale(surface.canvas, corners), gui.clips);
+				let key = GuiKey::new(content_hash, surface.canvas, surface_scale(surface.canvas, corners), gui.clips).with_glyph_scale(SURFACE_GLYPH_SCALE);
 				let [left, top, right, bottom] = key.extent();
 				// a framed ViewportFrame's picture as tall as the view shows the frame (its sides projected),
 				// else as tall as the GUI's image draws it
@@ -1090,15 +1140,19 @@ fn prune_disk_cache(directory: &std::path::Path) {
 }
 
 
+/// What one rur call draws its whole atlas at: the scale and the glyph scale ([`GuiKey`]'s 1/1024 steps; glyph
+/// scale zero: none).
+type BatchScales = (u32, u32);
+
 /// rur's batches for GUI images (frame, key, GUI, content) in frame order, made frame by frame as each
-/// frame alone would make them: one scale each, at most BATCH_PIXELS of content, an image into the first
-/// of its frame's batches it fits (scale, members, device pixels). A GUI's images (its own and what draws
-/// over its framed ViewportFrames, nearly the same content) go into one batch while they fit twice that:
-/// a rur call that finds no warm VM waiting runs in a new one, ~1 s, far more than drawing the second
-/// image (an emote's portrait, two images of 2.1 M pixels a frame: a 3 s clip made 63 more calls, 14 ->
-/// 65 s).
-fn frame_batches<'a>(guis: Vec<(usize, GuiKey, &'a Gui, &'a Arc<Vec<u8>>, &'a GuiSnaps)>) -> Vec<(u32, Members<'a>, u64)> {
-	let mut batches: Vec<(u32, Members, u64)> = Vec::new();
+/// frame alone would make them: one scale and glyph scale each (a call takes one of each for its whole
+/// atlas), at most BATCH_PIXELS of content, an image into the first of its frame's batches it fits
+/// (scales, members, device pixels). A GUI's images (its own and what draws over its framed
+/// ViewportFrames, nearly the same content) go into one batch while they fit twice that: a rur call that
+/// finds no warm VM waiting runs in a new one, ~1 s, far more than drawing the second image (an emote's
+/// portrait, two images of 2.1 M pixels a frame: a 3 s clip made 63 more calls, 14 -> 65 s).
+fn frame_batches<'a>(guis: Vec<(usize, GuiKey, &'a Gui, &'a Arc<Vec<u8>>, &'a GuiSnaps)>) -> Vec<(BatchScales, Members<'a>, u64)> {
+	let mut batches: Vec<(BatchScales, Members, u64)> = Vec::new();
 	// the frame being batched and where its batches start
 	let mut current = (usize::MAX, 0);
 	for (frame, key, gui, content, snaps) in guis {
@@ -1107,13 +1161,14 @@ fn frame_batches<'a>(guis: Vec<(usize, GuiKey, &'a Gui, &'a Arc<Vec<u8>>, &'a Gu
 		}
 		let (width, height) = rur::image_size(key.canvas(), key.scale(), key.margin());
 		let pixels = width as u64 * height as u64;
-		let fits = |scale: &u32, members: &Members, total: &u64| *scale == key.scale && (*total + pixels <= BATCH_PIXELS || (*total + pixels <= 2 * BATCH_PIXELS && members.iter().all(|(_, other, _, _)| std::ptr::eq(*other, gui))));
-		match batches[current.1..].iter_mut().find(|(scale, members, total)| fits(scale, members, total)) {
+		let scales = (key.scale, key.glyphs);
+		let fits = |batch: &BatchScales, members: &Members, total: &u64| *batch == scales && (*total + pixels <= BATCH_PIXELS || (*total + pixels <= 2 * BATCH_PIXELS && members.iter().all(|(_, other, _, _)| std::ptr::eq(*other, gui))));
+		match batches[current.1..].iter_mut().find(|(batch, members, total)| fits(batch, members, total)) {
 			Some((_, members, total)) => {
 				members.push((key, gui, content, snaps));
 				*total += pixels;
 			}
-			None => batches.push((key.scale, vec![(key, gui, content, snaps)], pixels)),
+			None => batches.push((scales, vec![(key, gui, content, snaps)], pixels)),
 		}
 	}
 	batches
@@ -1302,14 +1357,16 @@ impl Renderer {
 				scope.spawn(|| {
 					loop {
 						let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-						let Some((scale, members, _)) = batches.get(index) else {
+						let Some((_, members, _)) = batches.get(index) else {
 							break;
 						};
 						let requests: Vec<rur::Request> = members
 							.iter()
 							.map(|(key, gui, content, snaps)| rur::Request { content: laid_out(key, content), canvas: key.canvas(), margin: key.margin(), z_index_behavior: gui.z_index_behavior, local_snaps: (*snaps).clone() })
 							.collect();
-						match rur::render(&rur, &requests, *scale as f32 / 1024.0, &directory, offline) {
+						// (one batch, one scale and glyph scale: its first member's)
+						let first = members[0].0;
+						match rur::render(&rur, &requests, first.scale(), first.glyph_scale(), &directory, offline) {
 							Ok((pieces, report)) => {
 								// rur may have rebuilt itself for these: its images go with its new build's (a folder
 								// that may not be there yet)
@@ -1369,7 +1426,12 @@ impl Renderer {
 				});
 			}
 		});
-		warnings.extend(problems.into_inner());
+		// (what every call reports, such as a rur without an option, once)
+		for problem in problems.into_inner() {
+			if !warnings.contains(&problem) {
+				warnings.push(problem);
+			}
+		}
 		for (key, reason) in key_errors.into_inner() {
 			skipped.entry(key).or_insert(reason);
 		}
@@ -2807,12 +2869,75 @@ mod tests {
 		let corners = |width: f32, height: f32| [Some(glam::Vec2::ZERO), Some(glam::Vec2::new(width, 0.0)), Some(glam::Vec2::new(0.0, height)), Some(glam::Vec2::new(width, height))];
 		// a 32 x 24 canvas 1,024 pixels across: 32 device pixels a canvas pixel, drawn at 48
 		assert_eq!(surface_scale([32.0, 24.0], corners(1024.0, 768.0)), 48.0);
-		// at its own size or smaller, at 1.5
-		assert_eq!(surface_scale([32.0, 24.0], corners(48.0, 36.0)), SURFACE_SCALE);
-		assert_eq!(surface_scale([300.0, 300.0], corners(40.0, 40.0)), SURFACE_SCALE);
-		// a hair past it, the next doubling; a corner behind the camera, as before
-		assert_eq!(surface_scale([100.0, 100.0], corners(151.0, 100.0)), 3.0);
-		assert_eq!(surface_scale([100.0, 100.0], [None, Some(glam::Vec2::ZERO), Some(glam::Vec2::ZERO), Some(glam::Vec2::ZERO)]), SURFACE_SCALE);
+		// at one device pixel a canvas pixel or smaller, at one texel a canvas pixel
+		assert_eq!(surface_scale([32.0, 24.0], corners(32.0, 24.0)), 1.0);
+		assert_eq!(surface_scale([300.0, 300.0], corners(40.0, 40.0)), 1.0);
+		// a hair past it, 2; past 2, 3; past 3, 6; a corner behind the camera, 2
+		assert_eq!(surface_scale([100.0, 100.0], corners(101.0, 100.0)), 2.0);
+		assert_eq!(surface_scale([100.0, 100.0], corners(151.0, 100.0)), 2.0);
+		assert_eq!(surface_scale([100.0, 100.0], corners(201.0, 100.0)), 3.0);
+		assert_eq!(surface_scale([100.0, 100.0], corners(301.0, 100.0)), 6.0);
+		assert_eq!(surface_scale([100.0, 100.0], [None, Some(glam::Vec2::ZERO), Some(glam::Vec2::ZERO), Some(glam::Vec2::ZERO)]), 2.0);
+	}
+
+	/// A SurfaceGui is laid out and its text rasterised at its canvas's pixels whatever its image's scale, as a Roblox
+	/// client draws it (fixtures/world-guis.luau "text"), magnified or not; a BillboardGui is laid out at its image's scale.
+	/// The glyph scale is part of the image's key and file, and a rur call (one glyph scale for its whole atlas) never
+	/// mixes images of two glyph scales.
+	#[test]
+	fn a_surface_gui_is_laid_out_at_its_canvas_pixels() {
+		use crate::render::camera::CameraSpec;
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::{Enum, UDim, UDim2, Vector2};
+
+		let mut model = ModelBuilder::new("Board");
+		let part = model.part(&PartSpec { name: "Board".into(), size: Vec3::new(16.0, 10.0, 1.0), ..Default::default() });
+		let surface = model.child(part, InstanceBuilder::new("SurfaceGui").with_property("Face", Enum::from_u32(5)).with_property("CanvasSize", Vector2::new(64.0, 40.0)));
+		model.child(surface, InstanceBuilder::new("TextLabel").with_property("Text", "HIl|Ag").with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))));
+		let billboard = model.child(part, InstanceBuilder::new("BillboardGui").with_property("Size", UDim2::new(UDim::new(4.0, 0), UDim::new(2.0, 0))));
+		model.child(billboard, InstanceBuilder::new("TextLabel").with_property("Text", "Name"));
+		let scene = crate::scene::extract::extract(&model.into_document());
+		let glyph_scales = |distance: f32| {
+			let request = ViewRequest { width: 1644, height: 1116, camera: CameraSpec::LookAt { eye: [0.0, 0.0, -distance], target: [0.0; 3], fov: 40.0 }, ..Default::default() };
+			let camera = request.camera.place(None, request.width, request.height);
+			let draws = plan(&scene, &camera, &request);
+			let surface = draws.iter().find(|draw| matches!(scene.guis[draw.gui].kind, GuiKind::Surface(_))).expect("the SurfaceGui is drawn").key;
+			let billboard = draws.iter().find(|draw| matches!(scene.guis[draw.gui].kind, GuiKind::Billboard(_))).expect("the BillboardGui is drawn").key;
+			(surface, billboard)
+		};
+		// (the face half a stud nearer) a device pixel a canvas pixel or less: the image at 1; 1.48: at 2; 5.99: at 6
+		for (distance, scale) in [(400.0, 1.0), (260.0, 2.0), (64.5, 6.0)] {
+			let (surface, billboard) = glyph_scales(distance);
+			assert_eq!((surface.scale(), surface.glyph_scale()), (scale, Some(SURFACE_GLYPH_SCALE)), "{distance} studs off");
+			assert_eq!(billboard.glyph_scale(), None, "a BillboardGui is laid out at its image's scale");
+			assert!(surface.file_name().ends_with("-g1024.gui"), "{}", surface.file_name());
+			assert!(!billboard.file_name().contains("-g"), "{}", billboard.file_name());
+		}
+
+		// a SurfaceGui's image and a BillboardGui's at one scale: never in one rur call
+		let gui = &scene.guis[0];
+		let (content, snaps): (Arc<Vec<u8>>, GuiSnaps) = (Arc::new(Vec::new()), Arc::from([]));
+		let plain = |content| GuiKey::new(content, [100.0, 100.0], SURFACE_SCALE, true);
+		let images = vec![(0, plain(1), gui, &content, &snaps), (0, plain(2).with_glyph_scale(1.0), gui, &content, &snaps), (0, plain(3), gui, &content, &snaps), (0, plain(4).with_glyph_scale(1.0), gui, &content, &snaps)];
+		let batches = frame_batches(images);
+		let calls: Vec<(Option<f32>, Vec<u64>)> = batches.iter().map(|(_, members, _)| (members[0].0.glyph_scale(), members.iter().map(|(key, ..)| key.content).collect())).collect();
+		assert_eq!(calls, vec![(None, vec![1, 3]), (Some(1.0), vec![2, 4])]);
+		assert_ne!(plain(1), plain(1).with_glyph_scale(1.0));
+		// a scale the texture capped (that canvas at 24, margins and all: 18.26) goes down onto its layout's grid
+		let capped = GuiKey::new(7, [64.0, 40.0], 24.0, false);
+		assert!(capped.scale() > 18.0 && rur::layout_step(capped.scale(), 1.0).is_none(), "{}", capped.scale());
+		assert_eq!(capped.with_glyph_scale(1.0).scale(), 18.0);
+		// one with a grid step of its own stays (a 3000-pixel canvas at 698/1024: every 349 device pixels)
+		let big = GuiKey::new(7, [3000.0, 3000.0], SURFACE_SCALE, true);
+		assert_eq!((big.with_glyph_scale(1.0).scale(), rur::layout_step(big.scale(), 1.0)), (big.scale(), Some(349)));
+		// a SurfaceGui that does not clip: margins of whole canvas pixels (rur::alignment), so its canvas starts on its grid
+		for scale in [1.5, 6.0] {
+			let key = GuiKey::new(7, [66.0, 41.0], scale, false).with_glyph_scale(1.0);
+			let align = rur::alignment(scale, Some(1.0));
+			assert!(key.margin().iter().all(|margin| margin % align == 0), "{scale}: {:?}", key.margin());
+			assert!(key.margin().iter().zip(GuiKey::new(7, [66.0, 41.0], scale, false).margin()).all(|(aligned, plain)| *aligned >= plain && *aligned < plain + align));
+		}
 	}
 
 	/// What a Roblox client shows of GUIs in the world (fixtures/world-guis.luau; notes/render.md "GUIs"): a SurfaceGui
@@ -2949,13 +3074,13 @@ mod tests {
 		let kept = (shadows / open.max(1.0)).powi(2);
 		assert!(open > 60.0 && (0.4..0.75).contains(&kept), "behind a 6-stud holder: {kept} of the back light ({shadows} against {open})");
 
-		// an unlit SurfaceGui of one-texel black lines every third texel on white, seen 2.7 times smaller than its image
+		// an unlit SurfaceGui of one-texel black lines every third texel on white, seen 1.8 times smaller than its image (one texel a canvas pixel)
 		let mut model = ModelBuilder::new("Lines");
 		let part = model.part(&PartSpec { name: "Board".into(), size: Vec3::new(12.0, 4.0, 0.5), color: [0, 0, 0], material: 272, ..Default::default() });
 		surface(&mut model, part, [300.0, 100.0], 0.0);
 		let mut scene = crate::scene::extract::extract(&model.into_document());
 		lighting(&mut scene, 0.0, false);
-		// 300 canvas pixels over 12 studs, 1.5 / 2.7 device pixels each: the camera this far off
+		// 300 canvas pixels over 12 studs, 1 / 1.8 device pixel each: the camera this far off
 		let focal = 64.0 / 20f32.to_radians().tan();
 		let request = view(Vec3::new(0.0, 0.0, -focal / (25.0 * 1.5 / 2.7)), Vec3::ZERO, 40.0, 256);
 		let image = draw(&scene, &request, &|column, _| if column % 3 == 0 { [0, 0, 0, 255] } else { [255; 4] });
@@ -2963,7 +3088,7 @@ mod tests {
 		levels.sort_unstable();
 		levels.dedup();
 		assert!(levels.len() <= 5, "each pixel shows 0-4 quarters of a line, as 4x MSAA samples of geometry do: {levels:?}");
-		// (a pixel 2.7 texels wide holds the four samples over two of them: one or two quarters of a line)
+		// (a pixel 1.8 texels wide holds the four samples over two of them: one to three quarters of a line)
 		assert!(levels.len() >= 2, "lines of the image show: {levels:?}");
 
 		drop(renderer);
