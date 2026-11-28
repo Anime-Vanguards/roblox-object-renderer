@@ -4,14 +4,15 @@
 //! bytes, GPU mesh buffer bytes in a Roblox client's measured layout (32 B a vertex, u16 indices of
 //! every level: `cost::meshes::CLIENT_VERTEX_BYTES`; skinning envelopes and bone matrices assumed),
 //! derived uncompressed RGBA8 base and full mip-chain bytes, derived desktop BC1/BC3 full mip-chain
-//! bytes (a client holds a resident texture with every level, measured), and derived phone ETC2
+//! bytes (what a client holds of a texture seen close, measured), and derived phone ETC2
 //! full mip-chain bytes in the formats phones are served (notes/assets.md "Phone transcodes": vkFormat
 //! 147 opaque, 151 with alpha, at the desktop transcode's sizes; whether phones draw ASTC is unknown).
 //!
-//! These totals are upper bounds, not a client's residency: a client releases the textures of what
-//! has been out of view (notes/cost.md "Memory"), while every level of every referenced texture is
-//! counted here, and built-in material texture packs, plain primitive part geometry, Terrain, UI,
-//! default Sky textures, and per-instance posed skinning buffers are excluded.
+//! These totals are upper bounds, not a client's residency: a client streams textures by need (smaller
+//! ones for what is not seen close, none at these sizes for some of what left the view: notes/cost.md
+//! "Memory"), while every level of every referenced texture is counted here, and built-in material
+//! texture packs, plain primitive part geometry, Terrain, UI, default Sky textures, and per-instance
+//! posed skinning buffers are excluded.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -80,8 +81,8 @@ impl Default for MemoryBasis {
 			},
 			texture_desktop_bc_bytes: BasisNote {
 				basis: "derived",
-				detail: "full BC1/BC3 mip chain from decoded dimensions (uses decoded KTX2/DDS block format when loaded; derives BC1 for opaque non-normal uploads and BC3 for alpha or normal uploads): a client holds a resident texture as one BC1/BC3 texture with every level to 1x1 (frame captures: 1024x1024 pack layers 699,064 / 1,398,128 B, these figures); an upper bound, as a client releases the textures of what has been out of view",
-				settle_with: Some("How long out of view a client keeps a texture."),
+				detail: "full BC1/BC3 mip chain from decoded dimensions (uses decoded KTX2/DDS block format when loaded; derives BC1 for opaque non-normal uploads and BC3 for alpha or normal uploads): what a client holds of a texture seen close (frame captures: 1024x1024 pack layers with 11 levels, 699,064 / 1,398,128 B, these figures); an upper bound, as a client holds smaller textures (256 and 512 pixels seen for 1024 packs) for what is not seen close",
+				settle_with: Some("The rule a client streams texture sizes by, from frame captures over distance and time."),
 			},
 			texture_mobile_etc2_bytes: BasisNote {
 				basis: "derived",
@@ -125,8 +126,8 @@ fn default_unmodeled() -> Vec<MemoryUnmodeled> {
 		},
 		MemoryUnmodeled {
 			kind: "streamingAndRuntimeResidency",
-			reason: "Every level of every referenced texture is counted; a client holds a resident texture with every level but releases those of what has been out of view (2 of 5 material packs gone a minute after their parts left the view). Per-instance posed skinning buffers, render targets, shadow maps, the mesh pools' unused room and GPU driver padding are omitted.",
-			settle_with: "How long out of view a client keeps a texture, from frame captures over time.",
+			reason: "Every level of every referenced texture is counted; a client streams by need: frame captures show 256 and 512 pixel textures of 1024 packs for parts not seen close, and after a close-up the textures of three of four parts no longer held at 256 pixels or more in the next capture about 5 s later. The rule is not measured. Per-instance posed skinning buffers, render targets, shadow maps, the mesh pools' unused room and GPU driver padding are omitted.",
+			settle_with: "The rule a client streams texture sizes by, from frame captures over distance and time.",
 		},
 		MemoryUnmodeled {
 			kind: "mobileAstcFormat",
