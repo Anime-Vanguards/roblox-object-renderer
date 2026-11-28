@@ -13,6 +13,9 @@
 -- SurfaceLight and a light behind the board, and billboards beside, before and over a PointLight, in the dark.
 -- Context.Phase "sampling": a 32 x 24 canvas magnified, and a 300 x 300 canvas of fine lines and text seen from
 -- 0.5 to 16 times smaller than its image (1.5 device pixels a canvas pixel) and at angles.
+-- Context.Phase "text": white text on black SurfaceGuis seen head-on at 1 to 20 device pixels a canvas pixel: labels
+-- of TextSize 4-16 ("probe"), labels of four fonts and alignments ("heldout"), and labels whose boxes follow their
+-- TextBounds (AutomaticSize, TextWrapped, TextScaled: "layout"), each canvas centred in the view.
 -- Context.Phase "billboards": BillboardGuis with DistanceLowerLimit, DistanceUpperLimit and DistanceStep seen
 -- from several depths, billboards on Models (with and without a PrimaryPart, a moved WorldPivot), and two
 -- unit-shaped rigs carrying an overhead icon row (stud sizes, LightInfluence 0, TextScaled label with UIStroke
@@ -424,6 +427,73 @@ return function(Context)
 				Capture(`P-fine-a{Angle}`, FLAT, Eye, Target, Fov, { P("fine:paper", OnFront(Part, 0.9, 0.9)) })
 			end
 		end
+	elseif Phase == "text" then
+		local FLAT = { "unlit" }
+		-- a canvas of `Canvas` pixels, 4 to a stud, on a black board's Front face: a black frame over it all and `Fill`'s
+		-- labels on that; seen head-on from the distance at which a canvas pixel covers `M` device pixels of a
+		-- 1116-pixel tall view at fov 40, the canvas's centre in the view's
+		local Focal = 558 / math.tan(math.rad(20))
+		local function Board(Name: string, Center: Vector3, Canvas: Vector2, Mags: { number }, Fill: (Frame) -> ())
+			local Part = Block(Name, CFrame.new(Center), Vector3.new(Canvas.X / 4, Canvas.Y / 4, 1), { Color = Color3.new(0, 0, 0) })
+			local Gui = Surface(Part, Name, Canvas, 0)
+			Fill(Frame(Gui, "Back", UDim2.fromScale(0, 0), UDim2.fromScale(1, 1), Color3.new(0, 0, 0)))
+			local Face = Center - Vector3.new(0, 0, 0.5)
+			for _, M in Mags do
+				local Eye, Target, Fov = Look(Face, Vector3.new(0, 0, -1), Focal / (4 * M), 40)
+				Capture(`T-{Name}-m{string.gsub(tostring(M), "%.", "_")}`, FLAT, Eye, Target, Fov, { P(`{Name}:back`, OnFront(Part, 0.97, 0.97)) })
+			end
+		end
+		local function Label(Parent: Instance, Name: string, Position: UDim2, Size: UDim2, TextSize: number, Font: Enum.Font, Text: string): TextLabel
+			local Item = Instance.new("TextLabel")
+			Item.Name = Name
+			Item.BackgroundTransparency = 1
+			Item.Position = Position
+			Item.Size = Size
+			Item.Font = Font
+			Item.TextSize = TextSize
+			Item.TextColor3 = Color3.new(1, 1, 1)
+			Item.TextXAlignment = Enum.TextXAlignment.Left
+			Item.TextYAlignment = Enum.TextYAlignment.Top
+			Item.Text = Text
+			Item.Parent = Parent
+			return Item
+		end
+		local MAGS = { 1, 1.25, 1.5, 2, 2.5, 3, 4.5, 6, 9, 12, 15, 20 }
+		-- "HIl|Ag" at TextSize 4-16 and four one-pixel bars (the rows' white)
+		Board("probe", Vector3.new(0, 20, 9000), Vector2.new(64, 40), MAGS, function(Back)
+			local Y = 1
+			for _, Size in { 4, 6, 8, 12, 16 } do
+				Label(Back, `T{Size}`, UDim2.fromOffset(2, Y), UDim2.fromOffset(60, Size + 1), Size, Enum.Font.SourceSans, "HIl|Ag")
+				Y += Size + 2
+			end
+			for Index = 0, 3 do
+				Frame(Back, `Bar{Index}`, UDim2.fromOffset(40 + 4 * Index, 2), UDim2.fromOffset(1, 6), Color3.new(1, 1, 1))
+			end
+		end)
+		-- right, centred and left labels in SourceSans 5 and 9, Arial 7 and SourceSansBold 11, and a 2-pixel bar
+		Board("heldout", Vector3.new(1000, 20, 9000), Vector2.new(64, 40), MAGS, function(Back)
+			for _, Row in { { 1, 5, "Hello world", "Right", Enum.Font.SourceSans }, { 8, 7, "Wavy Text", "Center", Enum.Font.Arial }, { 17, 9, "fox 0.5%", "Left", Enum.Font.SourceSans }, { 28, 11, "MW lj", "Right", Enum.Font.SourceSansBold } } do
+				local Item = Label(Back, `R{Row[2]}`, UDim2.fromOffset(2, Row[1]), UDim2.fromOffset(56, Row[2] + 1), Row[2], Row[5], Row[3])
+				Item.TextXAlignment = Enum.TextXAlignment[Row[4]]
+			end
+			Frame(Back, "Bar", UDim2.fromOffset(60, 2), UDim2.fromOffset(2, 6), Color3.new(1, 1, 1))
+		end)
+		-- boxes laid out by their text: an AutomaticSize label on gray, a wrapped paragraph, a TextScaled label on gray
+		Board("layout", Vector3.new(2000, 20, 9000), Vector2.new(128, 80), { 1, 1.25, 1.5, 2, 2.5, 3 }, function(Back)
+			local Auto = Label(Back, "Auto", UDim2.fromOffset(2, 2), UDim2.fromOffset(0, 16), 14, Enum.Font.SourceSans, "Upgrade 12")
+			Auto.AutomaticSize = Enum.AutomaticSize.X
+			Auto.BackgroundTransparency = 0
+			Auto.BackgroundColor3 = Color3.fromRGB(90, 90, 90)
+			Auto.BorderSizePixel = 0
+			local Wrapped = Label(Back, "Wrapped", UDim2.fromOffset(2, 22), UDim2.fromOffset(60, 54), 10, Enum.Font.SourceSans, "The quick brown fox jumps over the lazy dog 0123")
+			Wrapped.TextWrapped = true
+			local Scaled = Label(Back, "Scaled", UDim2.fromOffset(66, 22), UDim2.fromOffset(58, 14), 14, Enum.Font.SourceSansBold, "Scaled Text")
+			Scaled.TextScaled = true
+			Scaled.BackgroundTransparency = 0
+			Scaled.BackgroundColor3 = Color3.fromRGB(90, 90, 90)
+			Scaled.BorderSizePixel = 0
+			Frame(Back, "Bar", UDim2.fromOffset(120, 2), UDim2.fromOffset(2, 6), Color3.new(1, 1, 1))
+		end)
 	elseif Phase == "billboards" then
 		-- DistanceLowerLimit, DistanceUpperLimit and DistanceStep: 3 x 1 stud (or 120 x 40 pixel) red billboards
 		-- with a white middle, 5 studs apart in a row facing -Z
