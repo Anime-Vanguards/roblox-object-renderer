@@ -722,7 +722,7 @@ fn quantize_step(frames: &[f32], time: f32) -> f32 {
 /// where `Size = "big"` is an error: a value its type cannot take is one here too, never stored (ror's
 /// readers would draw the property's default, and rbx_binary refuses a GUI holding it: guis::content).
 fn variant(value: &serde_json::Value, existing: Option<&Variant>) -> Result<Variant> {
-	use rbx_dom_weak::types::{Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint, Content, ContentId, EnumItem, NumberRange, NumberSequence, NumberSequenceKeypoint, Rect, UDim, UDim2, Vector2, Vector3};
+	use rbx_dom_weak::types::{BrickColor, Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint, Content, ContentId, EnumItem, NumberRange, NumberSequence, NumberSequenceKeypoint, Rect, UDim, UDim2, Vector2, Vector3};
 	let numbers = |value: &serde_json::Value| -> Option<Vec<f32>> { value.as_array().map(|array| array.iter().filter_map(|item| item.as_f64()).map(|item| item as f32).collect()) };
 	let converted = match (value, existing) {
 		(serde_json::Value::Bool(flag), _) => Variant::Bool(*flag),
@@ -736,6 +736,10 @@ fn variant(value: &serde_json::Value, existing: Option<&Variant>) -> Result<Vari
 				Some(Variant::NumberRange(_)) => NumberRange::new(number as f32, number as f32).into(),
 				Some(Variant::Enum(_)) => rbx_dom_weak::types::Enum::from_u32(number as u32).into(),
 				Some(Variant::EnumItem(item)) => EnumItem { ty: item.ty.clone(), value: number as u32 }.into(),
+				Some(Variant::BrickColor(_)) => match BrickColor::from_number(number as u16) {
+					Some(color) => color.into(),
+					None => bail!("{} is not a BrickColor number", shown(value)),
+				},
 				// text, as Luau writes a number given to a string property (`Text = 5` shows "5")
 				Some(Variant::String(_)) => Variant::String(number.to_string()),
 				_ => Variant::Float32(number as f32),
@@ -778,6 +782,8 @@ fn variant(value: &serde_json::Value, existing: Option<&Variant>) -> Result<Vari
 					let color = Color3::new(numbers[0], numbers[1], numbers[2]);
 					ColorSequence { keypoints: vec![ColorSequenceKeypoint::new(0.0, color), ColorSequenceKeypoint::new(1.0, color)] }.into()
 				}
+				// (a team's colour in recordings: its Color3, the palette's nearest one)
+				(3, Some(Variant::BrickColor(_))) => nearest_brick_color([numbers[0], numbers[1], numbers[2]]).into(),
 				(3, Some(Variant::Color3(_))) => Color3::new(numbers[0], numbers[1], numbers[2]).into(),
 				(3, Some(Variant::Color3uint8(_))) => Color3uint8::new((numbers[0] * 255.0).round() as u8, (numbers[1] * 255.0).round() as u8, (numbers[2] * 255.0).round() as u8).into(),
 				(3, _) => Vector3::new(numbers[0], numbers[1], numbers[2]).into(),
@@ -796,6 +802,16 @@ fn variant(value: &serde_json::Value, existing: Option<&Variant>) -> Result<Vari
 		bail!("{} is not {}", shown(value), takes(existing));
 	}
 	Ok(converted)
+}
+
+/// The BrickColor nearest a colour (0..1 components).
+fn nearest_brick_color(color: [f32; 3]) -> rbx_dom_weak::types::BrickColor {
+	use rbx_dom_weak::types::BrickColor;
+	let distance = |brick: &BrickColor| {
+		let rgb = brick.to_color3uint8();
+		[rgb.r, rgb.g, rgb.b].into_iter().zip(color).map(|(have, want)| (have as f32 / 255.0 - want).powi(2)).sum::<f32>()
+	};
+	(1..=1100u16).filter_map(BrickColor::from_number).min_by(|a, b| distance(a).total_cmp(&distance(b))).unwrap_or(BrickColor::MediumStoneGrey)
 }
 
 /// A playback value as messages quote it: text in quotes, anything else as JSON.
@@ -3864,6 +3880,17 @@ mod tests {
 		assert_eq!(error(serde_json::json!(0.3), &size), "0.3 is not a UDim2 ([xScale, xOffset, yScale, yOffset])");
 		assert_eq!(error(serde_json::json!([0.3, 0, 0.3]), &size), "[0.3,0,0.3] is not a UDim2 ([xScale, xOffset, yScale, yOffset])");
 		assert_eq!(error(serde_json::json!(true), &Variant::Float32(0.0)), "true is not a number");
+		// a team's colour, as a client's recording writes it (its Color3) or a BrickColor's number
+		use rbx_dom_weak::types::BrickColor;
+		let brick = Variant::BrickColor(BrickColor::MediumStoneGrey);
+		let converted = |value: serde_json::Value| match variant(&value, Some(&brick)).unwrap() {
+			Variant::BrickColor(color) => color,
+			other => panic!("{other:?}"),
+		};
+		assert_eq!(converted(serde_json::json!([0.76863, 0.15686, 0.1098])), BrickColor::BrightRed);
+		assert_eq!(converted(serde_json::json!([0.05098, 0.41176, 0.67451])), BrickColor::BrightBlue);
+		assert_eq!(converted(serde_json::json!(23)), BrickColor::BrightBlue);
+		assert!(error(serde_json::json!(99999), &brick).contains("not a BrickColor number"), "{}", error(serde_json::json!(99999), &brick));
 		assert_eq!(error(serde_json::json!("Neon"), &rbx_dom_weak::types::Enum::from_u32(256).into()), "\"Neon\" is not an enum (its item's number)");
 		assert_eq!(error(serde_json::json!(1), &Vector3::new(0.0, 0.0, 0.0).into()), "1 is not a Vector3 ([x, y, z])");
 		assert_eq!(error(serde_json::json!([1, 2, 3, 4]), &Vector3::new(0.0, 0.0, 0.0).into()), "[1,2,3,4] is not a Vector3 ([x, y, z])");
