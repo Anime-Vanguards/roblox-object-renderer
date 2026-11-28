@@ -1,15 +1,17 @@
 //! Upper-bound memory estimates in bytes for referenced authored mesh and texture assets in
 //! `ror cost`: every distinct mesh asset and authored texture asset referenced by a scene is
 //! deduplicated by canonical asset ID / content URI and counted once, with measured encoded file
-//! bytes, assumed GPU mesh buffer bytes (FileMesh 40 B vertex + 8 B skinning envelope layout,
-//! assumed u16/u32 indices and once-per-mesh bone matrices), derived uncompressed RGBA8 base and
-//! full mip-chain bytes, derived desktop BC1/BC3 full mip-chain bytes, and derived mobile ETC2
-//! full mip-chain bytes per `notes/image.md` (vkFormat 147/151; no ASTC format is recorded).
+//! bytes, GPU mesh buffer bytes in a Roblox client's measured layout (32 B a vertex, u16 indices of
+//! every level: `cost::meshes::CLIENT_VERTEX_BYTES`; skinning envelopes and bone matrices assumed),
+//! derived uncompressed RGBA8 base and full mip-chain bytes, derived desktop BC1/BC3 full mip-chain
+//! bytes (a client holds a resident texture with every level, measured), and derived phone ETC2
+//! full mip-chain bytes in the formats phones are served (notes/assets.md "Phone transcodes": vkFormat
+//! 147 opaque, 151 with alpha, at the desktop transcode's sizes; whether phones draw ASTC is unknown).
 //!
-//! These totals are upper-bound asset estimates, not measured Roblox client VRAM residency: every
-//! mip level of every referenced texture is counted whether drawn or streamed, and built-in
-//! material texture packs, plain primitive part geometry, Terrain, UI, default Sky textures, and
-//! per-instance posed skinning buffers are excluded.
+//! These totals are upper bounds, not a client's residency: a client releases the textures of what
+//! has been out of view (notes/cost.md "Memory"), while every level of every referenced texture is
+//! counted here, and built-in material texture packs, plain primitive part geometry, Terrain, UI,
+//! default Sky textures, and per-instance posed skinning buffers are excluded.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -62,9 +64,9 @@ impl Default for MemoryBasis {
 				settle_with: None,
 			},
 			mesh_gpu_bytes: BasisNote {
-				basis: "assumed",
-				detail: "upper bound from recorded FileMesh binary layout (notes/mesh.md: 12 B pos + 12 B normal + 8 B UV + 4 B tangent + 4 B color = 40 B full vertex, 8 B/vertex skinning envelopes) with assumed u16/u32 indices and 64 B/bone matrices counted once per unique mesh (not per posed instance); client GPU mesh layout is unrecorded",
-				settle_with: Some("Measure client GPU vertex/index/skinning buffer layouts via a graphics frame capture or live client memory profiler."),
+				basis: "measured",
+				detail: "a Roblox client's layout (0.747 desktop, frame captures): 32 B a vertex (position 12 B, normal 4 B + UV 8 B, tangent 4 B + colour 4 B) and u16 indices of every level of the file a client draws (the mesh's level-of-detail representation), one copy per unique mesh; u32 indices past 65,535 vertices, skinning envelopes (8 B a vertex) and 64 B bone matrices once per mesh are assumed",
+				settle_with: Some("A frame capture of a client drawing a skinned mesh and a mesh of more than 65,535 vertices."),
 			},
 			texture_file_bytes: BasisNote {
 				basis: "measured",
@@ -78,18 +80,18 @@ impl Default for MemoryBasis {
 			},
 			texture_desktop_bc_bytes: BasisNote {
 				basis: "derived",
-				detail: "upper bound: full BC1/BC3 mip chain from decoded dimensions (uses decoded KTX2/DDS block format when loaded; derives BC1 for opaque non-normal uploads and BC3 for alpha or normal uploads; ignores progressive mip streaming)",
-				settle_with: Some("Live client memory profiler capture to measure streamed mip residency."),
+				detail: "full BC1/BC3 mip chain from decoded dimensions (uses decoded KTX2/DDS block format when loaded; derives BC1 for opaque non-normal uploads and BC3 for alpha or normal uploads): a client holds a resident texture as one BC1/BC3 texture with every level to 1x1 (frame captures: 1024x1024 pack layers 699,064 / 1,398,128 B, these figures); an upper bound, as a client releases the textures of what has been out of view",
+				settle_with: Some("How long out of view a client keeps a texture."),
 			},
 			texture_mobile_etc2_bytes: BasisNote {
 				basis: "derived",
-				detail: "upper bound: full ETC2 mip chain using formats recorded in notes/image.md (vkFormat 147 ETC2 RGB8 8 B/4x4 block for opaque TexturePack layers; vkFormat 151 ETC2 RGBA8 16 B/4x4 block for mobile rollout images /////Ck= and alpha/normal pack layers) applied to desktop transcode or upload dimensions because ror never requests mobile ETC2 files",
-				settle_with: Some("Fetch mobile ETC2 transcode packs (/////Ck= and TexturePack option bit 0x08) to measure mobile transcoded dimensions and encoded pack sizes directly."),
+				detail: "full ETC2 mip chain in the formats assetdelivery serves phones (notes/assets.md, Phone transcodes: vkFormat 151 ETC2 RGBA8, 16 B a 4x4 block, for images with alpha and TexturePack colour layers with alpha; vkFormat 147 ETC2 RGB8, 8 B a block, for every other image and layer, normal and metalness/roughness layers included) at the desktop transcode's dimensions, which the phone transcodes keep (63 of 63 layers, 33 of 35 images)",
+				settle_with: None,
 			},
 			texture_mobile_astc_bytes: BasisNote {
 				basis: "unrecorded",
-				detail: "no ASTC transcode format is recorded in notes/image.md; no ASTC figure is emitted",
-				settle_with: Some("Capture an iOS/Android Roblox client HTTP cache (rbx-storage) and request mobile assetdelivery fidelities to record actual mobile vkFormats, dimensions, and whether ASTC is served."),
+				detail: "assetdelivery served no ASTC to any fidelity tried (notes/assets.md, Phone transcodes); whether a phone makes ASTC itself is unknown; no ASTC figure is emitted",
+				settle_with: Some("A phone client's cache or GPU capture, to see whether it draws ASTC."),
 			},
 		}
 	}
@@ -123,13 +125,13 @@ fn default_unmodeled() -> Vec<MemoryUnmodeled> {
 		},
 		MemoryUnmodeled {
 			kind: "streamingAndRuntimeResidency",
-			reason: "Every mip level of every referenced texture is counted whether drawn or streamed; per-instance posed skinning buffers, render targets, shadow maps, and GPU driver padding are omitted.",
-			settle_with: "Live client Developer Console / Stats memory capture on the same views.",
+			reason: "Every level of every referenced texture is counted; a client holds a resident texture with every level but releases those of what has been out of view (2 of 5 material packs gone a minute after their parts left the view). Per-instance posed skinning buffers, render targets, shadow maps, the mesh pools' unused room and GPU driver padding are omitted.",
+			settle_with: "How long out of view a client keeps a texture, from frame captures over time.",
 		},
 		MemoryUnmodeled {
 			kind: "mobileAstcFormat",
-			reason: "No ASTC format is recorded in notes/image.md, so no mobile ASTC total is printed or emitted.",
-			settle_with: "Capture an iOS/Android Roblox client HTTP cache to record actual mobile texture vkFormats and dimensions.",
+			reason: "assetdelivery serves phones ETC2, never ASTC to the fidelities tried; whether a phone makes ASTC itself is unknown, so no ASTC total is printed or emitted.",
+			settle_with: "A phone client's cache or GPU capture.",
 		},
 	]
 }
@@ -232,11 +234,11 @@ pub struct TotalGpuBytes {
 	pub partial: bool,
 	/// Distinct meshes + textures whose bytes could not be counted.
 	pub uncounted_assets: u64,
-	/// Assumed mesh GPU bytes + derived uncompressed RGBA8 full mip-chain bytes.
+	/// Mesh GPU bytes + derived uncompressed RGBA8 full mip-chain bytes.
 	pub rgba8: u64,
-	/// Assumed mesh GPU bytes + derived desktop BC1/BC3 full mip-chain bytes.
+	/// Mesh GPU bytes + derived desktop BC1/BC3 full mip-chain bytes.
 	pub desktop_bc: u64,
-	/// Assumed mesh GPU bytes + derived mobile ETC2 full mip-chain bytes (`notes/image.md` vkFormat 147/151 at desktop/upload dimensions).
+	/// Mesh GPU bytes + derived phone ETC2 full mip-chain bytes (vkFormat 147/151 at the desktop transcode's dimensions).
 	pub mobile_etc2: u64,
 }
 
@@ -302,9 +304,9 @@ pub struct TextureMemory {
 	pub rgba8_mip_bytes: u64,
 	/// Desktop block-compressed (BC1/BC3) full mip-chain GPU bytes (derived upper bound).
 	pub desktop_bc_mip_bytes: u64,
-	/// Mobile ETC2 full mip-chain GPU bytes derived from `notes/image.md` (vkFormat 147 ETC2 RGB8
-	/// 8 B/4x4 block for opaque TexturePack layers, vkFormat 151 ETC2 RGBA8 16 B/4x4 block for
-	/// mobile rollout images and alpha/normal pack layers) at desktop transcode or upload sizes.
+	/// Phone ETC2 full mip-chain GPU bytes: vkFormat 151 ETC2 RGBA8 (16 B a 4x4 block) for images and
+	/// TexturePack colour layers with alpha, vkFormat 147 ETC2 RGB8 (8 B) for the rest, at the desktop
+	/// transcode's or upload's sizes (phone transcodes keep the desktop's).
 	pub mobile_etc2_mip_bytes: u64,
 	/// Distinct textures that failed to load or decode (their bytes are uncounted).
 	pub missing: u64,
@@ -594,7 +596,7 @@ impl MemoryCollector {
 				}
 				continue;
 			};
-			let entry = build_texture_entry(id, item.references, item.is_normal, item.pack_layer.is_some(), info);
+			let entry = build_texture_entry(id, item.references, item.is_normal, item.pack_layer, info);
 			tex_mem.loaded += 1;
 			tex_mem.file_bytes += entry.file_bytes;
 			tex_mem.rgba8_base_bytes += entry.rgba8_base_bytes;
@@ -720,9 +722,9 @@ pub fn summary_line(memory: &MemoryReport, phone: bool) -> String {
 		"excludes built-in materials, primitives, terrain, UI".into()
 	};
 	let basis_desc = if phone {
-		"measured files, assumed mesh layout, derived full-chain ETC2 [vkFormat 147/151] & RGBA8, no ASTC recorded"
+		"measured files and mesh layout, derived full-chain ETC2 [vkFormat 147/151] & RGBA8, no ASTC recorded"
 	} else {
-		"measured files, assumed mesh layout, derived full-chain BC1/BC3 & RGBA8"
+		"measured files and mesh layout, derived full-chain BC1/BC3 & RGBA8"
 	};
 	format!(
 		"memory ({kind_label}; {basis_desc}): {mesh_part}, {} unique textures ({}; {:.2} MB {format_tag}, {:.2} MB RGBA8, {:.2} MB files); {total_prefix} {:.2} MB {format_tag} / {:.2} MB RGBA8 ({tail})",
@@ -1332,7 +1334,7 @@ fn block_bytes_for(w: u32, h: u32, bw: u32, bh: u32, bytes_per_block: u64) -> u6
 	u64::from(w.div_ceil(bw)) * u64::from(h.div_ceil(bh)) * bytes_per_block
 }
 
-fn build_texture_entry(id: String, references: u64, is_normal: bool, is_pack_layer: bool, info: &TextureInfo) -> TextureEntry {
+fn build_texture_entry(id: String, references: u64, is_normal: bool, pack_layer: Option<Transcode>, info: &TextureInfo) -> TextureEntry {
 	let rgba8_base_bytes = u64::from(info.width.max(1)) * u64::from(info.height.max(1)) * 4 * u64::from(info.depth.max(1)) * u64::from(info.layers.max(1));
 	let rgba8_mip_bytes = mip_chain_bytes(info.width, info.height, info.depth, info.layers, |w, h| u64::from(w) * u64::from(h) * 4);
 	// Roblox desktop KTX2 transcodes use BC1 (8 B/4x4 block) and BC3 (16 B/4x4 block) only (notes/image.md);
@@ -1343,10 +1345,12 @@ fn build_texture_entry(id: String, references: u64, is_normal: bool, is_pack_lay
 		None => (16, "bc3"),
 	};
 	let desktop_bc_mip_bytes = mip_chain_bytes(info.width, info.height, info.depth, info.layers, |w, h| block_bytes_for(w, h, 4, 4, bc_block_bytes));
-	// Mobile ETC2 strictly follows notes/image.md: vkFormat 147 (ETC2 RGB8, 8 B/4x4 block) for opaque
-	// TexturePack layers (option bit 0x08), and vkFormat 151 (ETC2 RGBA8, 16 B/4x4 block) for mobile
-	// rollout images (/////Ck=) and alpha/normal pack layers. No ASTC format is recorded.
-	let (etc2_block_bytes, mobile_etc2_format) = if is_pack_layer && bc_block_bytes == 8 { (8u64, "etc2_rgb8") } else { (16u64, "etc2_rgba8") };
+	// What assetdelivery serves phones (notes/assets.md "Phone transcodes"): vkFormat 151 (ETC2 RGBA8,
+	// 16 B a 4x4 block) for an image with alpha and a TexturePack colour layer with alpha, vkFormat 147
+	// (ETC2 RGB8, 8 B) for every other image and layer (a normal layer is a plain RGB normal, the
+	// metalness / roughness layer RGB). No ASTC was served.
+	let colour = matches!(pack_layer, None | Some(Transcode::Image | Transcode::PackColor));
+	let (etc2_block_bytes, mobile_etc2_format) = if info.has_alpha && colour && !is_normal { (16u64, "etc2_rgba8") } else { (8u64, "etc2_rgb8") };
 	let mobile_etc2_mip_bytes = mip_chain_bytes(info.width, info.height, info.depth, info.layers, |w, h| block_bytes_for(w, h, 4, 4, etc2_block_bytes));
 	TextureEntry {
 		id,
@@ -1473,7 +1477,7 @@ mod tests {
 		assert_eq!(report.kind, "upper-bound-estimate");
 		assert_eq!(report.deduplicated_by, "canonical-asset-id");
 		assert_eq!(report.basis.mesh_file_bytes.basis, "measured");
-		assert_eq!(report.basis.mesh_gpu_bytes.basis, "assumed");
+		assert_eq!(report.basis.mesh_gpu_bytes.basis, "measured");
 		assert_eq!(report.basis.texture_mobile_etc2_bytes.basis, "derived");
 		assert_eq!(report.basis.texture_mobile_astc_bytes.basis, "unrecorded");
 		assert!(report.basis.texture_mobile_astc_bytes.settle_with.is_some());
@@ -1490,18 +1494,18 @@ mod tests {
 		assert_eq!(report.textures.rgba8_base_bytes, 64 * 64 * 4 + 128 * 64 * 4 + 32 * 32 * 4);
 		assert_eq!(report.textures.rgba8_mip_bytes, 21_844 + 43_692 + 5_460);
 		assert_eq!(report.textures.desktop_bc_mip_bytes, 2_744 + 10_960 + 696);
-		// Non-pack images use vkFormat 151 (ETC2 RGBA8, 16 B/4x4 block) per notes/image.md
-		assert_eq!(report.textures.mobile_etc2_mip_bytes, 5_488 + 10_960 + 1_392);
+		// phones: vkFormat 147 (ETC2 RGB8, 8 B a block) for opaque images, 151 (16 B) with alpha
+		assert_eq!(report.textures.mobile_etc2_mip_bytes, 2_744 + 10_960 + 696);
 		assert_eq!(report.total_gpu_bytes.rgba8, 408 + 21_844 + 43_692 + 5_460);
 		assert_eq!(report.total_gpu_bytes.desktop_bc, 408 + 2_744 + 10_960 + 696);
-		assert_eq!(report.total_gpu_bytes.mobile_etc2, 408 + 5_488 + 10_960 + 1_392);
+		assert_eq!(report.total_gpu_bytes.mobile_etc2, 408 + 2_744 + 10_960 + 696);
 		assert!(report.textures.top.iter().all(|e| e.desktop_bc_format != "bc7"));
 		assert!(report.textures.top.iter().any(|e| e.has_alpha && e.desktop_bc_format == "bc3"));
 
 		let json = serde_json::to_value(&report).unwrap();
 		assert_eq!(json["kind"], "upper-bound-estimate");
-		assert_eq!(json["textures"]["mobileEtc2MipBytes"], 5_488 + 10_960 + 1_392);
-		assert_eq!(json["totalGpuBytes"]["mobileEtc2"], 408 + 5_488 + 10_960 + 1_392);
+		assert_eq!(json["textures"]["mobileEtc2MipBytes"], 2_744 + 10_960 + 696);
+		assert_eq!(json["totalGpuBytes"]["mobileEtc2"], 408 + 2_744 + 10_960 + 696);
 		assert!(json["textures"].get("mobileAstc4x4MipBytes").is_none());
 		assert!(json["textures"].get("mobileAstc6x6MipBytes").is_none());
 		assert!(json["totalGpuBytes"].get("mobileAstc4x4").is_none());
@@ -1760,13 +1764,14 @@ mod tests {
 		let normal = report.textures.top.iter().find(|e| e.id == "rbxassetid://2001#normal").expect("normal layer");
 		let mr = report.textures.top.iter().find(|e| e.id == "rbxassetid://2001#mr").expect("mr layer");
 		assert_eq!((color.desktop_bc_format, color.mobile_etc2_format), ("bc1", "etc2_rgb8"));
-		assert_eq!((normal.desktop_bc_format, normal.mobile_etc2_format), ("bc3", "etc2_rgba8"));
+		// phones get every layer as vkFormat 147, the normal layer as a plain RGB normal
+		assert_eq!((normal.desktop_bc_format, normal.mobile_etc2_format), ("bc3", "etc2_rgb8"));
 		assert_eq!((mr.desktop_bc_format, mr.mobile_etc2_format), ("bc1", "etc2_rgb8"));
 		assert_eq!(color.mobile_etc2_mip_bytes, 2_744);
-		assert_eq!(normal.mobile_etc2_mip_bytes, 5_488);
+		assert_eq!(normal.mobile_etc2_mip_bytes, 2_744);
 		assert_eq!(mr.mobile_etc2_mip_bytes, 2_744);
 		assert_eq!(report.textures.desktop_bc_mip_bytes, 2_744 + 5_488 + 2_744);
-		assert_eq!(report.textures.mobile_etc2_mip_bytes, 2_744 + 5_488 + 2_744);
+		assert_eq!(report.textures.mobile_etc2_mip_bytes, 2_744 * 3);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
