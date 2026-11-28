@@ -113,7 +113,14 @@ ror video Effect.rbxm \
 
 Properties are strictly type-checked: passing an incompatible value fails the render with an error listing accepted forms. Legacy content string properties and newer `Content` properties alias to the same underlying value (`Image`/`ImageContent`, `Texture`/`TextureContent`, `MeshId`/`MeshContent`, etc.).
 
-Recordings produced by `ree` from `.luau` scripts use this exact JSON format (plus recorded frame timestamps); see [scripts.md](scripts.md). A client's recording also keeps its local player: its `scene.rbxm` has a root `~Players` (a `Players`) holding the `Player`, whose `Character` names the local character, and its playback sets `Character` on `~Players.<name>` when that changes; `ror` draws name tags for that character ([render.md](render.md), names over heads).
+Recordings produced by `ree` from `.luau` scripts use this exact JSON format (plus recorded frame timestamps); see [scripts.md](scripts.md). A client's recording also keeps its players and what Roblox draws over the game for them, as plain `set` and `parent` actions on roots of its `scene.rbxm`:
+
+- `~Players` (a `Players`): every `Player`, the local one first, with `Character` and `Team` (references), `TeamColor`, `Neutral` and its `leaderstats`; the playback sets `Character`, `Team`, `TeamColor`, `Neutral` and each player's `DisplayName` (at its first frame) on `~Players.<name>`, and parents a player that joins or leaves. `ror` draws name tags for the local player's character ([render.md](render.md), names over heads) and Roblox's player list with the local player's name and stats.
+- `~Teams` (a `Teams`): the teams.
+- `~StarterGui` (a `StarterGui`): the core GUI switches the game turned, as Bool properties (`Chat`, `PlayerList`, `Health`, `TopbarEnabled`, ...) and sets of them. `ror` draws Roblox's own GUI as they say ([render.md](render.md), Roblox's own GUI).
+- Every `Humanoid` keeps its live `Health` (`Health_XML` in the file, then sets of `Health` and `MaxHealth`).
+
+A recording from `ree` v0.15.0 or older holds the local player alone and no switches or health; it is drawn with the defaults (everything on, full health).
 
 ## Emit modes
 
