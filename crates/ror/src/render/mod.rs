@@ -957,6 +957,10 @@ const SKY_IMAGE_TEXELS: u32 = 1024;
 
 /// The mesh of SpecialMesh MeshType Head (the classic rounded-cylinder head).
 const HEAD_MESH: &str = "rbxasset://avatar/heads/head.mesh";
+/// Its scale on a part a stud across and a stud tall: the mesh is 1.198 across and 1.202 tall, the head drawn
+/// 0.958 and 0.962 (a Roblox client, 0.747: ten sizes and Scales from the front and the side, 0.798-0.801
+/// on both axes).
+const HEAD_SCALE: f32 = 0.8;
 
 /// Neon emits 25.75 · c⁴ per channel (c the colour in 0..1), unlit (notes/render.md "Neon"); the
 /// shader squares the instance colour (c²), this is the multiplier. 3 % over the first 25 fit:
@@ -3967,8 +3971,8 @@ impl Renderer {
 						let horizontal = (size.x * abs_scale.x).min(size.z * abs_scale.z);
 						let vertical = size.y * abs_scale.y;
 						match self.load_mesh(HEAD_MESH) {
-							Ok(mesh) => (mesh, Affine3A::from_translation(*offset) * Affine3A::from_scale(Vec3::new(horizontal * 0.797, vertical * 0.822, horizontal * 0.797)), false),
-							Err(_) => (primitive(Primitive::Cylinder), Affine3A::from_translation(*offset) * Affine3A::from_scale(Vec3::new(horizontal * 0.955, vertical * 0.988, horizontal * 0.955)) * Affine3A::from_rotation_z(std::f32::consts::FRAC_PI_2), false),
+							Ok(mesh) => (mesh, Affine3A::from_translation(*offset) * Affine3A::from_scale(Vec3::new(horizontal, vertical, horizontal) * HEAD_SCALE), false),
+							Err(_) => (primitive(Primitive::Cylinder), Affine3A::from_translation(*offset) * Affine3A::from_scale(Vec3::new(horizontal * 0.958, vertical * 0.962, horizontal * 0.958)) * Affine3A::from_rotation_z(std::f32::consts::FRAC_PI_2), false),
 						}
 					}
 					_ => (primitive(Primitive::Block), Affine3A::from_translation(*offset) * Affine3A::from_scale(size * abs_scale), false),

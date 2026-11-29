@@ -164,7 +164,7 @@ impl Filler {
 		// a SpecialMesh fills the box of the mesh it draws: the part's size times abs(Scale), moved by Offset
 		// (Roblox applies abs(Scale) to primitive SpecialMeshes, matching render::mod); a head the cylinder standing
 		// in it on its smaller horizontal extent (in the engine it closes the floor under a 24-stud one's middle,
-		// which the drawn mesh, 0.797 of that across, would leave at 0.1)
+		// which the drawn mesh, 0.8 of that across, would leave at 0.1)
 		let (size, center) = match &part.geometry {
 			Geometry::Special { mesh_type, scale, offset, .. } => {
 				let size = part.size * scale.abs();

@@ -4,6 +4,8 @@
 
 use super::*;
 use crate::scene::build::{ModelBuilder, PartSpec};
+use rbx_dom_weak::InstanceBuilder;
+use rbx_dom_weak::types::{Enum, Vector3};
 
 struct Rules {
 	renderer: Renderer,
@@ -61,3 +63,18 @@ fn the_occlusion_keeps_to_its_own_side_of_a_step() {
 	assert!((at(&bare, edge - 4, 90) - at(&bare, 160, 90)).abs() <= 1, "the block's own face takes none: {} against {}", at(&bare, edge - 4, 90), at(&bare, 160, 90));
 }
 
+
+#[test]
+fn a_classic_head_is_0_8_of_its_mesh() {
+	let rules = Rules::new("heads");
+	let mut model = ModelBuilder::new("Head");
+	let part = model.part(&PartSpec { name: "Head".into(), size: Vec3::new(2.0, 1.0, 1.0), color: [255; 3], ..Default::default() });
+	model.child(part, InstanceBuilder::new("SpecialMesh").with_property("MeshType", Enum::from_u32(0)).with_property("Scale", Vector3::new(1.25, 1.25, 1.25)));
+	let picture = rules.flat(model, [0.0, 0.0, -20.0], [0.0; 3], 8.0);
+	let lit = |x: usize, y: usize| at(&picture, x, y) > 20;
+	let (across, tall) = ((0..320).filter(|&x| lit(x, 90)).count() as f32, (0..180).filter(|&y| lit(160, y)).count() as f32);
+	// 1.25 studs of the mesh's 1.198 and 1.202 at 0.8, at the silhouette's distance (the middle across; the front rim tall)
+	let stud = |distance: f32| 180.0 / (2.0 * 4f32.to_radians().tan() * distance);
+	assert!((across - 1.1975 * stud(20.0)).abs() <= 1.5, "{across} pixels across, {} expected", 1.1975 * stud(20.0));
+	assert!((tall - 1.2025 * stud(19.5)).abs() <= 2.5, "{tall} pixels tall, {} expected", 1.2025 * stud(19.5));
+}
