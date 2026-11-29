@@ -65,7 +65,7 @@ Additional guardrails:
 
 ## HTTP API
 
-The service listens on `127.0.0.1` only. Find the active port in `<state dir>/service.json` (latest) or `<state dir>/services/<build>.json` (per build). Every request must include the header `X-ROR: 1` to block cross-site browser requests ([SECURITY.md](../SECURITY.md)).
+The service listens on `127.0.0.1` only. Find the active port in `<state dir>/service.json` (latest) or `<state dir>/services/<build>.json` (per build). Every request must include the header `X-ROR: 1` to block cross-site browser requests ([SECURITY.md](../SECURITY.md)). A request without it, or with a `Host` other than `127.0.0.1:<port>` or `localhost:<port>`, is answered `403` from its head alone: none of its body is read. A head (request line and headers) over 64 KiB is answered `431`.
 
 | Endpoint | Behavior |
 |---|---|

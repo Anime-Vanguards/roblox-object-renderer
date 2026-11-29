@@ -16,13 +16,25 @@ pub struct Request {
 
 impl Request {
 	pub fn header(&self, name: &str) -> Option<&str> {
-		self.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+		header_of(&self.headers, name)
 	}
+}
+
+fn header_of<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+	headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
 }
 
 /// Maximum accepted HTTP request body size (512 MiB). Playbacks passed by path (`playbackFile`)
 /// keep normal requests to a few kilobytes; over-limit bodies get a clear HTTP 413 refusal.
 pub const MAX_BODY: usize = 512 << 20;
+
+/// The most a request's head (its first line and header lines) may take: ror's clients send a few
+/// hundred bytes. A longer one is refused once this much has come, nothing past it read.
+pub const MAX_HEAD: usize = 64 << 10;
+
+/// The most of an answer a client takes in: its body, or one line of an answer with notes. The largest
+/// a service gives is rur's atlas as RGBA rows, 1 GiB at the largest texture (16384 x 16384).
+pub const MAX_ANSWER: usize = 2 << 30;
 
 /// Chunk size when streaming a request body from a local client.
 const BODY_CHUNK: usize = 1 << 20;
@@ -33,8 +45,20 @@ pub enum ReadError {
 	/// `Content-Length` exceeded the configured body limit. `unread` is the number of body bytes
 	/// not yet read from the socket (after what `BufReader` already pulled in while parsing headers).
 	TooLarge { length: usize, limit: usize, unread: usize },
+	/// The head (request line and headers) did not end within [`MAX_HEAD`] bytes.
+	HeadTooLarge { limit: usize },
 	/// Malformed HTTP, timeout, or I/O failure.
 	Other(anyhow::Error),
+}
+
+impl ReadError {
+	pub fn into_anyhow(self) -> anyhow::Error {
+		match self {
+			ReadError::TooLarge { length, limit, .. } => anyhow!("request body is {length} bytes, over the {limit}-byte limit"),
+			ReadError::HeadTooLarge { limit } => anyhow!("request head is over the {limit}-byte limit"),
+			ReadError::Other(error) => error,
+		}
+	}
 }
 
 impl From<anyhow::Error> for ReadError {
@@ -50,17 +74,61 @@ impl From<std::io::Error> for ReadError {
 }
 
 pub fn read_request(stream: &TcpStream) -> Result<Request> {
-	read_request_with_limit(stream, MAX_BODY).map_err(|error| match error {
-		ReadError::TooLarge { length, limit, .. } => anyhow!("request body is {length} bytes, over the {limit}-byte limit"),
-		ReadError::Other(error) => error,
-	})
+	read_request_with_limit(stream, MAX_BODY).map_err(ReadError::into_anyhow)
 }
 
 pub fn read_request_with_limit(stream: &TcpStream, limit: usize) -> std::result::Result<Request, ReadError> {
+	read_head(stream)?.read_body(limit)
+}
+
+/// A request whose head has been read and whose body has not ([`read_head`]): who sent it is told
+/// before any of its body is taken in.
+pub struct Head<'a> {
+	pub method: String,
+	pub path: String,
+	pub headers: Vec<(String, String)>,
+	/// The body's length (`Content-Length`, 0 without one).
+	length: usize,
+	reader: BufReader<&'a TcpStream>,
+}
+
+impl Head<'_> {
+	pub fn header(&self, name: &str) -> Option<&str> {
+		header_of(&self.headers, name)
+	}
+
+	/// The request, its body read: at most `limit` bytes, a longer one refused unread
+	/// ([`ReadError::TooLarge`]).
+	pub fn read_body(self, limit: usize) -> std::result::Result<Request, ReadError> {
+		let Head { method, path, headers, length, mut reader } = self;
+		if length > limit {
+			let unread = length.saturating_sub(reader.buffer().len());
+			return Err(ReadError::TooLarge { length, limit, unread });
+		}
+		// Stream the body in chunks so large payloads never pre-allocate gigabytes before bytes arrive.
+		let mut body = Vec::with_capacity(length.min(BODY_CHUNK));
+		let mut remaining = length;
+		let mut chunk = vec![0u8; remaining.min(BODY_CHUNK)];
+		while remaining > 0 {
+			let want = remaining.min(chunk.len());
+			let read = reader.read(&mut chunk[..want]).context("body")?;
+			if read == 0 {
+				return Err(anyhow!("unexpected EOF in request body ({} of {length} bytes read)", length - remaining).into());
+			}
+			body.extend_from_slice(&chunk[..read]);
+			remaining -= read;
+		}
+		Ok(Request { method, path, headers, body })
+	}
+}
+
+/// Reads a request's head, within [`MAX_HEAD`] bytes.
+pub fn read_head(stream: &TcpStream) -> std::result::Result<Head<'_>, ReadError> {
 	stream.set_read_timeout(Some(Duration::from_secs(30)))?;
 	let mut reader = BufReader::new(stream);
+	let mut left = MAX_HEAD;
 	let mut line = String::new();
-	if reader.read_line(&mut line).context("request line")? == 0 {
+	if head_line(&mut reader, &mut line, &mut left, "request line")? == 0 {
 		return Err(anyhow!("empty request").into());
 	}
 	let mut parts = line.split_whitespace();
@@ -68,8 +136,7 @@ pub fn read_request_with_limit(stream: &TcpStream, limit: usize) -> std::result:
 	let path = parts.next().context("path")?.to_string();
 	let mut headers = Vec::new();
 	loop {
-		line.clear();
-		if reader.read_line(&mut line).context("header")? == 0 {
+		if head_line(&mut reader, &mut line, &mut left, "header")? == 0 {
 			return Err(anyhow!("incomplete headers").into());
 		}
 		let trimmed = line.trim_end();
@@ -83,28 +150,31 @@ pub fn read_request_with_limit(stream: &TcpStream, limit: usize) -> std::result:
 			return Err(anyhow!("too many headers").into());
 		}
 	}
-	let length: usize = match headers.iter().find(|(key, _)| key.eq_ignore_ascii_case("content-length")) {
-		Some((_, value)) => value.parse().with_context(|| format!("invalid Content-Length {value:?}"))?,
+	let length: usize = match header_of(&headers, "content-length") {
+		Some(value) => value.parse().with_context(|| format!("invalid Content-Length {value:?}"))?,
 		None => 0,
 	};
-	if length > limit {
-		let unread = length.saturating_sub(reader.buffer().len());
-		return Err(ReadError::TooLarge { length, limit, unread });
-	}
-	// Stream the body in chunks so large payloads never pre-allocate gigabytes before bytes arrive.
-	let mut body = Vec::with_capacity(length.min(BODY_CHUNK));
-	let mut remaining = length;
-	let mut chunk = vec![0u8; remaining.min(BODY_CHUNK)];
-	while remaining > 0 {
-		let want = remaining.min(chunk.len());
-		let read = reader.read(&mut chunk[..want]).context("body")?;
-		if read == 0 {
-			return Err(anyhow!("unexpected EOF in request body ({} of {length} bytes read)", length - remaining).into());
+	Ok(Head { method, path, headers, length, reader })
+}
+
+/// The next line of a request's head, within what is `left` of [`MAX_HEAD`]: the bytes read, 0 at the
+/// stream's end.
+fn head_line(reader: &mut BufReader<&TcpStream>, line: &mut String, left: &mut usize, what: &'static str) -> std::result::Result<usize, ReadError> {
+	match line_within(reader, line, *left).context(what)? {
+		Some(read) => {
+			*left -= read;
+			Ok(read)
 		}
-		body.extend_from_slice(&chunk[..read]);
-		remaining -= read;
+		None => Err(ReadError::HeadTooLarge { limit: MAX_HEAD }),
 	}
-	Ok(Request { method, path, headers, body })
+}
+
+/// Reads a line into `line` (cleared first), taking at most `limit` bytes: the bytes read, 0 at the
+/// stream's end, or None when the line has not ended within them (nothing past them is read).
+fn line_within(reader: &mut impl BufRead, line: &mut String, limit: usize) -> std::io::Result<Option<usize>> {
+	line.clear();
+	let read = reader.by_ref().take(limit as u64).read_line(line)?;
+	Ok(if read == limit && !line.ends_with('\n') { None } else { Some(read) })
 }
 
 pub fn write_response(stream: &TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
@@ -119,6 +189,7 @@ pub fn write_response_with_header(mut stream: &TcpStream, status: u16, content_t
 		404 => "Not Found",
 		409 => "Conflict",
 		413 => "Payload Too Large",
+		431 => "Request Header Fields Too Large",
 		500 => "Internal Server Error",
 		503 => "Service Unavailable",
 		_ => "Status",
@@ -278,14 +349,23 @@ fn read_response_hearing(stream: TcpStream, hear: &mut dyn FnMut(&str)) -> std::
 	};
 	let mut reader = BufReader::new(stream);
 	let mut line = String::new();
-	if reader.read_line(&mut line).map_err(broke)? == 0 {
+	let mut left = MAX_HEAD;
+	let mut head_line = |reader: &mut BufReader<TcpStream>, line: &mut String| -> std::result::Result<usize, Unanswered> {
+		match line_within(reader, line, left).map_err(broke)? {
+			Some(read) => {
+				left -= read;
+				Ok(read)
+			}
+			None => Err(Unanswered::Closed(format!("an answer whose head is over {MAX_HEAD} bytes"))),
+		}
+	};
+	if head_line(&mut reader, &mut line)? == 0 {
 		return Err(Unanswered::Closed("no answer".into()));
 	}
 	let status: u16 = line.split_whitespace().nth(1).and_then(|code| code.parse().ok()).ok_or_else(|| Unanswered::Closed(format!("a broken answer: {line:?}")))?;
 	let (mut length, mut content_type, mut generation) = (None, None, None);
 	loop {
-		line.clear();
-		if reader.read_line(&mut line).map_err(broke)? == 0 {
+		if head_line(&mut reader, &mut line)? == 0 {
 			return Err(Unanswered::Closed("the answer ended in its head".into()));
 		}
 		let trimmed = line.trim_end();
@@ -304,9 +384,10 @@ fn read_response_hearing(stream: TcpStream, hear: &mut dyn FnMut(&str)) -> std::
 	}
 	if content_type.as_deref() == Some(NOTES) {
 		loop {
-			line.clear();
-			if reader.read_line(&mut line).map_err(broke)? == 0 {
-				return Err(Unanswered::Closed("the answer ended after its notes, before its last line".into()));
+			match line_within(&mut reader, &mut line, MAX_ANSWER).map_err(broke)? {
+				Some(0) => return Err(Unanswered::Closed("the answer ended after its notes, before its last line".into())),
+				Some(_) => {}
+				None => return Err(Unanswered::Closed(format!("an answer with a line over {MAX_ANSWER} bytes"))),
 			}
 			let value: serde_json::Value = serde_json::from_str(line.trim()).map_err(|error| Unanswered::Closed(format!("a broken note line ({error}): {:?}", line.trim())))?;
 			if let Some(note) = value.get("note").and_then(|note| note.as_str()) {
@@ -317,17 +398,28 @@ fn read_response_hearing(stream: TcpStream, hear: &mut dyn FnMut(&str)) -> std::
 			}
 		}
 	}
-	let mut body = Vec::new();
-	match length {
-		Some(length) => {
-			body.resize(length, 0);
-			reader.read_exact(&mut body).map_err(broke)?;
-		}
-		None => {
-			reader.read_to_end(&mut body).map_err(broke)?;
-		}
-	}
+	let body = answer_body(&mut reader, length).map_err(broke)?;
 	Ok((status, generation, body))
+}
+
+/// An answer's body: `length` bytes (`Content-Length`), or what comes until the connection closes, at
+/// most [`MAX_ANSWER`] either way. Taken in as it comes: a length the answer gives is not allocated
+/// ahead of its bytes.
+fn answer_body(reader: &mut impl Read, length: Option<usize>) -> std::io::Result<Vec<u8>> {
+	let too_large = |length: String| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("an answer of {length} bytes, over the {MAX_ANSWER}-byte limit"));
+	if let Some(length) = length
+		&& length > MAX_ANSWER
+	{
+		return Err(too_large(length.to_string()));
+	}
+	let want = length.unwrap_or(MAX_ANSWER + 1);
+	let mut body = Vec::with_capacity(length.map_or(0, |length| length.min(BODY_CHUNK)));
+	reader.by_ref().take(want as u64).read_to_end(&mut body)?;
+	match length {
+		Some(length) if body.len() < length => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("the answer ended after {} of its {length} bytes", body.len()))),
+		None if body.len() > MAX_ANSWER => Err(too_large("more than that".into())),
+		_ => Ok(body),
+	}
 }
 
 /// A request to the local service; returns the status and body.
@@ -351,12 +443,17 @@ pub fn request_typed(port: u16, method: &str, path: &str, header: &str, body: &[
 	stream.flush()?;
 	let mut reader = BufReader::new(stream);
 	let mut line = String::new();
-	reader.read_line(&mut line).context("status line")?;
+	let mut left = MAX_HEAD;
+	let mut head_line = |reader: &mut BufReader<TcpStream>, line: &mut String, what: &'static str| -> Result<()> {
+		let read = line_within(reader, line, left).context(what)?.ok_or_else(|| anyhow!("an answer whose head is over {MAX_HEAD} bytes"))?;
+		left -= read;
+		Ok(())
+	};
+	head_line(&mut reader, &mut line, "status line")?;
 	let status: u16 = line.split_whitespace().nth(1).and_then(|code| code.parse().ok()).ok_or_else(|| anyhow!("bad status line {line:?}"))?;
 	let (mut length, mut content_type) = (None, None);
 	loop {
-		line.clear();
-		reader.read_line(&mut line)?;
+		head_line(&mut reader, &mut line, "header")?;
 		let trimmed = line.trim_end();
 		if trimmed.is_empty() {
 			break;
@@ -369,15 +466,91 @@ pub fn request_typed(port: u16, method: &str, path: &str, header: &str, body: &[
 			}
 		}
 	}
-	let mut body = Vec::new();
-	match length {
-		Some(length) => {
-			body.resize(length, 0);
-			reader.read_exact(&mut body)?;
-		}
-		None => {
-			reader.read_to_end(&mut body)?;
-		}
-	}
+	let body = answer_body(&mut reader, length)?;
 	Ok((status, content_type, body))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::net::TcpListener;
+
+	/// A listener that answers each connection with the next of `answers` as it is, after reading the
+	/// request: its end of the connection closed after it when `close`, else kept until its client
+	/// closes it.
+	fn answering(answers: Vec<(Vec<u8>, bool)>) -> (u16, std::thread::JoinHandle<()>) {
+		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server = std::thread::spawn(move || {
+			for (answer, close) in answers {
+				let (mut stream, _) = listener.accept().unwrap();
+				read_request(&stream).unwrap();
+				let _ = stream.write_all(&answer);
+				if close {
+					let _ = stream.shutdown(Shutdown::Write);
+				}
+				stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+				let _ = stream.read_to_end(&mut Vec::new());
+			}
+		});
+		(port, server)
+	}
+
+	/// A client takes in what its service answers within bounds: a Content-Length is not allocated
+	/// before its bytes come, and a head that does not end is not read on. (Whatever listens on the
+	/// port a record names answers: a stale record's may be another program's.)
+	#[test]
+	fn a_client_takes_an_answer_within_bounds() {
+		let endless = format!("HTTP/1.1 200 OK\r\nX-Pad: {}", "a".repeat(MAX_HEAD + 1024)).into_bytes();
+		let lying = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{{}}", usize::MAX).into_bytes();
+		let (port, server) = answering(vec![(lying.clone(), false), (endless.clone(), false), (lying, false), (endless, false)]);
+		let started = Instant::now();
+		for _ in 0..2 {
+			match request_hearing(port, "POST", "/render", "X-ROR: 1", b"{}", Duration::from_secs(10), &mut |_| {}) {
+				Err(Unanswered::Closed(why)) => assert!(why.contains(" over "), "{why}"),
+				other => panic!("an answer past the bounds is refused: {other:?}"),
+			}
+		}
+		for _ in 0..2 {
+			let error = request_typed(port, "POST", "/render", "X-ROR: 1", b"{}", Duration::from_secs(10)).expect_err("an answer past the bounds is refused");
+			assert!(format!("{error:#}").contains(" over "), "{error:#}");
+		}
+		assert!(started.elapsed() < Duration::from_secs(10), "refused once past the bounds, without waiting for more: {:?}", started.elapsed());
+		server.join().unwrap();
+	}
+
+	/// An answer within the bounds reads as before: by its length, or to its end without one.
+	#[test]
+	fn a_client_reads_answers_by_length_or_to_their_end() {
+		let (port, server) = answering(vec![
+			(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}".to_vec(), false),
+			(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n{\"error\":1}".to_vec(), true),
+			(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nrows".to_vec(), false),
+		]);
+		let answer = request_hearing(port, "GET", "/health", "X-ROR: 1", b"", Duration::from_secs(10), &mut |_| {}).unwrap();
+		assert_eq!(answer, (200, br#"{"ok":true}"#.to_vec()));
+		let answer = request_hearing(port, "GET", "/missing", "X-ROR: 1", b"", Duration::from_secs(10), &mut |_| {}).unwrap();
+		assert_eq!(answer, (404, br#"{"error":1}"#.to_vec()));
+		let answer = request_typed(port, "POST", "/render", "X-RUR: 1", b"{}", Duration::from_secs(10)).unwrap();
+		assert_eq!(answer, (200, Some("text/plain".to_string()), b"rows".to_vec()));
+		server.join().unwrap();
+	}
+
+	/// A request's head is read within MAX_HEAD bytes, a longer one refused without reading on.
+	#[test]
+	fn a_request_head_is_read_within_its_limit() {
+		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let client = std::thread::spawn(move || {
+			let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+			let _ = stream.write_all(format!("GET /{} HTTP/1.1", "a".repeat(MAX_HEAD + 1024)).as_bytes());
+			let _ = stream.read_to_end(&mut Vec::new());
+		});
+		let (stream, _) = listener.accept().unwrap();
+		let started = Instant::now();
+		assert!(matches!(read_head(&stream), Err(ReadError::HeadTooLarge { limit: MAX_HEAD })));
+		assert!(started.elapsed() < Duration::from_secs(10));
+		drop(stream);
+		client.join().unwrap();
+	}
 }

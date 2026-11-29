@@ -1051,7 +1051,24 @@ fn handle(state: &State, stream: &TcpStream) -> Result<()> {
 }
 
 fn handle_with_limit(state: &State, stream: &TcpStream, limit: usize) -> Result<()> {
-	let request = match http::read_request_with_limit(stream, limit) {
+	let head = match http::read_head(stream) {
+		Ok(head) => head,
+		Err(http::ReadError::HeadTooLarge { limit }) => {
+			let message = format!("the request's head is over the {limit}-byte limit");
+			eprintln!("ror: refused request (431): {message}");
+			let body = serde_json::json!({ "error": message }).to_string();
+			return http::write_response_and_close(stream, 431, "application/json", body.as_bytes());
+		}
+		Err(error) => return Err(error.into_anyhow()),
+	};
+	// who sent it is told from the head: the body of a request refused here is never read (a web page's
+	// plain POST, which cannot carry X-ROR, had the service take in up to MAX_BODY before its refusal)
+	let local_host = head.header("host").is_some_and(|host| host.starts_with("127.0.0.1:") || host.starts_with("localhost:"));
+	if head.header("x-ror") != Some("1") || !local_host {
+		eprintln!("ror: refused {} {} (403): requests need the X-ROR: 1 header and a local Host", head.method, head.path);
+		return http::write_response_and_close(stream, 403, "application/json", br#"{"error":"requests need the X-ROR: 1 header and a local Host"}"#);
+	}
+	let request = match head.read_body(limit) {
 		Ok(request) => request,
 		Err(http::ReadError::TooLarge { length, limit, unread }) => {
 			let message = format!("request body is {length} bytes, over the {limit}-byte limit (pass large playbacks via playbackFile instead of inline)");
@@ -1059,14 +1076,9 @@ fn handle_with_limit(state: &State, stream: &TcpStream, limit: usize) -> Result<
 			let body = serde_json::json!({ "error": message }).to_string();
 			return http::write_response_and_drain(stream, 413, "application/json", body.as_bytes(), Some(unread));
 		}
-		Err(http::ReadError::Other(error)) => return Err(error),
+		Err(error) => return Err(error.into_anyhow()),
 	};
 	*state.last_activity.lock() = Instant::now();
-	let local_host = request.header("host").is_some_and(|host| host.starts_with("127.0.0.1:") || host.starts_with("localhost:"));
-	if request.header("x-ror") != Some("1") || !local_host {
-		eprintln!("ror: refused {} {} (403): requests need the X-ROR: 1 header and a local Host", request.method, request.path);
-		return http::write_response_and_close(stream, 403, "application/json", br#"{"error":"requests need the X-ROR: 1 header and a local Host"}"#);
-	}
 	// a job sent unasked is not for a service that is leaving ([`UNASKED`]): its client goes to the one
 	// that stays
 	if request.method == "POST" && matches!(request.path.as_str(), "/render" | "/video" | "/batch") && request.header(UNASKED) == Some("1") && state.shutting_down.load(Ordering::SeqCst) {
@@ -1947,6 +1959,64 @@ mod tests {
 		assert_eq!(status, 200);
 		server.join().unwrap();
 		assert_eq!(state.wakes.load(Ordering::SeqCst), 0);
+		drop(state);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Who sent a request is told from its head, before any of its body is read: a web page's plain POST
+	/// (no X-ROR: a page cannot send it unasked), a job whose Host is not this machine's (a page's own
+	/// name rebound to 127.0.0.1) and a stranger's over-limit body are each refused with nothing of
+	/// their body sent. A head that does not end within MAX_HEAD bytes is refused once that much came,
+	/// and a job nested deeper than serde_json follows is answered with an error.
+	#[test]
+	fn a_request_is_judged_by_its_head_before_its_body_is_read() {
+		let dir = std::env::temp_dir().join(format!("ror-service-head-first-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let state = dormant_state(&dir, "test-head-first");
+		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server_state = state.clone();
+		let server = std::thread::spawn(move || {
+			for _ in 0..7 {
+				let (stream, _) = listener.accept().unwrap();
+				answer(&server_state, &stream);
+			}
+		});
+		// `head` sent, and nothing more: the status the service answers with (0: none within 10 s, as a
+		// service that waits for the body announced)
+		let send_head = |head: &str| -> (u16, String) {
+			let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+			stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+			let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+			let mut answer = Vec::new();
+			let _ = std::io::Read::read_to_end(&mut stream, &mut answer);
+			let answer = String::from_utf8_lossy(&answer).into_owned();
+			(answer.split_whitespace().nth(1).and_then(|code| code.parse().ok()).unwrap_or(0), answer)
+		};
+		let huge = 400usize << 20;
+		let page = format!("POST /render HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://page.example\r\nSec-Fetch-Site: cross-site\r\nContent-Type: text/plain\r\nContent-Length: {huge}\r\n\r\n");
+		let rebound = format!("POST /render HTTP/1.1\r\nHost: rebound.example:{port}\r\nX-ROR: 1\r\nContent-Length: {huge}\r\n\r\n");
+		let over = format!("POST /video HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n", http::MAX_BODY + 1);
+		for (what, head) in [("a web page's POST", &page), ("a job for another host", &rebound), ("a stranger's body over the limit", &over)] {
+			let (status, answer) = send_head(head);
+			assert_eq!(status, 403, "{what} is refused from its head, its body unsent: {answer:?}");
+		}
+		// a request line that never ends, and headers that together run past the limit
+		let (status, answer) = send_head(&format!("POST /{} HTTP/1.1", "a".repeat(http::MAX_HEAD + 1024)));
+		assert_eq!(status, 431, "{answer:?}");
+		let padding: String = (0..70).map(|index| format!("X-Pad-{index}: {}\r\n", "b".repeat(1000))).collect();
+		let (status, answer) = send_head(&format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ROR: 1\r\n{padding}\r\n"));
+		assert_eq!(status, 431, "{answer:?}");
+		// a job nested past serde_json's recursion limit is an error, not a stack overflow
+		let nested = format!(r#"{{"input":"x","playback":{{"actions":[{{"at":0,"target":"x","set":{{"Transparency":{}{}}}}}]}}}}"#, "[".repeat(100_000), "]".repeat(100_000));
+		let (status, body) = http::request_as(port, "POST", "/render", "X-ROR: 1", nested.as_bytes(), Duration::from_secs(20)).unwrap();
+		assert_eq!(status, 500, "{}", String::from_utf8_lossy(&body));
+		assert!(String::from_utf8_lossy(&body).contains("recursion limit exceeded"), "{}", String::from_utf8_lossy(&body));
+		let (status, _) = http::request_as(port, "GET", "/health", "X-ROR: 1", b"", Duration::from_secs(20)).unwrap();
+		assert_eq!(status, 200, "the service answers on");
+		server.join().unwrap();
+		assert_eq!((state.running.load(Ordering::SeqCst), state.done.load(Ordering::SeqCst), state.wakes.load(Ordering::SeqCst)), (0, 0, 0), "nothing of a refused request ran");
 		drop(state);
 		let _ = std::fs::remove_dir_all(&dir);
 	}

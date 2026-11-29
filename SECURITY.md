@@ -59,7 +59,7 @@ Instead of storing a cookie locally, `ror` supports an account broker that holds
 
 ### Local HTTP listeners and Studio bridge
 
-- **Render service:** Binds to `127.0.0.1` only and requires an `X-ROR: 1` header on every request to block browser cross-site requests. Because jobs can reference arbitrary local file paths, treat any local process that can reach the port as able to read your files.
+- **Render service:** Binds to `127.0.0.1` only and requires an `X-ROR: 1` header on every request to block browser cross-site requests; a request without it is refused before any of its body is read. Because jobs can reference arbitrary local file paths, treat any local process that can reach the port as able to read your files.
 - **Studio MCP bridge:** Configured via `ROR_STUDIO_MCP`. Because the bridge can execute arbitrary Luau inside your open Roblox Studio, bind it to `localhost` only.
 
 ### Accidental leaks
