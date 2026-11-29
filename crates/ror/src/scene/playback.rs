@@ -3066,6 +3066,36 @@ impl Resolved<'_> {
 			.collect()
 	}
 
+	/// What a property is at the playback's frames: each value it changes to, with the frame's time, oldest first. A
+	/// keyframe tween's are its own values at its keys' frames (their times are rounded to 10 microseconds in a recording)
+	/// and between them where each frame stands.
+	pub(super) fn steps(&self, referent: Ref, property: &str) -> Vec<(f32, serde_json::Value)> {
+		let Some(channel) = self.channel(referent, property) else {
+			return Vec::new();
+		};
+		let keyed = &channel.sorted_keyframes;
+		if channel.keyframes.is_none() && !channel.states.iter().any(|(_, state)| matches!(state, ChannelState::Tween { .. })) {
+			return self.change_times(referent, property);
+		}
+		let last = self.grid.last().copied().unwrap_or(0.0);
+		let end = keyed.last().map_or(last, |key| key.0);
+		let further = (1..).map(|index| last + index as f32 / FRAME_RATE).take_while(|&frame| frame <= end + 1.0 / FRAME_RATE);
+		let mut steps: Vec<(f32, serde_json::Value)> = Vec::new();
+		for frame in self.grid.iter().copied().filter(|&frame| frame >= 0.0).chain(further) {
+			let at = keyed.partition_point(|key| key.0 < frame - 2e-5);
+			let value = match keyed.get(at).filter(|key| key.0 <= frame + 2e-5) {
+				Some(key) => Some(key.1.clone()),
+				None => channel.at(frame),
+			};
+			if let Some(value) = value
+				&& steps.last().is_none_or(|(_, before)| *before != value)
+			{
+				steps.push((frame, value));
+			}
+		}
+		steps
+	}
+
 	/// The value a property the playback changes holds in the file (or its class's default, when the file has none).
 	pub fn file_value(&self, referent: Ref, property: &str) -> Option<serde_json::Value> {
 		self.channel(referent, property)?.initial.clone()

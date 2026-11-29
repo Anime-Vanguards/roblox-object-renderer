@@ -445,18 +445,17 @@ pub fn read(document: &Document, resolved: &Resolved, device: Device) -> Option<
 			let instance = dom.get_by_ref(humanoid)?;
 			let file_max = resolved.file_value(humanoid, "MaxHealth").as_ref().and_then(number).unwrap_or_else(|| props::f32(instance, "MaxHealth", 100.0) as f64);
 			let file_health = if keeps_live_health(document) { props::f32(instance, "Health_XML", file_max as f32) as f64 } else { file_max };
-			let at = |before: u32| {
-				let max = resolved.changed_value(humanoid, "MaxHealth", sample(before)).as_ref().and_then(number).unwrap_or(file_max);
-				let health = resolved.changed_value(humanoid, "Health", sample(before)).as_ref().and_then(number).unwrap_or(file_health);
-				(health, max)
-			};
+			// (at the frames they change in, a property that changes every frame among them: each frame's own value)
+			let steps = |property: &str| resolved.steps(humanoid, property).into_iter().filter_map(|(at, value)| Some((at, number(&value)?))).collect::<Vec<_>>();
+			let (healths, maxes) = (steps("Health"), steps("MaxHealth"));
+			let value = |steps: &[(f32, f64)], file: f64, time: f32| steps[..steps.partition_point(|(at, _)| *at <= time + 1e-6)].last().map_or(file, |step| step.1);
+			let at = |before: u32| (value(&healths, file_health, sample(before)), value(&maxes, file_max, sample(before)));
 			// the recording's first hit (its times are the playback's, the sets' own; the health it dropped from the file's
 			// before them)
 			let first_hit = {
 				let mut health = file_health;
 				let mut first = None;
-				for (at, value) in resolved.change_times(humanoid, "Health") {
-					let Some(now) = number(&value) else { continue };
+				for &(at, now) in &healths {
 					if health - now >= HURT_DROP * file_max - 1e-9 {
 						first = Some(at);
 						break;
@@ -654,6 +653,28 @@ mod tests {
 		assert!(fixture.contains("[56] = function() Humanoid.MaxHealth = 100.0 Humanoid.Health = 100.0 Humanoid.Health = 30.0 end,"), "{fixture}");
 		// (off at 0.2 s, 24 frames or more before: where the fixture starts from)
 		assert!(fixture.contains("StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Health, false)"), "{fixture}");
+	}
+
+	/// ree writes a property that changes every frame as a tween's keys (their times to five decimals, those on a line left
+	/// out): a frame's health is the one at that frame, not a part of the way to the next one's.
+	#[test]
+	fn health_that_changes_every_frame_is_each_frames_own() {
+		let (mut document, mut playback) = recording(100.0, serde_json::json!([]));
+		playback.tweens = serde_json::from_value(serde_json::json!([{"target": "Scene.Me.Humanoid", "property": "Health", "keys": [
+			{"at": 0.68333, "value": 100.0}, {"at": 0.7, "value": 60.0}, {"at": 0.73333, "value": 60.0}, {"at": 0.75, "value": 58.0}, {"at": 0.85, "value": 70.0}, {"at": 0.86667, "value": 40.0}
+		]}])).unwrap();
+		let kinds = |chrome: &Chrome| chrome.humanoid.as_ref().expect("its Humanoid").changes.iter().map(|change| (change.before, change.health, change.kind)).collect::<Vec<_>>();
+		// the frame before the hit (41) shows none of it; the hit is the recording's first
+		assert_eq!(kinds(&at(&mut document, &playback, 41.0 / 60.0)), []);
+		assert_eq!(kinds(&at(&mut document, &playback, 42.0 / 60.0)), [(0, 60.0, ChangeKind::FirstHit)]);
+		assert_eq!(kinds(&at(&mut document, &playback, 44.0 / 60.0)), [(2, 60.0, ChangeKind::FirstHit)]);
+		let late = at(&mut document, &playback, 52.0 / 60.0);
+		let changes = kinds(&late);
+		assert_eq!((changes[1], *changes.last().expect("the second hit")), ((7, 58.0, ChangeKind::Plain), (0, 40.0, ChangeKind::Hit)));
+		// it rises 2 a frame between them
+		for (index, &(before, health, kind)) in changes[2..8].iter().enumerate() {
+			assert!(before == 6 - index as u32 && (health - (60.0 + 2.0 * index as f64)).abs() < 0.01 && kind == ChangeKind::Plain, "{changes:?}");
+		}
 	}
 
 	#[test]
