@@ -20,7 +20,8 @@ Implementation: `crates/ror/src/render/materials.rs`, `render/texels.rs`, and `s
   - Measured on 8-step alpha ramps (`tintmask-ramp`): averages within 2.1/255 of Studio per cell (vs. 3.4/255 for gamma-2 mixing and 6.8/255 for linear mixing). Built-in materials using TintMask mix in gamma 2 instead.
   - **Emission:** TintMask surfaces emit using the tinted color rather than the raw texel, scaled by the emissive mask red channel, `EmissiveTint`, and `EmissiveStrength` (`tintmask-emission`). Recoloring a part shifts its glow accordingly.
 - **`MaterialVariant`:** Loaded from `MaterialService` via the part's `MaterialVariant` property or `MaterialService` base-material overrides, bringing its own maps, `StudsPerTile`, pattern, and emissive mask.
-- **Metallic diffuse conservation:** When `EnvironmentSpecularScale` (`s`) is enabled, diffuse sky light scales by `(1 - metalness)(1 - k * s * F)` so diffuse + specular on a white cube matches diffuse alone.
+- **Metallic diffuse conservation:** When `EnvironmentSpecularScale` (`s`) is enabled, diffuse light scales by `(1 - metalness)(1 - k * s * F)` so diffuse + specular on a white cube matches diffuse alone. Metalness, the sky's reflection and a normal map's relief fade by `k = 1 - depth / 1200` with the view depth in studs.
+- **Normal maps:** `normalize(mix((0, 0, 1), 2 * texel - 1, k))`. A `SurfaceAppearance` without a `NormalMap`, or whose texture pack holds a constant normal layer, wears a flat `(128, 128, 255)`, a lean of 1/255 along `u` and up the image.
 
 ## MeshPart color and vertex colors
 
@@ -29,7 +30,7 @@ How `Part.Color`, mesh vertex colors (`FileMesh` or `EditableMesh` `AddColor`/`S
 | Setup | Resulting albedo |
 |---|---|
 | Untextured `MeshPart` | `Color² * v²` per channel (vertex colors multiply `Color` before gamma-2 decode) |
-| `TextureID` or `TextureContent` | `texel² * 0.971 * v²` (`0.971` is Roblox's color-texture attenuation). `Part.Color` shows nowhere, under any texture alpha; a white texture reveals vertex colors directly. |
+| `TextureID` or `TextureContent` | `texel² * 0.977 * v²` (`0.977`, 1 / 1.02367, is a color texture's level against a part's own color). `Part.Color` shows nowhere, under any texture alpha; a white texture reveals vertex colors directly. |
 | `SurfaceAppearance` (`Overlay`) | Vertex colors multiply `Part.Color` in areas revealed by `ColorMap` alpha (or everywhere if `ColorMap` is empty), never the `ColorMap` itself. |
 | `SurfaceAppearance` (`Transparency` or `TintMask`) | Vertex colors have no effect. |
 

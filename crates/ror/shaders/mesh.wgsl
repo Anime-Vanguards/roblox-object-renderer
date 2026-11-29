@@ -91,32 +91,37 @@ struct VertexOutput {
 	@location(8) vertex_glint: vec3<f32>,
 }
 
-// What a white surface facing the sun reaches at Brightness 1: read in a Roblox client's scene target (0.747; white,
-// grey 188 and grey 128 SmoothPlastic and Plastic plates facing the sun, a black one's light taken off, seen 30, 60
-// and 75 degrees off: 1.0029-1.0031 of the albedo, no angle's difference over 0.0001). Not a beam's light (beam-color
-// lit-sun-back: 0.38 of 255 off without, 0.55 with it).
-const SURFACE_SUN: f32 = 1.003;
+// What a white part facing the sun reaches at Brightness 1, its specular taken off: read in a Roblox client's scene
+// target (0.747; white, grey 188, 128 and 64 SmoothPlastic under the sun alone, 1.0037 of the albedo within 0.0003,
+// whatever the angles). Not a beam's light (beam-color lit-sun-back: 0.38 of 255 off without, 0.55 with it).
+const SURFACE_SUN: f32 = 1.0037;
 
-// The sun's direct specular on a dielectric at one point, without the split-sum table's multiple scattering (the
-// vertex stage reads no textures): `direct_light`'s GGX lobe, visibility and Schlick rise
-fn sun_glint(n: vec3<f32>, v: vec3<f32>, roughness: f32, f0: f32, fresnel: f32) -> vec3<f32> {
+// The direct light's specular, the sun's and local lights' alike (`direct_light`; notes/render.md "Direct specular"):
+// the part of it the surface's reflectance multiplies, per unit of radiance and of n·l
+fn direct_lobe(n_dot_h: f32, v_dot_h: f32, roughness: f32) -> f32 {
+	let r = mix(ROUGHNESS_FLOOR, 1.0, roughness);
+	let alpha = r * r;
+	return distribution_ggx(n_dot_h, alpha) * (1.0 + alpha * alpha) * DIRECT_SPECULAR / ((1.0 + 3.0 * n_dot_h) * (1.0 + 6.0 * v_dot_h));
+}
+
+// Schlick's rise, (1 - v·h)⁵
+fn schlick_rise(v_dot_h: f32) -> f32 {
+	let m = 1.0 - v_dot_h;
+	let m2 = m * m;
+	return m2 * m2 * m;
+}
+
+// The sun's direct specular on a dielectric at one point (`direct_light`'s)
+fn sun_glint(n: vec3<f32>, v: vec3<f32>, roughness: f32, f0: f32) -> vec3<f32> {
 	let l = frame.sun_direction.xyz;
 	let n_dot_l = dot(n, l);
 	if (n_dot_l <= 0.0) {
 		return vec3<f32>(0.0);
 	}
 	let h = normalize(v + l);
-	let n_dot_v = max(dot(n, v), 1e-4);
-	let lobe = frame.direct_specular;
-	let reflectance = frame.direct_reflectance;
-	let r = clamp(roughness, 0.03, 1.0);
-	let alpha = (lobe.x + (1.0 - lobe.x) * r * r) * lobe.y;
-	let k = min(lobe.z + lobe.w * r, 1.0);
-	let visibility = 0.25 / ((n_dot_v * (1.0 - k) + k) * (n_dot_l * (1.0 - k) + k));
-	let rise = pow(1.0 - max(dot(v, h), 0.0), 5.0) * (fresnel + reflectance.z);
-	let gain = reflectance.x * (1.0 + reflectance.y * alpha * alpha);
-	let f = gain * (f0 + (1.0 - f0) * rise);
-	return vec3<f32>(distribution_ggx(max(dot(n, h), 0.0), alpha) * f * visibility * n_dot_l) * frame.sun_color.rgb;
+	let v_dot_h = max(dot(v, h), 0.0);
+	let f = f0 + (1.0 - f0) * schlick_rise(v_dot_h);
+	return vec3<f32>(direct_lobe(max(dot(n, h), 0.0), v_dot_h, clamp(roughness, 0.0, 1.0)) * f * n_dot_l) * frame.sun_color.rgb;
 }
 
 // The lowest shading lights by vertex (notes/render.md "Graphics quality levels": a client's floor shows no sun glare
@@ -132,7 +137,7 @@ fn vertex_glint(world: vec3<f32>, normal: vec3<f32>, instance: Instance) -> vec3
 		return vec3<f32>(0.0);
 	}
 	let v = normalize(frame.camera_position.xyz - world);
-	return sun_glint(normal, v, instance.params.x, instance.specular.x, instance.specular.y) * (1.0 - saturate(instance.params.y));
+	return sun_glint(normal, v, instance.params.x, instance.specular.x) * (1.0 - saturate(instance.params.y));
 }
 
 fn vertex_output(input: VertexInput, instance_index: u32) -> VertexOutput {
@@ -184,24 +189,32 @@ struct Surface {
 	roughness: f32,
 	metalness: f32,
 	emissive: vec3<f32>,
-	// dielectric F0 and how much of Schlick's Fresnel applies (instance.specular)
+	// dielectric F0 (instance.specular.x)
 	f0: f32,
-	fresnel: f32,
-	// specular visibility term (instance.specular.z): 0 correlated Smith, 1 Schlick-GGX, 2 implicit, 3 Kelemen
-	visibility_mode: f32,
-	// how much of the albedo the sun and local lights' diffuse keeps
+	// the specular's F0: the dielectric's mixed into the surface's own colour by the metalness
+	specular_f0: vec3<f32>,
+	// the share of the diffuse light a unit of Fresnel takes (EnvironmentSpecularScale times the fade)
+	sky_share: f32,
+	// how much of the albedo light that asks no half vector keeps (the lights' voxels, faces turned from the sun)
 	diffuse_weight: vec3<f32>,
 }
 
 // Image-based lighting (notes/render.md "Sky", "Metals"; ibl-spheres, ibl-scale): the sky specular is
 // its Fresnel times the prefiltered sky (whose levels lose what Studio's storage cuts,
 // render::environment::stored), metalness and the sky specular both fading with the view depth
-// (`specular_fade`), and the prefiltered sky's level for a roughness
-const SPECULAR_LOD_BIAS: f32 = 0.375;
-const SPECULAR_LOD_SCALE: f32 = 4.5;
-// the sky specular's Fresnel table is read 0.125 levels past the prefiltered level, at roughness
-// (lod + 0.125) / 5 = 0.1 + 0.9 roughness
-const SKY_FRESNEL_LOD_OFFSET: f32 = 0.125;
+// (`specular_fade`), and the prefiltered sky's level for a roughness, 5 mix(0.089, 1, r) (ROUGHNESS_FLOOR)
+const SPECULAR_LOD_BIAS: f32 = 0.445;
+const SPECULAR_LOD_SCALE: f32 = 4.555;
+
+// A roughness r shades as mix(0.089, 1, r), GGX's width that squared: the direct specular's (`direct_lobe`) and the
+// split-sum table's the sky specular's Fresnel reads (notes/render.md "Direct specular", "Sky specular"). Read in a
+// Roblox client's scene target: 0.0890 + 0.9110 r fits eleven roughnesses' lobes within 0.0003.
+const ROUGHNESS_FLOOR: f32 = 0.089;
+
+// The direct specular's level, 8 per unit of the light a texture's white reflects (the sun's 0.98045 Brightness); a
+// part's own colour is PART_ALBEDO times as bright, and ror's lights are in a white part's units
+const PART_ALBEDO: f32 = 1.02367;
+const DIRECT_SPECULAR: f32 = 8.0 / PART_ALBEDO;
 
 // Material texture coordinates in studs (notes/materials.md "Mapping"). Every face counts from its
 // top-left corner as seen from outside, u to the right and v down.
@@ -394,47 +407,27 @@ fn distribution_ggx(n_dot_h: f32, alpha: f32) -> f32 {
 }
 
 
-fn visibility_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
-	let a = roughness * roughness;
-	let gv = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a * a) + a * a);
-	let gl = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a * a) + a * a);
-	return 0.5 / max(gv + gl, 1e-5);
-}
-
-fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-	return f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - cos_theta, 5.0);
-}
-
 // What is left of a surface's sky specular (x) and metalness (y) at its view depth (notes/render.md
 // "Specular fade"): Studio fades both linearly to none, at 1 / frame.specular_fade.x and .y studs
-// (render::materials SPECULAR_FADE; ibl-fade: spheres as large on screen from 10 to 1000 studs, a
+// (render::materials SPECULAR_FADE; a client's scene target, metalness and a white sky's reflection at 5-1150 studs of
+// view depth, not of distance; ibl-fade: spheres as large on screen from 10 to 1000 studs, a
 // white metal 1.26 x its 150-stud reflection at 10 studs, 0.09 x at 1000; ibl-distance; ibl-fade's row
 // 40 deep across a 100-degree view reads as 40 at its ends, 72 studs away). The direct specular does
-// not fade (sa-sun: black spheres alike from 60 and 150 studs).
+// not fade (sa-sun: black spheres alike from 60 and 150 studs), a normal map's relief does (shade_surface).
 fn specular_fade(world_position: vec3<f32>) -> vec2<f32> {
 	let depth = (frame.view_proj * vec4<f32>(world_position, 1.0)).w;
 	return saturate(vec2<f32>(1.0) - depth * frame.specular_fade.xy) * frame.specular_fade.zw;
 }
 
-// The direct specular (the sun's and local lights'; notes/render.md "Direct specular"): GGX of width
-// α = width (w + (1 - w) roughness²) seen through Schlick-GGX with k = k0 + k1 roughness
-// (frame.direct_specular, render::materials DIRECT_SPECULAR); the reflectance rises by Schlick's
-// (1 - v·h)⁵ of weight `fresnel` from the dielectric's F0 and from the metal's albedo, the
-// dielectric's then times g (1 + c α²) (frame.direct_reflectance = [g, c, fresnel, compensation],
-// DIRECT_REFLECTANCE). Each share keeps its own multiple scattering's energy: the dielectric's x
-// (1 + F0 (1 / E - 1)) with E the split-sum table's directional albedo at the prefiltered level's
-// roughness, the metal's x (1 + compensation (1 / E_m - 1)) with E_m read at roughness a + b r, its
-// lobe `width` times as wide (frame.direct_metal = [a, b, width, separate], DIRECT_METAL; separate 0
-// is the law before, the mixed reflectance times one compensation). Fitted to the sun's term of
-// metal-sun's metals (albedo 0.24-0.97, metalness 0.66 and 1, roughness 0.30-0.79, four azimuths,
-// 30-150 studs), sun-grazing's tiles seen 5-35 degrees up (black dielectrics near the mirror
-// direction at n·v 0.09: 1.5-2.5 x the law before, Schlick's rise), sa-sun's and ibl-scale's spheres
-// and a ship close-up's parts. `wrap` raises the diffuse term's n·l (at most 1; a SurfaceLight's
-// face, `local_lights`).
+// The direct light, the sun's and local lights' (notes/render.md "Direct specular"), read in a Roblox client's scene
+// target (0.747): the diffuse light Lambert's, (1 - m)(1 - s F) of the albedo; the specular D V F, D GGX of width
+// α = mix(0.089, 1, roughness)² times (1 + α²), V = 8 / ((1 + 3 n·h)(1 + 6 v·h)) per unit of a texture's white
+// (DIRECT_SPECULAR; no n·l nor n·v in it) and F = F0 + (1 - F0)(1 - v·h)⁵ with F0 = mix(0.04, albedo, m): one lobe for
+// dielectrics and metals, m the metalness and s EnvironmentSpecularScale, both times the fade with the view depth.
+// `wrap` raises the diffuse term's n·l (at most 1; a SurfaceLight's face, `local_lights`).
 // With `bare` the same light on the surface with a black albedo comes beside it (`glint`: no diffuse, a
 // metal's share rising from black; what Part.Reflectance and Glass keep on top of their mirror image,
-// shade_surface): the terms the albedo is in worked out once more, every other shared, each sum in the order
-// a second call with that surface took, so both are that call's to the bit.
+// shade_surface).
 struct Lit {
 	light: vec3<f32>,
 	glint: vec3<f32>,
@@ -449,78 +442,22 @@ fn direct_light(surface: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radi
 	if (diffuse_cos <= 0.0 || all(radiance == vec3<f32>(0.0))) {
 		return lit;
 	}
-	// plain Lambert: Studio's sun-lit tiles show no Fresnel loss on the diffuse term, and metals keep
-	// it (material-swatches: a sun-lit Metal swatch, metalness 1, is 0.975 x Lambert of its albedo)
-	let diffuse = surface.diffuse_weight * surface.albedo / PI * diffuse_cos;
+	let between = v + l;
+	let h = between / max(length(between), 1e-4);
+	let v_dot_h = max(dot(v, h), 0.0);
+	let rise = schlick_rise(v_dot_h);
+	let f = surface.specular_f0 + (vec3<f32>(1.0) - surface.specular_f0) * rise;
+	let diffuse = (1.0 - surface.metalness) * (vec3<f32>(1.0) - surface.sky_share * f) * surface.albedo / PI * diffuse_cos;
 	let n_dot_l = max(dot(n, l), 0.0);
 	if (n_dot_l <= 0.0) {
 		lit.light = diffuse * radiance;
 		return lit;
 	}
-	let h = normalize(v + l);
-	let n_dot_v = max(dot(n, v), 1e-4);
-	let n_dot_h = max(dot(n, h), 0.0);
-	let v_dot_h = max(dot(v, h), 0.0);
-	let lobe = frame.direct_specular;
-	let reflectance = frame.direct_reflectance;
-	// (correlated Smith's two roots only for the surfaces of that mode)
-	var visibility = 0.25;
-	let mode = u32(surface.visibility_mode);
-	if (mode == 0u || mode > 4u) {
-		visibility = visibility_smith(n_dot_v, n_dot_l, surface.roughness);
-	} else if (mode == 1u) {
-		// uncorrelated Smith with Schlick-GGX, k = α / 2
-		let k = surface.roughness * surface.roughness * 0.5;
-		visibility = 0.25 / ((n_dot_v * (1.0 - k) + k) * (n_dot_l * (1.0 - k) + k));
-	} else if (mode == 3u) {
-		// (2: implicit, G = n·l n·v, the 0.25 above)
-		// Kelemen
-		visibility = 0.25 / max(v_dot_h * v_dot_h, 1e-4);
-	} else if (mode == 4u) {
-		// uncorrelated Smith with Schlick-GGX, k = k0 + k1 roughness
-		let k = min(lobe.z + lobe.w * surface.roughness, 1.0);
-		visibility = 0.25 / ((n_dot_v * (1.0 - k) + k) * (n_dot_l * (1.0 - k) + k));
-	}
-	let alpha = (lobe.x + (1.0 - lobe.x) * surface.roughness * surface.roughness) * lobe.y;
-	// Schlick's rise towards 1 at grazing v·h (the material's own weight on top): on the dielectric's
-	// F0 before its gain g (1 + c α²), on the metal's albedo
-	let rise = pow(1.0 - v_dot_h, 5.0) * (surface.fresnel + reflectance.z);
-	let gain = reflectance.x * (1.0 + reflectance.y * alpha * alpha);
-	// the table at the prefiltered sky level's roughness, lod / 5 (the sky specular's Fresnel reads it
-	// 0.125 levels further on)
-	let lod = min(SPECULAR_LOD_BIAS + SPECULAR_LOD_SCALE * surface.roughness, frame.environment.w);
-	let table = textureSampleLevel(brdf_lut, linear_sampler, vec2<f32>(lod / frame.environment.w, n_dot_v), 0.0).rg;
-	let metal = frame.direct_metal;
-	let scatter = 1.0 / max(table.x + table.y, 0.05) - 1.0;
-	let f_d = vec3<f32>(gain * (surface.f0 + (1.0 - surface.f0) * rise));
-	let d_d = distribution_ggx(n_dot_h, alpha);
-	var specular = d_d * f_d * (1.0 + surface.f0 * scatter) * (1.0 - surface.metalness);
-	var glint = specular;
-	if (surface.metalness > 0.0 || metal.w < 0.5) {
-		let table_m = textureSampleLevel(brdf_lut, linear_sampler, vec2<f32>(clamp(metal.x + metal.y * surface.roughness, 0.0, 1.0), n_dot_v), 0.0).rg;
-		let scatter_m = 1.0 / max(table_m.x + table_m.y, 0.05) - 1.0;
-		let f_m = surface.albedo + (vec3<f32>(1.0) - surface.albedo) * rise;
-		let d_m = distribution_ggx(n_dot_h, alpha * metal.z);
-		if (metal.w > 0.5) {
-			specular += d_m * f_m * (1.0 + reflectance.w * scatter_m) * surface.metalness;
-		} else {
-			specular = mix(d_d * f_d, d_m * f_m, surface.metalness) * (1.0 + mix(surface.f0, reflectance.w, surface.metalness) * scatter_m);
-		}
-		if (bare) {
-			// a black albedo's metal reflectance is the rise alone
-			let f_bare = vec3<f32>(rise);
-			if (metal.w > 0.5) {
-				glint += d_m * f_bare * (1.0 + reflectance.w * scatter_m) * surface.metalness;
-			} else {
-				glint = mix(d_d * f_d, d_m * f_bare, surface.metalness) * (1.0 + mix(surface.f0, reflectance.w, surface.metalness) * scatter_m);
-			}
-		}
-	}
-	specular *= visibility;
-	lit.light = (diffuse + specular * n_dot_l) * radiance;
+	let lobe = direct_lobe(max(dot(n, h), 0.0), v_dot_h, surface.roughness) * n_dot_l;
+	lit.light = (diffuse + lobe * f) * radiance;
 	if (bare) {
-		glint *= visibility;
-		lit.glint = (glint * n_dot_l) * radiance;
+		let bare_f0 = surface.f0 * (1.0 - surface.metalness);
+		lit.glint = (lobe * (bare_f0 + (1.0 - bare_f0) * rise)) * radiance;
 	}
 	return lit;
 }
@@ -945,10 +882,8 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	if (instance.lobe.x > 0.0 && (flags & TEX_ROUGHNESS) == 0u) {
 		surface.roughness = sqrt(instance.lobe.y * instance.lobe.y + instance.lobe.x * view_depth);
 	}
-	surface.roughness = clamp(surface.roughness, 0.03, 1.0);
+	surface.roughness = clamp(surface.roughness, 0.0, 1.0);
 	surface.f0 = instance.specular.x;
-	surface.fresnel = instance.specular.y;
-	surface.visibility_mode = instance.specular.z;
 	// EnvironmentSpecularScale s makes metals metallic: a surface is metalness · s metallic times the
 	// fade, for the sun's and the sky's specular and for its diffuse (ibl-scale at 150 studs, where the
 	// fade leaves 0.88: a white metal's sky specular grows as s (0.04 + 0.96 · 0.88 s), metals keep 12 %
@@ -964,9 +899,12 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	surface.metalness = fade.y * map_metalness * specular_scale;
 	// the sky specular's level: s and the fade
 	let sky_specular = fade.x * specular_scale;
-	let f0 = mix(vec3<f32>(surface.f0), surface.albedo, surface.metalness);
-	// the sun's and local lights' diffuse gives up what the sky specular reflects head-on (ibl-scale:
-	// 1 - 0.034 s on dielectrics at every n·v; the sky's diffuse below follows its Fresnel instead)
+	// (a metal's F0 is its colour as a texture has it, which ror's albedo is PART_ALBEDO under)
+	let f0 = mix(vec3<f32>(surface.f0), surface.albedo * PART_ALBEDO, surface.metalness);
+	surface.specular_f0 = f0;
+	// the sun's and local lights' diffuse gives up what the surface reflects of them (`direct_light`), s and the fade
+	// of it; where there is no half vector what the sky specular reflects head-on
+	surface.sky_share = sky_specular;
 	surface.diffuse_weight = (1.0 - surface.metalness) * (vec3<f32>(1.0) - sky_specular * f0);
 
 	var n = normalize(input.world_normal);
@@ -1093,13 +1031,11 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	let sky_reach = LIGHT_GRID_SPECULAR_FLOOR + (1.0 - LIGHT_GRID_SPECULAR_FLOOR) * sky_open * frame.light_grid_scale.w;
 	// the sky specular's Fresnel (ibl-spheres): the split sum with Studio's table normalised by its
 	// own energy, (F0 A + B) / (A + B): no loss with roughness (a white metal reflects the same at every
-	// n·v and roughness), the Fresnel rise of dielectrics fading with roughness. The table is read at
-	// 0.1 + 0.9 roughness, a little past the prefiltered level's roughness lod / 5 (ibl-spheres' white
-	// dielectric spheres by n·v, Studio / ror at grazing angles (n·v 0.05-0.2): 0.92-0.98 at lod / 5,
-	// 0.975-1.005 here, head-on 1.01-1.03 either way; Plastic and SmoothPlastic balls 1.00-1.035; the
-	// map's own roughness rises 14-17 % more at grazing angles still)
+	// n·v and roughness), the Fresnel rise of dielectrics fading with roughness. The table is read at the
+	// roughness a surface shades with, mix(0.089, 1, r) (a client's scene target under a white sky: black dielectrics
+	// of nine roughnesses, n·v 0.15-1, within 0.0003 of it)
 	let lod = min(SPECULAR_LOD_BIAS + SPECULAR_LOD_SCALE * surface.roughness, frame.environment.w);
-	let brdf = textureSampleLevel(brdf_lut, linear_sampler, vec2<f32>((lod + SKY_FRESNEL_LOD_OFFSET) / frame.environment.w, n_dot_v), 0.0).rg;
+	let brdf = textureSampleLevel(brdf_lut, linear_sampler, vec2<f32>(mix(ROUGHNESS_FLOOR, 1.0, surface.roughness), n_dot_v), 0.0).rg;
 	let sky_fresnel = (f0 * brdf.x + brdf.y) / max(brdf.x + brdf.y, 1e-4);
 	// sky light: the sky's ambient cube (common.wgsl `sky_light`), giving up what the sky specular
 	// reflects (sky-light; ibl-scale, per n·v); towards the closed grid's grey linearly in the grid's
@@ -1151,7 +1087,7 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 		color = (1.0 - glass_share) * (color - lit) + (1.0 - GLASS_DIRECT_FRESNEL * grazing) * max(lit - direct_spec, vec3<f32>(0.0)) + direct_spec + glass_share * glass_env;
 	}
 	if (reflectance > 0.0) {
-		let mirror = textureSampleLevel(environment_map, linear_sampler, r, SPECULAR_LOD_BIAS).rgb;
+		let mirror = textureSampleLevel(environment_map, linear_sampler, r, 0.0).rgb;
 		var image = mirror;
 		if (shading == SHADING_GLASS) {
 			// Glass's mirror is the sky itself tinted as its Fresnel's is, whatever the light on it

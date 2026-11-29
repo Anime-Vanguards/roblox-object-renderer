@@ -339,21 +339,14 @@ fn about(h: Vec3, normal: Vec3, tangent: Vec3, bitangent: Vec3) -> Vec3 {
 	(tangent * h.x + bitangent * h.y + normal * h.z).normalize()
 }
 
-/// The specular mip chain: level 0 is the sky, each further level half the size and GGX-filtered
-/// (N = V = R) at roughness `i / (levels - 1)` from the level before it, so the blur accumulates down
-/// the chain. Studio's sky reflections have that shape (ibl-spheres, split sky: a sharp core and a
-/// halo that widens with roughness, past 90 degrees at roughness 1): 6 levels from 128, looked up at
-/// lod 0.375 + 4.5 · roughness (shaders/mesh.wgsl), explain metal spheres of roughness 0..1 within
-/// 5-10 % rms each (levels filtered from the sky alone at lod 5 · roughness: 8-37 %). Every filtered
-/// level is kept as Studio keeps it, [`stored`]: the loss accumulates down the chain, twice as fast in
-/// blue (ibl-spheres' white metals: Studio's blue / green against ror's unstored chain 0.995 at lod 0.4
-/// down to 0.967 at 4.9; with it 0.993-1.003, and the 6 % less a sky specular at roughness 1 that ror
-/// had fitted is gone; a Roblox client's blue falls with roughness even under a uniform white sky,
-/// 208 / 206 of 255 at roughness 1). Level 0 is the sky as it is: a client's mirror reflections show
-/// none of that loss (ibl-spheres' model under 14 skies in roblox-sim's client, P17b: white metal
-/// spheres off the client's by 1.4-2.1 % on average with level 0 stored, 0.8-1.3 % without; the client's
-/// reflection of a white sky is smooth where a stored level 0 steps by 1/64; no storage at all: rough
-/// reflections 2-6 % too blue).
+/// The specular mip chain: level 0 is the sky at 128 texels a side, each further level half the size and GGX-filtered
+/// (N = V = R) at roughness `i / (levels - 1)` from the level before it, so the blur accumulates down the chain: 6
+/// levels, looked up at lod 5 · (0.089 + 0.911 roughness) (shaders/mesh.wgsl). Every level is kept as a Roblox client
+/// keeps it, [`stored`], which the first filtered level loses more to ([`FIRST_LEVEL`]). Read from what a client's
+/// passes write after a Sky changes (0.747, R11G11B10 levels, light 1 a white sky): from the client's own level 0 this
+/// chain's levels hold 1.002 to 1.005 of its light under the default sky, 0.991 to 0.999 under a white one and 1.002
+/// (level 1) to 1.036 (level 5) under one of bright patches on dark; shapes within 0.3 to 2 % a texel (levels 3 to 5;
+/// 5 to 9 % on the patches' levels 1 and 2, which the client filters in fewer samples).
 pub fn prefilter_specular(source: &CubeImage, levels: u32) -> Vec<CubeImage> {
 	let [chain] = prefilter_specular_all([source], levels);
 	chain
@@ -361,9 +354,9 @@ pub fn prefilter_specular(source: &CubeImage, levels: u32) -> Vec<CubeImage> {
 
 /// [`prefilter_specular`] of cubes of one size together: each sample's direction is worked out once
 /// for all of them, and every level's rows are filtered in parallel (a clip whose Lighting changes
-/// filters a chain, and the haze's, each frame).
+/// filters a chain, and the haze's, each frame). The first is the sky's light, the others' texels are shares.
 pub fn prefilter_specular_all<const N: usize>(sources: [&CubeImage; N], levels: u32) -> [Vec<CubeImage>; N] {
-	let mut chains: [Vec<CubeImage>; N] = sources.map(|source| vec![source.clone()]);
+	let mut chains: [Vec<CubeImage>; N] = sources.map(|source| vec![CubeImage { size: source.size, faces: source.faces.each_ref().map(|face| face.iter().map(|&texel| stored(texel)).collect()) }]);
 	let samples = 128u32;
 	for level in 1..levels as usize {
 		let roughness = level as f32 / (levels - 1) as f32;
@@ -391,8 +384,9 @@ pub fn prefilter_specular_all<const N: usize>(sources: [&CubeImage; N], levels: 
 							weight += n_dot_l;
 						}
 					}
-					for (pixels, sum) in pixels.iter_mut().zip(sums) {
-						pixels.push(stored(if weight > 0.0 { sum / weight } else { Vec3::ZERO }));
+					for (index, (pixels, sum)) in pixels.iter_mut().zip(sums).enumerate() {
+						let kept = if level == 1 && index == 0 { FIRST_LEVEL } else { Vec3::ONE };
+						pixels.push(stored(if weight > 0.0 { sum / weight * kept } else { Vec3::ZERO }));
 					}
 				}
 				pixels
@@ -406,11 +400,19 @@ pub fn prefilter_specular_all<const N: usize>(sources: [&CubeImage; N], levels: 
 	chains
 }
 
+/// ror's radiance of a light of 1 in a Roblox client's scene target (x = 7.75 c² of its colour c, light 4 c²).
+const LIGHT_UNIT: f32 = 1.9375;
+
+/// What the first filtered level of the specular chain keeps of the sky's light: a client filters it from a chain of
+/// halved copies, each stored again ([`prefilter_specular`]; from level 0 the default sky's level 1 holds 0.977 (red,
+/// green) and 0.958 (blue) in a client, 0.993 and 0.986 filtered and stored once).
+const FIRST_LEVEL: Vec3 = Vec3::new(0.985, 0.985, 0.973);
+
 /// What an R11G11B10 float texel keeps of a colour: its mantissas cut to 6 bits (red, green) and 5
 /// (blue), rounded towards zero, a mean loss of 0.35 · 2⁻⁶ and 0.35 · 2⁻⁵ (as Studio's bloom levels
-/// keep theirs, shaders/bloom.wgsl).
+/// keep theirs, shaders/bloom.wgsl), in a client's unit, a white sky's light ([`LIGHT_UNIT`]).
 pub fn stored(color: Vec3) -> Vec3 {
-	let cut = |value: f32, mask: u32| f32::from_bits(value.max(0.0).to_bits() & mask);
+	let cut = |value: f32, mask: u32| f32::from_bits((value / LIGHT_UNIT).max(0.0).to_bits() & mask) * LIGHT_UNIT;
 	Vec3::new(cut(color.x, 0xfffe_0000), cut(color.y, 0xfffe_0000), cut(color.z, 0xfffc_0000))
 }
 
@@ -979,23 +981,32 @@ mod tests {
 	}
 
 	#[test]
-	fn the_chain_starts_from_the_sky_as_it_is() {
-		// a client's mirror reflections keep the sky unrounded; the filtered levels are stored
-		let white = Vec3::splat(1.935);
-		let sky = cube_from(8, |_, _, _| white);
+	fn the_chain_s_levels_are_stored_in_a_client_s_unit() {
+		// what a client's levels hold of a light: level 0 cut to the stored mantissas, whose unit a white sky's light
+		// is, the first filtered level of it less (its light comes through a chain of halved copies)
+		assert_eq!(stored(Vec3::splat(LIGHT_UNIT)), Vec3::splat(LIGHT_UNIT));
+		let light = Vec3::splat(LIGHT_UNIT * 0.9999);
+		let kept = stored(light);
+		assert!((kept - LIGHT_UNIT * Vec3::new(127.0 / 128.0, 127.0 / 128.0, 63.0 / 64.0)).abs().max_element() < 1e-6, "{kept:?}");
+		let sky = cube_from(8, |_, _, _| light);
 		let chain = prefilter_specular(&sky, 3);
-		assert!(chain[0].faces.iter().flatten().all(|&texel| texel == white), "level 0: {:?}", chain[0].faces[0][0]);
-		let kept = stored(white);
-		assert!(kept.z < kept.x && kept.x < white.x);
-		assert!(chain[1].faces.iter().flatten().all(|&texel| (texel - kept).abs().max_element() < 1e-6), "level 1: {:?}", chain[1].faces[0][0]);
+		assert!(chain[0].faces.iter().flatten().all(|&texel| texel == kept), "level 0: {:?}", chain[0].faces[0][0]);
+		let first = stored(kept * FIRST_LEVEL);
+		assert!(chain[1].faces.iter().flatten().all(|&texel| (texel - first).abs().max_element() < 1e-6), "level 1: {:?}", chain[1].faces[0][0]);
+		// a white sky's light at the roughest level of a client's chain: 0.968 of it (red, green), 0.937 (blue), within a
+		// step of the stored mantissas and a little (which a uniform light crosses or not by its last bit)
+		let chain = prefilter_specular(&cube_from(128, |_, _, _| light), 6);
+		let rough = chain[5].faces.iter().flatten().fold(Vec3::ZERO, |sum, &texel| sum + texel) / (6.0 * 16.0) / LIGHT_UNIT;
+		assert!((rough - Vec3::new(0.968, 0.968, 0.937)).abs().max_element() < 0.017, "{rough:?}");
 	}
 
 	#[test]
 	fn prefiltering_cubes_together_changes_no_texel() {
 		// the chain as it was filtered: face by face, one cube at a time, each sample turned anew
-		fn one_at_a_time(source: &CubeImage, levels: u32) -> Vec<CubeImage> {
-			let mut chain = vec![source.clone()];
+		fn one_at_a_time(source: &CubeImage, first: Vec3, levels: u32) -> Vec<CubeImage> {
+			let mut chain = vec![CubeImage { size: source.size, faces: source.faces.each_ref().map(|face| face.iter().map(|&texel| stored(texel)).collect()) }];
 			for level in 1..levels {
+				let kept = if level == 1 { first } else { Vec3::ONE };
 				let roughness = level as f32 / (levels - 1) as f32;
 				let previous = &chain[level as usize - 1];
 				let size = (previous.size / 2).max(1);
@@ -1014,7 +1025,7 @@ mod tests {
 									weight += n_dot_l;
 								}
 							}
-							pixels.push(stored(if weight > 0.0 { sum / weight } else { Vec3::ZERO }));
+							pixels.push(stored(if weight > 0.0 { sum / weight * kept } else { Vec3::ZERO }));
 						}
 					}
 					pixels
@@ -1026,7 +1037,7 @@ mod tests {
 		let sky = gradient_cube(16, Vec3::new(0.2, 0.4, 0.9), Vec3::new(0.6, 0.7, 0.9), Vec3::new(0.3, 0.3, 0.2));
 		let haze = cube_from(16, |_, _, direction| Vec3::splat(direction.y.max(0.0).powf(0.7)));
 		let [sky_chain, haze_chain] = prefilter_specular_all([&sky, &haze], 4);
-		for (together, alone) in [(sky_chain, one_at_a_time(&sky, 4)), (haze_chain, one_at_a_time(&haze, 4))] {
+		for (together, alone) in [(sky_chain, one_at_a_time(&sky, FIRST_LEVEL, 4)), (haze_chain, one_at_a_time(&haze, Vec3::ONE, 4))] {
 			assert_eq!(together.len(), alone.len());
 			for (a, b) in together.iter().zip(&alone) {
 				assert_eq!((a.size, &a.faces), (b.size, &b.faces));

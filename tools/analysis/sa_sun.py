@@ -1,7 +1,7 @@
 """The direct specular law as it stood until the metal round (notes/render.md "Direct specular")
 against sa-sun's spheres, and meshpart-terms per part (notes/render.md "MeshParts"). The law ror draws
-now (a linear visibility k, Schlick's rise, the metals' compensation) is fitted jointly to sa-sun,
-metal-sun, ibl-scale and sun-grazing by tools/analysis/direct_specular.py.
+now was read in a client's scene target (SUNBRDF, 2026-11-29); tools/analysis/direct_specular.py scores
+it on sa-sun, metal-sun, ibl-scale and sun-grazing.
 
     python tools/analysis/sa_sun.py fit [lowest roughness]     fit [w, g, c, kk] bin by bin
     python tools/analysis/sa_sun.py law [w,g,c,kk]              a law's ratios per sphere and band (default: ror's)

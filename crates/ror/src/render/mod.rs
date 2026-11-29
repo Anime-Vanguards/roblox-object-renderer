@@ -61,6 +61,8 @@ mod culling;
 #[cfg(test)]
 mod cutout_depth_tests;
 #[cfg(test)]
+mod direct_light_tests;
+#[cfg(test)]
 mod glass_tests;
 #[cfg(test)]
 mod sun_shadow_tests;
@@ -416,17 +418,10 @@ struct FrameUniform {
 	/// The texels of each cascade's square the atlas holds ([`SunPlace`]): the first's column and row, the last's
 	shadow_rects: [[f32; 4]; 4],
 	atmosphere: [f32; 4],
-	/// The direct specular's lobe ([`materials::DIRECT_SPECULAR`]): x the GGX width at roughness 0, y the
-	/// width's scale, z and w the visibility's k at roughness 0 and its growth with the roughness
-	direct_specular: [f32; 4],
 	/// The metalness and the sky specular fading with the view depth ([`materials::SPECULAR_FADE`])
 	specular_fade: [f32; 4],
-	/// The direct specular's reflectance ([`materials::DIRECT_REFLECTANCE`])
-	direct_reflectance: [f32; 4],
 	/// The sky specular's colour ([`materials::SKY_SPECULAR_COLOUR`])
 	sky_specular_colour: [f32; 4],
-	/// The direct specular's metallic share ([`materials::DIRECT_METAL`])
-	direct_metal: [f32; 4],
 	/// What the haze surfaces fade into adds to the sky chain's ([`EnvironmentMaps`]'s `haze`): per
 	/// cube face (rgb), and w of `haze_shape` 1 when there is any
 	haze_light: [[f32; 4]; 6],
@@ -962,8 +957,9 @@ fn atmosphere_levels() -> (f32, f32, f32) {
 		.unwrap_or((ATMOSPHERE_LEVEL_POWER, ATMOSPHERE_TOP_LEVEL, ATMOSPHERE_OFFSET_POWER))
 }
 
-/// Radiance of a skybox texel c: SKY_RADIANCE · c² (notes/render.md "Sky").
-const SKY_RADIANCE: f32 = 1.935;
+/// Radiance of a skybox texel c: SKY_RADIANCE · c², a Roblox client's light of 1 for white (render::environment
+/// LIGHT_UNIT; notes/render.md "Sky").
+const SKY_RADIANCE: f32 = 1.9375;
 
 /// The sky light's radiance over the sky's own (notes/render.md "Sky").
 const SKY_LIGHT_SCALE: f32 = 1.044;
@@ -1057,7 +1053,7 @@ const TEX_FLAT_NORMAL: u32 = 2147483648;
 
 /// Colour textures land this much darker than their decode (texture-decode; the shader's
 /// TEXTURE_ALBEDO_SCALE), and so do Humanoid body parts' colours.
-const COMPOSITED_ALBEDO: f32 = 0.971;
+const COMPOSITED_ALBEDO: f32 = materials::TEXTURE_ALBEDO;
 
 /// The Organic pattern's noise: Studio's 32 x 32 gray noise (notes/materials.md "Organic pattern").
 const ORGANIC_NOISE: &str = "rbxasset://textures/noise.dds";
@@ -1406,7 +1402,7 @@ struct PartMaterial {
 	normal_falloff: (f32, f32),
 	/// A lobe widening with the view depth (built-in packs: render::materials::BuiltInTextures::lobe)
 	lobe: (f32, f32),
-	/// The part colour's level (render::materials::untextured_level: 2022 DiamondPlate's, drawn without its
+	/// The part colour's level (render::materials::untextured_level: 2022 DiamondPlate's and Foil's, drawn without a
 	/// colour map); 1 elsewhere.
 	albedo: f32,
 	/// Material textures: the colour map's far tiling (far tiles per tile, 0: none) and 1 / the view
@@ -3889,7 +3885,7 @@ impl Renderer {
 		let blocks = (image.format == ror_image::PixelFormat::Bc1 && image.layers <= 1 && image.depth <= 1 && image.width % 4 == 0 && image.height % 4 == 0).then(|| image.levels.clone());
 		let mut image = ror_image::to_rgba8(&image);
 		let level = image.levels.first().context("sky face without pixels")?;
-		// Studio shows sky texels as radiance 1.935 · texel² (sky-faces: mean error 0.6 of 255): each
+		// Studio shows sky texels as radiance 1.9375 · texel² (sky-faces: mean error 0.6 of 255): each
 		// 8-bit value's, read so as the cube is made (environment::SkyPixels)
 		let radiance = |texel: Vec3| linear(texel) * SKY_RADIANCE;
 		let table: Box<[f32; 256]> = Box::new(std::array::from_fn(|value| radiance(Vec3::splat(value as f32 / 255.0)).x));
@@ -5059,7 +5055,7 @@ impl Renderer {
 					model: Mat4::from(world).to_cols_array_2d(),
 					normal_matrix: Mat4::from_mat3(glam::Mat3::from(world.matrix3).inverse().transpose()).to_cols_array_2d(),
 					color: [color.x, color.y, color.z, 1.0 - decal.transparency.min(1.0)],
-					params: [0.45, 0.0, 0.0, 0.0],
+					params: [materials::DECAL_ROUGHNESS, 0.0, 0.0, 0.0],
 					size: [box_size.x, box_size.y, box_size.z, 4.0],
 					flags: [materials::SHADING_STANDARD, decal_flags, decal.face.min(5), 0],
 					tiling,
@@ -5220,14 +5216,14 @@ impl Renderer {
 				model: model.to_cols_array_2d(),
 				normal_matrix: normal_matrix.to_cols_array_2d(),
 				color: [base.x, base.y, base.z, opacity],
-				params: [tune_spec().filter(|_| params.metalness == 0.0 && flags & TEX_MATERIAL == 0 && params.shading == materials::SHADING_STANDARD).map(|(roughness, ..)| roughness).unwrap_or(params.roughness), params.metalness, reflectance, emissive],
+				params: [params.roughness, params.metalness, reflectance, emissive],
 				size: [drawn_size.x, drawn_size.y, drawn_size.z, studs_per_tile],
 				flags: [params.shading, flags, surfaces, uv_mode],
 				// parts: the material texture offset in tiles and the Organic noise's (decals use these for
 				// their tiling)
 				tiling: [offset[0], offset[1], noise_offset[0], noise_offset[1]],
 				part_inverse: part_inverse.to_cols_array_2d(),
-				specular: [specular[0], specular[1], specular[2], normal_strength],
+				specular: [specular[0], 0.0, 0.0, normal_strength],
 				material: [emission.x, emission.y, emission.z, noise_frequency],
 				// what of it shadows (`fs_shadow_cutout`): 1 - Transparency, a shadow-only part's whole
 				texture: [far[0], far[1], if part.shadow_only { 1.0 } else { 1.0 - part.transparency }, normal_falloff.1],
@@ -5777,10 +5773,7 @@ impl Renderer {
 			}
 			frame.counts = [light_count, 0, 0, 0];
 			frame.viewport = [width as f32, height as f32, 1.0 / width as f32, 1.0 / height as f32];
-			frame.direct_specular = direct_specular();
-			frame.direct_reflectance = direct_reflectance();
 			frame.sky_specular_colour = sky_specular_colour();
-			frame.direct_metal = direct_metal();
 			frame.specular_fade = specular_fade();
 			// level 21: the high-quality shading everywhere, and the sun as round the focus (faces turned from it unlit)
 			frame.quality_shading = quality_shading(&crate::quality::Quality::top());
@@ -6013,7 +6006,7 @@ impl Renderer {
 			frame.sky_sh[index] = [coefficient.x, coefficient.y, coefficient.z, 0.0];
 		}
 		// the sky light: Studio lights with the sky 4.4 % brighter than it shows it (sky-kernel: an
-		// all-white sky gives 2.024 · albedo against the sky's 1.935)
+		// all-white sky gives 2.024 · albedo against the sky's 1.9375)
 		for (index, light) in prepared.environment.cube.iter().enumerate() {
 			let light = *light * SKY_LIGHT_SCALE;
 			frame.sky_cube[index] = [light.x, light.y, light.z, 0.0];
@@ -7533,6 +7526,8 @@ impl Renderer {
 				};
 				if textures.skip_color {
 					maps[0] = None;
+				}
+				if maps[0].is_none() {
 					material.albedo = materials::untextured_level(part.material, materials.use_2022);
 				}
 				// the colour map's alpha masks where the part colour tints it (alphamode 2, every 2022
@@ -7595,43 +7590,9 @@ impl Renderer {
 	}
 }
 
-/// The instance's specular parameters: dielectric F0, Fresnel strength and visibility mode
-/// (`ROR_TUNE_SPEC="roughness,f0,fresnel"` / `ROR_TUNE_VIS=<mode>` override them for untextured
-/// dielectrics while fitting).
+/// The instance's specular parameters: dielectric F0, the material normal map's strength set beside it.
 fn specular_params(params: &MaterialParams) -> [f32; 4] {
-	let mode = tune_visibility().unwrap_or(params.visibility as f32);
-	match tune_spec() {
-		Some((_, f0, fresnel)) if params.metalness == 0.0 => [f0, fresnel, mode, 0.0],
-		_ => [params.f0, params.fresnel, mode, 0.0],
-	}
-}
-
-/// Four numbers from an environment variable ("a,b,c,d"), for the laws' fits.
-fn tuned_four(name: &str) -> Option<[f32; 4]> {
-	let values: Vec<f32> = std::env::var(name).ok()?.split(',').filter_map(|part| part.trim().parse::<f32>().ok()).collect();
-	values.try_into().ok()
-}
-
-/// The direct specular's lobe for the shader's `direct_light` (`Frame.direct_specular`):
-/// `ROR_TUNE_DIRECT_SPEC="w,width,k0,k1"` overrides [`materials::DIRECT_SPECULAR`] for fits
-/// (tools/analysis/direct_specular.py).
-fn direct_specular() -> [f32; 4] {
-	static TUNE: std::sync::OnceLock<[f32; 4]> = std::sync::OnceLock::new();
-	*TUNE.get_or_init(|| tuned_four("ROR_TUNE_DIRECT_SPEC").unwrap_or(materials::DIRECT_SPECULAR))
-}
-
-/// The direct specular's reflectance for the shader's `direct_light` (`Frame.direct_reflectance`):
-/// `ROR_TUNE_DIRECT_REFLECTANCE="g,c,fresnel,compensation"` overrides [`materials::DIRECT_REFLECTANCE`].
-fn direct_reflectance() -> [f32; 4] {
-	static TUNE: std::sync::OnceLock<[f32; 4]> = std::sync::OnceLock::new();
-	*TUNE.get_or_init(|| tuned_four("ROR_TUNE_DIRECT_REFLECTANCE").unwrap_or(materials::DIRECT_REFLECTANCE))
-}
-
-/// The direct specular's metallic share for the shader's `direct_light` (`Frame.direct_metal`):
-/// `ROR_TUNE_DIRECT_METAL="a,b,width,separate"` overrides [`materials::DIRECT_METAL`] for fits.
-fn direct_metal() -> [f32; 4] {
-	static TUNE: std::sync::OnceLock<[f32; 4]> = std::sync::OnceLock::new();
-	*TUNE.get_or_init(|| tuned_four("ROR_TUNE_DIRECT_METAL").unwrap_or(materials::DIRECT_METAL))
+	[params.f0, 0.0, 0.0, 0.0]
 }
 
 /// The sky specular's colour for the shader (`Frame.sky_specular_colour`):
@@ -7657,15 +7618,6 @@ fn specular_fade() -> [f32; 4] {
 			_ => materials::SPECULAR_FADE,
 		};
 		[1.0 / level_depth, 1.0 / metalness_depth, level, metalness]
-	})
-}
-
-fn tune_spec() -> Option<(f32, f32, f32)> {
-	static TUNE: std::sync::OnceLock<Option<(f32, f32, f32)>> = std::sync::OnceLock::new();
-	*TUNE.get_or_init(|| {
-		let text = std::env::var("ROR_TUNE_SPEC").ok()?;
-		let values: Vec<f32> = text.split(',').filter_map(|part| part.trim().parse().ok()).collect();
-		(values.len() == 3).then(|| (values[0], values[1], values[2]))
 	})
 }
 
@@ -7807,11 +7759,6 @@ fn draw_lod(mesh: &GpuMesh) -> Range<u32> {
 	static TUNE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
 	let level = TUNE.get_or_init(|| std::env::var("ROR_TUNE_LOD").ok().and_then(|value| value.parse::<usize>().ok())).unwrap_or(0);
 	mesh.lods.get(level.min(mesh.lods.len().saturating_sub(1))).cloned().unwrap_or(0..0)
-}
-
-fn tune_visibility() -> Option<f32> {
-	static TUNE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-	*TUNE.get_or_init(|| std::env::var("ROR_TUNE_VIS").ok().and_then(|value| value.parse::<f32>().ok()))
 }
 
 /// Built-in Organic parts' offsets measured from a Studio capture, for seeded comparisons:

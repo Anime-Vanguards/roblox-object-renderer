@@ -1,32 +1,23 @@
-"""The direct specular law (notes/render.md "Direct specular") fitted jointly to the sun's term on
-spheres and tiles: metal-sun (the sun run less the sky run, EnvironmentSpecularScale 1), sa-sun (the
-sun alone, each sphere's unlit side as its floor), ibl-scale (sun-s1 less specular-s1, sun-s0.5 less
-specular-s0.5) and sun-grazing (horizontal tiles seen 5-35 degrees up, the sun run less the sky run).
+"""The direct light's law (notes/render.md "Direct specular") against the sun's term on stored spheres and
+tiles: metal-sun (the sun run less the sky run, EnvironmentSpecularScale 1), sa-sun (the sun alone, each
+sphere's unlit side as its floor), ibl-scale (sun-s1 less specular-s1, sun-s0.5 less specular-s0.5) and
+sun-grazing (horizontal tiles seen 5-35 degrees up, the sun run less the sky run).
 
-A candidate law's prediction for a pixel is ror's own render times the candidate over the law ror drew
-with (so the tone curve, the bloom and ror's other terms stay as rendered). A bin is a sphere's
-10-degree band of the half angle or a tile's 5-degree band; its residual is the log of Studio's mean
-over the prediction's. Spheres whose render departs from ror's law by over 4 % (the bloom of bright
-smooth highlights) and bins under 0.003 of radiance in Studio are left out.
+The law itself was not fitted to these: it was read in a Roblox client's scene target (the notes), and
+this shows what it leaves on Studio's displays. A prediction for a pixel is ror's own render times the
+law over itself with the parameters given (so the tone curve, the bloom and ror's other terms stay as
+rendered). A bin is a sphere's 10-degree band of the half angle or a tile's 5-degree band; its residual
+is the log of Studio's mean over the prediction's. Spheres whose render departs from the law by over 4 %
+(the bloom of bright smooth highlights) and bins under 0.003 of radiance in Studio are left out.
 
-    python tools/analysis/direct_specular.py show [name=value ...]          rms per experiment, tiles per view
-    python tools/analysis/direct_specular.py before                         the law before the metal round
-    python tools/analysis/direct_specular.py metal-round                    the metal round's law (one compensation)
-    python tools/analysis/direct_specular.py fit <names> <start> [name=value ...]
+    python tools/analysis/direct_specular.py [name=value ...]          rms per experiment, tiles per view
 
-Parameters, ror's in render::materials (DIRECT_SPECULAR, DIRECT_REFLECTANCE, DIRECT_METAL): w width k0
-k1 (the lobe: GGX of width width (w + (1 - w) r^2), Schlick-GGX visibility with k = k0 + k1 r), g c
-fresnel compensation (the reflectance: Schlick's rise of weight fresnel on the dielectric's F0, then
-times g (1 + c a^2), and on the metal's albedo), a b metal_width separate (the metallic share: its
-lobe metal_width times as wide; multiple scattering's energy per share, the dielectric's 1 + F0 (1 / E
-- 1) with E the split-sum table at 0.075 + 0.9 r, the metal's 1 + compensation (1 / E_m - 1) with E_m
-at a + b r; separate 0: one compensation of the mixed reflectance). The metalness fades with the view depth and
-scales with EnvironmentSpecularScale ("Specular fade"). Replay the experiments first (`ror studio
-calibrate metal-sun`, `sa-sun`, `ibl-scale`, `sun-grazing`; captures are cached): the prediction
-assumes they were drawn with ror's law.
+Parameters, ror's in shaders/mesh.wgsl: floor (the width's, 0.089), gain (1 + gain a^2), p and w (the
+visibility's 8 / ((1 + p n.h)(1 + w v.h))), f0, rise. Replay the experiments first (`ror studio calibrate
+metal-sun`, `sa-sun`, `ibl-scale`, `sun-grazing`; captures are cached): the prediction assumes they were
+drawn with the law.
 """
 
-import glob
 import json
 import math
 import os
@@ -34,43 +25,15 @@ import sys
 
 import numpy as np
 from PIL import Image
-from scipy.optimize import least_squares
 
 from tone import radiance
 
 ROOT = os.path.join("out", "calibrate")
-F0 = 0.039
-FADE = 1214.0
-ROR = dict(w=0.038, width=1.026, k0=0.377, k1=0.159, g=1.089, c=0.945, fresnel=0.894, compensation=0.5607, a=0.2414, b=0.8079, metal_width=1.0181, separate=1.0)
-# the metal round's law: one compensation of the mixed reflectance, read with the dielectric's table
-METAL_ROUND = dict(ROR, compensation=1.064, a=0.075, b=0.9, metal_width=1.0, separate=0.0)
-# the law before: Schlick-GGX k = kk (r + 1)^2 / 8, no Fresnel rise, the metal's own albedo compensated
-BEFORE = dict(w=0.038, g=1.10, c=1.0, kk=1.17)
-BALLS = {272: 0.41, 256: 0.6}
-
-
-def studio_table():
-	"""Studio's split-sum table, [n.v row, roughness column] -> (scale, bias)."""
-	paths = sorted(glob.glob(os.path.expandvars(r"%LOCALAPPDATA%\Roblox\Versions\*\PlatformContent\pc\textures\brdfLUT.dds")), key=os.path.getmtime)
-	data = open(paths[-1], "rb").read()
-	size = int.from_bytes(data[16:20], "little")
-	return np.frombuffer(data[148 : 148 + size * size * 4], dtype=np.float16).astype(np.float64).reshape(size, size, 2)
-
-
-TABLE = studio_table()
-
-
-def directional_albedo(ndv, rough, a=0.075, b=0.9):
-	"""The table's scale + bias at roughness a + b r (the prefiltered sky level's: 0.075 + 0.9 r),
-	bilinear."""
-	size = TABLE.shape[0]
-	y = np.clip(ndv * size - 0.5, 0, size - 1)
-	x = np.clip(np.broadcast_to(np.clip(a + b * rough, 0.0, 1.0), np.shape(ndv)) * size - 0.5, 0, size - 1)
-	y0, x0 = np.floor(y).astype(int), np.floor(x).astype(int)
-	y1, x1 = np.minimum(y0 + 1, size - 1), np.minimum(x0 + 1, size - 1)
-	fy, fx = (y - y0)[..., None], (x - x0)[..., None]
-	ab = (TABLE[y0, x0] * (1 - fx) + TABLE[y0, x1] * fx) * (1 - fy) + (TABLE[y1, x0] * (1 - fx) + TABLE[y1, x1] * fx) * fy
-	return np.maximum(ab[..., 0] + ab[..., 1], 0.05)
+FADE = 1200.0
+# a part's colour against a texture's white
+PART = 1.02367
+ROR = dict(floor=0.089, gain=1.0, p=3.0, w=6.0, f0=0.04, rise=1.0)
+BALLS = {272: 0.4, 256: 0.6}
 
 
 def sun_direction(clock, latitude):
@@ -101,14 +64,14 @@ def material(inputs):
 	"""(albedo, metalness, roughness) of a sphere probe, or None."""
 	kind = inputs.get("kind")
 	if kind == "tinted":
-		return 0.971 * inputs["tint"] ** 2, inputs["metalness"], inputs["roughness"]
+		return inputs["tint"] ** 2, inputs["metalness"], inputs["roughness"]
 	if kind == "appearance":
 		color = inputs.get("color", [0, 0, 0])
 		if color[0] != color[1] or inputs.get("roughness") is None:
 			return None
-		return 0.971 * (color[0] / 255) ** 2, inputs.get("metalness", 0.0), inputs["roughness"]
+		return (color[0] / 255) ** 2, inputs.get("metalness", 0.0), inputs["roughness"]
 	if kind == "ball" and inputs.get("material") in BALLS:
-		return (inputs.get("color", [0, 0, 0])[0] / 255) ** 2, 0.0, BALLS[inputs["material"]]
+		return PART * (inputs.get("color", [0, 0, 0])[0] / 255) ** 2, 0.0, BALLS[inputs["material"]]
 	return None
 
 
@@ -201,52 +164,23 @@ def tile_rows(margin=0.6):
 	return rows
 
 
-def terms(row):
-	"""The fade k, the effective metalness m, the diffuse term and the dielectric F0 mix of a row."""
-	k = np.clip(1 - row["depth"] / FADE, 0, 1)
-	m = k * row["metal"] * row["s"]
-	f0 = F0 * (1 - m) + row["albedo"] * m
-	diffuse = (1 - m) * (1 - k * row["s"] * f0) * row["albedo"] / math.pi * row["ndl"]
-	return k, m, diffuse
-
-
 def ggx(ndh, a):
 	dd = ndh * ndh * (a * a - 1) + 1
 	return a * a / (math.pi * dd * dd)
 
 
 def law(row, p):
-	"""ror's law (shaders/mesh.wgsl `direct_light`) at parameters p: the sun's term per pixel for a
-	sun of unit irradiance."""
-	_, m, diffuse = terms(row)
-	rough, ndh, ndv, ndl = row["rough"], row["ndh"], row["ndv"], row["ndl"]
-	a = (p["w"] + (1 - p["w"]) * rough * rough) * p["width"]
-	k = np.minimum(p["k0"] + p["k1"] * rough, 1.0)
-	visibility = 0.25 / ((ndv * (1 - k) + k) * (ndl * (1 - k) + k))
-	vdh = np.clip((ndv + ndl) / np.maximum(2 * ndh, 1e-3), 0, 1)
-	rise = p["fresnel"] * (1 - vdh) ** 5
-	gain = p["g"] * (1 + p["c"] * a * a)
-	f_d = ggx(ndh, a) * gain * (F0 + (1 - F0) * rise)
-	f_m = ggx(ndh, a * p["metal_width"]) * (row["albedo"] + (1 - row["albedo"]) * rise)
-	scatter = 1 / directional_albedo(ndv, rough) - 1
-	scatter_m = 1 / directional_albedo(ndv, rough, p["a"], p["b"]) - 1
-	if p["separate"] > 0.5:
-		# each share keeps its own multiple scattering's energy
-		specular = (1 - m) * f_d * (1 + F0 * scatter) + m * f_m * (1 + p["compensation"] * scatter_m)
-	else:
-		specular = ((1 - m) * f_d + m * f_m) * (1 + ((1 - m) * F0 + m * p["compensation"]) * scatter_m)
-	return diffuse + specular * visibility * ndl
-
-
-def law_before(row, p=BEFORE):
-	_, m, diffuse = terms(row)
-	rough, ndh, ndv, ndl = row["rough"], row["ndh"], row["ndv"], row["ndl"]
-	a = p["w"] + (1 - p["w"]) * rough * rough
-	k = min(p["kk"] * (rough + 1) ** 2 / 8, 1.0)
-	visibility = 0.25 / ((ndv * (1 - k) + k) * (ndl * (1 - k) + k))
-	f0 = F0 * (1 - m) + row["albedo"] * m
-	f = f0 + F0 * (p["g"] * (1 + p["c"] * a * a) - 1) * (1 - m)
-	return diffuse + ggx(ndh, a) * visibility * f * (1 + f0 * (1 / directional_albedo(ndv, rough) - 1)) * ndl
+	"""The law (shaders/mesh.wgsl `direct_light`) at parameters p: the sun's term per pixel for a sun of
+	unit irradiance, in a texture's units (albedo 1 a texture's white)."""
+	k = np.clip(1 - row["depth"] / FADE, 0, 1)
+	m = k * row["metal"] * row["s"]
+	f0 = p["f0"] * (1 - m) + row["albedo"] * m
+	vdh = np.clip((row["ndv"] + row["ndl"]) / np.maximum(2 * row["ndh"], 1e-3), 0, 1)
+	f = f0 + (1 - f0) * p["rise"] * (1 - vdh) ** 5
+	a = (p["floor"] + (1 - p["floor"]) * row["rough"]) ** 2
+	lobe = ggx(row["ndh"], a) * (1 + p["gain"] * a * a) * 8 / ((1 + p["p"] * row["ndh"]) * (1 + p["w"] * vdh))
+	diffuse = (1 - m) * (1 - k * row["s"] * f) * row["albedo"] / math.pi
+	return (diffuse + lobe * f) * row["ndl"]
 
 
 def rows():
@@ -309,39 +243,13 @@ def tiles(cs):
 
 
 def main():
-	command = sys.argv[1] if len(sys.argv) > 1 else "show"
-	data = rows()
-	if command == "show":
-		p = parameters(sys.argv[2:])
-		cs = cells(data, lambda row: law(row, p))
-		print(summary(cs))
-		tiles(cs)
-	elif command == "before":
-		cs = cells(data, law_before)
-		print(summary(cs))
-		tiles(cs)
-	elif command == "metal-round":
-		cs = cells(data, lambda row: law(row, METAL_ROUND))
-		print(summary(cs))
-		tiles(cs)
-	elif command == "fit":
-		names = sys.argv[2].split(",")
-		start = [float(x) for x in sys.argv[3].split(",")]
-		fixed = parameters(sys.argv[4:])
-
-		def at(x):
-			p = dict(fixed)
-			p.update(zip(names, x))
-			return p
-
-		def residuals(x):
-			return np.array([math.log(s / p) for *_, s, p in cells(data, lambda row: law(row, at(x)))])
-
-		fit = least_squares(residuals, start, diff_step=1e-3)
-		print("fit " + " ".join(f"{name} {value:.4f}" for name, value in zip(names, fit.x)))
-		print(summary(cells(data, lambda row: law(row, at(fit.x)))))
-	else:
+	if any("=" not in argument for argument in sys.argv[1:]):
 		print(__doc__)
+		return
+	p = parameters(sys.argv[1:])
+	cs = cells(rows(), lambda row: law(row, p))
+	print(summary(cs))
+	tiles(cs)
 
 
 if __name__ == "__main__":

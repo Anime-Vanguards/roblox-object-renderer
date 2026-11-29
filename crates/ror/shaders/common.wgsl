@@ -54,23 +54,12 @@ struct Frame {
 	// into, z the sharpest level Offset allows, w the level's power of the transmission (0 without an
 	// Atmosphere, which replaces the fog)
 	atmosphere: vec4<f32>,
-	// the direct specular's lobe (mesh.wgsl `direct_light`): x the GGX width at roughness 0, y the
-	// width's scale, z and w the visibility's k at roughness 0 and its growth with the roughness
-	direct_specular: vec4<f32>,
 	// the sky specular and the metalness fading with the view depth (mesh.wgsl `specular_fade`): x and y
 	// 1 / the depths where each is gone, z the sky specular's level and w the metalness's scale at
 	// depth 0
 	specular_fade: vec4<f32>,
-	// the direct specular's reflectance (mesh.wgsl `direct_light`): x the dielectric's gain, y its growth
-	// with the width squared, z the weight of Schlick's rise, w the reflectance the metals' multiple
-	// scattering is compensated with
-	direct_reflectance: vec4<f32>,
 	// the sky specular's colour (mesh.wgsl `shade_surface`, render::materials SKY_SPECULAR_COLOUR): rgb
 	sky_specular_colour: vec4<f32>,
-	// the direct specular's metallic share (mesh.wgsl `direct_light`): x and y the split-sum table's
-	// roughness coordinate for its multiple scattering (x + y roughness), z its lobe width's scale, w 1
-	// when each share is compensated by its own reflectance (0: the mixed reflectance times one)
-	direct_metal: vec4<f32>,
 	// what the haze surfaces fade into adds to the sky chain's (`atmosphere_fog`): per cube face +X,
 	// -X, +Y, -Y, +Z, -Z (rgb), and w of haze_shape 1 when there is any (the chain's alpha then holds
 	// the haze's share, blurred level by level as its colour)
@@ -371,8 +360,10 @@ const FACE_RIGHT = array<vec3<f32>, 6>(vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(1.0,
 const FACE_DOWN = array<vec3<f32>, 6>(vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, -1.0, 0.0));
 
 const PI: f32 = 3.14159265359;
-// colour textures' albedo relative to their decode (texture-decode, material-swatches)
-const TEXTURE_ALBEDO_SCALE: f32 = 0.971;
+// colour textures' albedo relative to their decode, a part's colour being 1 (a client's scene target: MeshPart textures,
+// Decals, Textures and SurfaceAppearances of 255, 188, 128 and 64 show 0.9769 of a part's of the same level under the
+// sun, within 0.0003; mesh.wgsl PART_ALBEDO)
+const TEXTURE_ALBEDO_SCALE: f32 = 1.0 / 1.02367;
 // transparent Neon's emission limit (neon-transparency)
 const NEON_TRANSPARENT_CAP: f32 = 7.75;
 // Roblox clamps every surface's exposed radiance at the same 7.75 per channel before it blends or

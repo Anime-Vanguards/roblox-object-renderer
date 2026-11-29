@@ -32,50 +32,15 @@ pub struct MaterialParams {
 	pub emissive: f32,
 	/// Dielectric specular reflectance at normal incidence.
 	pub f0: f32,
-	/// How much of Schlick's Fresnel rise applies on top of [`DIRECT_REFLECTANCE`]'s (0 for every
-	/// material; `ROR_TUNE_SPEC` sets it for fits).
-	pub fresnel: f32,
-	/// Specular visibility term: 0 correlated Smith, 1 Schlick-GGX (k = α / 2), 2 implicit, 3 Kelemen,
-	/// 4 Schlick-GGX with k = k0 + k1 roughness ([`DIRECT_SPECULAR`]).
-	pub visibility: u32,
 }
 
-/// The direct specular's lobe (the sun's and local lights'; shaders/mesh.wgsl `direct_light`),
-/// [w, width, k0, k1]: GGX of width α = width (w + (1 - w) roughness²), seen through Schlick-GGX's
-/// visibility with k = k0 + k1 roughness. Fitted with [`DIRECT_REFLECTANCE`] to the sun's term of
-/// metal-sun's metals, sa-sun's and ibl-scale's spheres, sun-grazing's tiles (n·v down to 0.08) and
-/// a character's close-up, every sphere or tile, view and band of the half angle one bin
-/// (tools/analysis/direct_specular.py; notes/render.md "Direct specular"): log ratio rms 0.054 over
-/// 1656 bins, against 0.116 for the law before (k = 1.17 (roughness + 1)² / 8, F0 alone, the metals'
-/// own albedo compensated).
-pub const DIRECT_SPECULAR: [f32; 4] = [0.038, 1.026, 0.377, 0.159];
-
-/// The direct specular's reflectance, [g, c, fresnel, compensation]: the dielectric's F0 rises by
-/// Schlick's (1 - v·h)⁵ of weight `fresnel` and is then times g (1 + c α²); the metal's albedo rises
-/// alike; multiple scattering's energy is kept per share, the dielectric's times 1 + F0 (1 / E - 1)
-/// with E the split-sum table's directional albedo at the prefiltered level's roughness, the metal's
-/// times 1 + `compensation` (1 / E_m - 1) whatever its albedo (metal-sun: albedo 0.24, 0.48 and 0.97
-/// alike), E_m read as [`DIRECT_METAL`] says.
-pub const DIRECT_REFLECTANCE: [f32; 4] = [1.089, 0.945, 0.894, 0.5607];
-
-/// The direct specular's metallic share, [a, b, width, separate]: its multiple scattering reads the
-/// split-sum table at roughness a + b r (flatter than the dielectric's 0.075 + 0.9 r: metal-sun's full
-/// metals had read 5-11 % over the law at roughness 0.45 and 5-6 % under it at 0.79), its lobe is
-/// `width` times the dielectric's, and with `separate` 1 each share is compensated by its own
-/// reflectance (0, the law before: the mixed reflectance times one compensation of the mixed R,
-/// which left metal-sun's partly metallic spheres, metalness 0.66, 2-7 % under Studio at every angle).
-/// Fitted with metal-sun's metals, the ship close-up's sun term at s = 1 per part
-/// (`fresh-decompose`) and the rest of tools/analysis/direct_specular.py's bins (notes/render.md
-/// "Direct specular").
-pub const DIRECT_METAL: [f32; 4] = [0.2414, 0.8079, 1.0181, 1.0];
-
-/// The sky specular and the metalness fade out with the view depth (shaders/mesh.wgsl
+/// The sky specular, the metalness and a normal map's relief fade out with the view depth (shaders/mesh.wgsl
 /// `specular_fade`), [level depth, metalness depth, level, metalness]: each linearly to none at its
 /// depth in studs, from `level` (the sky specular's) and `metalness` (times the map's) at depth 0.
-/// Fitted to ibl-fade's dielectric spheres and checked on its metals (within 1 % from 10 to 450 studs)
-/// and on the close-ups, the survey and a large place; ibl-panels' walls seen head-on under a white sky
-/// fade slower, as 1600 and 1000 (notes/render.md "Specular fade").
-pub const SPECULAR_FADE: [f32; 4] = [1214.0, 1214.0, 1.0, 1.0];
+/// Read in a Roblox client's scene target (0.747): metals' F0 and their diffuse and the slope of one-direction normal
+/// maps at 5 to 1150 studs, a white sky's reflection at 20, 300 and 900, are 1 - depth / 1200 of themselves, the
+/// view's depth and not the distance (a 90-degree view 300 studs off).
+pub const SPECULAR_FADE: [f32; 4] = [1200.0, 1200.0, 1.0, 1.0];
 
 /// The sky specular's colour against the prefiltered sky's: none. Through the tone curve before the client's
 /// (a toe of 0.00329) Studio's reflections read 1-1.2 % less blue than ror's, and ror took half (blue x 0.994);
@@ -85,36 +50,32 @@ pub const SPECULAR_FADE: [f32; 4] = [1214.0, 1214.0, 1.0, 1.0];
 /// experiments as Studio did to the pixel (notes/render.md "Specular fade").
 pub const SKY_SPECULAR_COLOUR: [f32; 3] = [1.0, 1.0, 1.0];
 
-/// The part colour's level where a pack is drawn without its colour map ([`BuiltInTextures::skip_color`], 2022
-/// DiamondPlate): a Roblox client's 600-stud white DiamondPlate slab, straight down from 12, 48 and 200 studs
-/// (fixtures/sky-specular.luau, two sessions within 0.02), reads 0.968-0.983 of ror's radiance under the sky's
-/// diffuse light, 0.983-0.984 under the sun at EnvironmentSpecularScale 0 (no metal there), 0.948-0.974 under the
-/// sky specular and 0.955-0.987 under all of them, where the Metal slab beside it reads 0.98-1.02; Studio's
-/// DiamondPlate ball 0.96 (notes/materials.md "DiamondPlate's level").
-pub const SKIPPED_COLOR_LEVEL: f32 = 0.975;
+/// What a colour texture's white reflects, of a white part's (shaders/common.wgsl TEXTURE_ALBEDO_SCALE).
+pub const TEXTURE_ALBEDO: f32 = 1.0 / 1.02367;
 
-/// The direct specular's visibility term (MaterialParams::visibility).
-const VISIBILITY: u32 = 4;
+/// The roughness a Decal or Texture shines with, whatever its part's: a client's scene target, flat images of four
+/// levels on SmoothPlastic under the sun, 0.2383 (shaders/mesh.wgsl `direct_light`'s law within 0.0002 of it).
+pub const DECAL_ROUGHNESS: f32 = 0.2383;
 
 /// A SurfaceAppearance's roughness where it has no roughness map: a TexturePack's 4 x 4 constant
 /// (notes/render.md "SurfaceAppearance").
 pub const SA_DEFAULT_ROUGHNESS: f32 = 127.0 / 255.0;
 
+/// A dielectric's specular reflectance at normal incidence (a client's scene target: 0.0400 at every roughness).
+const F0: f32 = 0.04;
+
 const fn standard(roughness: f32, metalness: f32) -> MaterialParams {
-	MaterialParams { shading: SHADING_STANDARD, roughness, metalness, emissive: 0.0, f0: 0.039, fresnel: 0.0, visibility: VISIBILITY }
+	MaterialParams { shading: SHADING_STANDARD, roughness, metalness, emissive: 0.0, f0: F0 }
 }
 
 /// Parameters of an `Enum.Material` value; unknown values shade as SmoothPlastic.
 pub fn params(material: u32) -> MaterialParams {
 	match material {
-		// Plastic (roughness swept on plastic spheres, specular-spheres)
+		// Plastic and SmoothPlastic: 153 and 102 of 255 (a client's scene target, black parts' lobes: 153.4 and 102.0)
 		256 => standard(0.6, 0.0),
-		// SmoothPlastic (fitted on black spheres and a grazing backdrop, specular-spheres / neon-rows;
-		// under the direct specular law sa-sun's black balls and MeshPart spheres want 0.41: log ratio
-		// rms 0.083 over 32 bins against 0.118 at 0.43, the peak tone-top sees within 3 %)
-		272 => standard(0.41, 0.0),
+		272 => standard(0.4, 0.0),
 		// Neon
-		288 => MaterialParams { shading: SHADING_NEON, roughness: 1.0, metalness: 0.0, emissive: 1.0, f0: 0.039, fresnel: 0.0, visibility: VISIBILITY },
+		288 => MaterialParams { shading: SHADING_NEON, roughness: 1.0, metalness: 0.0, emissive: 1.0, f0: F0 },
 		// Wood, WoodPlanks
 		512 | 528 => standard(0.7, 0.0),
 		// Marble
@@ -134,9 +95,9 @@ pub fn params(material: u32) -> MaterialParams {
 		// Ice, Glacier
 		1536 | 1552 => standard(0.2, 0.0),
 		// Glass
-		1568 => MaterialParams { shading: SHADING_GLASS, roughness: 0.05, metalness: 0.0, emissive: 0.0, f0: 0.039, fresnel: 0.0, visibility: VISIBILITY },
+		1568 => MaterialParams { shading: SHADING_GLASS, roughness: 0.05, metalness: 0.0, emissive: 0.0, f0: F0 },
 		// ForceField: unlit, emissive is its radiance per c² (the shader's forcefield())
-		1584 => MaterialParams { shading: SHADING_FORCEFIELD, roughness: 1.0, metalness: 0.0, emissive: FORCEFIELD_RADIANCE, f0: 0.039, fresnel: 0.0, visibility: VISIBILITY },
+		1584 => MaterialParams { shading: SHADING_FORCEFIELD, roughness: 1.0, metalness: 0.0, emissive: FORCEFIELD_RADIANCE, f0: F0 },
 		_ => standard(0.75, 0.0),
 	}
 }
@@ -186,7 +147,7 @@ pub struct BuiltInTextures {
 	pub random_offset: bool,
 	/// Studio draws the pack without its colour map (DiamondPlate: its flat-lit swatch is uniform,
 	/// std 0.0, and its sun-lit one is a white albedo's, while the pack's normal map matches), the
-	/// part colour at [`SKIPPED_COLOR_LEVEL`].
+	/// part colour at [`untextured_level`].
 	pub skip_color: bool,
 	/// How strongly the pack's normal map tilts the surface (1: as stored), from `normal_falloff`'s view depth on.
 	pub normal_strength: f32,
@@ -452,11 +413,15 @@ const PACKS_PRE2022: [(u32, BuiltInTextures); 39] = [
 	(2311, pack_2022(2311, "14108675388", 0.0)),            // Rubber
 ];
 
-/// The part colour's level for a built-in material: [`SKIPPED_COLOR_LEVEL`] where its pack is drawn without its
-/// colour map, else 1.
+/// The part colour's level for a built-in material whose pack is drawn without a colour map: 2022 DiamondPlate (its own
+/// left out, [`BuiltInTextures::skip_color`]) and 2022 Foil (a normal map alone) reflect as a white texture does, not as
+/// a part's colour (a Roblox client's scene target, 256-stud white slabs straight down from 60 studs under Ambient and
+/// the sun: 0.975 and 0.974 of a SmoothPlastic slab, whose relief takes 0.3-0.8 % of the sun's light; DiamondPlate's
+/// 600-stud slab under the sky's light and the sun 0.968-0.984, notes/materials.md "DiamondPlate's level"). 2022
+/// Plastic, a normal map alone too, reflects as a part (the stored swatches).
 pub fn untextured_level(material: u32, use_2022: bool) -> f32 {
-	match built_in_textures(material, use_2022) {
-		Some(textures) if textures.skip_color => SKIPPED_COLOR_LEVEL,
+	match (material, use_2022) {
+		(1056 | 1072, true) => TEXTURE_ALBEDO,
 		_ => 1.0,
 	}
 }
@@ -581,13 +546,15 @@ mod tests {
 		assert_eq!(built_in_textures(1056, false).map(|textures| textures.skip_color), Some(false));
 	}
 
-	/// 2022 DiamondPlate draws without its colour map, its part colour a little darker than ror's white albedo
-	/// was (a client's slab 0.97-0.98 of it in every light); every other pack keeps its colour map at full level.
+	/// 2022 DiamondPlate and Foil draw without a colour map, their part colour at a texture's level (a client's slabs
+	/// 0.974-0.975 of SmoothPlastic's); every other pack keeps its colour map, or the part's colour, at full level.
 	#[test]
-	fn diamondplate_draws_its_part_colour_at_the_clients_level() {
-		assert_eq!(untextured_level(1056, true), SKIPPED_COLOR_LEVEL);
-		assert!((0.965..=0.985).contains(&SKIPPED_COLOR_LEVEL));
-		for (material, generation) in [(1056, false), (1088, true), (1072, true), (848, true), (256, true)] {
+	fn diamondplate_and_foil_draw_their_part_colour_at_a_texture_s_level() {
+		for material in [1056, 1072] {
+			assert_eq!(untextured_level(material, true), TEXTURE_ALBEDO);
+		}
+		assert!((0.976..=0.978).contains(&TEXTURE_ALBEDO));
+		for (material, generation) in [(1056, false), (1072, false), (1088, true), (848, true), (256, true)] {
 			assert_eq!(untextured_level(material, generation), 1.0, "{material} {generation}");
 		}
 	}
