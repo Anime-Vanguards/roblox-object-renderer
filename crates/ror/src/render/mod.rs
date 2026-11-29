@@ -1053,6 +1053,7 @@ const TEX_EMISSIVE_RED: u32 = 134217728;
 const TEX_ALPHA_IGNORED: u32 = 268435456;
 const TEX_ISOTROPIC: u32 = 536870912;
 const TEX_GLASS_VERTEX_SKY: u32 = 1073741824;
+const TEX_FLAT_NORMAL: u32 = 2147483648;
 
 /// Colour textures land this much darker than their decode (texture-decode; the shader's
 /// TEXTURE_ALBEDO_SCALE), and so do Humanoid body parts' colours.
@@ -5158,6 +5159,16 @@ impl Renderer {
 			// (fixtures/oblique-textures.luau in a 0.747 client; the catalog items' parity close-ups in Studio)
 			if part_texture {
 				flags |= TEX_ISOTROPIC;
+			}
+			// a SurfaceAppearance without a NormalMap wears a client's flat one (mesh.wgsl), its TexturePack's constant
+			// normal layer (4 x 4 of 127) too: a ship close-up's panels of such packs read 0.96-1.03 of Studio's sun by the
+			// way they face with the layer's 127, 0.998-1.000 with 128. Along the mesh's own tangents: a head.mesh, whose
+			// file's are zero, shows no tilt along those ror makes (sa-metal's heads under the sun); an EditableMesh's are
+			// its UVs' (a client's quad tilts as a FileMesh's own does)
+			let flat = flags & TEX_NORMAL == 0 || material.maps[1].as_ref().is_some_and(|texture| texture.width <= 4 && texture.height <= 4);
+			let tangents = mesh.own_tangents || matches!(&part.geometry, Geometry::MeshPart { mesh, .. } if crate::scene::is_editable_mesh_uri(mesh));
+			if part.surface_appearance.is_some() && tangents && flat && flags & TEX_MATERIAL == 0 {
+				flags |= TEX_FLAT_NORMAL;
 			}
 			// a MeshPart's FileMesh vertex alpha: in a ViewportFrame the image's (render::guis windows); in
 			// the world it scales a transparent part's opacity and does nothing to an opaque one

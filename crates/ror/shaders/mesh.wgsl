@@ -973,7 +973,7 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	if (!front_facing) {
 		n = -n;
 	}
-	if ((flags & TEX_NORMAL) != 0u || surface_group != 0u) {
+	if ((flags & (TEX_NORMAL | TEX_FLAT_NORMAL)) != 0u || surface_group != 0u) {
 		var t = normalize(input.world_tangent.xyz - n * dot(n, input.world_tangent.xyz));
 		var b = cross(n, t) * input.world_tangent.w;
 		if (((flags & TEX_MATERIAL) != 0u || surface_group != 0u) && dot(material.u_axis, material.u_axis) > 0.5) {
@@ -985,6 +985,11 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 			b = cross(n, t) * select(-1.0, 1.0, dot(cross(n, t), up_world) >= 0.0);
 		}
 		var sample = select(vec3<f32>(0.0, 0.0, 1.0), normal_texel * 2.0 - 1.0, (flags & TEX_NORMAL) != 0u);
+		// a SurfaceAppearance without a NormalMap has a client's flat one, whose 128 of 255 is not quite the middle
+		// (its smooth lobes stand 1/255 off along u and up in the scene target, as an EditableImage of (128, 128, 255)'s)
+		if ((flags & TEX_FLAT_NORMAL) != 0u) {
+			sample = vec3<f32>(1.0 / 255.0, 1.0 / 255.0, 1.0);
+		}
 		// texture detail only in the high-quality shading
 		if (shading_term(2u) && high < 1.0) {
 			sample = vec3<f32>(sample.xy * high, sample.z);
@@ -1003,6 +1008,9 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 			let relief = vec2<f32>(surface_normal_texel.a, surface_normal_texel.g) * 2.0 - 1.0;
 			sample = vec3<f32>(sample.xy + relief, sample.z * sqrt(saturate(1.0 - dot(relief, relief))));
 		}
+		// the relief flattens with the view depth as the metalness fades (a client's scene target, EditableImages of one
+		// direction from 5 to 1260 studs: the texel mixed into (0, 0, 1) by 1 - depth / 1200, its blue channel with it)
+		sample = mix(vec3<f32>(0.0, 0.0, 1.0), sample, fade.y);
 		n = normalize(t * sample.x + b * sample.y + n * sample.z);
 	}
 	surface.normal = n;

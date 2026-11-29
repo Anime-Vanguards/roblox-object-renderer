@@ -329,6 +329,8 @@ const TEX_EMISSIVE_RED: u32 = 134217728u;
 const TEX_ALPHA_IGNORED: u32 = 268435456u;
 // a MeshPart's or SpecialMesh's own texture, read without anisotropy (mesh.wgsl sampled_lod)
 const TEX_ISOTROPIC: u32 = 536870912u;
+// a SurfaceAppearance without a NormalMap (mesh.wgsl shade_surface)
+const TEX_FLAT_NORMAL: u32 = 2147483648u;
 
 // How material textures map onto the drawn shape (instance.flags.w; notes/materials.md "Mapping")
 // the mesh's own uv (SurfaceAppearance, MeshPart.TextureID)

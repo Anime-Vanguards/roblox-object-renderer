@@ -206,7 +206,7 @@ pub struct BuiltInTextures {
 /// / 93.1 / 92.5 / 90.4, the swatch 99.5 / 98.8 / 98.1 / 95.4, meshpart-materials 94.9 / 94.7 / 94.5 /
 /// 93.7, material-zoom's slab (6-96 studs) 97.6 / 98.5 / 98.4 / 96.0; the swatch 99.9 % with its own
 /// pack's transcode. Slate and Brick match at 1.
-const PLASTIC_NORMAL_STRENGTH: f32 = 0.44;
+const PLASTIC_NORMAL_STRENGTH: f32 = 0.47;
 
 /// Foil's crumples tilt about twice as far as its normal map says (its transcode is the PNG's), and more up close:
 /// 2.0 from 40 studs of view depth on, nearer (depth / 40)^-0.15 times that (2.66 at 6 studs, 2.40 at 12, 2.16 at

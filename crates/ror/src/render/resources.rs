@@ -69,6 +69,8 @@ pub struct GpuMesh {
 	/// Some vertex's alpha is under 1 (a FileMesh's or an EditableMesh's colours): a transparent MeshPart's
 	/// shadows are cut by it (`fs_shadow_cutout`)
 	pub vertex_alpha: bool,
+	/// [`super::geometry::CpuMesh::own_tangents`]
+	pub own_tangents: bool,
 	pub bytes: u64,
 	/// Local-file stamp provenance for this mesh.
 	pub proof: StampProof,
@@ -203,6 +205,7 @@ impl GpuMesh {
 			bind: None,
 			decal_faces: DecalFaces::of(mesh),
 			vertex_alpha: mesh.vertices.iter().any(|vertex| vertex.color[3] < 255),
+			own_tangents: mesh.own_tangents,
 			bytes,
 			proof: StampProof::Remote,
 			_pooled: None,
