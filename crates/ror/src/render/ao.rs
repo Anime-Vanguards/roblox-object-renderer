@@ -30,8 +30,8 @@ const RANGE: f32 = 4.0;
 const BIAS: f32 = 1e-5;
 /// The half-resolution results are blurred with those within REACH of their device depth (0.8 studs at 20, 5
 /// at 50). A pixel takes the four round it by their distance over OWN + d, d the studs between its depth and
-/// theirs (1e-6 of the 500 its depth is stored over), and of each 1 / (1 + MISMATCH d).
-const REACH: f32 = 2.2e-4;
+/// theirs (1e-6 of the 500 its depth is stored over), all of it over 1 + MISMATCH times d weighted the same.
+const REACH: f32 = 2.1e-4;
 const OWN: f32 = 5e-4;
 const MISMATCH: f32 = 2.2;
 /// How far the last pass and the blur reach: a result round the pixel's, two more round that.

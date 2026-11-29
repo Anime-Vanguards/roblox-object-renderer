@@ -213,8 +213,8 @@ fn fs_ao_blur(input: FullscreenOutput) -> @location(0) vec4<f32> {
 }
 
 // A pixel's occlusion: of the four half-resolution results round it, by their distance (9 3 3 1) over the
-// difference between their depth and its own, so at a step in depth its own side's alone; each counts its
-// occlusion over 1 + MISMATCH studs of that difference
+// difference between their depth and its own, so at a step in depth its own side's alone; all of it over
+// 1 + MISMATCH studs of that difference, weighted the same
 @fragment
 fn fs_ao_up(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	let pixel = vec2<i32>(input.clip.xy);
@@ -227,6 +227,7 @@ fn fs_ao_up(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	let texel = pixel / 2;
 	let side = (pixel & vec2<i32>(1)) * 2 - 1;
 	var sum = 0.0;
+	var studs = 0.0;
 	var weights = 0.0;
 	for (var i = 0; i < 4; i++) {
 		let step = vec2<i32>(i & 1, i >> 1u);
@@ -234,10 +235,11 @@ fn fs_ao_up(input: FullscreenOutput) -> @location(0) vec4<f32> {
 		let difference = abs(linear_depth(depth_of(textureLoad(half_depths, q, 0).x)) - own);
 		let near = vec2<f32>(3.0) - 2.0 * vec2<f32>(step);
 		let w = near.x * near.y / (ao.extra.z + difference);
-		sum += w * (1.0 - textureLoad(occlusion, q, 0).x) / (1.0 + ao.extra.y * difference);
+		sum += w * (1.0 - textureLoad(occlusion, q, 0).x);
+		studs += w * difference;
 		weights += w;
 	}
-	return vec4<f32>(1.0 - sum / weights, 0.0, 0.0, 1.0);
+	return vec4<f32>(1.0 - sum / (weights + ao.extra.y * studs), 0.0, 0.0, 1.0);
 }
 
 // The multisampled prepass resolved to one sample per pixel: the farthest sample's depth and normal; a
