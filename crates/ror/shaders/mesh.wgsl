@@ -309,20 +309,21 @@ fn wang_uv(uv: vec2<f32>) -> vec2<f32> {
 	return (atlas + cells - cell) * 0.25;
 }
 
-// The LOD of an anisotropic read of a map of `size` texels with the derivatives `dx`, `dy`: the pixel's
-// footprint is the ellipse they span, its short axis the LOD unless the long one is more than ANISOTROPY
-// times it (the sampler's clamp; render::ANISOTROPY). The derivatives' own lengths are that ellipse's axes
-// only where they stand square to each other, on surfaces turned away along the screen's axes
+// The LOD of a read of a map of `size` texels with the derivatives `dx`, `dy`: the pixel's footprint is the
+// ellipse they span. A read along its long axis (anisotropic) takes its short axis' LOD, unless the long one
+// is more than ANISOTROPY times it (the sampler's clamp; render::ANISOTROPY); an `isotropic` one (a
+// MeshPart's or SpecialMesh's own texture) its long axis'. The derivatives' own lengths are that ellipse's
+// axes only where they stand square to each other, on surfaces turned away along the screen's axes
 // (fixtures/oblique-textures.luau).
 const ANISOTROPY: f32 = 8.0;
-fn sampled_lod(size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> f32 {
+fn sampled_lod(size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, isotropic: bool) -> f32 {
 	let x = dx * size;
 	let y = dy * size;
 	let sum = dot(x, x) + dot(y, y);
 	let area = abs(x.x * y.y - x.y * y.x);
 	let long = sqrt(max(0.5 * (sum + sqrt(max(sum * sum - 4.0 * area * area, 0.0))), 1e-16));
 	let short = max(area / long, 1e-8);
-	return log2(max(long / min(long / short, ANISOTROPY), 1e-8));
+	return log2(max(long / select(min(long / short, ANISOTROPY), 1.0, isotropic), 1e-8));
 }
 
 // Mip filtering as Studio's renders show it: the two levels around the LOD, the upper weighted
@@ -335,7 +336,7 @@ fn sampled_lod(size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> f32 {
 // level is read at its whole LOD (gradients scaled to it, anisotropic filtering kept) and mixed by
 // hand.
 fn studio_mips(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
-	let lod = sampled_lod(size, dx, dy);
+	let lod = sampled_lod(size, dx, dy, false);
 	if (lod <= 0.0) {
 		return textureSampleGrad(map, material_sampler, uv, dx, dy);
 	}
@@ -349,6 +350,16 @@ fn studio_mips(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, dx: vec2<f3
 	}
 	let upper = textureSampleGrad(map, material_sampler, uv, dx * scale * 2.0, dy * scale * 2.0);
 	return mix(lower, upper, weight);
+}
+
+// A MeshPart's or SpecialMesh's own texture (TEX_ISOTROPIC) at `uv`: the same levels and weights, without
+// anisotropy. Its colour map alone, so the other maps' reads carry none of it.
+fn own_texture(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+	let lod = max(sampled_lod(material_info.sizes[0].xy, dx, dy, true), 0.0);
+	let level = floor(lod);
+	let lower = textureSampleLevel(color_map, material_sampler, uv, level);
+	let upper = textureSampleLevel(color_map, material_sampler, uv, level + 1.0);
+	return mix(lower, upper, saturate((lod - level - 0.25) * 2.0));
 }
 
 // A material map at `uv` (through the Wang atlas on Wang-tiled materials), or its two Organic layers
@@ -790,7 +801,9 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 		discard;
 	}
 	var raw_texel = vec4<f32>(1.0);
-	if ((flags & TEX_COLOR) != 0u) {
+	if ((flags & TEX_ISOTROPIC) != 0u) {
+		raw_texel = own_texture(uv, organic.dx, organic.dy);
+	} else if ((flags & TEX_COLOR) != 0u) {
 		raw_texel = material_texel(color_map, material_info.sizes[0].xy, uv, organic, wang);
 	}
 	// far tiling (pre-2022 Slate, Concrete, Granite, CorrodedMetal, Salt; 2022 Granite, Fabric, Salt,
@@ -1203,7 +1216,11 @@ fn surface_alpha(input: VertexOutput) -> f32 {
 	// the coordinate's derivatives above the branch, as in shade_surface
 	let coordinates = material_coordinates(input, instance, false);
 	if ((flags & TEX_COLOR) != 0u && (flags & (TEX_ALPHA_OVERLAY | TEX_ALPHA_TINTMASK | TEX_MATERIAL | TEX_ALPHA_IGNORED)) == 0u) {
-		alpha *= material_texel(color_map, material_info.sizes[0].xy, coordinates.uv, coordinates.organic, coordinates.wang).a;
+		if ((flags & TEX_ISOTROPIC) != 0u) {
+			alpha *= own_texture(coordinates.uv, coordinates.organic.dx, coordinates.organic.dy).a;
+		} else {
+			alpha *= material_texel(color_map, material_info.sizes[0].xy, coordinates.uv, coordinates.organic, coordinates.wang).a;
+		}
 	}
 	if (instance.flags.x == SHADING_FORCEFIELD) {
 		let view = normalize(frame.camera_position.xyz - input.world_position);
@@ -1549,11 +1566,11 @@ fn fs_ao_prepass_coverage(input: VertexOutput, @builtin(front_facing) front_faci
 // whole)
 @group(2) @binding(0) var<storage, read_write> residency: array<atomic<u32>>;
 
-fn record_level(slot: u32, size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) {
+fn record_level(slot: u32, size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, isotropic: bool) {
 	if (slot == 0u) {
 		return;
 	}
-	let lod = sampled_lod(size, dx, dy);
+	let lod = sampled_lod(size, dx, dy, isotropic);
 	// level 0 too where the LOD is no number
 	let level = select(0u, u32(min(floor(lod), 31.0)), lod > 0.0);
 	let code = 32u - level;
@@ -1574,24 +1591,25 @@ fn record_surface(input: VertexOutput, is_decal: bool) {
 	}
 	let dx = coordinates.organic.dx;
 	let dy = coordinates.organic.dy;
+	let isotropic = (flags & TEX_ISOTROPIC) != 0u;
 	if ((flags & TEX_COLOR) != 0u) {
-		record_level(material_info.ids[0].x, material_info.sizes[0].xy, dx, dy);
+		record_level(material_info.ids[0].x, material_info.sizes[0].xy, dx, dy, isotropic);
 		let far = select(0.0, instance.texture.x, (flags & TEX_MATERIAL) != 0u);
 		if (far > 0.0) {
-			record_level(material_info.ids[0].x, material_info.sizes[0].xy, dx * far, dy * far);
+			record_level(material_info.ids[0].x, material_info.sizes[0].xy, dx * far, dy * far, isotropic);
 		}
 	}
 	if ((flags & TEX_NORMAL) != 0u) {
-		record_level(material_info.ids[0].y, material_info.sizes[0].zw, dx, dy);
+		record_level(material_info.ids[0].y, material_info.sizes[0].zw, dx, dy, isotropic);
 	}
 	if ((flags & TEX_METALNESS) != 0u) {
-		record_level(material_info.ids[0].z, material_info.sizes[1].xy, dx, dy);
+		record_level(material_info.ids[0].z, material_info.sizes[1].xy, dx, dy, isotropic);
 	}
 	if ((flags & TEX_ROUGHNESS) != 0u) {
-		record_level(material_info.ids[0].w, material_info.sizes[1].zw, dx, dy);
+		record_level(material_info.ids[0].w, material_info.sizes[1].zw, dx, dy, isotropic);
 	}
 	if ((flags & TEX_EMISSIVE) != 0u) {
-		record_level(material_info.ids[1].x, material_info.sizes[2].xy, dx, dy);
+		record_level(material_info.ids[1].x, material_info.sizes[2].xy, dx, dy, isotropic);
 	}
 }
 

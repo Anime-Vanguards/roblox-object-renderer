@@ -1016,6 +1016,7 @@ const TEX_DECAL_UV: u32 = 33554432;
 const TEX_DECAL_DOMINANT: u32 = 67108864;
 const TEX_EMISSIVE_RED: u32 = 134217728;
 const TEX_ALPHA_IGNORED: u32 = 268435456;
+const TEX_ISOTROPIC: u32 = 536870912;
 const TEX_GLASS_VERTEX_SKY: u32 = 1073741824;
 
 /// Colour textures land this much darker than their decode (texture-decode; the shader's
@@ -4806,6 +4807,11 @@ impl Renderer {
 			// SpecialMeshes alike, the texel at Transparency 0 and 0.01, faded by the alpha from 0.02)
 			if part_texture && transparency == 0.0 {
 				flags |= TEX_ALPHA_IGNORED;
+			}
+			// and it is read without anisotropy, as Decals, Textures, SurfaceAppearances and materials are not
+			// (fixtures/oblique-textures.luau in a 0.747 client; the catalog items' parity close-ups in Studio)
+			if part_texture {
+				flags |= TEX_ISOTROPIC;
 			}
 			// a MeshPart's FileMesh vertex alpha: in a ViewportFrame the image's (render::guis windows); in
 			// the world it scales a transparent part's opacity and does nothing to an opaque one

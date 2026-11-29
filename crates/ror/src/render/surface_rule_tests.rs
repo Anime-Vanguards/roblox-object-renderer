@@ -5,7 +5,7 @@
 use super::*;
 use crate::scene::build::{ModelBuilder, PartSpec};
 use rbx_dom_weak::InstanceBuilder;
-use rbx_dom_weak::types::{ContentId, Enum, Vector3};
+use rbx_dom_weak::types::{Content, ContentId, Enum, Vector3};
 
 struct Rules {
 	renderer: Renderer,
@@ -102,9 +102,10 @@ fn a_classic_head_is_0_8_of_its_mesh() {
 }
 
 #[test]
-fn a_footprint_is_its_ellipse() {
+fn a_footprint_is_its_ellipse_and_a_part_s_own_texture_reads_its_long_axis() {
 	let rules = Rules::new("footprints");
 	let texture = rules.file("levels.dds", &white_then_black());
+	let quad = rules.file("quad.mesh", &vertex_colour_tests::quad_mesh([255; 4]));
 	// 4 studs of 128 texels from where a stud is 45 pixels, 0.7 texels a pixel facing on, tilted 70 degrees about an
 	// axis: the footprint is an ellipse of 0.7 by 2.1 texels, its axes along the screen's (`0`) or the diagonals' (`45`)
 	let distance = 180.0 / (2.0 * 10f32.to_radians().tan() * 45.25);
@@ -120,6 +121,14 @@ fn a_footprint_is_its_ellipse() {
 		model.child(part, InstanceBuilder::new("Decal").with_property("Texture", ContentId::from(texture.as_str())).with_property("Face", Enum::from_u32(5)));
 		let decal = middle(model);
 		assert!(decal > 110, "a Decal tilted about {about} degrees reads level 0: {decal}");
+		// a MeshPart's TextureContent reads the long axis' level: 1
+		let mut model = ModelBuilder::new("TextureContent");
+		let part = model.part(&PartSpec { class: "MeshPart", cframe: tilted(about), size: Vec3::new(4.0, 4.0, 0.05), cast_shadow: false, ..Default::default() });
+		model.set(part, "MeshContent", Content::from_uri(quad.as_str()));
+		model.set(part, "InitialSize", Vector3::new(4.0, 4.0, 0.05));
+		model.set(part, "TextureContent", Content::from_uri(texture.as_str()));
+		let own = middle(model);
+		assert!(own < 20, "a MeshPart's own texture tilted about {about} degrees reads level 1: {own}");
 	}
 }
 
