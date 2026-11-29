@@ -130,7 +130,24 @@ fn look_at(eye: Vec3, target: Vec3, fov: f32, near: f32) -> Camera {
 	Camera { eye, world, fov, near }
 }
 
+/// A [`CameraSpec`] as a key: its numbers by their bits, so one spec is the same key and nothing else
+/// is (0.0 and -0.0, which place the same camera, are two keys: a draw too many, never one too few).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CameraKey {
+	Orbit { yaw: u32, pitch: u32, distance: Option<u32>, padding: u32, target: Option<[u32; 3]>, fov: u32 },
+	LookAt { eye: [u32; 3], target: [u32; 3], fov: u32 },
+	CFrame { components: [u32; 12], fov: u32, near: Option<u32> },
+}
+
 impl CameraSpec {
+	pub(crate) fn key(&self) -> CameraKey {
+		match self {
+			CameraSpec::Orbit { yaw, pitch, distance, padding, target, fov } => CameraKey::Orbit { yaw: yaw.to_bits(), pitch: pitch.to_bits(), distance: distance.map(f32::to_bits), padding: padding.to_bits(), target: target.map(|target| target.map(f32::to_bits)), fov: fov.to_bits() },
+			CameraSpec::LookAt { eye, target, fov } => CameraKey::LookAt { eye: eye.map(f32::to_bits), target: target.map(f32::to_bits), fov: fov.to_bits() },
+			CameraSpec::CFrame { components, fov, near } => CameraKey::CFrame { components: components.map(f32::to_bits), fov: fov.to_bits(), near: near.map(f32::to_bits) },
+		}
+	}
+
 	pub fn fov(&self) -> f32 {
 		match self {
 			CameraSpec::Orbit { fov, .. } | CameraSpec::LookAt { fov, .. } | CameraSpec::CFrame { fov, .. } => *fov,

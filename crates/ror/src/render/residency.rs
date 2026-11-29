@@ -164,6 +164,11 @@ pub(super) struct ViewGroups {
 }
 
 impl ViewGroups {
+	/// None: for views that bind no material (their layers alone, `ViewRequest::layers_only`).
+	pub fn none() -> Self {
+		Self { groups: HashMap::new() }
+	}
+
 	/// The bind group of a material the views draw.
 	pub fn of(&self, material: &MaterialBinding) -> &wgpu::BindGroup {
 		&self.groups[&(std::ptr::from_ref(material) as usize)]
@@ -418,20 +423,6 @@ impl Renderer {
 		// its depth targets of the kinds the views' passes take next: given back once it is done (the
 		// lease's drop, after the wait below)
 		let lease = self.reuse.lease(&self.gpu);
-		// made the first time, kept in the driver's cache for the next process (render::gpu: made anew,
-		// six of them took 60 ms of each process's first feedback)
-		let mut made = false;
-		for plan in plans {
-			for raster in &plan.rasters {
-				if !self.pipelines.residency_made(raster.samples) {
-					let _ = self.pipelines.residency(device, raster.samples);
-					made = true;
-				}
-			}
-		}
-		if made {
-			self.gpu.save_pipeline_cache();
-		}
 		let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("residency") });
 		encoder.clear_buffer(&buffer, 0, None);
 		for plan in plans {

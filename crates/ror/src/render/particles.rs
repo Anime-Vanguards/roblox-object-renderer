@@ -11,7 +11,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 
 use super::camera::Camera;
-use super::pipelines::{DEPTH_FORMAT, HDR_FORMAT, SAMPLE_COUNTS};
+use super::pipelines::{DEPTH_FORMAT, HDR_FORMAT, Maker, SAMPLE_COUNTS};
 use super::resources::TextureUse;
 use crate::scene::particles::{ParticleEmitter, color_at, cylinder_beyond, number_at};
 use crate::scene::Scene;
@@ -655,19 +655,26 @@ pub fn simulate(emitter: &ParticleEmitter) -> Vec<Particle> {
 
 /// The particle pipelines (per MSAA sample count, and whether the draw's flipbook cross-fades), their
 /// texture bind group layout and sampler; the legacy effects' linear-light pipelines, the composite of
-/// their layer over the scene and the layer of what blends after them laid over that.
+/// their layer over the scene and the layer of what blends after them laid over that. Each pipeline is
+/// made the first time an emitter draws with it.
 pub struct ParticlePipelines {
+	maker: Maker,
 	layout: wgpu::BindGroupLayout,
 	sampler: wgpu::Sampler,
-	pipelines: Vec<(u32, bool, wgpu::RenderPipeline)>,
-	linear: Vec<(u32, bool, wgpu::RenderPipeline)>,
+	module: wgpu::ShaderModule,
+	pipeline_layout: wgpu::PipelineLayout,
+	/// [into the legacy effects' linear-light layer?][sample count][cross-fades?]
+	pipelines: [[[std::sync::OnceLock<wgpu::RenderPipeline>; 2]; SAMPLE_COUNTS.len()]; 2],
 	pub composite_layout: wgpu::BindGroupLayout,
-	pub composite: wgpu::RenderPipeline,
-	pub over: wgpu::RenderPipeline,
+	composite_module: wgpu::ShaderModule,
+	composite_pipeline_layout: wgpu::PipelineLayout,
+	/// `fs_legacy_composite`, `fs_blended_over`
+	composites: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
 }
 
 impl ParticlePipelines {
-	pub fn new(device: &wgpu::Device, frame_layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>) -> Self {
+	pub fn new(maker: Maker, frame_layout: &wgpu::BindGroupLayout) -> Self {
+		let device = &maker.device;
 		let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("particle texture"),
 			entries: &[
@@ -691,39 +698,6 @@ impl ParticlePipelines {
 		});
 		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particle"), source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{PARTICLE}\n{}", super::pipelines::VOXEL_READ).into()) });
 		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("particle"), bind_group_layouts: &[frame_layout, &layout], push_constant_ranges: &[] });
-		// premultiplied in √x; the alpha written is opacity · (1 - LightEmission)
-		let blend = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
-		// legacy effects' layer: premultiplied linear light over the layer, its alpha the transmittance
-		// of what is behind (cleared to 1)
-		let transmittance = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
-		let pipeline = |samples: u32, cross_fade: bool, entry: &str, blend: wgpu::BlendState| {
-			let constants = [("CROSS_FADE", if cross_fade { 1.0 } else { 0.0 })];
-			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-				label: Some(entry),
-				layout: Some(&pipeline_layout),
-				vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_particle"), buffers: &[ParticleVertex::layout()], compilation_options: Default::default() },
-				primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-				depth_stencil: Some(wgpu::DepthStencilState {
-					format: DEPTH_FORMAT,
-					depth_write_enabled: false,
-					depth_compare: wgpu::CompareFunction::GreaterEqual,
-					stencil: Default::default(),
-					bias: Default::default(),
-				}),
-				multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
-				fragment: Some(wgpu::FragmentState {
-					module: &module,
-					entry_point: Some(entry),
-					targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
-					compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
-				}),
-				multiview: None,
-				cache,
-			})
-		};
-		let variants = || SAMPLE_COUNTS.iter().flat_map(|&samples| [(samples, false), (samples, true)]);
-		let pipelines = variants().map(|(samples, cross_fade)| (samples, cross_fade, pipeline(samples, cross_fade, "fs_particle", wgpu::BlendState { color: blend, alpha: blend }))).collect();
-		let linear = variants().map(|(samples, cross_fade)| (samples, cross_fade, pipeline(samples, cross_fade, "fs_particle_linear", wgpu::BlendState { color: blend, alpha: transmittance }))).collect();
 		let texture = |binding: u32| wgpu::BindGroupLayoutEntry {
 			binding,
 			visibility: wgpu::ShaderStages::FRAGMENT,
@@ -733,41 +707,83 @@ impl ParticlePipelines {
 		let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("legacy composite"), entries: &[texture(0), texture(1)] });
 		let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("legacy composite"), source: wgpu::ShaderSource::Wgsl(format!("{}\n{LEGACY}", super::pipelines::FULLSCREEN).into()) });
 		let composite_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("legacy composite"), bind_group_layouts: &[&composite_layout], push_constant_ranges: &[] });
-		let composite_pipeline = |entry: &str| {
-			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+		Self { layout, sampler, module, pipeline_layout, pipelines: Default::default(), composite_layout, composite_module, composite_pipeline_layout, composites: Default::default(), maker }
+	}
+
+	pub fn pipeline(&self, samples: u32, cross_fade: bool) -> &wgpu::RenderPipeline {
+		self.made(samples, cross_fade, false)
+	}
+
+	/// The legacy effects' pipeline into their linear-light layer.
+	pub fn linear(&self, samples: u32, cross_fade: bool) -> &wgpu::RenderPipeline {
+		self.made(samples, cross_fade, true)
+	}
+
+	fn made(&self, samples: u32, cross_fade: bool, linear: bool) -> &wgpu::RenderPipeline {
+		// (a sample count the pipelines are not made for draws with the first's)
+		let index = SAMPLE_COUNTS.iter().position(|&count| count == samples).unwrap_or(0);
+		self.maker.once(&self.pipelines[linear as usize][index][cross_fade as usize], &if linear { "fs_particle_linear" } else { "fs_particle" }, || {
+			// premultiplied in √x; the alpha written is opacity · (1 - LightEmission)
+			let blend = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+			// legacy effects' layer: premultiplied linear light over the layer, its alpha the transmittance
+			// of what is behind (cleared to 1)
+			let transmittance = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+			let (entry, blend) = if linear { ("fs_particle_linear", wgpu::BlendState { color: blend, alpha: transmittance }) } else { ("fs_particle", wgpu::BlendState { color: blend, alpha: blend }) };
+			let constants = [("CROSS_FADE", if cross_fade { 1.0 } else { 0.0 })];
+			self.maker.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 				label: Some(entry),
-				layout: Some(&composite_pipeline_layout),
-				vertex: wgpu::VertexState { module: &composite_module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
+				layout: Some(&self.pipeline_layout),
+				vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_particle"), buffers: &[ParticleVertex::layout()], compilation_options: Default::default() },
+				primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+				depth_stencil: Some(wgpu::DepthStencilState {
+					format: DEPTH_FORMAT,
+					depth_write_enabled: false,
+					depth_compare: wgpu::CompareFunction::GreaterEqual,
+					stencil: Default::default(),
+					bias: Default::default(),
+				}),
+				multisample: wgpu::MultisampleState { count: SAMPLE_COUNTS[index], mask: !0, alpha_to_coverage_enabled: false },
+				fragment: Some(wgpu::FragmentState {
+					module: &self.module,
+					entry_point: Some(entry),
+					targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
+					compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
+				}),
+				multiview: None,
+				cache: self.maker.cache.as_ref(),
+			})
+		})
+	}
+
+	/// The legacy effects' layer composited over the scene.
+	pub fn composite(&self) -> &wgpu::RenderPipeline {
+		self.composited(0, "fs_legacy_composite")
+	}
+
+	/// The layer of what blends after the legacy effects laid over the scene with theirs.
+	pub fn over(&self) -> &wgpu::RenderPipeline {
+		self.composited(1, "fs_blended_over")
+	}
+
+	fn composited(&self, index: usize, entry: &str) -> &wgpu::RenderPipeline {
+		self.maker.once(&self.composites[index], &entry, || {
+			self.maker.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+				label: Some(entry),
+				layout: Some(&self.composite_pipeline_layout),
+				vertex: wgpu::VertexState { module: &self.composite_module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
 				primitive: Default::default(),
 				depth_stencil: None,
 				multisample: Default::default(),
 				fragment: Some(wgpu::FragmentState {
-					module: &composite_module,
+					module: &self.composite_module,
 					entry_point: Some(entry),
 					targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
 					compilation_options: Default::default(),
 				}),
 				multiview: None,
-				cache,
+				cache: self.maker.cache.as_ref(),
 			})
-		};
-		let composite = composite_pipeline("fs_legacy_composite");
-		let over = composite_pipeline("fs_blended_over");
-		Self { layout, sampler, pipelines, linear, composite_layout, composite, over }
-	}
-
-	pub fn pipeline(&self, samples: u32, cross_fade: bool) -> &wgpu::RenderPipeline {
-		Self::find(&self.pipelines, samples, cross_fade)
-	}
-
-	/// The legacy effects' pipeline into their linear-light layer.
-	pub fn linear(&self, samples: u32, cross_fade: bool) -> &wgpu::RenderPipeline {
-		Self::find(&self.linear, samples, cross_fade)
-	}
-
-	fn find(pipelines: &[(u32, bool, wgpu::RenderPipeline)], samples: u32, cross_fade: bool) -> &wgpu::RenderPipeline {
-		let found = pipelines.iter().find(|(count, fades, _)| *count == samples && *fades == cross_fade);
-		&found.or_else(|| pipelines.iter().find(|(_, fades, _)| *fades == cross_fade)).unwrap_or(&pipelines[0]).2
+		})
 	}
 }
 

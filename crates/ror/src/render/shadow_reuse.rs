@@ -23,7 +23,8 @@ const KEPT_MAPS: usize = 8;
 #[derive(Clone)]
 pub(super) struct Maps {
 	pub view: wgpu::TextureView,
-	pub columns: Vec<u32>,
+	/// The sun's atlas: where it holds each cascade (none for a local light's maps)
+	pub places: Vec<super::SunPlace>,
 	pub bytes: u64,
 }
 

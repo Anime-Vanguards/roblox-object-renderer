@@ -1846,6 +1846,13 @@ impl TrailAnchor {
 /// between-frame head or trimming expired / over-length tail points. Reused only when every
 /// [`TrailAnchor`] bit matches identically so `MinLength` decisions never drift with frame order,
 /// density, or thread scheduling while hitting the cache on every moving-part frame.
+///
+/// Of the points that expired it keeps the last one the moment drawn dropped, and the length of the
+/// ribbon behind it (`dropped`): the points before that one are older than Lifetime at every later
+/// moment too, and all they gave was that length, summed in their order. Every point a clip's trail
+/// ever made stayed here before, copied twice a frame and walked again for its length: a frame's work
+/// grew with the clip's length, not with the ribbon's. A Lifetime longer than one the history was cut
+/// for (`cut_for`) would want those points back: the history is then made again from the first frame.
 #[derive(Clone)]
 struct TrailScan {
 	time: f32,
@@ -1860,6 +1867,10 @@ struct TrailScan {
 	points: Vec<TrailPoint>,
 	/// The newest point while it still follows the attachments (MinLength over 0).
 	pending: Option<TrailPoint>,
+	/// The length of the ribbon behind `points[0]`: that of the expired points no longer kept
+	dropped: f32,
+	/// The shortest Lifetime points were let go for (infinite: none were)
+	cut_for: f32,
 }
 
 /// A beam's accumulated `TextureSpeed` scroll through `self.frames[..index]` (excluding the
@@ -3183,7 +3194,8 @@ impl Resolved<'_> {
 				};
 				eye.map_or(min_length, |eye| min_length / crate::render::distance_lod(eye.distance(middle(point))).max(TRAIL_LOD_FLOOR))
 			};
-			let (mut points, mut previous, mut fresh, mut pending, first) = {
+			let lifetime = trail.lifetime.max(0.0);
+			let (mut points, mut previous, mut fresh, mut pending, first, mut dropped_before, mut cut_for) = {
 				let scans = self.trails.lock();
 				match scans.get(&trail.referent) {
 					Some(scan)
@@ -3193,11 +3205,13 @@ impl Resolved<'_> {
 							&& scan.attachment1 == trail.attachment1
 							&& scan.min_length.to_bits() == trail.min_length.to_bits()
 							&& scan.anchor0.bits_eq(&anchor0)
-							&& scan.anchor1.bits_eq(&anchor1) =>
+							&& scan.anchor1.bits_eq(&anchor1)
+							// (the points it let go of are expired under this Lifetime too)
+							&& lifetime <= scan.cut_for =>
 					{
-						(scan.points.clone(), scan.previous, scan.fresh, scan.pending, scan.index)
+						(scan.points.clone(), scan.previous, scan.fresh, scan.pending, scan.index, scan.dropped, scan.cut_for)
 					}
-					_ => (Vec::new(), f32::NEG_INFINITY, true, None, 0usize),
+					_ => (Vec::new(), f32::NEG_INFINITY, true, None, 0usize, 0.0f32, f32::INFINITY),
 				}
 			};
 			#[cfg(test)]
@@ -3213,6 +3227,7 @@ impl Resolved<'_> {
 				if timeline.cleared_between(previous, frame) {
 					points.clear();
 					pending = None;
+					(dropped_before, cut_for) = (0.0, f32::INFINITY);
 				}
 				previous = frame;
 				if !timeline.enabled_at(frame) {
@@ -3230,6 +3245,7 @@ impl Resolved<'_> {
 						let last_skipped = self.frames[next_idx - 1];
 						if timeline.cleared_between(previous, last_skipped) {
 							points.clear();
+							(dropped_before, cut_for) = (0.0, f32::INFINITY);
 						}
 						previous = last_skipped;
 					}
@@ -3264,22 +3280,8 @@ impl Resolved<'_> {
 				fresh = false;
 				points.push(point);
 			}
-			self.trails.lock().insert(
-				trail.referent,
-				TrailScan {
-					time,
-					index: self.frames.len(),
-					attachment0: trail.attachment0,
-					attachment1: trail.attachment1,
-					anchor0,
-					anchor1,
-					min_length: trail.min_length,
-					previous,
-					fresh,
-					points: points.clone(),
-					pending,
-				},
-			);
+			// (the history kept for the next frame: these, less what this moment drops below)
+			let scanned = points.len();
 			// the head follows the attachments while enabled, unless the very next grid frame disables or
 			// clears the trail (a pooled part parked offscreen on its disable frame must not pull the head
 			// partway to the park position at moments just before that frame)
@@ -3303,10 +3305,16 @@ impl Resolved<'_> {
 				}
 			}
 			// points older than Lifetime are gone
-			let lifetime = trail.lifetime.max(0.0);
-			let mut dropped = 0.0;
+			let mut dropped = dropped_before;
 			let mut drop_count = 0usize;
+			// the last of the history's points dropped here, and the ribbon's length behind it: the history
+			// starts there from now on (TrailScan). Its own length to the point after it is not kept: that
+			// point may be the head, which moves
+			let mut kept_from = (0usize, dropped_before);
 			while points.len() - drop_count > 1 && time - points[drop_count].time > lifetime {
+				if drop_count < scanned {
+					kept_from = (drop_count, dropped);
+				}
 				let gone = &points[drop_count];
 				let next = &points[drop_count + 1];
 				if !next.starts_strip {
@@ -3314,6 +3322,27 @@ impl Resolved<'_> {
 				}
 				drop_count += 1;
 			}
+			if kept_from.0 > 0 {
+				cut_for = cut_for.min(lifetime);
+			}
+			self.trails.lock().insert(
+				trail.referent,
+				TrailScan {
+					time,
+					index: self.frames.len(),
+					attachment0: trail.attachment0,
+					attachment1: trail.attachment1,
+					anchor0,
+					anchor1,
+					min_length: trail.min_length,
+					previous,
+					fresh,
+					points: points[kept_from.0..scanned].to_vec(),
+					pending,
+					dropped: kept_from.1,
+					cut_for,
+				},
+			);
 			if drop_count > 0 {
 				points.drain(..drop_count);
 				points[0].starts_strip = true;
@@ -5771,6 +5800,85 @@ mod tests {
 		assert_eq!(png_clip, png_alone, "full video clip trail PNG must match alone byte-for-byte");
 
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A trail's kept history lets go of the points that expired, and its frames stay the ones a moment
+	/// resolved alone has: the same points and the same dropped length, bit for bit, with MinLength and
+	/// without, while Lifetime shrinks, and once it grows past the one the history was cut for (the
+	/// history is then made again from the first frame).
+	#[test]
+	fn a_trail_s_history_keeps_no_expired_points() {
+		use crate::scene::build::{ModelBuilder, PartSpec, cframe};
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::Variant;
+
+		for min_length in [0.0f32, 0.1] {
+			let mut model = ModelBuilder::new("TrailHistory");
+			let mover = model.part(&PartSpec { name: "Mover".into(), size: Vec3::splat(0.5), ..Default::default() });
+			let attachment = |model: &mut ModelBuilder, name: &str, y: f32| model.child(mover, InstanceBuilder::new("Attachment").with_name(name).with_property("CFrame", Variant::CFrame(cframe(Affine3A::from_translation(Vec3::new(0.0, y, 0.0))))));
+			let (a0, a1) = (attachment(&mut model, "A0", -1.0), attachment(&mut model, "A1", 1.0));
+			let trail = model.child(
+				mover,
+				InstanceBuilder::new("Trail")
+					.with_name("Ribbon")
+					.with_property("Attachment0", Variant::Ref(a0))
+					.with_property("Attachment1", Variant::Ref(a1))
+					.with_property("Enabled", true)
+					.with_property("Lifetime", 0.2f32)
+					.with_property("MinLength", min_length),
+			);
+			let doc_base = model.into_document();
+			// two seconds along a wavy line, 20 studs a second: a point a frame
+			let keys = (0..=120)
+				.map(|step| {
+					let t = step as f32 / 60.0;
+					MotionKey { at: t, cframe: vec![-20.0 + 20.0 * t, (t * 4.0).sin(), (t * 3.0).cos(), 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], easing: None, direction: None }
+				})
+				.collect();
+			let playback = Playback { motion: vec![Motion { target: "TrailHistory.Mover".into(), keys, ..Default::default() }], ..Default::default() };
+			let with_lifetime = |document: &mut Document, lifetime: f32| {
+				document.dom.get_by_ref_mut(trail).unwrap().properties.insert(rbx_dom_weak::ustr("Lifetime"), Variant::Float32(lifetime));
+			};
+			// the trail at a moment resolved alone
+			let alone = |time: f32, lifetime: f32| {
+				let mut document = doc_base.copy();
+				with_lifetime(&mut document, lifetime);
+				let resolved = playback.resolve_at(&document, time).unwrap();
+				let undo = resolved.apply_state(&mut document).unwrap();
+				let mut scene = crate::scene::extract::extract(&document);
+				resolved.apply_history(&document, &mut scene);
+				undo.restore(&mut document);
+				scene.trails.remove(0)
+			};
+			let mut document = doc_base.copy();
+			let mut resolved = playback.resolve_at(&document, 0.0).unwrap();
+			let (mut most_kept, mut most_live, mut made) = (0, 0, 0);
+			for frame in 0..=120 {
+				let time = frame as f32 / 60.0;
+				// Lifetime shrinks, then grows past what the history was cut for
+				let lifetime = match frame {
+					0..=59 => 0.2,
+					60..=89 => 0.1,
+					_ => 0.5,
+				};
+				with_lifetime(&mut document, lifetime);
+				assert!(resolved.at(time));
+				let undo = resolved.apply_state(&mut document).unwrap();
+				let mut scene = crate::scene::extract::extract(&document);
+				resolved.apply_history(&document, &mut scene);
+				undo.restore(&mut document);
+				let (stepped, alone) = (&scene.trails[0], alone(time, lifetime));
+				assert_eq!(stepped.points, alone.points, "the trail's points at {time} (Lifetime {lifetime}, MinLength {min_length})");
+				assert_eq!(stepped.dropped_length.to_bits(), alone.dropped_length.to_bits(), "the trail's dropped length at {time}: {} and {} alone", stepped.dropped_length, alone.dropped_length);
+				let kept = resolved.trails.lock().get(&trail).map_or(0, |scan| scan.points.len());
+				assert!(kept <= stepped.points.len() + 1, "{kept} points kept at {time} for a trail of {}", stepped.points.len());
+				(most_kept, most_live) = (most_kept.max(kept), most_live.max(stepped.points.len()));
+				made = made.max(frame + 1);
+			}
+			assert!(most_live >= 20 && most_kept <= most_live + 1 && most_kept < made / 2, "MinLength {min_length}: {most_kept} points kept at most, {most_live} drawn at most, {made} frames");
+			assert!(resolved.trails.lock().get(&trail).is_some_and(|scan| scan.dropped > 0.0 && scan.cut_for == 0.5), "the history was cut for the Lifetime it ended with");
+			assert_eq!(resolved.trail_full_scans.load(std::sync::atomic::Ordering::Relaxed), 2, "the history is made once, and once more when Lifetime grew past the one it was cut for");
+		}
 	}
 
 	/// Legacy `Fire` expands into two `ParticleEmitter` systems (flame + secondary wisps) sharing one

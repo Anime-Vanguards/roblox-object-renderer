@@ -1,4 +1,8 @@
-//! Bind group layouts and render pipelines, created once per process.
+//! Bind group layouts, made with a device's first renderer, and render pipelines, each made the first
+//! time something draws with it ([`Key`]).
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use super::geometry::Vertex;
 
@@ -40,7 +44,262 @@ pub const AO_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// The ambient occlusion's multisampled prepass (render::ao, `samples` in ROR_TUNE_AO)
 pub const AO_SAMPLES: u32 = 4;
 
+/// One of the renderer's own render pipelines, made the first time something draws with it
+/// ([`Pipelines::get`]). A device's first renderer made every one of them, and the effects' beside
+/// (82 in all: 3.7-5.1 s of a GPU driver's compiles on a new pipeline cache, minutes of a software
+/// adapter's on a new one), where two views of fixtures/shapes.rbxmx draw with 17.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+	/// Local lights' shadow depth, both faces (double-sided casters)
+	Shadow,
+	/// The same culling back faces
+	LightShadow,
+	/// The sun's cascades: depth from the sun (no bias; both faces of double-sided casters, the faces
+	/// turned towards the sun of the rest: `SunDepthFront`), its warped moments blurred along rows,
+	/// then along columns into the atlas (shadow_blur.wgsl)
+	SunDepth,
+	SunDepthFront,
+	SunMoments,
+	SunBlur,
+	/// The ambient occlusion after its prepass (render::ao): the multisampled prepass resolved to one
+	/// sample per pixel, the occlusion, its blur, and the compute blur's result written to the occlusion
+	/// as the blur would
+	AoResolve,
+	Ao,
+	AoBlur,
+	AoBlurred,
+	BloomExtract,
+	BloomDown,
+	BloomBlur,
+	BloomUp,
+	BloomBlurAdd,
+	Resolve,
+	/// The opaque parts' depth from the camera, single-sampled, for ForceField's contact glow and soft
+	/// particles (double-sided parts'?)
+	SceneDepth(bool),
+	/// The same for parts that write depth where their texels are opaque (`fs_cutout_prepass`)
+	SceneDepthCutout(bool),
+	/// The same for parts drawn by coverage, where they cover 2 or more samples (`fs_coverage_prepass`)
+	SceneDepthCoverage(bool),
+	/// The ambient occlusion's inputs drawn from the opaque parts (double-sided parts'?)
+	AoPrepass(bool),
+	/// The same for the parts drawn by coverage, where they cover every sample
+	/// (`fs_ao_prepass_coverage`)
+	AoPrepassCoverage(bool),
+	/// The same into multisampled targets (normals and depth; `fs_ao_prepass_samples`), resolved by
+	/// `AoResolve`
+	AoPrepassSamples(bool),
+	AoPrepassCoverageSamples(bool),
+	/// A window's world (ViewRequest::opaque_share): the share of each pixel's samples an opaque
+	/// surface covers, from its depth (a multisampled depth's?)
+	OpaqueShare(bool),
+	/// The parts, per MSAA sample count: (samples, double-sided parts'?)
+	Opaque(u32, bool),
+	Transparent(u32, bool),
+	/// Transparent Glass (`fs_glass`, replacing what is behind it, writing its depth)
+	Glass(u32, bool),
+	/// Depth alone where a transparent part is opaque (`fs_cutout_depth`), after its colour
+	CutoutDepth(u32, bool),
+	/// A part at Transparency 0 whose SurfaceAppearance is in AlphaMode Transparency covering its
+	/// alpha's share of the samples (`fs_coverage`, multisampled targets)
+	Coverage(u32, bool),
+	/// Decals over their (already drawn) part: equal-or-nearer depth, blended, no depth writes;
+	/// (samples, on a posed skinned mesh, projected from its bind pose: a second vertex buffer, the bind
+	/// mesh's, `vs_decal_bind`?)
+	Decal(u32, bool),
+	Sky(u32),
+}
+
+impl Key {
+	/// How many there are ([`Key::index`]).
+	const COUNT: usize = 58;
+
+	/// With a sample count the pipelines are made for: one [`SAMPLE_COUNTS`] lacks draws with the
+	/// first's.
+	fn listed(self) -> Self {
+		let listed = |samples: u32| if SAMPLE_COUNTS.contains(&samples) { samples } else { SAMPLE_COUNTS[0] };
+		match self {
+			Key::Opaque(samples, double_sided) => Key::Opaque(listed(samples), double_sided),
+			Key::Transparent(samples, double_sided) => Key::Transparent(listed(samples), double_sided),
+			Key::Glass(samples, double_sided) => Key::Glass(listed(samples), double_sided),
+			Key::CutoutDepth(samples, double_sided) => Key::CutoutDepth(listed(samples), double_sided),
+			Key::Coverage(samples, double_sided) => Key::Coverage(listed(samples), double_sided),
+			Key::Decal(samples, bind_pose) => Key::Decal(listed(samples), bind_pose),
+			Key::Sky(samples) => Key::Sky(listed(samples)),
+			other => other,
+		}
+	}
+
+	/// Its place among the pipelines kept (a [`Key::listed`] one's).
+	fn index(self) -> usize {
+		let sample = |samples: u32| SAMPLE_COUNTS.iter().position(|&count| count == samples).unwrap_or(0);
+		match self {
+			Key::Shadow => 0,
+			Key::LightShadow => 1,
+			Key::SunDepth => 2,
+			Key::SunDepthFront => 3,
+			Key::SunMoments => 4,
+			Key::SunBlur => 5,
+			Key::AoResolve => 6,
+			Key::Ao => 7,
+			Key::AoBlur => 8,
+			Key::AoBlurred => 9,
+			Key::BloomExtract => 10,
+			Key::BloomDown => 11,
+			Key::BloomBlur => 12,
+			Key::BloomUp => 13,
+			Key::BloomBlurAdd => 14,
+			Key::Resolve => 15,
+			Key::SceneDepth(double_sided) => 16 + double_sided as usize,
+			Key::SceneDepthCutout(double_sided) => 18 + double_sided as usize,
+			Key::SceneDepthCoverage(double_sided) => 20 + double_sided as usize,
+			Key::AoPrepass(double_sided) => 22 + double_sided as usize,
+			Key::AoPrepassCoverage(double_sided) => 24 + double_sided as usize,
+			Key::AoPrepassSamples(double_sided) => 26 + double_sided as usize,
+			Key::AoPrepassCoverageSamples(double_sided) => 28 + double_sided as usize,
+			Key::OpaqueShare(multisampled) => 30 + multisampled as usize,
+			Key::Opaque(samples, double_sided) => 32 + sample(samples) * 2 + double_sided as usize,
+			Key::Transparent(samples, double_sided) => 36 + sample(samples) * 2 + double_sided as usize,
+			Key::Glass(samples, double_sided) => 40 + sample(samples) * 2 + double_sided as usize,
+			Key::CutoutDepth(samples, double_sided) => 44 + sample(samples) * 2 + double_sided as usize,
+			Key::Coverage(samples, double_sided) => 48 + sample(samples) * 2 + double_sided as usize,
+			Key::Decal(samples, bind_pose) => 52 + sample(samples) * 2 + bind_pose as usize,
+			Key::Sky(samples) => 56 + sample(samples),
+		}
+	}
+
+	/// Every key.
+	#[cfg(test)]
+	pub fn all() -> Vec<Key> {
+		let mut keys = vec![
+			Key::Shadow,
+			Key::LightShadow,
+			Key::SunDepth,
+			Key::SunDepthFront,
+			Key::SunMoments,
+			Key::SunBlur,
+			Key::AoResolve,
+			Key::Ao,
+			Key::AoBlur,
+			Key::AoBlurred,
+			Key::BloomExtract,
+			Key::BloomDown,
+			Key::BloomBlur,
+			Key::BloomUp,
+			Key::BloomBlurAdd,
+			Key::Resolve,
+		];
+		for flag in [false, true] {
+			keys.extend([Key::SceneDepth(flag), Key::SceneDepthCutout(flag), Key::SceneDepthCoverage(flag), Key::AoPrepass(flag), Key::AoPrepassCoverage(flag), Key::AoPrepassSamples(flag), Key::AoPrepassCoverageSamples(flag), Key::OpaqueShare(flag)]);
+			for samples in SAMPLE_COUNTS {
+				keys.extend([Key::Opaque(samples, flag), Key::Transparent(samples, flag), Key::Glass(samples, flag), Key::CutoutDepth(samples, flag), Key::Coverage(samples, flag), Key::Decal(samples, flag)]);
+			}
+		}
+		keys.extend(SAMPLE_COUNTS.map(Key::Sky));
+		keys
+	}
+}
+
+/// A shader module, made with the first pipeline of its.
+#[derive(Clone, Copy)]
+enum Module {
+	Mesh,
+	Sky,
+	Resolve,
+	Bloom,
+	Ao,
+	SunBlur,
+	OpaqueShare,
+}
+
+/// What a view is about to draw with, for [`Pipelines::ensure`].
+#[derive(Default)]
+pub struct Wanted {
+	pub keys: Vec<Key>,
+	/// The ambient occlusion's blur as a compute pass ([`Pipelines::ao_blur_tile`])
+	pub ao_blur_tile: bool,
+}
+
+/// What the effects make their pipelines with (render::post, beams, particles, guis): each the first
+/// time something draws with it, counted with the device's ([`Pipelines::get`]).
+#[derive(Clone)]
+pub struct Maker {
+	pub device: wgpu::Device,
+	pub cache: Option<wgpu::PipelineCache>,
+	made: Arc<AtomicU64>,
+}
+
+impl Maker {
+	pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>, made: &Arc<AtomicU64>) -> Self {
+		Self { device: device.clone(), cache: cache.cloned(), made: made.clone() }
+	}
+
+	/// The pipeline kept in `slot`, made by `make` when nothing drew with it yet (`label`: its name in
+	/// a profile, [`making`]).
+	pub fn once<'a>(&self, slot: &'a OnceLock<wgpu::RenderPipeline>, label: &dyn std::fmt::Debug, make: impl FnOnce() -> wgpu::RenderPipeline) -> &'a wgpu::RenderPipeline {
+		slot.get_or_init(|| {
+			let _making = making(&self.made, label);
+			make()
+		})
+	}
+}
+
+/// A pipeline (or a pass's few) being made on its device: counted as made ([`Maker`]) once the returned
+/// value is dropped, after the driver has it (a count that ran ahead had the views that ended meanwhile
+/// save the driver's cache without it, and its own views find nothing new to save). `ROR_PROFILE`:
+/// says then which it was and what its making took, so a run shows the pipelines it makes and what
+/// each costs (a software adapter's, and DX12's on any GPU, compile their shaders in every process).
+pub(super) fn making<'a>(made: &'a AtomicU64, label: &'a dyn std::fmt::Debug) -> Making<'a> {
+	Making { made, profile: std::env::var_os("ROR_PROFILE").is_some().then(|| (label, std::time::Instant::now())) }
+}
+
+pub(super) struct Making<'a> {
+	made: &'a AtomicU64,
+	profile: Option<(&'a dyn std::fmt::Debug, std::time::Instant)>,
+}
+
+impl Drop for Making<'_> {
+	fn drop(&mut self) {
+		if let Some((label, start)) = self.profile {
+			eprintln!("profile: pipeline {label:?} made in {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+		}
+		self.made.fetch_add(1, Ordering::Release);
+	}
+}
+
+/// The pipelines of one kind of effect (the post effects', beams' and trails', particles', GUIs'): their
+/// layouts and their shader module made the first time a view draws one of the kind, each pipeline the
+/// first time something draws with it.
+pub struct Lazy<T> {
+	made: OnceLock<T>,
+	make: Box<dyn Fn() -> T + Send + Sync>,
+}
+
+impl<T> Lazy<T> {
+	pub fn new(make: impl Fn() -> T + Send + Sync + 'static) -> Self {
+		Self { made: OnceLock::new(), make: Box::new(make) }
+	}
+
+	/// Whether a view drew one of the kind already.
+	#[cfg(test)]
+	pub fn is_made(&self) -> bool {
+		self.made.get().is_some()
+	}
+}
+
+impl<T> std::ops::Deref for Lazy<T> {
+	type Target = T;
+
+	fn deref(&self) -> &T {
+		self.made.get_or_init(|| (self.make)())
+	}
+}
+
 pub struct Pipelines {
+	device: wgpu::Device,
+	cache: Option<wgpu::PipelineCache>,
+	/// Counts the pipelines made on the device (render::gpu::Gpu::save_pipeline_cache)
+	made: Arc<AtomicU64>,
 	pub frame_layout: wgpu::BindGroupLayout,
 	pub material_layout: wgpu::BindGroupLayout,
 	pub sky_layout: wgpu::BindGroupLayout,
@@ -48,101 +307,52 @@ pub struct Pipelines {
 	pub bloom_layout: wgpu::BindGroupLayout,
 	/// fs_blur_add: the input and the level it is added to
 	pub bloom_pair_layout: wgpu::BindGroupLayout,
-	/// The ambient occlusion: its inputs drawn from the opaque parts (single-sided, double-sided),
-	/// the occlusion and its blur (render::ao)
+	/// The ambient occlusion: its inputs drawn from the opaque parts, the occlusion and its blur
+	/// (render::ao)
 	pub ao_layout: wgpu::BindGroupLayout,
-	pub ao_prepass: (wgpu::RenderPipeline, wgpu::RenderPipeline),
-	/// The same for the parts drawn by coverage, where they cover every sample
-	/// (`fs_ao_prepass_coverage`)
-	pub ao_prepass_coverage: (wgpu::RenderPipeline, wgpu::RenderPipeline),
-	/// The same into multisampled targets (normals and depth; `fs_ao_prepass_samples`), resolved to
-	/// one sample per pixel by `ao_resolve` (render::ao)
-	pub ao_prepass_samples: (wgpu::RenderPipeline, wgpu::RenderPipeline),
-	pub ao_prepass_coverage_samples: (wgpu::RenderPipeline, wgpu::RenderPipeline),
 	pub ao_resolve_layout: wgpu::BindGroupLayout,
-	pub ao_resolve: wgpu::RenderPipeline,
-	pub ao: wgpu::RenderPipeline,
-	pub ao_blur: wgpu::RenderPipeline,
 	/// The blur as a compute pass over 16 x 16 tiles kept in workgroup memory, into an
-	/// [`AO_BLURRED_FORMAT`] target `ao_blurred` writes to the occlusion as `ao_blur` would (render::ao)
+	/// [`AO_BLURRED_FORMAT`] target `Key::AoBlurred` writes to the occlusion as `Key::AoBlur` would
+	/// (render::ao)
 	pub ao_blur_tile_layout: wgpu::BindGroupLayout,
-	pub ao_blur_tile: wgpu::ComputePipeline,
-	pub ao_blurred: wgpu::RenderPipeline,
-	ao_module: wgpu::ShaderModule,
-	/// A clip's occlusion kept between frames (render::ao::AoHistory), made the first time one is kept
-	ao_history: std::sync::OnceLock<AoHistoryPipelines>,
-	pub bloom_extract: wgpu::RenderPipeline,
-	pub bloom_down: wgpu::RenderPipeline,
-	pub bloom_blur: wgpu::RenderPipeline,
-	pub bloom_up: wgpu::RenderPipeline,
-	pub bloom_blur_add: wgpu::RenderPipeline,
-	pub shadow: wgpu::RenderPipeline,
-	/// The sun's cascades: depth from the sun (no bias; both faces of double-sided casters, the faces
-	/// turned towards the sun of the rest: `sun_depth_front`), its warped moments blurred along rows,
-	/// then along columns into the atlas (shadow_blur.wgsl)
-	pub sun_depth: wgpu::RenderPipeline,
-	pub sun_depth_front: wgpu::RenderPipeline,
 	pub sun_moments_layout: wgpu::BindGroupLayout,
-	pub sun_moments: wgpu::RenderPipeline,
 	pub sun_blur_layout: wgpu::BindGroupLayout,
-	pub sun_blur: wgpu::RenderPipeline,
-	/// The shadow pass culling back faces (local lights)
-	pub light_shadow: wgpu::RenderPipeline,
-	/// `light_shadow` and `shadow` for a SurfaceLight's six faces, leaving out what is behind its face
-	/// (`fs_shadow_clip`), made the first time one casts
-	light_shadow_clip: std::sync::OnceLock<[wgpu::RenderPipeline; 2]>,
-	/// The frame's bind group alone (the shadow passes' layout)
-	shadow_pipeline_layout: wgpu::PipelineLayout,
-	/// The same four for parts whose colour map's alpha cuts their shadow (`fs_shadow_cutout`), made the
-	/// first time one casts: the sun's single- and double-sided, local lights' single- and double-sided
-	shadow_cutout: std::sync::OnceLock<[wgpu::RenderPipeline; 4]>,
-	/// The frame's and a material's bind groups (the shadow cutout's layout)
-	mesh_pipeline_layout: wgpu::PipelineLayout,
-	/// The opaque parts' depth from the camera, single-sampled, for ForceField's contact glow and soft
-	/// particles: (single-sided, double-sided)
-	pub scene_depth: (wgpu::RenderPipeline, wgpu::RenderPipeline),
-	/// The same for parts that write depth where their texels are opaque (`fs_cutout_prepass`)
-	pub scene_depth_cutout: (wgpu::RenderPipeline, wgpu::RenderPipeline),
-	/// The same for parts drawn by coverage, where they cover 2 or more samples (`fs_coverage_prepass`)
-	pub scene_depth_coverage: (wgpu::RenderPipeline, wgpu::RenderPipeline),
-	/// Opaque pipelines per MSAA sample count: (single-sided, double-sided)
-	pub opaque: Vec<(u32, wgpu::RenderPipeline, wgpu::RenderPipeline)>,
-	pub transparent: Vec<(u32, wgpu::RenderPipeline, wgpu::RenderPipeline)>,
-	/// Transparent Glass (`fs_glass`, replacing what is behind it, writing its depth): (single-sided,
-	/// double-sided)
-	pub glass: Vec<(u32, wgpu::RenderPipeline, wgpu::RenderPipeline)>,
-	/// Depth alone where a transparent part is opaque (`fs_cutout_depth`), after its colour:
-	/// (single-sided, double-sided)
-	pub cutout_depth: Vec<(u32, wgpu::RenderPipeline, wgpu::RenderPipeline)>,
-	/// A part at Transparency 0 whose SurfaceAppearance is in AlphaMode Transparency covering its
-	/// alpha's share of the samples (`fs_coverage`, multisampled targets): (single-sided, double-sided)
-	pub coverage: Vec<(u32, wgpu::RenderPipeline, wgpu::RenderPipeline)>,
-	/// Decals over their (already drawn) part: equal-or-nearer depth, blended, no depth writes
-	pub decal: Vec<(u32, wgpu::RenderPipeline)>,
-	/// The same on a posed skinned mesh, projected from its bind pose (a second vertex buffer, the bind
-	/// mesh's: `vs_decal_bind`)
-	pub decal_bind: Vec<(u32, wgpu::RenderPipeline)>,
-	pub sky: Vec<(u32, wgpu::RenderPipeline)>,
-	/// The sky's module and layout, for Terrain Clouds' passes (`clouds`)
-	sky_module: wgpu::ShaderModule,
-	sky_pipeline_layout: wgpu::PipelineLayout,
-	/// Terrain Clouds' march into their reduced buffer and its blur (sky.wgsl `fs_clouds`,
-	/// `fs_cloud_blur`), made the first time a view draws them
-	clouds: std::sync::OnceLock<[wgpu::RenderPipeline; 2]>,
 	/// Texture residency's feedback (render::residency): a material's sampler and maps' sizes and
 	/// slots, and the buffer the fragments record into
 	pub residency_material_layout: wgpu::BindGroupLayout,
 	pub residency_layout: wgpu::BindGroupLayout,
+	/// A window's world's opaque share (`Key::OpaqueShare`): its depth, single-sampled and multisampled
+	opaque_share_layouts: [wgpu::BindGroupLayout; 2],
+	/// The frame's bind group alone (the shadow passes' layout)
+	shadow_pipeline_layout: wgpu::PipelineLayout,
+	/// The frame's and a material's bind groups
+	mesh_pipeline_layout: wgpu::PipelineLayout,
+	/// The sky's layout, Terrain Clouds' passes' too (`clouds`)
+	sky_pipeline_layout: wgpu::PipelineLayout,
 	residency_pipeline_layout: wgpu::PipelineLayout,
-	mesh_module: wgpu::ShaderModule,
-	cache: Option<wgpu::PipelineCache>,
-	/// Its pipelines per sample count (`SAMPLE_COUNTS`), made the first time a view reads levels:
+	resolve_pipeline_layout: wgpu::PipelineLayout,
+	bloom_pipeline_layout: wgpu::PipelineLayout,
+	bloom_pair_pipeline_layout: wgpu::PipelineLayout,
+	ao_resolve_pipeline_layout: wgpu::PipelineLayout,
+	ao_pipeline_layout: wgpu::PipelineLayout,
+	ao_blur_tile_pipeline_layout: wgpu::PipelineLayout,
+	modules: [OnceLock<wgpu::ShaderModule>; 7],
+	pipelines: [OnceLock<wgpu::RenderPipeline>; Key::COUNT],
+	ao_blur_tile: OnceLock<wgpu::ComputePipeline>,
+	/// A clip's occlusion kept between frames (render::ao::AoHistory), made the first time one is kept
+	ao_history: OnceLock<AoHistoryPipelines>,
+	/// `Key::LightShadow` and `Key::Shadow` for a SurfaceLight's six faces, leaving out what is behind
+	/// its face (`fs_shadow_clip`), made the first time one casts
+	light_shadow_clip: OnceLock<[wgpu::RenderPipeline; 2]>,
+	/// The same four for parts whose colour map's alpha cuts their shadow (`fs_shadow_cutout`), made the
+	/// first time one casts: the sun's single- and double-sided, local lights' single- and double-sided
+	shadow_cutout: OnceLock<[wgpu::RenderPipeline; 4]>,
+	/// Terrain Clouds' march into their reduced buffer and its blur (sky.wgsl `fs_clouds`,
+	/// `fs_cloud_blur`), made the first time a view draws them
+	clouds: OnceLock<[wgpu::RenderPipeline; 2]>,
+	/// Residency's pipelines per sample count (`SAMPLE_COUNTS`), made the first time a view reads levels:
 	/// surfaces, decals, decals on posed skinned meshes (`fs_residency`, `fs_residency_decal`)
-	residency: [std::sync::OnceLock<[wgpu::RenderPipeline; 3]>; 2],
-	pub resolve: wgpu::RenderPipeline,
-	/// A window's world (ViewRequest::opaque_share): the share of each pixel's samples an opaque
-	/// surface covers, from its depth; (layout, pipeline) single-sampled and multisampled
-	pub opaque_share: [(wgpu::BindGroupLayout, wgpu::RenderPipeline); 2],
+	residency: [OnceLock<[wgpu::RenderPipeline; 3]>; 2],
 }
 
 // WebGPU guarantees 1 and 4 for every render format; 8 is adapter-specific
@@ -171,7 +381,9 @@ fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLay
 }
 
 impl Pipelines {
-	pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+	/// The layouts the passes bind by: no pipeline yet and no shader module ([`Pipelines::get`]). `made`
+	/// counts the pipelines made on the device.
+	pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>, made: Arc<AtomicU64>) -> Self {
 		let float = wgpu::TextureSampleType::Float { filterable: true };
 		let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("frame"),
@@ -275,26 +487,6 @@ impl Pipelines {
 			],
 		});
 
-		let mesh_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-			label: Some("mesh"),
-			source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{SHADOW}\n{LIGHTS}\n{MESH}\n{VOXEL_READ}").into()),
-		});
-		let sky_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-			label: Some("sky"),
-			source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{FULLSCREEN}\n{CLOUDS}\n{SKY}").into()),
-		});
-		let resolve_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-			label: Some("resolve"),
-			source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{FULLSCREEN}\n{RESOLVE}").into()),
-		});
-		let bloom_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-			label: Some("bloom"),
-			source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{FULLSCREEN}\n{BLOOM}").into()),
-		});
-		let ao_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-			label: Some("ao"),
-			source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{FULLSCREEN}\n{AO}").into()),
-		});
 		let ao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("ao"),
 			entries: &[
@@ -334,11 +526,6 @@ impl Pipelines {
 			label: Some("sun blur"),
 			entries: &[buffer_entry(0, wgpu::BufferBindingType::Uniform), texture_entry(2, wgpu::TextureViewDimension::D2, unfiltered)],
 		});
-		let sun_blur_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-			label: Some("sun blur"),
-			source: wgpu::ShaderSource::Wgsl(format!("{FULLSCREEN}\n{SHADOW_BLUR}").into()),
-		});
-
 		let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
 			label: Some("mesh"),
 			bind_group_layouts: &[&frame_layout, &material_layout],
@@ -378,202 +565,8 @@ impl Pipelines {
 			push_constant_ranges: &[],
 		});
 
-		let shadow_pipeline = |cull: Option<wgpu::Face>| {
-			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-				label: Some("shadow"),
-				layout: Some(&shadow_layout),
-				vertex: wgpu::VertexState {
-					module: &mesh_module,
-					entry_point: Some("vs_shadow"),
-					buffers: &[Vertex::layout()],
-					compilation_options: Default::default(),
-				},
-				primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
-				depth_stencil: Some(wgpu::DepthStencilState {
-					format: SHADOW_FORMAT,
-					depth_write_enabled: true,
-					depth_compare: wgpu::CompareFunction::LessEqual,
-					stencil: Default::default(),
-					bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
-				}),
-				multisample: Default::default(),
-				fragment: None,
-				multiview: None,
-				cache,
-			})
-		};
-		let sun_depth_pipeline = |cull: Option<wgpu::Face>| {
-			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-				label: Some("sun depth"),
-				layout: Some(&shadow_layout),
-				vertex: wgpu::VertexState { module: &mesh_module, entry_point: Some("vs_shadow"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
-				primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
-				depth_stencil: Some(wgpu::DepthStencilState {
-					format: SHADOW_FORMAT,
-					depth_write_enabled: true,
-					depth_compare: wgpu::CompareFunction::LessEqual,
-					stencil: Default::default(),
-					bias: Default::default(),
-				}),
-				multisample: Default::default(),
-				fragment: None,
-				multiview: None,
-				cache,
-			})
-		};
-		let sun_pass = |label: &str, layout: &wgpu::BindGroupLayout, entry: &str| {
-			let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[layout], push_constant_ranges: &[] });
-			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-				label: Some(label),
-				layout: Some(&pipeline_layout),
-				vertex: wgpu::VertexState { module: &sun_blur_module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
-				primitive: wgpu::PrimitiveState::default(),
-				depth_stencil: None,
-				multisample: Default::default(),
-				fragment: Some(wgpu::FragmentState {
-					module: &sun_blur_module,
-					entry_point: Some(entry),
-					targets: &[Some(wgpu::ColorTargetState { format: SUN_MOMENTS_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-					compilation_options: Default::default(),
-				}),
-				multiview: None,
-				cache,
-			})
-		};
-		let scene_depth_pipeline = |cull: Option<wgpu::Face>| {
-			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-				label: Some("scene depth"),
-				layout: Some(&shadow_layout),
-				vertex: wgpu::VertexState { module: &mesh_module, entry_point: Some("vs_main"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
-				primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
-				depth_stencil: Some(wgpu::DepthStencilState {
-					format: DEPTH_FORMAT,
-					depth_write_enabled: true,
-					depth_compare: wgpu::CompareFunction::GreaterEqual,
-					stencil: Default::default(),
-					bias: Default::default(),
-				}),
-				multisample: Default::default(),
-				fragment: None,
-				multiview: None,
-				cache,
-			})
-		};
-		let scene_depth_cutout_pipeline = |cull: Option<wgpu::Face>, entry: &str| {
-			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-				label: Some("scene depth cutout"),
-				layout: Some(&mesh_layout),
-				vertex: wgpu::VertexState { module: &mesh_module, entry_point: Some("vs_main"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
-				primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
-				depth_stencil: Some(wgpu::DepthStencilState {
-					format: DEPTH_FORMAT,
-					depth_write_enabled: true,
-					depth_compare: wgpu::CompareFunction::GreaterEqual,
-					stencil: Default::default(),
-					bias: Default::default(),
-				}),
-				multisample: Default::default(),
-				fragment: Some(wgpu::FragmentState { module: &mesh_module, entry_point: Some(entry), targets: &[], compilation_options: Default::default() }),
-				multiview: None,
-				cache,
-			})
-		};
-
-		let bind_buffers = [Vertex::layout(), Vertex::bind_layout()];
-		let mesh_pipeline_from = |vertex: &str, buffers: &[wgpu::VertexBufferLayout], samples: u32, entry: &str, cull: Option<wgpu::Face>, blend: Option<wgpu::BlendState>, write_depth: bool, write_mask: wgpu::ColorWrites| {
-			let depth_compare = wgpu::CompareFunction::GreaterEqual;
-			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-				label: Some(entry),
-				layout: Some(&mesh_layout),
-				vertex: wgpu::VertexState { module: &mesh_module, entry_point: Some(vertex), buffers, compilation_options: Default::default() },
-				primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
-				depth_stencil: Some(wgpu::DepthStencilState {
-					format: DEPTH_FORMAT,
-					depth_write_enabled: write_depth,
-					depth_compare,
-					stencil: Default::default(),
-					bias: Default::default(),
-				}),
-				multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
-				fragment: Some(wgpu::FragmentState {
-					module: &mesh_module,
-					entry_point: Some(entry),
-					targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend, write_mask })],
-					compilation_options: Default::default(),
-				}),
-				multiview: None,
-				cache,
-			})
-		};
-		let mesh_pipeline = |samples: u32, entry: &str, cull: Option<wgpu::Face>, blend: Option<wgpu::BlendState>, write_depth: bool, write_mask: wgpu::ColorWrites| {
-			mesh_pipeline_from("vs_main", &bind_buffers[..1], samples, entry, cull, blend, write_depth, write_mask)
-		};
-		let all = wgpu::ColorWrites::ALL;
-		let premultiplied = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
-		// one sample count's mesh pipelines in two halves: decals and the opaque and transparent parts;
-		// Glass, cutouts, coverage and the sky
-		let mesh_set_a = |samples: u32| {
-			(
-				(samples, mesh_pipeline(samples, "fs_decal", Some(wgpu::Face::Back), Some(premultiplied), false, all)),
-				(samples, mesh_pipeline_from("vs_decal_bind", &bind_buffers, samples, "fs_decal", Some(wgpu::Face::Back), Some(premultiplied), false, all)),
-				(samples, mesh_pipeline(samples, "fs_opaque", Some(wgpu::Face::Back), None, true, all), mesh_pipeline(samples, "fs_opaque", None, None, true, all)),
-				(samples, mesh_pipeline(samples, "fs_transparent", Some(wgpu::Face::Back), Some(premultiplied), false, all), mesh_pipeline(samples, "fs_transparent", None, Some(premultiplied), false, all)),
-			)
-		};
-		let mesh_set_b = |samples: u32| {
-			(
-				(samples, mesh_pipeline(samples, "fs_glass", Some(wgpu::Face::Back), None, true, all), mesh_pipeline(samples, "fs_glass", None, None, true, all)),
-				(samples, mesh_pipeline(samples, "fs_cutout_depth", Some(wgpu::Face::Back), None, true, wgpu::ColorWrites::empty()), mesh_pipeline(samples, "fs_cutout_depth", None, None, true, wgpu::ColorWrites::empty())),
-				(samples, mesh_pipeline(samples, "fs_coverage", Some(wgpu::Face::Back), None, true, all), mesh_pipeline(samples, "fs_coverage", None, None, true, all)),
-				(
-					samples,
-					device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-					label: Some("sky"),
-					layout: Some(&sky_pipeline_layout),
-					vertex: wgpu::VertexState { module: &sky_module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
-					primitive: Default::default(),
-					depth_stencil: Some(wgpu::DepthStencilState {
-						format: DEPTH_FORMAT,
-						depth_write_enabled: false,
-						depth_compare: wgpu::CompareFunction::Equal,
-						stencil: Default::default(),
-						bias: Default::default(),
-					}),
-					multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
-					fragment: Some(wgpu::FragmentState {
-						module: &sky_module,
-						entry_point: Some("fs_sky"),
-						targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-						compilation_options: Default::default(),
-					}),
-					multiview: None,
-					cache,
-				}),
-				),
-			)
-		};
-		let resolve_pipeline = || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-			label: Some("resolve"),
-			layout: Some(&resolve_pipeline_layout),
-			vertex: wgpu::VertexState { module: &resolve_module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
-			primitive: Default::default(),
-			depth_stencil: None,
-			multisample: Default::default(),
-			fragment: Some(wgpu::FragmentState {
-				module: &resolve_module,
-				entry_point: Some("fs_resolve"),
-				targets: &[Some(wgpu::ColorTargetState { format: OUTPUT_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-				compilation_options: Default::default(),
-			}),
-			multiview: None,
-			cache,
-		});
-		let opaque_share_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-			label: Some("opaque share"),
-			source: wgpu::ShaderSource::Wgsl(format!("{FULLSCREEN}\n{OPAQUE_SHARE}").into()),
-		});
-		let opaque_share_pipelines = || [(false, "fs_opaque_share"), (true, "fs_opaque_share_samples")].map(|(multisampled, entry)| {
-			let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+		let opaque_share_layouts = [false, true].map(|multisampled| {
+			device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 				label: Some("opaque share"),
 				entries: &[wgpu::BindGroupLayoutEntry {
 					binding: multisampled as u32,
@@ -581,25 +574,7 @@ impl Pipelines {
 					ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled },
 					count: None,
 				}],
-			});
-			let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("opaque share"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
-			let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-				label: Some(entry),
-				layout: Some(&pipeline_layout),
-				vertex: wgpu::VertexState { module: &opaque_share_module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
-				primitive: Default::default(),
-				depth_stencil: None,
-				multisample: Default::default(),
-				fragment: Some(wgpu::FragmentState {
-					module: &opaque_share_module,
-					entry_point: Some(entry),
-					targets: &[Some(wgpu::ColorTargetState { format: OPAQUE_SHARE_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-					compilation_options: Default::default(),
-				}),
-				multiview: None,
-				cache,
-			});
-			(layout, pipeline)
+			})
 		});
 		let bloom_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
 			label: Some("bloom"),
@@ -611,65 +586,449 @@ impl Pipelines {
 			bind_group_layouts: &[&bloom_pair_layout],
 			push_constant_ranges: &[],
 		});
-		let bloom_pipeline = |entry: &str, layout: &wgpu::PipelineLayout| {
-			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-				label: Some(entry),
-				layout: Some(layout),
-				vertex: wgpu::VertexState { module: &bloom_module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
-				primitive: Default::default(),
-				depth_stencil: None,
-				multisample: Default::default(),
-				fragment: Some(wgpu::FragmentState {
-					module: &bloom_module,
-					entry_point: Some(entry),
-					targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-					compilation_options: Default::default(),
-				}),
-				multiview: None,
-				cache,
-			})
-		};
-
-		// the ambient occlusion: depths and normals of the opaque parts, the occlusion, its blur
-		let ao_prepass_pipeline = |cull: Option<wgpu::Face>, layout: &wgpu::PipelineLayout, entry: &str, samples: u32| {
-			let both = [
-				Some(wgpu::ColorTargetState { format: AO_SURFACE_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-				Some(wgpu::ColorTargetState { format: AO_NORMAL_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-			];
-			let normal = [Some(wgpu::ColorTargetState { format: AO_NORMAL_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })];
-			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-				label: Some(entry),
-				layout: Some(layout),
-				vertex: wgpu::VertexState { module: &mesh_module, entry_point: Some("vs_main"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
-				primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
-				depth_stencil: Some(wgpu::DepthStencilState {
-					format: DEPTH_FORMAT,
-					depth_write_enabled: true,
-					depth_compare: wgpu::CompareFunction::GreaterEqual,
-					stencil: Default::default(),
-					bias: Default::default(),
-				}),
-				multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
-				fragment: Some(wgpu::FragmentState {
-					module: &mesh_module,
-					entry_point: Some(entry),
-					targets: if samples > 1 { &normal[..] } else { &both[..] },
-					compilation_options: Default::default(),
-				}),
-				multiview: None,
-				cache,
-			})
-		};
 		let ao_resolve_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ao resolve"), bind_group_layouts: &[&ao_resolve_layout], push_constant_ranges: &[] });
-		let ao_resolve_pipeline = || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-			label: Some("fs_ao_resolve"),
-			layout: Some(&ao_resolve_pipeline_layout),
-			vertex: wgpu::VertexState { module: &ao_module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
+		let ao_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ao"), bind_group_layouts: &[&ao_layout], push_constant_ranges: &[] });
+		let ao_blur_tile_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ao blur tile"), bind_group_layouts: &[&ao_blur_tile_layout], push_constant_ranges: &[] });
+		Self {
+			device: device.clone(),
+			cache: cache.cloned(),
+			made,
+			frame_layout,
+			material_layout,
+			sky_layout,
+			resolve_layout,
+			bloom_layout,
+			bloom_pair_layout,
+			ao_layout,
+			ao_resolve_layout,
+			ao_blur_tile_layout,
+			sun_moments_layout,
+			sun_blur_layout,
+			residency_material_layout,
+			residency_layout,
+			opaque_share_layouts,
+			shadow_pipeline_layout: shadow_layout,
+			mesh_pipeline_layout: mesh_layout,
+			sky_pipeline_layout,
+			residency_pipeline_layout,
+			resolve_pipeline_layout,
+			bloom_pipeline_layout,
+			bloom_pair_pipeline_layout,
+			ao_resolve_pipeline_layout,
+			ao_pipeline_layout,
+			ao_blur_tile_pipeline_layout,
+			modules: Default::default(),
+			pipelines: std::array::from_fn(|_| OnceLock::new()),
+			ao_blur_tile: OnceLock::new(),
+			ao_history: OnceLock::new(),
+			light_shadow_clip: OnceLock::new(),
+			shadow_cutout: OnceLock::new(),
+			clouds: OnceLock::new(),
+			residency: Default::default(),
+		}
+	}
+
+	/// A shader module, its source read (naga) the first time a pipeline of its is made.
+	fn module(&self, module: Module) -> &wgpu::ShaderModule {
+		self.modules[module as usize].get_or_init(|| {
+			let (label, source) = match module {
+				Module::Mesh => ("mesh", format!("{COMMON}\n{SHADOW}\n{LIGHTS}\n{MESH}\n{VOXEL_READ}")),
+				Module::Sky => ("sky", format!("{COMMON}\n{FULLSCREEN}\n{CLOUDS}\n{SKY}")),
+				Module::Resolve => ("resolve", format!("{COMMON}\n{FULLSCREEN}\n{RESOLVE}")),
+				Module::Bloom => ("bloom", format!("{COMMON}\n{FULLSCREEN}\n{BLOOM}")),
+				Module::Ao => ("ao", format!("{COMMON}\n{FULLSCREEN}\n{AO}")),
+				Module::SunBlur => ("sun blur", format!("{FULLSCREEN}\n{SHADOW_BLUR}")),
+				Module::OpaqueShare => ("opaque share", format!("{FULLSCREEN}\n{OPAQUE_SHARE}")),
+			};
+			self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) })
+		})
+	}
+
+	/// The pipeline `key` names, made now if nothing drew with it yet: its entry points translated
+	/// (naga) and the driver's compile, or its pipeline cache's copy.
+	pub fn get(&self, key: Key) -> &wgpu::RenderPipeline {
+		let key = key.listed();
+		self.pipelines[key.index()].get_or_init(|| {
+			let _making = making(&self.made, &key);
+			self.make(key)
+		})
+	}
+
+	/// Whether something drew with `key` already.
+	pub fn is_made(&self, key: Key) -> bool {
+		self.pipelines[key.listed().index()].get().is_some()
+	}
+
+	/// Whether everything `wanted` names is made: [`Pipelines::ensure`] would make nothing.
+	pub fn all_made(&self, wanted: &Wanted) -> bool {
+		wanted.keys.iter().all(|key| self.is_made(*key)) && (!wanted.ao_blur_tile || self.ao_blur_tile.get().is_some())
+	}
+
+	/// The keys something drew with already.
+	#[cfg(test)]
+	pub fn made_keys(&self) -> Vec<Key> {
+		Key::all().into_iter().filter(|key| self.is_made(*key)).collect()
+	}
+
+	/// Makes what of `wanted` is not made yet side by side, on up to four threads (a pool's, where
+	/// that is fewer: [`crate::worker_threads`]): what is about to draw names its pipelines, and waits
+	/// once for all of them instead of once for each, one after the other, as it comes to them. The
+	/// driver keeps its cache thread-safe.
+	pub fn ensure(&self, wanted: &Wanted) {
+		// (None: the occlusion's compute blur)
+		let mut missing: Vec<Option<Key>> = Vec::new();
+		for key in wanted.keys.iter().map(|key| key.listed()) {
+			if self.pipelines[key.index()].get().is_none() && !missing.contains(&Some(key)) {
+				missing.push(Some(key));
+			}
+		}
+		if wanted.ao_blur_tile && self.ao_blur_tile.get().is_none() {
+			missing.push(None);
+		}
+		let threads = crate::worker_threads().min(4).min(missing.len());
+		let next = AtomicUsize::new(0);
+		let work = || {
+			while let Some(key) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
+				match key {
+					Some(key) => {
+						self.get(*key);
+					}
+					None => {
+						self.ao_blur_tile();
+					}
+				}
+			}
+		};
+		if threads < 2 {
+			work();
+			return;
+		}
+		std::thread::scope(|scope| {
+			for _ in 1..threads {
+				scope.spawn(work);
+			}
+			work();
+		});
+	}
+
+	fn make(&self, key: Key) -> wgpu::RenderPipeline {
+		let back = Some(wgpu::Face::Back);
+		// a single-sided part's back faces are culled
+		let cull = |double_sided: bool| if double_sided { None } else { back };
+		let all = wgpu::ColorWrites::ALL;
+		let premultiplied = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+		let ao_target = |format: wgpu::TextureFormat| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
+		match key {
+			// a single-sided caster shadows from the faces turned towards the sun, as local lights' do:
+			// an inside-out sphere does not darken its own inside (glass-zero sphere-t0-shadow,
+			// sphere-plastic-shadow: an effect's bubble, Glass and SmoothPlastic, lit whole); local
+			// lights' shadows come from the faces turned towards the light: a part around the light
+			// (its own or another) does not darken the room (light-shadows "own-ball", "other-ball")
+			Key::Shadow => self.shadow_pipeline(None),
+			Key::LightShadow => self.shadow_pipeline(back),
+			Key::SunDepth => self.sun_depth_pipeline(None),
+			Key::SunDepthFront => self.sun_depth_pipeline(back),
+			Key::SunMoments => self.sun_pass("sun moments", &self.sun_moments_layout, "fs_sun_moments"),
+			Key::SunBlur => self.sun_pass("sun blur", &self.sun_blur_layout, "fs_sun_blur"),
+			Key::AoResolve => self.ao_resolve_pipeline(),
+			Key::Ao => self.ao_pipeline("fs_ao", &[ao_target(AO_FORMAT), ao_target(AO_DEPTH_FORMAT)]),
+			Key::AoBlur => self.ao_pipeline("fs_ao_blur", &[ao_target(AO_FORMAT)]),
+			Key::AoBlurred => self.ao_pipeline("fs_ao_blurred", &[ao_target(AO_FORMAT)]),
+			Key::BloomExtract => self.bloom_pipeline("fs_extract", &self.bloom_pipeline_layout),
+			Key::BloomDown => self.bloom_pipeline("fs_down", &self.bloom_pipeline_layout),
+			Key::BloomBlur => self.bloom_pipeline("fs_blur", &self.bloom_pipeline_layout),
+			Key::BloomUp => self.bloom_pipeline("fs_up", &self.bloom_pipeline_layout),
+			Key::BloomBlurAdd => self.bloom_pipeline("fs_blur_add", &self.bloom_pair_pipeline_layout),
+			Key::Resolve => self.resolve_pipeline(),
+			Key::SceneDepth(double_sided) => self.scene_depth_pipeline(cull(double_sided)),
+			Key::SceneDepthCutout(double_sided) => self.scene_depth_cutout_pipeline(cull(double_sided), "fs_cutout_prepass"),
+			Key::SceneDepthCoverage(double_sided) => self.scene_depth_cutout_pipeline(cull(double_sided), "fs_coverage_prepass"),
+			// the ambient occlusion: depths and normals of the opaque parts
+			Key::AoPrepass(double_sided) => self.ao_prepass_pipeline(cull(double_sided), &self.shadow_pipeline_layout, "fs_ao_prepass", 1),
+			Key::AoPrepassCoverage(double_sided) => self.ao_prepass_pipeline(cull(double_sided), &self.mesh_pipeline_layout, "fs_ao_prepass_coverage", 1),
+			Key::AoPrepassSamples(double_sided) => self.ao_prepass_pipeline(cull(double_sided), &self.shadow_pipeline_layout, "fs_ao_prepass_samples", AO_SAMPLES),
+			Key::AoPrepassCoverageSamples(double_sided) => self.ao_prepass_pipeline(cull(double_sided), &self.mesh_pipeline_layout, "fs_ao_prepass_coverage_samples", AO_SAMPLES),
+			Key::OpaqueShare(multisampled) => self.opaque_share_pipeline(multisampled),
+			Key::Opaque(samples, double_sided) => self.mesh_pipeline(samples, "fs_opaque", cull(double_sided), None, true, all),
+			Key::Transparent(samples, double_sided) => self.mesh_pipeline(samples, "fs_transparent", cull(double_sided), Some(premultiplied), false, all),
+			Key::Glass(samples, double_sided) => self.mesh_pipeline(samples, "fs_glass", cull(double_sided), None, true, all),
+			Key::CutoutDepth(samples, double_sided) => self.mesh_pipeline(samples, "fs_cutout_depth", cull(double_sided), None, true, wgpu::ColorWrites::empty()),
+			Key::Coverage(samples, double_sided) => self.mesh_pipeline(samples, "fs_coverage", cull(double_sided), None, true, all),
+			Key::Decal(samples, false) => self.mesh_pipeline(samples, "fs_decal", back, Some(premultiplied), false, all),
+			Key::Decal(samples, true) => self.mesh_pipeline_from("vs_decal_bind", &[Vertex::layout(), Vertex::bind_layout()], samples, "fs_decal", back, Some(premultiplied), false, all),
+			Key::Sky(samples) => self.sky_pipeline(samples),
+		}
+	}
+
+	fn shadow_pipeline(&self, cull: Option<wgpu::Face>) -> wgpu::RenderPipeline {
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some("shadow"),
+			layout: Some(&self.shadow_pipeline_layout),
+			vertex: wgpu::VertexState {
+				module: self.module(Module::Mesh),
+				entry_point: Some("vs_shadow"),
+				buffers: &[Vertex::layout()],
+				compilation_options: Default::default(),
+			},
+			primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
+			depth_stencil: Some(wgpu::DepthStencilState {
+				format: SHADOW_FORMAT,
+				depth_write_enabled: true,
+				depth_compare: wgpu::CompareFunction::LessEqual,
+				stencil: Default::default(),
+				bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
+			}),
+			multisample: Default::default(),
+			fragment: None,
+			multiview: None,
+			cache: self.cache.as_ref(),
+		})
+	}
+
+	fn sun_depth_pipeline(&self, cull: Option<wgpu::Face>) -> wgpu::RenderPipeline {
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some("sun depth"),
+			layout: Some(&self.shadow_pipeline_layout),
+			vertex: wgpu::VertexState { module: self.module(Module::Mesh), entry_point: Some("vs_shadow"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
+			primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
+			depth_stencil: Some(wgpu::DepthStencilState {
+				format: SHADOW_FORMAT,
+				depth_write_enabled: true,
+				depth_compare: wgpu::CompareFunction::LessEqual,
+				stencil: Default::default(),
+				bias: Default::default(),
+			}),
+			multisample: Default::default(),
+			fragment: None,
+			multiview: None,
+			cache: self.cache.as_ref(),
+		})
+	}
+
+	fn sun_pass(&self, label: &str, layout: &wgpu::BindGroupLayout, entry: &str) -> wgpu::RenderPipeline {
+		let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[layout], push_constant_ranges: &[] });
+		let module = self.module(Module::SunBlur);
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some(label),
+			layout: Some(&pipeline_layout),
+			vertex: wgpu::VertexState { module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
+			primitive: wgpu::PrimitiveState::default(),
+			depth_stencil: None,
+			multisample: Default::default(),
+			fragment: Some(wgpu::FragmentState {
+				module,
+				entry_point: Some(entry),
+				targets: &[Some(wgpu::ColorTargetState { format: SUN_MOMENTS_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+				compilation_options: Default::default(),
+			}),
+			multiview: None,
+			cache: self.cache.as_ref(),
+		})
+	}
+
+	fn scene_depth_pipeline(&self, cull: Option<wgpu::Face>) -> wgpu::RenderPipeline {
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some("scene depth"),
+			layout: Some(&self.shadow_pipeline_layout),
+			vertex: wgpu::VertexState { module: self.module(Module::Mesh), entry_point: Some("vs_main"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
+			primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
+			depth_stencil: Some(wgpu::DepthStencilState {
+				format: DEPTH_FORMAT,
+				depth_write_enabled: true,
+				depth_compare: wgpu::CompareFunction::GreaterEqual,
+				stencil: Default::default(),
+				bias: Default::default(),
+			}),
+			multisample: Default::default(),
+			fragment: None,
+			multiview: None,
+			cache: self.cache.as_ref(),
+		})
+	}
+
+	fn scene_depth_cutout_pipeline(&self, cull: Option<wgpu::Face>, entry: &str) -> wgpu::RenderPipeline {
+		let module = self.module(Module::Mesh);
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some("scene depth cutout"),
+			layout: Some(&self.mesh_pipeline_layout),
+			vertex: wgpu::VertexState { module, entry_point: Some("vs_main"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
+			primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
+			depth_stencil: Some(wgpu::DepthStencilState {
+				format: DEPTH_FORMAT,
+				depth_write_enabled: true,
+				depth_compare: wgpu::CompareFunction::GreaterEqual,
+				stencil: Default::default(),
+				bias: Default::default(),
+			}),
+			multisample: Default::default(),
+			fragment: Some(wgpu::FragmentState { module, entry_point: Some(entry), targets: &[], compilation_options: Default::default() }),
+			multiview: None,
+			cache: self.cache.as_ref(),
+		})
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn mesh_pipeline_from(&self, vertex: &str, buffers: &[wgpu::VertexBufferLayout], samples: u32, entry: &str, cull: Option<wgpu::Face>, blend: Option<wgpu::BlendState>, write_depth: bool, write_mask: wgpu::ColorWrites) -> wgpu::RenderPipeline {
+		let depth_compare = wgpu::CompareFunction::GreaterEqual;
+		let module = self.module(Module::Mesh);
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some(entry),
+			layout: Some(&self.mesh_pipeline_layout),
+			vertex: wgpu::VertexState { module, entry_point: Some(vertex), buffers, compilation_options: Default::default() },
+			primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
+			depth_stencil: Some(wgpu::DepthStencilState {
+				format: DEPTH_FORMAT,
+				depth_write_enabled: write_depth,
+				depth_compare,
+				stencil: Default::default(),
+				bias: Default::default(),
+			}),
+			multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+			fragment: Some(wgpu::FragmentState {
+				module,
+				entry_point: Some(entry),
+				targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend, write_mask })],
+				compilation_options: Default::default(),
+			}),
+			multiview: None,
+			cache: self.cache.as_ref(),
+		})
+	}
+
+	fn mesh_pipeline(&self, samples: u32, entry: &str, cull: Option<wgpu::Face>, blend: Option<wgpu::BlendState>, write_depth: bool, write_mask: wgpu::ColorWrites) -> wgpu::RenderPipeline {
+		self.mesh_pipeline_from("vs_main", &[Vertex::layout()], samples, entry, cull, blend, write_depth, write_mask)
+	}
+
+	fn sky_pipeline(&self, samples: u32) -> wgpu::RenderPipeline {
+		let module = self.module(Module::Sky);
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some("sky"),
+			layout: Some(&self.sky_pipeline_layout),
+			vertex: wgpu::VertexState { module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
+			primitive: Default::default(),
+			depth_stencil: Some(wgpu::DepthStencilState {
+				format: DEPTH_FORMAT,
+				depth_write_enabled: false,
+				depth_compare: wgpu::CompareFunction::Equal,
+				stencil: Default::default(),
+				bias: Default::default(),
+			}),
+			multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+			fragment: Some(wgpu::FragmentState {
+				module,
+				entry_point: Some("fs_sky"),
+				targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+				compilation_options: Default::default(),
+			}),
+			multiview: None,
+			cache: self.cache.as_ref(),
+		})
+	}
+
+	fn resolve_pipeline(&self) -> wgpu::RenderPipeline {
+		let module = self.module(Module::Resolve);
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some("resolve"),
+			layout: Some(&self.resolve_pipeline_layout),
+			vertex: wgpu::VertexState { module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
 			primitive: Default::default(),
 			depth_stencil: None,
 			multisample: Default::default(),
 			fragment: Some(wgpu::FragmentState {
-				module: &ao_module,
+				module,
+				entry_point: Some("fs_resolve"),
+				targets: &[Some(wgpu::ColorTargetState { format: OUTPUT_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+				compilation_options: Default::default(),
+			}),
+			multiview: None,
+			cache: self.cache.as_ref(),
+		})
+	}
+
+	fn opaque_share_pipeline(&self, multisampled: bool) -> wgpu::RenderPipeline {
+		let entry = if multisampled { "fs_opaque_share_samples" } else { "fs_opaque_share" };
+		let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("opaque share"), bind_group_layouts: &[&self.opaque_share_layouts[multisampled as usize]], push_constant_ranges: &[] });
+		let module = self.module(Module::OpaqueShare);
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some(entry),
+			layout: Some(&pipeline_layout),
+			vertex: wgpu::VertexState { module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
+			primitive: Default::default(),
+			depth_stencil: None,
+			multisample: Default::default(),
+			fragment: Some(wgpu::FragmentState {
+				module,
+				entry_point: Some(entry),
+				targets: &[Some(wgpu::ColorTargetState { format: OPAQUE_SHARE_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+				compilation_options: Default::default(),
+			}),
+			multiview: None,
+			cache: self.cache.as_ref(),
+		})
+	}
+
+	fn bloom_pipeline(&self, entry: &str, layout: &wgpu::PipelineLayout) -> wgpu::RenderPipeline {
+		let module = self.module(Module::Bloom);
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some(entry),
+			layout: Some(layout),
+			vertex: wgpu::VertexState { module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
+			primitive: Default::default(),
+			depth_stencil: None,
+			multisample: Default::default(),
+			fragment: Some(wgpu::FragmentState {
+				module,
+				entry_point: Some(entry),
+				targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+				compilation_options: Default::default(),
+			}),
+			multiview: None,
+			cache: self.cache.as_ref(),
+		})
+	}
+
+	fn ao_prepass_pipeline(&self, cull: Option<wgpu::Face>, layout: &wgpu::PipelineLayout, entry: &str, samples: u32) -> wgpu::RenderPipeline {
+		let both = [
+			Some(wgpu::ColorTargetState { format: AO_SURFACE_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+			Some(wgpu::ColorTargetState { format: AO_NORMAL_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+		];
+		let normal = [Some(wgpu::ColorTargetState { format: AO_NORMAL_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })];
+		let module = self.module(Module::Mesh);
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some(entry),
+			layout: Some(layout),
+			vertex: wgpu::VertexState { module, entry_point: Some("vs_main"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
+			primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
+			depth_stencil: Some(wgpu::DepthStencilState {
+				format: DEPTH_FORMAT,
+				depth_write_enabled: true,
+				depth_compare: wgpu::CompareFunction::GreaterEqual,
+				stencil: Default::default(),
+				bias: Default::default(),
+			}),
+			multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+			fragment: Some(wgpu::FragmentState {
+				module,
+				entry_point: Some(entry),
+				targets: if samples > 1 { &normal[..] } else { &both[..] },
+				compilation_options: Default::default(),
+			}),
+			multiview: None,
+			cache: self.cache.as_ref(),
+		})
+	}
+
+	fn ao_resolve_pipeline(&self) -> wgpu::RenderPipeline {
+		let module = self.module(Module::Ao);
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some("fs_ao_resolve"),
+			layout: Some(&self.ao_resolve_pipeline_layout),
+			vertex: wgpu::VertexState { module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
+			primitive: Default::default(),
+			depth_stencil: None,
+			multisample: Default::default(),
+			fragment: Some(wgpu::FragmentState {
+				module,
 				entry_point: Some("fs_ao_resolve"),
 				targets: &[
 					Some(wgpu::ColorTargetState { format: AO_SURFACE_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }),
@@ -678,198 +1037,64 @@ impl Pipelines {
 				compilation_options: Default::default(),
 			}),
 			multiview: None,
-			cache,
-		});
-		let ao_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ao"), bind_group_layouts: &[&ao_layout], push_constant_ranges: &[] });
-		let ao_pipeline = |entry: &str, targets: &[Option<wgpu::ColorTargetState>]| {
-			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-				label: Some(entry),
-				layout: Some(&ao_pipeline_layout),
-				vertex: wgpu::VertexState { module: &ao_module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
-				primitive: Default::default(),
-				depth_stencil: None,
-				multisample: Default::default(),
-				fragment: Some(wgpu::FragmentState {
-					module: &ao_module,
-					entry_point: Some(entry),
-					targets,
-					compilation_options: Default::default(),
-				}),
-				multiview: None,
-				cache,
-			})
-		};
-		let ao_target = |format: wgpu::TextureFormat| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
-		let ao_blur_tile_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ao blur tile"), bind_group_layouts: &[&ao_blur_tile_layout], push_constant_ranges: &[] });
-		let ao_blur_tile_pipeline = || {
-			device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-				label: Some("cs_ao_blur"),
-				layout: Some(&ao_blur_tile_pipeline_layout),
-				module: &ao_module,
-				entry_point: Some("cs_ao_blur"),
-				compilation_options: Default::default(),
-				cache,
-			})
-		};
-
-		// Each pipeline is its entry points translated (naga) and the driver's compile, or its pipeline
-		// cache's copy: 40 ms one after another at every start (3.7-5.1 s where the driver compiles them
-		// anew); made in groups on threads of their own (the driver keeps its cache thread-safe)
-		let (mut shadows, mut depths, mut ao_prepasses, mut ao_passes, mut post) = (None, None, None, None, None);
-		let mut sets_a = [None, None];
-		let mut sets_b = [None, None];
-		std::thread::scope(|scope| {
-			scope.spawn(|| {
-				// a single-sided caster shadows from the faces turned towards the sun, as local lights' do:
-				// an inside-out sphere does not darken its own inside (glass-zero sphere-t0-shadow,
-				// sphere-plastic-shadow: an effect's bubble, Glass and SmoothPlastic, lit whole); local
-				// lights' shadows come from the faces turned towards the light: a part around the light
-				// (its own or another) does not darken the room (light-shadows "own-ball", "other-ball")
-				shadows = Some((
-					shadow_pipeline(None),
-					sun_depth_pipeline(None),
-					sun_depth_pipeline(Some(wgpu::Face::Back)),
-					sun_pass("sun moments", &sun_moments_layout, "fs_sun_moments"),
-					sun_pass("sun blur", &sun_blur_layout, "fs_sun_blur"),
-					shadow_pipeline(Some(wgpu::Face::Back)),
-				));
-			});
-			scope.spawn(|| {
-				depths = Some((
-					(scene_depth_pipeline(Some(wgpu::Face::Back)), scene_depth_pipeline(None)),
-					(scene_depth_cutout_pipeline(Some(wgpu::Face::Back), "fs_cutout_prepass"), scene_depth_cutout_pipeline(None, "fs_cutout_prepass")),
-					(scene_depth_cutout_pipeline(Some(wgpu::Face::Back), "fs_coverage_prepass"), scene_depth_cutout_pipeline(None, "fs_coverage_prepass")),
-				));
-			});
-			let (mesh_set_a, mesh_set_b) = (&mesh_set_a, &mesh_set_b);
-			for ((set_a, set_b), samples) in sets_a.iter_mut().zip(sets_b.iter_mut()).zip(SAMPLE_COUNTS) {
-				scope.spawn(move || *set_a = Some(mesh_set_a(samples)));
-				scope.spawn(move || *set_b = Some(mesh_set_b(samples)));
-			}
-			scope.spawn(|| {
-				ao_prepasses = Some((
-					(ao_prepass_pipeline(Some(wgpu::Face::Back), &shadow_layout, "fs_ao_prepass", 1), ao_prepass_pipeline(None, &shadow_layout, "fs_ao_prepass", 1)),
-					(ao_prepass_pipeline(Some(wgpu::Face::Back), &mesh_layout, "fs_ao_prepass_coverage", 1), ao_prepass_pipeline(None, &mesh_layout, "fs_ao_prepass_coverage", 1)),
-					(ao_prepass_pipeline(Some(wgpu::Face::Back), &shadow_layout, "fs_ao_prepass_samples", AO_SAMPLES), ao_prepass_pipeline(None, &shadow_layout, "fs_ao_prepass_samples", AO_SAMPLES)),
-					(
-						ao_prepass_pipeline(Some(wgpu::Face::Back), &mesh_layout, "fs_ao_prepass_coverage_samples", AO_SAMPLES),
-						ao_prepass_pipeline(None, &mesh_layout, "fs_ao_prepass_coverage_samples", AO_SAMPLES),
-					),
-				));
-			});
-			scope.spawn(|| {
-				ao_passes = Some((
-					ao_resolve_pipeline(),
-					ao_pipeline("fs_ao", &[ao_target(AO_FORMAT), ao_target(AO_DEPTH_FORMAT)]),
-					ao_pipeline("fs_ao_blur", &[ao_target(AO_FORMAT)]),
-					ao_blur_tile_pipeline(),
-					ao_pipeline("fs_ao_blurred", &[ao_target(AO_FORMAT)]),
-				))
-			});
-			post = Some((
-				resolve_pipeline(),
-				opaque_share_pipelines(),
-				bloom_pipeline("fs_extract", &bloom_pipeline_layout),
-				bloom_pipeline("fs_down", &bloom_pipeline_layout),
-				bloom_pipeline("fs_blur", &bloom_pipeline_layout),
-				bloom_pipeline("fs_up", &bloom_pipeline_layout),
-				bloom_pipeline("fs_blur_add", &bloom_pair_pipeline_layout),
-			));
-		});
-		let made = "the pipelines' threads";
-		let (shadow, sun_depth, sun_depth_front, sun_moments, sun_blur, light_shadow) = shadows.expect(made);
-		let (scene_depth, scene_depth_cutout, scene_depth_coverage) = depths.expect(made);
-		let (ao_prepass, ao_prepass_coverage, ao_prepass_samples, ao_prepass_coverage_samples) = ao_prepasses.expect(made);
-		let (ao_resolve, ao, ao_blur, ao_blur_tile, ao_blurred) = ao_passes.expect(made);
-		let (resolve, opaque_share, bloom_extract, bloom_down, bloom_blur, bloom_up, bloom_blur_add) = post.expect(made);
-		let (mut decal, mut decal_bind, mut opaque, mut transparent) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-		for set in sets_a {
-			let (one_decal, one_decal_bind, one_opaque, one_transparent) = set.expect(made);
-			decal.push(one_decal);
-			decal_bind.push(one_decal_bind);
-			opaque.push(one_opaque);
-			transparent.push(one_transparent);
-		}
-		let (mut glass, mut cutout_depth, mut coverage, mut sky) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-		for set in sets_b {
-			let (one_glass, one_cutout_depth, one_coverage, one_sky) = set.expect(made);
-			glass.push(one_glass);
-			cutout_depth.push(one_cutout_depth);
-			coverage.push(one_coverage);
-			sky.push(one_sky);
-		}
-		Self {
-			frame_layout,
-			material_layout,
-			sky_layout,
-			resolve_layout,
-			bloom_layout,
-			bloom_pair_layout,
-			ao_layout,
-			ao_prepass,
-			ao_prepass_coverage,
-			ao_prepass_samples,
-			ao_prepass_coverage_samples,
-			ao_resolve_layout,
-			ao_resolve,
-			ao,
-			ao_blur,
-			ao_blur_tile_layout,
-			ao_blur_tile,
-			ao_blurred,
-			ao_module,
-			ao_history: Default::default(),
-			bloom_extract,
-			bloom_down,
-			bloom_blur,
-			bloom_up,
-			bloom_blur_add,
-			shadow,
-			sun_depth,
-			sun_depth_front,
-			sun_moments_layout,
-			sun_moments,
-			sun_blur_layout,
-			sun_blur,
-			light_shadow,
-			scene_depth,
-			scene_depth_cutout,
-			scene_depth_coverage,
-			opaque,
-			transparent,
-			glass,
-			cutout_depth,
-			coverage,
-			decal,
-			decal_bind,
-			sky,
-			sky_module,
-			sky_pipeline_layout,
-			clouds: Default::default(),
-			residency_material_layout,
-			residency_layout,
-			residency_pipeline_layout,
-			shadow_cutout: Default::default(),
-			light_shadow_clip: Default::default(),
-			shadow_pipeline_layout: shadow_layout,
-			mesh_pipeline_layout: mesh_layout,
-			mesh_module,
-			cache: cache.cloned(),
-			residency: Default::default(),
-			resolve,
-			opaque_share,
-		}
+			cache: self.cache.as_ref(),
+		})
 	}
 
-	/// Whether [`Pipelines::residency`] made its pipelines for `samples` already.
+	fn ao_pipeline(&self, entry: &str, targets: &[Option<wgpu::ColorTargetState>]) -> wgpu::RenderPipeline {
+		let module = self.module(Module::Ao);
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some(entry),
+			layout: Some(&self.ao_pipeline_layout),
+			vertex: wgpu::VertexState { module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
+			primitive: Default::default(),
+			depth_stencil: None,
+			multisample: Default::default(),
+			fragment: Some(wgpu::FragmentState {
+				module,
+				entry_point: Some(entry),
+				targets,
+				compilation_options: Default::default(),
+			}),
+			multiview: None,
+			cache: self.cache.as_ref(),
+		})
+	}
+
+	/// The ambient occlusion's blur as a compute pass ([`Pipelines::ao_blur_tile_layout`]).
+	pub fn ao_blur_tile(&self) -> &wgpu::ComputePipeline {
+		self.ao_blur_tile.get_or_init(|| {
+			let _making = making(&self.made, &"cs_ao_blur");
+			self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+				label: Some("cs_ao_blur"),
+				layout: Some(&self.ao_blur_tile_pipeline_layout),
+				module: self.module(Module::Ao),
+				entry_point: Some("cs_ao_blur"),
+				compilation_options: Default::default(),
+				cache: self.cache.as_ref(),
+			})
+		})
+	}
+
+	/// Whether a view blurred its occlusion in the compute pass already.
+	#[cfg(test)]
+	pub fn ao_blur_tile_made(&self) -> bool {
+		self.ao_blur_tile.get().is_some()
+	}
+
+	/// A window's world's opaque share: its depth's layout and its pipeline, for a single-sampled depth
+	/// or a multisampled one.
+	pub fn opaque_share(&self, multisampled: bool) -> (&wgpu::BindGroupLayout, &wgpu::RenderPipeline) {
+		(&self.opaque_share_layouts[multisampled as usize], self.get(Key::OpaqueShare(multisampled)))
+	}
+
 	/// The pipelines of a clip's occlusion kept between frames (render::ao::AoHistory, ao.wgsl
 	/// `cs_ao_changed` ...): made the first time a clip keeps one.
 	pub fn ao_history(&self, device: &wgpu::Device) -> &AoHistoryPipelines {
-		self.ao_history.get_or_init(|| AoHistoryPipelines::new(device, &self.ao_module, self.cache.as_ref()))
-	}
-
-	pub fn residency_made(&self, samples: u32) -> bool {
-		self.residency[SAMPLE_COUNTS.iter().position(|&count| count == samples).unwrap_or(0)].get().is_some()
+		self.ao_history.get_or_init(|| {
+			let _making = making(&self.made, &"ao history");
+			AoHistoryPipelines::new(device, self.module(Module::Ao), self.cache.as_ref())
+		})
 	}
 
 	/// The residency feedback's pipelines for `samples` (render::residency): surfaces, decals, decals
@@ -881,12 +1106,13 @@ impl Pipelines {
 			return made;
 		}
 		self.residency[index].get_or_init(|| {
+			let _making = making(&self.made, &"residency");
 			let bind_buffers = [Vertex::layout(), Vertex::bind_layout()];
 			let pipeline = |vertex: &str, buffers: &[wgpu::VertexBufferLayout], entry: &str| {
 				device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 					label: Some(entry),
 					layout: Some(&self.residency_pipeline_layout),
-					vertex: wgpu::VertexState { module: &self.mesh_module, entry_point: Some(vertex), buffers, compilation_options: Default::default() },
+					vertex: wgpu::VertexState { module: self.module(Module::Mesh), entry_point: Some(vertex), buffers, compilation_options: Default::default() },
 					primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
 					depth_stencil: Some(wgpu::DepthStencilState {
 						format: DEPTH_FORMAT,
@@ -896,7 +1122,7 @@ impl Pipelines {
 						bias: Default::default(),
 					}),
 					multisample: wgpu::MultisampleState { count: SAMPLE_COUNTS[index], mask: !0, alpha_to_coverage_enabled: false },
-					fragment: Some(wgpu::FragmentState { module: &self.mesh_module, entry_point: Some(entry), targets: &[], compilation_options: Default::default() }),
+					fragment: Some(wgpu::FragmentState { module: self.module(Module::Mesh), entry_point: Some(entry), targets: &[], compilation_options: Default::default() }),
 					multiview: None,
 					cache: self.cache.as_ref(),
 				})
@@ -914,11 +1140,12 @@ impl Pipelines {
 	/// [sun single-sided, sun double-sided, local lights single-sided, local lights double-sided].
 	pub fn shadow_cutout(&self, device: &wgpu::Device) -> &[wgpu::RenderPipeline; 4] {
 		self.shadow_cutout.get_or_init(|| {
+			let _making = making(&self.made, &"shadow cutout");
 			let pipeline = |cull: Option<wgpu::Face>, bias: wgpu::DepthBiasState| {
 				device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 					label: Some("shadow cutout"),
 					layout: Some(&self.mesh_pipeline_layout),
-					vertex: wgpu::VertexState { module: &self.mesh_module, entry_point: Some("vs_shadow_cutout"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
+					vertex: wgpu::VertexState { module: self.module(Module::Mesh), entry_point: Some("vs_shadow_cutout"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
 					primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
 					depth_stencil: Some(wgpu::DepthStencilState {
 						format: SHADOW_FORMAT,
@@ -928,7 +1155,7 @@ impl Pipelines {
 						bias,
 					}),
 					multisample: Default::default(),
-					fragment: Some(wgpu::FragmentState { module: &self.mesh_module, entry_point: Some("fs_shadow_cutout"), targets: &[], compilation_options: Default::default() }),
+					fragment: Some(wgpu::FragmentState { module: self.module(Module::Mesh), entry_point: Some("fs_shadow_cutout"), targets: &[], compilation_options: Default::default() }),
 					multiview: None,
 					cache: self.cache.as_ref(),
 				})
@@ -948,11 +1175,12 @@ impl Pipelines {
 	/// `fs_shadow_clip`): [single-sided, double-sided].
 	pub fn light_shadow_clip(&self, device: &wgpu::Device) -> [&wgpu::RenderPipeline; 2] {
 		let [single, double] = self.light_shadow_clip.get_or_init(|| {
+			let _making = making(&self.made, &"light shadow clip");
 			let pipeline = |cull: Option<wgpu::Face>| {
 				device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 					label: Some("light shadow clip"),
 					layout: Some(&self.shadow_pipeline_layout),
-					vertex: wgpu::VertexState { module: &self.mesh_module, entry_point: Some("vs_shadow_clip"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
+					vertex: wgpu::VertexState { module: self.module(Module::Mesh), entry_point: Some("vs_shadow_clip"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
 					primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
 					depth_stencil: Some(wgpu::DepthStencilState {
 						format: SHADOW_FORMAT,
@@ -962,7 +1190,7 @@ impl Pipelines {
 						bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
 					}),
 					multisample: Default::default(),
-					fragment: Some(wgpu::FragmentState { module: &self.mesh_module, entry_point: Some("fs_shadow_clip"), targets: &[], compilation_options: Default::default() }),
+					fragment: Some(wgpu::FragmentState { module: self.module(Module::Mesh), entry_point: Some("fs_shadow_clip"), targets: &[], compilation_options: Default::default() }),
 					multiview: None,
 					cache: self.cache.as_ref(),
 				})
@@ -974,54 +1202,49 @@ impl Pipelines {
 
 	/// Transparent Glass (`fs_glass`), written over what is behind it with its depth.
 	pub fn glass(&self, samples: u32, double_sided: bool) -> &wgpu::RenderPipeline {
-		let (_, single, double) = self.glass.iter().find(|(count, ..)| *count == samples).unwrap_or(&self.glass[0]);
-		if double_sided { double } else { single }
+		self.get(Key::Glass(samples, double_sided))
 	}
 
 	pub fn opaque(&self, samples: u32, double_sided: bool) -> &wgpu::RenderPipeline {
-		let (_, single, double) = self.opaque.iter().find(|(count, ..)| *count == samples).unwrap_or(&self.opaque[0]);
-		if double_sided { double } else { single }
+		self.get(Key::Opaque(samples, double_sided))
 	}
 
 	pub fn transparent(&self, samples: u32, double_sided: bool) -> &wgpu::RenderPipeline {
-		let (_, single, double) = self.transparent.iter().find(|(count, ..)| *count == samples).unwrap_or(&self.transparent[0]);
-		if double_sided { double } else { single }
+		self.get(Key::Transparent(samples, double_sided))
 	}
 
 	pub fn cutout_depth(&self, samples: u32, double_sided: bool) -> &wgpu::RenderPipeline {
-		let (_, single, double) = self.cutout_depth.iter().find(|(count, ..)| *count == samples).unwrap_or(&self.cutout_depth[0]);
-		if double_sided { double } else { single }
+		self.get(Key::CutoutDepth(samples, double_sided))
 	}
 
 	pub fn coverage(&self, samples: u32, double_sided: bool) -> &wgpu::RenderPipeline {
-		let (_, single, double) = self.coverage.iter().find(|(count, ..)| *count == samples).unwrap_or(&self.coverage[0]);
-		if double_sided { double } else { single }
+		self.get(Key::Coverage(samples, double_sided))
 	}
 
 	/// `bind_pose`: on a posed skinned mesh, projected from its bind pose (its bind vertices in slot 1).
 	pub fn decal(&self, samples: u32, bind_pose: bool) -> &wgpu::RenderPipeline {
-		let pipelines = if bind_pose { &self.decal_bind } else { &self.decal };
-		&pipelines.iter().find(|(count, _)| *count == samples).unwrap_or(&pipelines[0]).1
+		self.get(Key::Decal(samples, bind_pose))
 	}
 
 	pub fn sky(&self, samples: u32) -> &wgpu::RenderPipeline {
-		&self.sky.iter().find(|(count, _)| *count == samples).unwrap_or(&self.sky[0]).1
+		self.get(Key::Sky(samples))
 	}
 
 	/// Terrain Clouds' passes (render::clouds::buffer_size): the march into their reduced buffer and its blur,
 	/// each a full-screen triangle into an HDR target, no depth, one sample.
 	pub fn clouds(&self, device: &wgpu::Device) -> &[wgpu::RenderPipeline; 2] {
 		self.clouds.get_or_init(|| {
+			let _making = making(&self.made, &"clouds");
 			let pipeline = |entry: &str| {
 				device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 					label: Some(entry),
 					layout: Some(&self.sky_pipeline_layout),
-					vertex: wgpu::VertexState { module: &self.sky_module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
+					vertex: wgpu::VertexState { module: self.module(Module::Sky), entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
 					primitive: Default::default(),
 					depth_stencil: None,
 					multisample: Default::default(),
 					fragment: Some(wgpu::FragmentState {
-						module: &self.sky_module,
+						module: self.module(Module::Sky),
 						entry_point: Some(entry),
 						targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
 						compilation_options: Default::default(),
@@ -1112,3 +1335,21 @@ impl AoHistoryPipelines {
 	}
 }
 
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Every key has a place of its own among the pipelines kept, and a sample count the pipelines are
+	/// not made for draws with the first's.
+	#[test]
+	fn every_key_has_its_own_place() {
+		let keys = Key::all();
+		assert_eq!(keys.len(), Key::COUNT);
+		let mut places: Vec<usize> = keys.iter().map(|key| key.index()).collect();
+		places.sort_unstable();
+		assert_eq!(places, (0..Key::COUNT).collect::<Vec<_>>());
+		assert!(keys.iter().all(|key| key.listed() == *key));
+		assert_eq!(Key::Opaque(8, true).listed(), Key::Opaque(SAMPLE_COUNTS[0], true));
+		assert_eq!(Key::Sky(3).listed().index(), Key::Sky(SAMPLE_COUNTS[0]).index());
+	}
+}

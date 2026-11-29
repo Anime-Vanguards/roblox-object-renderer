@@ -142,7 +142,11 @@ pub(crate) fn data<'a>(scene: &'a [u8], chunk: &Chunk, scratch: &'a mut Vec<u8>,
 		if chunk.size > stored.len().saturating_mul(ZSTD_EXPANSION) {
 			return Err(invalid(format!("chunk {name} claims {} bytes from {}", chunk.size, stored.len())));
 		}
-		*scratch = zstd::bulk::decompress(stored, chunk.size).map_err(|error| invalid(format!("chunk {name} zstd: {error}")))?;
+		// (into the buffer the chunks share, as LZ4's below: a new one of the chunk's size was made for each)
+		scratch.clear();
+		scratch.resize(chunk.size, 0);
+		let written = zstd::bulk::decompress_to_buffer(stored, &mut scratch[..]).map_err(|error| invalid(format!("chunk {name} zstd: {error}")))?;
+		scratch.truncate(written);
 	} else {
 		// LZ4 expands at most ~255:1; a larger claim is corrupt, so do not allocate for it
 		if chunk.size > stored.len().saturating_mul(255).saturating_add(16) {

@@ -1,6 +1,6 @@
 //! Conservative clip-volume tests against the bounds of the vertices actually drawn.
 
-use glam::{Affine3A, Mat4, Vec3, Vec4};
+use glam::{Affine3A, Mat4, Vec2, Vec3, Vec4};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Bounds {
@@ -22,6 +22,14 @@ impl Bounds {
 	/// A sphere round the box: its centre and radius.
 	pub fn sphere(&self) -> (Vec3, f32) {
 		(self.center, self.extent.length())
+	}
+
+	/// The clip-space x and y every point of the box lands within under `projection`, which keeps
+	/// lines parallel (an orthographic one, a sun cascade's): the lowest and the highest.
+	pub fn span(&self, projection: Mat4) -> (Vec2, Vec2) {
+		let center = projection.transform_point3(self.center).truncate();
+		let half = Vec2::new(projection.row(0).truncate().abs().dot(self.extent), projection.row(1).truncate().abs().dot(self.extent));
+		(center - half, center + half)
 	}
 }
 
@@ -68,6 +76,20 @@ mod tests {
 			let point = world.transform_point3(Vec3::new(if corner & 1 == 0 { low.x } else { high.x }, if corner & 2 == 0 { low.y } else { high.y }, if corner & 4 == 0 { low.z } else { high.z }));
 			assert!(((point - bounds.center).abs().cmple(bounds.extent)).all());
 		}
+	}
+
+	#[test]
+	fn an_orthographic_span_holds_every_corner() {
+		let world = Affine3A::from_scale_rotation_translation(Vec3::new(0.3, 12.0, -3.0), glam::Quat::from_euler(glam::EulerRot::XYZ, 0.4, 1.7, -0.8), Vec3::new(120.0, -30.0, 40.0));
+		let (low, high) = (Vec3::new(-2.0, 0.2, -0.4), Vec3::new(3.0, 0.3, 2.0));
+		let projection = Mat4::orthographic_rh(-90.0, 90.0, -90.0, 90.0, 0.0, 500.0) * Mat4::look_at_rh(Vec3::new(200.0, 150.0, 90.0), Vec3::new(110.0, -20.0, 30.0), Vec3::Y);
+		let (least, most) = Bounds::new((low, high), world).span(projection);
+		for corner in 0..8 {
+			let point = world.transform_point3(Vec3::new(if corner & 1 == 0 { low.x } else { high.x }, if corner & 2 == 0 { low.y } else { high.y }, if corner & 4 == 0 { low.z } else { high.z }));
+			let clip = (projection * point.extend(1.0)).truncate().truncate();
+			assert!(clip.cmpge(least).all() && clip.cmple(most).all(), "{clip} within {least} .. {most}");
+		}
+		assert!((most - least).max_element() < 0.5, "a span about as wide as the box");
 	}
 
 	#[test]

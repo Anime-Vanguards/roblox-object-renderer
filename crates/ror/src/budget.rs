@@ -465,6 +465,13 @@ const GPU_RECHECK: Duration = Duration::from_millis(50);
 ///
 /// It replaces a fixed four draws at once (`ror serve --gpu-slots`): a fifth render waited for a slot with
 /// the GPU half empty, its scene's loading and its views' recording (CPU work) held up too.
+///
+/// An adapter that gains nothing from draws side by side, or whose memory cannot be read, also takes
+/// only so many at once ([`GpuGate::for_adapter`]): on those every draw started together, a crowd's
+/// two dozen on a software adapter that draws one at a time. Where the count holds whatever the memory
+/// ([`DrawLimits::always`]), a still's draw keeps its place until its views are read back
+/// ([`GpuGate::holds_through_readback`]): given back at the submission, the place held the recording
+/// alone (milliseconds), and the adapter had every draw's commands to run at once.
 #[derive(Clone, Default)]
 pub struct GpuGate {
 	inner: Arc<GateInner>,
@@ -474,6 +481,33 @@ pub struct GpuGate {
 struct GateInner {
 	state: Mutex<Drawing>,
 	ended: Condvar,
+	limits: DrawLimits,
+}
+
+/// The most draws a gate starts at once, whatever memory they take (0: no limit).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawLimits {
+	/// Always: the draws being recorded and the stills not read back yet
+	/// ([`GpuGate::holds_through_readback`])
+	pub always: usize,
+	/// While the GPU's free memory cannot be read (no Vulkan budget, no adapter counter): the draws
+	/// that add targets, which nothing else holds to the memory there is
+	pub unseen: usize,
+}
+
+impl DrawLimits {
+	/// What an adapter of this kind takes at once. A CPU's (WARP, llvmpipe) one: it rasterizes one
+	/// submission at a time on every core it has, and draws recorded side by side only held their
+	/// memory together. An integrated GPU's two: it draws out of the system's memory, slowly. A discrete
+	/// GPU's as many as its free memory takes, which is the gate's own rule; only where that memory
+	/// cannot be read, [`crate::worker_threads`] of them, at least 2 and at most 4.
+	pub fn for_adapter(kind: wgpu::DeviceType) -> Self {
+		match kind {
+			wgpu::DeviceType::Cpu => Self { always: 1, unseen: 0 },
+			wgpu::DeviceType::IntegratedGpu => Self { always: 2, unseen: 0 },
+			_ => Self { always: 0, unseen: crate::worker_threads().clamp(2, 4) },
+		}
+	}
 }
 
 /// The draws started and not yet submitted, what they reserved and the sets they make.
@@ -496,7 +530,8 @@ impl Drawing {
 	}
 }
 
-/// A draw's admission: given back when dropped, once its commands are submitted.
+/// A draw's admission: given back when dropped, once its commands are submitted (a still's where the
+/// adapter takes only so many draws at once: once its views are read back).
 pub struct GpuAdmission {
 	inner: Arc<GateInner>,
 	reserved: u64,
@@ -524,39 +559,75 @@ impl Drop for GpuAdmission {
 }
 
 impl GpuGate {
+	/// A gate that also starts no more draws at once than `limits` say.
+	pub fn limited(limits: DrawLimits) -> Self {
+		Self { inner: Arc::new(GateInner { limits, ..Default::default() }) }
+	}
+
+	/// The gate of an adapter of this kind ([`DrawLimits::for_adapter`]).
+	pub fn for_adapter(kind: wgpu::DeviceType) -> Self {
+		Self::limited(DrawLimits::for_adapter(kind))
+	}
+
+	/// Whether a still's draw keeps its admission until its views are read back: where the gate takes
+	/// only so many draws at once whatever their memory ([`DrawLimits::always`]). A software adapter runs
+	/// a draw's commands after they are submitted, on every core and in the process's own memory: 24
+	/// clients' 1024 px stills on WARP had six draws' commands submitted as soon as the first had its
+	/// pipelines, and the service grew from 312 MB to 518 MB while those and the later ones ran (376 MB
+	/// with the place kept; 358 MB for the same stills one client after another). A clip's frame gives
+	/// its place back at its submission as before: its frames are read back behind the ones recorded
+	/// after them. A gate held by memory alone reserves until the submission, when its use shows.
+	pub fn holds_through_readback(&self) -> bool {
+		self.inner.limits.always > 0
+	}
+
 	/// Waits until a draw into `sets` fits beside other draws ([`GpuGate`]) and admits it. A draw
-	/// alone or adding nothing starts immediately without waiting.
+	/// alone starts immediately without waiting, and so does one adding nothing, within the draws the
+	/// gate starts at once ([`DrawLimits`]).
 	pub fn admit(&self, sets: &[TargetSet], free: &dyn Fn() -> Option<GpuFree>, relieve: &dyn Fn(u64) -> u64) -> anyhow::Result<GpuAdmission> {
 		let started = Instant::now();
 		let (mut relieved_at, mut waiting) = (None::<Instant>, false);
+		let limits = self.inner.limits;
 		let mut state = self.inner.state.lock();
 		loop {
-			let adds = state.adds(sets);
-			if adds == 0 || state.draws == 0 {
+			if state.draws == 0 {
 				break;
 			}
-			let Some(GpuFree { free, total }) = free() else {
-				break;
-			};
-			let headroom = total / 100 * GPU_HEADROOM_PERCENT;
-			let short = state.reserved.saturating_add(adds).saturating_add(headroom).saturating_sub(free);
-			if short == 0 {
-				break;
-			}
-			if relieved_at.is_none_or(|at| at.elapsed() > RELIEVE_AGAIN) {
-				relieved_at = Some(Instant::now());
-				drop(state);
-				let freed = relieve(short);
-				state = self.inner.state.lock();
-				if freed > 0 {
-					continue;
+			// one of the draws the adapter takes at once: only a draw's end makes room
+			let mut full = limits.always > 0 && state.draws >= limits.always;
+			if !full {
+				let adds = state.adds(sets);
+				if adds == 0 {
+					break;
+				}
+				match free() {
+					Some(GpuFree { free, total }) => {
+						let headroom = total / 100 * GPU_HEADROOM_PERCENT;
+						let short = state.reserved.saturating_add(adds).saturating_add(headroom).saturating_sub(free);
+						if short == 0 {
+							break;
+						}
+						if relieved_at.is_none_or(|at| at.elapsed() > RELIEVE_AGAIN) {
+							relieved_at = Some(Instant::now());
+							drop(state);
+							let freed = relieve(short);
+							state = self.inner.state.lock();
+							if freed > 0 {
+								continue;
+							}
+						}
+					}
+					None if limits.unseen > 0 && state.draws >= limits.unseen => full = true,
+					None => break,
 				}
 			}
 			if !waiting {
 				waiting = true;
 				state.waiting += 1;
 			}
-			self.inner.ended.wait_for(&mut state, GPU_RECHECK);
+			// memory frees without a draw ending (other programs'): looked at again; a count only falls
+			// as a draw ends, which wakes this
+			self.inner.ended.wait_for(&mut state, if full { GPU_RECHECK * 20 } else { GPU_RECHECK });
 		}
 		let waited = started.elapsed();
 		if waiting {
@@ -591,6 +662,9 @@ impl GpuGate {
 			"waited": state.waited,
 			"waitedMs": state.waited_ms,
 			"headroomPercent": GPU_HEADROOM_PERCENT,
+			// the most draws at once, whatever the memory, and while it cannot be read (0: no limit)
+			"atOnce": self.inner.limits.always,
+			"atOnceUnseen": self.inner.limits.unseen,
 		})
 	}
 }
@@ -849,6 +923,75 @@ mod tests {
 			assert!(waiter.join().unwrap() >= Duration::from_millis(100));
 		});
 		drop(first);
+	}
+
+	/// An adapter's draws at once ([`DrawLimits`]): a CPU adapter's start one after the other whatever
+	/// they add and whatever memory is free; a GPU whose memory cannot be read starts so many that add
+	/// targets, and those into targets already there beside them; one whose memory is read is held by
+	/// that alone.
+	#[test]
+	fn an_adapter_takes_only_so_many_draws_at_once() {
+		assert_eq!(DrawLimits::for_adapter(wgpu::DeviceType::Cpu), DrawLimits { always: 1, unseen: 0 });
+		assert_eq!(DrawLimits::for_adapter(wgpu::DeviceType::IntegratedGpu), DrawLimits { always: 2, unseen: 0 });
+		let discrete = DrawLimits::for_adapter(wgpu::DeviceType::DiscreteGpu);
+		assert!(discrete.always == 0 && (2..=4).contains(&discrete.unseen), "{discrete:?}");
+		assert_eq!(GpuGate::default().status()["atOnce"], 0);
+		// a count holds a still until it is read back; memory, read or unseen, until it is submitted
+		assert!(GpuGate::for_adapter(wgpu::DeviceType::Cpu).holds_through_readback() && GpuGate::for_adapter(wgpu::DeviceType::IntegratedGpu).holds_through_readback());
+		assert!(!GpuGate::for_adapter(wgpu::DeviceType::DiscreteGpu).holds_through_readback() && !GpuGate::default().holds_through_readback());
+
+		// one at a time, the second into the very targets the first draws into, memory to spare
+		let gate = GpuGate::limited(DrawLimits { always: 1, unseen: 0 });
+		let free = || Some(GpuFree { free: 8 * GB, total: 16 * GB });
+		let first = draw(&gate, &[set(1024, GB, false)], &free, &|_| 0);
+		let relieved = std::sync::atomic::AtomicUsize::new(0);
+		let admitted = std::sync::atomic::AtomicBool::new(false);
+		std::thread::scope(|scope| {
+			scope.spawn(|| {
+				let relieve = |_| {
+					relieved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+					0
+				};
+				let second = draw(&gate, &[set(1024, GB, false)], &free, &relieve);
+				admitted.store(true, std::sync::atomic::Ordering::SeqCst);
+				assert!(second.waited >= Duration::from_millis(150), "{:?}", second.waited);
+			});
+			while gate.status()["waiting"] == 0 {
+				std::thread::sleep(Duration::from_millis(10));
+			}
+			std::thread::sleep(Duration::from_millis(200));
+			assert!(!admitted.load(std::sync::atomic::Ordering::SeqCst), "started beside the one draw the adapter takes");
+			assert_eq!(gate.status()["drawing"], 1);
+			let ended = Instant::now();
+			drop(first);
+			while !admitted.load(std::sync::atomic::Ordering::SeqCst) {
+				std::thread::sleep(Duration::from_millis(1));
+			}
+			assert!(ended.elapsed() < Duration::from_millis(500), "a draw's end starts the one waiting for it: {:?}", ended.elapsed());
+		});
+		assert_eq!(relieved.load(std::sync::atomic::Ordering::SeqCst), 0, "a count is not memory: nothing to let go of");
+		assert_eq!(gate.status()["waited"], 1);
+		assert_eq!(gate.status()["drawing"], 0);
+
+		// memory unseen: two draws that add targets, a third into the targets of one of them, and a
+		// fourth of a size of its own waits
+		let gate = GpuGate::limited(DrawLimits { always: 0, unseen: 2 });
+		let unseen = || None;
+		let held = [draw(&gate, &[set(1024, GB, false)], &unseen, &|_| 0), draw(&gate, &[set(2048, GB, false)], &unseen, &|_| 0), draw(&gate, &[set(2048, GB, false)], &unseen, &|_| 0)];
+		assert!(held.iter().all(|admission| admission.waited < Duration::from_millis(40)));
+		std::thread::scope(|scope| {
+			let waiter = scope.spawn(|| draw(&gate, &[set(4096, GB, false)], &unseen, &|_| 0).waited);
+			while gate.status()["waiting"] == 0 {
+				std::thread::sleep(Duration::from_millis(10));
+			}
+			std::thread::sleep(Duration::from_millis(150));
+			assert_eq!(gate.status()["drawing"], 3);
+			drop(held);
+			assert!(waiter.join().unwrap() >= Duration::from_millis(100));
+		});
+		// the same gate with its memory read is held by the memory alone: twelve at once
+		let admissions: Vec<GpuAdmission> = (0..12).map(|index| draw(&gate, &[set(1000 + index, 300 << 20, false)], &free, &|_| 0)).collect();
+		assert!(admissions.iter().all(|admission| admission.waited < Duration::from_millis(40)));
 	}
 
 	#[test]

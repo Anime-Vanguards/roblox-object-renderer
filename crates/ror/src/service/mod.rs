@@ -14,21 +14,25 @@
 //! - `POST /render`: a [`Job`](crate::job::Job) → its [`JobResult`](crate::job::JobResult)
 //! - `POST /video`: a [`VideoJob`](crate::video::VideoJob) → its [`VideoResult`](crate::video::VideoResult)
 //! - `POST /batch`: `{"jobs": [Job, ...]}` → `{"results": [JobResult or {"error": ...}, ...]}`,
-//!   run concurrently
+//!   run side by side as far as the service's job limit has room ([`side_by_side`])
 //! - `POST /shutdown`: exits once running jobs finish
 //!
-//! Jobs run side by side: each draw (a still's group of views, a clip's frame) starts once the GPU has
-//! the memory its targets add free ([`crate::budget::GpuGate`]), and the hot path takes no lock another
-//! render holds (the renderer is read-shared, [`State::awake`]).
+//! Jobs run side by side, so many at once ([`job_threads`]; the rest wait their turn): each draw (a
+//! still's group of views, a clip's frame) starts once the GPU has the memory its targets add free
+//! ([`crate::budget::GpuGate`]), and the hot path takes no lock another render holds (the renderer is
+//! read-shared, [`State::awake`]). What asks about the service itself (`/health`, `/shutdown`, `/warm`)
+//! is answered on a thread of its own, never behind a job. Connections past what may wait
+//! ([`job_queue`], [`CONTROL_QUEUE`]) are refused, not kept.
 
 pub mod client;
 pub mod http;
 mod warm;
 
+use std::collections::VecDeque;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -39,6 +43,31 @@ use crate::job::{self, Job, SceneCache};
 use crate::output;
 use crate::render::Renderer;
 use crate::render::gpu::{Gpu, GpuAdapter};
+
+/// The header of a job its client sent without asking `/health` first (the service a state dir records
+/// is sent its jobs unasked, `client::post`). A service that is leaving does not run such a job: it
+/// answers 503 with `"leaving": true`, and the client finds or starts the service that stays. A job
+/// sent after `/health` (another program's) it runs to its end, as before.
+pub(crate) const UNASKED: &str = "X-ROR-Unasked";
+
+/// The header of a job naming the service its client means to send it to ([`generation_of`]): the
+/// build, process and start a state dir's record gave it. A service that is not that one answers 409
+/// with `"stale": true` before it runs anything of the job, and the client finds or starts the
+/// service of its build. A record outlives its service when the process is killed, and its port is the
+/// next listener's: another build's service, or another state dir's, then drew the job with its own
+/// rules and caches.
+pub(crate) const GENERATION: &str = "X-ROR-Generation";
+
+/// What [`GENERATION`] carries for the service a record names.
+pub(crate) fn generation_of(build: &str, pid: u32, started: u64) -> String {
+	format!("{build}/{pid}/{started}")
+}
+
+/// When this process's service started, as its records say (seconds since 1970).
+fn started_at() -> u64 {
+	static STARTED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+	*STARTED.get_or_init(unix_now)
+}
 
 /// What `service.json` records about a running service.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -396,17 +425,13 @@ fn remember_gpu(state_dir: &Path, adapter: &wgpu::AdapterInfo) {
 
 pub fn serve(options: ServeOptions) -> Result<()> {
 	let listener = TcpListener::bind(("127.0.0.1", 0)).context("binding the service port")?;
-	// the ffmpeg clips encode with, readied while the device is made (a dormant copy's service before it
-	// did; MP4s encode in the process)
-	if !options.dormant {
-		crate::video::warm_ffmpeg();
-	}
 	let port = listener.local_addr()?.port();
 	let starting = Instant::now();
 	let adapter = GpuAdapter::find()?;
 	let adapter_info = adapter.adapter.get_info();
 	let adapter_ms = starting.elapsed().as_secs_f64() * 1000.0;
 	remember_gpu(&options.state_dir, &adapter_info);
+	let draws = crate::budget::GpuGate::for_adapter(adapter_info.device_type);
 	let assets = ror_assets::Assets::new(output::asset_config(options.state_dir.clone(), options.offline));
 	// a process holds the folder it runs in (Windows will not delete it): never the caller's, a worktree say, for the service's lifetime
 	// (in its plain form: every process it starts inherits it, see output::work_from)
@@ -424,7 +449,7 @@ pub fn serve(options: ServeOptions) -> Result<()> {
 		wake_ms: AtomicU64::new(0),
 		last_wake: Mutex::new(Instant::now()),
 		scenes: SceneCache::default(),
-		gpu: crate::budget::GpuGate::default(),
+		gpu: draws,
 		started: Instant::now(),
 		last_activity: Mutex::new(Instant::now()),
 		last_job: Mutex::new(Instant::now()),
@@ -446,10 +471,8 @@ pub fn serve(options: ServeOptions) -> Result<()> {
 	if !options.dormant {
 		std::thread::scope(|scope| scope.spawn(|| state.awake().map(drop)).join()).map_err(|_| anyhow::anyhow!("making the GPU device panicked"))??;
 	}
-	let info = ServiceInfo { port, pid: std::process::id(), build: state.build.clone(), started: unix_now(), source: options.source.clone() };
-	if let Some(source) = options.source.clone() {
-		successor(state.clone(), source, options.state_dir.clone());
-	}
+	let info = ServiceInfo { port, pid: std::process::id(), build: state.build.clone(), started: started_at(), source: options.source.clone() };
+	let mut successor = Successor::watching(options.source.clone(), &options.state_dir);
 	let mut info_files = vec![build_info_path(&options.state_dir, &info.build)];
 	// Avoid clobbering `service.json` when a legacy `+offline` successor is already superseded by a live unified service.
 	if !legacy_offline_superseded(&options.state_dir, &info.build) {
@@ -459,11 +482,20 @@ pub fn serve(options: ServeOptions) -> Result<()> {
 	for file in &info_files {
 		output::write_atomic(file, serde_json::to_string_pretty(&info)?.as_bytes())?;
 	}
+	// its records name it and connections wait at its port from here on: whoever waits for this start
+	// hears it
+	client::signal_ready();
 	let device = if options.dormant { "dormant until a job".to_string() } else { format!("device and renderer {} ms", state.wake_ms.load(Ordering::SeqCst)) };
 	eprintln!("ror: service on 127.0.0.1:{port} (pid {}, {} on {:?}; adapter {adapter_ms:.0} ms, {device})", info.pid, state.adapter_info.name, state.adapter_info.backend);
 
+	// the threads its jobs run on, so many at once
+	let workers = {
+		let state = state.clone();
+		Workers::new(job_threads(), job_queue(), WORKER_KEPT, move |stream: TcpStream| answer(&state, &stream))
+	};
 	{
 		let state = state.clone();
+		let workers = workers.clone();
 		let idle = options.idle;
 		std::thread::spawn(move || {
 			let mut kept_rur = Instant::now();
@@ -473,6 +505,10 @@ pub fn serve(options: ServeOptions) -> Result<()> {
 			let mut relieved = None;
 			loop {
 				std::thread::sleep(Duration::from_millis(250));
+				// the executable that started this service, rebuilt: its service starts
+				if let Some(watched) = &mut successor {
+					watched.look(&state);
+				}
 				let last_job = *state.last_job.lock();
 				let since_job = last_job.elapsed();
 				if state.running.load(Ordering::SeqCst) == 0 {
@@ -526,7 +562,8 @@ pub fn serve(options: ServeOptions) -> Result<()> {
 				}
 				// handed over: a client that asked this one's health a moment before still sends its job here
 				let leaving = state.shutting_down.load(Ordering::SeqCst) && (!state.handed_over.load(Ordering::SeqCst) || quiet > HANDOVER_GRACE);
-				if running == 0 && (leaving || (since_job > idle && quiet > REQUEST_GRACE)) {
+				// no job running, and none waiting its turn or being read on a job thread
+				if running == 0 && workers.resting() && (leaving || (since_job > idle && quiet > REQUEST_GRACE)) {
 					// leave the records to a newer service that already replaced them
 					for file in &info_files {
 						if let Ok(text) = std::fs::read_to_string(file)
@@ -542,21 +579,395 @@ pub fn serve(options: ServeOptions) -> Result<()> {
 		});
 	}
 
+	// what asks about the service itself is answered on a thread of its own, whatever the jobs do
+	let control = control_thread(&state);
+	let mut refused = Refused::default();
 	for stream in listener.incoming() {
 		let Ok(stream) = stream else {
 			continue;
 		};
-		let state = state.clone();
-		std::thread::spawn(move || {
-			let _ = stream.set_nodelay(true);
-			if let Err(error) = handle(&state, &stream) {
-				eprintln!("ror: refused request (500): {error:#}");
-				let body = serde_json::json!({"error": format!("{error:#}")}).to_string();
-				let _ = http::write_response_and_close(&stream, 500, "application/json", body.as_bytes());
+		let stream = if control_request(&stream) {
+			match control.try_send(stream) {
+				Ok(()) => continue,
+				// more asking about the service than its thread answers in time: this one is let go (its
+				// asker reads a closed connection as a service that did not answer, and asks again)
+				Err(std::sync::mpsc::TrySendError::Full(_)) => continue,
+				Err(std::sync::mpsc::TrySendError::Disconnected(unsent)) => unsent,
 			}
-		});
+		} else {
+			stream
+		};
+		if let Err(stream) = workers.take(stream) {
+			refused.refuse(stream, workers.queue);
+		}
 	}
 	Ok(())
+}
+
+/// Connections refused because as many as may wait already do ([`job_queue`]): each is answered 503
+/// at once, without reading its job, and kept a moment so that its client reads the answer (a
+/// connection closed with its request unread is reset, and the answer lost with it). At most
+/// [`Refused::KEPT`] are kept, the oldest closed first.
+#[derive(Default)]
+struct Refused {
+	kept: VecDeque<(Instant, TcpStream)>,
+}
+
+impl Refused {
+	const KEPT: usize = 64;
+	const FOR: Duration = Duration::from_secs(2);
+
+	fn refuse(&mut self, stream: TcpStream, queue: usize) {
+		while self.kept.front().is_some_and(|(since, _)| since.elapsed() > Self::FOR) || self.kept.len() >= Self::KEPT {
+			self.kept.pop_front();
+		}
+		eprintln!("ror: refused a job (503): {queue} already wait their turn");
+		let _ = stream.set_nodelay(true);
+		let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+		let body = serde_json::json!({ "error": format!("the render service has {queue} jobs waiting their turn already (ROR_SERVICE_QUEUE)"), "busy": true }).to_string();
+		if http::write_response(&stream, 503, "application/json", body.as_bytes()).is_ok() {
+			let _ = stream.shutdown(std::net::Shutdown::Write);
+			self.kept.push_back((Instant::now(), stream));
+		}
+	}
+}
+
+/// Answers one connection: its request handled, and a failure of the handling itself answered 500.
+fn answer(state: &State, stream: &TcpStream) {
+	let _ = stream.set_nodelay(true);
+	if let Err(error) = handle(state, stream) {
+		eprintln!("ror: refused request (500): {error:#}");
+		let body = serde_json::json!({"error": format!("{error:#}")}).to_string();
+		let _ = http::write_response_and_close(stream, 500, "application/json", body.as_bytes());
+	}
+}
+
+/// How long the first bytes of a connection are waited for to tell what it asks ([`control_request`]).
+const CONTROL_LOOK: Duration = Duration::from_millis(100);
+
+/// How a request that asks about the service itself begins.
+const CONTROL_STARTS: [&[u8]; 3] = [b"GET ", b"POST /shutdown", b"POST /warm"];
+
+/// Whether the request arriving on `stream` asks about the service itself (`GET /health`,
+/// `POST /shutdown`, `POST /warm`) and not for a job: told from the start of its first line, looked at
+/// without being taken. A first read may hold only a part of that line (`POST /shu`): while what has
+/// come may still become one of them it is looked at again, within [`CONTROL_LOOK`] in all. (One look
+/// took such a part for a job's, and `/shutdown` waited behind every job.) A connection that has sent
+/// nothing by then counts as a job's.
+fn control_request(stream: &TcpStream) -> bool {
+	let deadline = Instant::now() + CONTROL_LOOK;
+	let mut start = [0u8; 16];
+	loop {
+		let left = deadline.saturating_duration_since(Instant::now());
+		if left.is_zero() {
+			return false;
+		}
+		let _ = stream.set_read_timeout(Some(left));
+		let read = match stream.peek(&mut start) {
+			Ok(0) | Err(_) => return false,
+			Ok(read) => read,
+		};
+		let seen = &start[..read];
+		if CONTROL_STARTS.iter().any(|control| seen.starts_with(control)) {
+			return true;
+		}
+		// nothing that begins so asks about the service
+		if !CONTROL_STARTS.iter().any(|control| control.starts_with(seen)) {
+			return false;
+		}
+		// a part of such a line: the rest is on its way (a peek returns what is there at once)
+		std::thread::sleep(Duration::from_millis(1));
+	}
+}
+
+/// The requests about the service itself that may wait for its thread; past them a connection is let
+/// go unanswered.
+const CONTROL_QUEUE: usize = 64;
+
+/// The thread that answers what asks about the service itself, one request after the other (each is
+/// short): a status asked for while every job thread is taken is not kept waiting for a job's end.
+fn control_thread(state: &Arc<State>) -> std::sync::mpsc::SyncSender<TcpStream> {
+	let (control, requests) = std::sync::mpsc::sync_channel::<TcpStream>(CONTROL_QUEUE);
+	let state = state.clone();
+	let _ = std::thread::Builder::new().name("ror-control".into()).spawn(move || {
+		for stream in requests {
+			let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(&state, &stream)));
+		}
+	});
+	control
+}
+
+/// The jobs a service runs at once: twice a pool's threads ([`crate::worker_threads`]: a job waits for
+/// the GPU and for its files as much as it works), at least 4 and at most 16; `ROR_SERVICE_JOBS` sets
+/// it. A crowd past that waits its turn in the order it came. Every connection had a thread of its
+/// own before: 24 clients at once loaded, recorded and encoded side by side, each with its buffers.
+fn job_threads() -> usize {
+	job_threads_from(std::env::var("ROR_SERVICE_JOBS").ok().as_deref(), crate::worker_threads())
+}
+
+fn job_threads_from(setting: Option<&str>, pool: usize) -> usize {
+	setting.and_then(|value| value.trim().parse::<usize>().ok()).filter(|&jobs| jobs > 0).unwrap_or_else(|| (pool * 2).clamp(4, 16))
+}
+
+/// The connections that may wait their turn for a job thread: 1024, `ROR_SERVICE_QUEUE` sets it. One
+/// more is refused with a 503 its client reads at once ([`Refused`]) and draws in its own process, as
+/// when no service answers. A waiting connection is a socket and a few hundred bytes; without a
+/// bound, a caller starting clients faster than their jobs end grew the list without end.
+fn job_queue() -> usize {
+	job_queue_from(std::env::var("ROR_SERVICE_QUEUE").ok().as_deref())
+}
+
+fn job_queue_from(setting: Option<&str>) -> usize {
+	setting.and_then(|value| value.trim().parse::<usize>().ok()).filter(|&queue| queue > 0).unwrap_or(1024)
+}
+
+/// How long a job thread stays for the next job: under the quiet a service collects its free memory
+/// after (QUIET_COLLECT), so that the threads' own heaps are gone by then.
+const WORKER_KEPT: Duration = Duration::from_secs(1);
+
+/// The jobs waiting their turn for a job thread now (the service's health).
+static JOBS_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Threads that run what comes (`run` on each item), at most `limit` at once; what comes while all
+/// are taken waits its turn in the order it came, at most `queue` of them. A thread stays for the next
+/// item while one comes within `kept` and ends once none does: a thread and its heap for every
+/// connection was a crowd's worth of both at once, and threads kept for good held the memory their
+/// last jobs freed (mimalloc gives a thread's free pages back when that thread allocates again or
+/// ends).
+///
+/// An item that is many jobs (a `/batch`) runs them through [`side_by_side`]: on its own thread and
+/// on helpers lent from the same limit, so the threads running jobs, helpers included, are never more
+/// than `limit`.
+#[doc(hidden)]
+pub struct Workers<T> {
+	limit: usize,
+	queue: usize,
+	kept: Duration,
+	run: Box<dyn Fn(T) + Send + Sync>,
+	inner: Mutex<Working<T>>,
+	wake: parking_lot::Condvar,
+}
+
+struct Working<T> {
+	waiting: VecDeque<T>,
+	/// Threads waiting for an item, and threads in all
+	idle: usize,
+	threads: usize,
+	/// Helper threads lent to the items that are many jobs ([`side_by_side`])
+	lent: usize,
+}
+
+impl<T> Working<T> {
+	/// The threads running something now: the pool's that hold an item, and the helpers lent.
+	fn running(&self) -> usize {
+		self.threads - self.idle + self.lent
+	}
+}
+
+/// What lends an item's jobs their helper threads ([`side_by_side`]): the pool whose thread the item
+/// runs on, or a count of its own for one that runs on no pool's thread.
+trait Lender: Send + Sync {
+	/// One more thread may run a job now: counted until [`Lender::give_back`].
+	fn lend(&self) -> bool;
+	fn give_back(&self);
+}
+
+thread_local! {
+	/// The pool whose thread this is, while it runs an item.
+	static JOB_THREADS: std::cell::RefCell<Option<Arc<dyn Lender>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl<T: Send + 'static> Workers<T> {
+	pub fn new(limit: usize, queue: usize, kept: Duration, run: impl Fn(T) + Send + Sync + 'static) -> Arc<Self> {
+		Arc::new(Self { limit: limit.max(1), queue: queue.max(1), kept, run: Box::new(run), inner: Mutex::new(Working { waiting: VecDeque::new(), idle: 0, threads: 0, lent: 0 }), wake: parking_lot::Condvar::new() })
+	}
+
+	/// Has `item` run: by a thread waiting for one, else by a new thread while fewer than the limit
+	/// run, else by the first thread to finish what it has. Given back when `queue` items wait already.
+	pub fn take(self: &Arc<Self>, item: T) -> std::result::Result<(), T> {
+		let mut inner = self.inner.lock();
+		if inner.waiting.len() >= self.queue {
+			return Err(item);
+		}
+		inner.waiting.push_back(item);
+		JOBS_WAITING.fetch_add(1, Ordering::Relaxed);
+		self.staff(inner);
+		Ok(())
+	}
+
+	/// A thread for what waits: one waiting for an item, else one more thread while the threads and
+	/// the helpers lent are fewer than the limit.
+	fn staff(self: &Arc<Self>, mut inner: parking_lot::MutexGuard<'_, Working<T>>) {
+		if inner.waiting.is_empty() {
+			return;
+		}
+		if inner.waiting.len() <= inner.idle {
+			self.wake.notify_one();
+		} else if inner.threads + inner.lent < self.limit {
+			inner.threads += 1;
+			drop(inner);
+			let workers = self.clone();
+			if std::thread::Builder::new().name("ror-job".into()).spawn(move || workers.work()).is_err() {
+				// no thread to be had: the threads there are take it in turn; with none, this one runs it
+				let mut inner = self.inner.lock();
+				inner.threads -= 1;
+				if inner.threads == 0
+					&& inner.lent == 0
+					&& let Some(item) = inner.waiting.pop_front()
+				{
+					JOBS_WAITING.fetch_sub(1, Ordering::Relaxed);
+					drop(inner);
+					(self.run)(item);
+				}
+			}
+		}
+	}
+
+	fn work(self: Arc<Self>) {
+		let lender: Arc<dyn Lender> = self.clone();
+		JOB_THREADS.set(Some(lender));
+		let mut inner = self.inner.lock();
+		loop {
+			// within the limit, the helpers lent to other items counted (this thread counts as running)
+			let room = inner.running() <= self.limit;
+			if room && let Some(item) = inner.waiting.pop_front() {
+				JOBS_WAITING.fetch_sub(1, Ordering::Relaxed);
+				drop(inner);
+				// a panic fails what it ran, never the thread's place among the threads
+				let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.run)(item)));
+				inner = self.inner.lock();
+				continue;
+			}
+			inner.idle += 1;
+			let timed_out = self.wake.wait_for(&mut inner, self.kept).timed_out();
+			inner.idle -= 1;
+			// nothing it may run within its keep: it ends (what waits for room has a thread again once a
+			// helper is given back, `staff`)
+			if timed_out && (inner.waiting.is_empty() || inner.running() > self.limit) {
+				inner.threads -= 1;
+				JOB_THREADS.set(None);
+				return;
+			}
+		}
+	}
+
+	/// Nothing waits its turn and no thread runs anything.
+	pub fn resting(&self) -> bool {
+		let inner = self.inner.lock();
+		inner.waiting.is_empty() && inner.idle == inner.threads && inner.lent == 0
+	}
+
+	/// The threads running something now, the helpers lent included.
+	pub fn running(&self) -> usize {
+		self.inner.lock().running()
+	}
+}
+
+impl<T: Send + 'static> Lender for Workers<T> {
+	fn lend(&self) -> bool {
+		let mut inner = self.inner.lock();
+		// nothing that came before waits for the room, and the limit has it
+		if inner.waiting.is_empty() && inner.running() < self.limit {
+			inner.lent += 1;
+			return true;
+		}
+		false
+	}
+
+	fn give_back(&self) {
+		let mut inner = self.inner.lock();
+		inner.lent -= 1;
+		// what waited for the room: a thread waiting for an item takes it; without one, the next thread
+		// to end its item does, or the next that comes makes one (`take`)
+		if !inner.waiting.is_empty() && inner.idle > 0 {
+			self.wake.notify_one();
+		}
+	}
+}
+
+/// The helpers of an item that runs on no pool's thread (a request handled by a test, or by a
+/// caller of its own): its own thread and so many helpers that `limit` run in all.
+struct Alone {
+	limit: usize,
+	lent: AtomicUsize,
+}
+
+impl Lender for Alone {
+	fn lend(&self) -> bool {
+		let mut lent = self.lent.load(Ordering::Acquire);
+		loop {
+			if lent + 1 >= self.limit {
+				return false;
+			}
+			match self.lent.compare_exchange_weak(lent, lent + 1, Ordering::AcqRel, Ordering::Acquire) {
+				Ok(_) => return true,
+				Err(now) => lent = now,
+			}
+		}
+	}
+
+	fn give_back(&self) {
+		self.lent.fetch_sub(1, Ordering::AcqRel);
+	}
+}
+
+/// Runs the `count` jobs of one request (`run(index)`), side by side as far as the service's job
+/// limit has room: the first on this thread, which holds the request's place among the job threads
+/// already, the others on helper threads lent from the same limit ([`Workers`]) while it has room and
+/// nothing that came before waits for it, else on this thread in turn. A `/batch` of a hundred jobs so
+/// runs at most `ROR_SERVICE_JOBS` of them at once, beside the other requests' jobs, where it started
+/// a thread for each before: a hundred loads, draws and encodes side by side whatever the limit said.
+/// It never waits for a thread it holds itself: with no helper to be had, its own thread runs every
+/// job. The results in the jobs' order; `None` for a job that panicked.
+#[doc(hidden)]
+pub fn side_by_side<R: Send>(count: usize, run: impl Fn(usize) -> R + Sync) -> Vec<Option<R>> {
+	let lender: Arc<dyn Lender> = JOB_THREADS.with_borrow(|pool| pool.clone()).unwrap_or_else(|| Arc::new(Alone { limit: job_threads(), lent: AtomicUsize::new(0) }));
+	let results: Vec<Mutex<Option<R>>> = (0..count).map(|_| Mutex::new(None)).collect();
+	let (next, helpers) = (AtomicUsize::new(0), AtomicUsize::new(0));
+	let one = |index: usize| {
+		if let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(index))) {
+			*results[index].lock() = Some(result);
+		}
+	};
+	/// A helper's place in the limit, given back however the helper ends.
+	struct Lent<'a>(&'a dyn Lender, &'a AtomicUsize);
+	impl Drop for Lent<'_> {
+		fn drop(&mut self) {
+			self.1.fetch_sub(1, Ordering::AcqRel);
+			self.0.give_back();
+		}
+	}
+	std::thread::scope(|scope| {
+		loop {
+			let index = next.fetch_add(1, Ordering::AcqRel);
+			if index >= count {
+				break;
+			}
+			// a helper for each job after this one that has none yet, as far as the limit has room now
+			// (asked again before each job of this thread's: other requests' jobs end meanwhile)
+			while helpers.load(Ordering::Acquire) < count.saturating_sub(next.load(Ordering::Acquire)) && lender.lend() {
+				helpers.fetch_add(1, Ordering::AcqRel);
+				let lent = Lent(lender.as_ref(), &helpers);
+				let (next, one) = (&next, &one);
+				let helper = std::thread::Builder::new().name("ror-batch".into()).spawn_scoped(scope, move || {
+					let _lent = lent;
+					loop {
+						let index = next.fetch_add(1, Ordering::AcqRel);
+						if index >= count {
+							break;
+						}
+						one(index);
+					}
+				});
+				// no thread to be had: its place is given back (the closure's drop), and this thread goes on
+				if helper.is_err() {
+					break;
+				}
+			}
+			one(index);
+		}
+	});
+	results.into_iter().map(Mutex::into_inner).collect()
 }
 
 /// Watches the executable that started this service: once a rebuild has replaced it (another build,
@@ -565,44 +976,74 @@ pub fn serve(options: ServeOptions) -> Result<()> {
 /// executable are superseded). The next call of the new build then finds its service up and its executable
 /// already opened once (Windows Defender scans a new executable at its first start, ~0.25 s, and the
 /// service's copy of it at its own): the first call after a rebuild 0.9-1.1 s, instead of a call's
-/// usual 0.02-0.2 s. Once per service; `ROR_SERVICE_SUCCESSOR=0` turns it off.
-fn successor(state: Arc<State>, source: String, state_dir: PathBuf) {
-	if std::env::var("ROR_SERVICE_SUCCESSOR").is_ok_and(|value| value == "0") {
-		return;
+/// usual 0.02-0.2 s. Once per service; `ROR_SERVICE_SUCCESSOR=0` turns it off. The looks are the
+/// service's housekeeping's (no thread of their own sleeps between them); the start, once, has one.
+struct Successor {
+	source: String,
+	state_dir: PathBuf,
+	/// The other build seen at the last look
+	seen: Option<(u64, u128)>,
+	looked: Instant,
+	/// Started, or the service is leaving: nothing more to look for
+	over: bool,
+}
+
+impl Successor {
+	/// How far apart the looks are.
+	const EVERY: Duration = Duration::from_secs(2);
+
+	fn watching(source: Option<String>, state_dir: &Path) -> Option<Self> {
+		if std::env::var("ROR_SERVICE_SUCCESSOR").is_ok_and(|value| value == "0") {
+			return None;
+		}
+		Some(Self { source: source?, state_dir: state_dir.to_path_buf(), seen: None, looked: Instant::now(), over: false })
 	}
-	let _ = std::thread::Builder::new().name("ror-successor".into()).spawn(move || {
+
+	/// A look, if one is due: the build's service is started once the executable has been another
+	/// build for two looks.
+	fn look(&mut self, state: &State) {
+		if self.over || self.looked.elapsed() < Self::EVERY {
+			return;
+		}
+		self.looked = Instant::now();
+		if state.shutting_down.load(Ordering::SeqCst) {
+			self.over = true;
+			return;
+		}
+		let Some(build) = self.rebuilt(build_of(&state.build)) else {
+			return;
+		};
+		self.over = true;
+		let (source, state_dir) = (self.source.clone(), self.state_dir.clone());
+		let _ = std::thread::Builder::new().name("ror-successor".into()).spawn(move || match client::start_successor(&state_dir, Path::new(&source), &build, false) {
+			Ok(port) => eprintln!("ror: {source} was rebuilt: its service is on port {port}"),
+			Err(error) => eprintln!("ror: {source} was rebuilt; starting its service: {error:#}"),
+		});
+	}
+
+	/// The service id of the build the executable now is, once it has been that build, other than
+	/// `running`, at two looks in a row (a build being written is looked at again).
+	fn rebuilt(&mut self, running: &str) -> Option<String> {
 		let stamp = |path: &str| -> Option<(u64, u128)> {
 			let meta = std::fs::metadata(path).ok()?;
 			let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis();
 			Some((meta.len(), modified))
 		};
-		let mut seen = None;
-		loop {
-			std::thread::sleep(Duration::from_secs(2));
-			if state.shutting_down.load(Ordering::SeqCst) {
-				return;
-			}
-			let Some(now) = stamp(&source) else {
-				seen = None;
-				continue;
-			};
-			if format!("{}-{}-{}", env!("CARGO_PKG_VERSION"), now.0, now.1) == build_of(&state.build) {
-				seen = None;
-				continue;
-			}
-			// a build being written: looked at again
-			if seen != Some(now) {
-				seen = Some(now);
-				continue;
-			}
-			let build = service_id(&format!("{}-{}-{}", env!("CARGO_PKG_VERSION"), now.0, now.1), false);
-			match client::start_successor(&state_dir, Path::new(&source), &build, false) {
-				Ok(port) => eprintln!("ror: {source} was rebuilt: its service is on port {port}"),
-				Err(error) => eprintln!("ror: {source} was rebuilt; starting its service: {error:#}"),
-			}
-			return;
+		let Some(now) = stamp(&self.source) else {
+			self.seen = None;
+			return None;
+		};
+		let build = format!("{}-{}-{}", env!("CARGO_PKG_VERSION"), now.0, now.1);
+		if build == running {
+			self.seen = None;
+			return None;
 		}
-	});
+		if self.seen != Some(now) {
+			self.seen = Some(now);
+			return None;
+		}
+		Some(service_id(&build, false))
+	}
 }
 
 fn handle(state: &State, stream: &TcpStream) -> Result<()> {
@@ -626,6 +1067,25 @@ fn handle_with_limit(state: &State, stream: &TcpStream, limit: usize) -> Result<
 		eprintln!("ror: refused {} {} (403): requests need the X-ROR: 1 header and a local Host", request.method, request.path);
 		return http::write_response_and_close(stream, 403, "application/json", br#"{"error":"requests need the X-ROR: 1 header and a local Host"}"#);
 	}
+	// a job sent unasked is not for a service that is leaving ([`UNASKED`]): its client goes to the one
+	// that stays
+	if request.method == "POST" && matches!(request.path.as_str(), "/render" | "/video" | "/batch") && request.header(UNASKED) == Some("1") && state.shutting_down.load(Ordering::SeqCst) {
+		return http::write_response(stream, 503, "application/json", br#"{"error":"the render service is leaving","leaving":true}"#);
+	}
+	// a job or shutdown for the service a record named ([`GENERATION`]) is not for another: refused before anything
+	// of it runs
+	let mine = generation_of(&state.build, std::process::id(), started_at());
+	if request.method == "POST"
+		&& matches!(request.path.as_str(), "/render" | "/video" | "/batch" | "/shutdown")
+		&& let Some(meant) = request.header(GENERATION)
+	{
+		if meant != mine {
+			eprintln!("ror: refused {} (409): sent for the service {meant}, this one is {mine}", request.path);
+			let body = serde_json::json!({ "error": format!("the job was sent for the render service {meant}, and this one is {mine}"), "stale": true }).to_string();
+			return http::write_response(stream, 409, "application/json", body.as_bytes());
+		}
+	}
+	let gen_header = format!("{GENERATION}: {mine}");
 	match (request.method.as_str(), request.path.as_str()) {
 		("GET", "/health") => {
 			// never waits for a wake, nor wakes a dormant service
@@ -650,6 +1110,11 @@ fn handle_with_limit(state: &State, stream: &TcpStream, limit: usize) -> Result<
 					"running": state.running.load(Ordering::SeqCst),
 					"done": state.done.load(Ordering::SeqCst),
 					"failed": state.failed.load(Ordering::SeqCst),
+					// waiting their turn for a job thread, and how many of those there are at most
+					"waiting": JOBS_WAITING.load(Ordering::Relaxed),
+					"atOnce": job_threads(),
+					// those that took the images of another job's draw of the same views, under way as they asked
+					"sharedDraws": state.scenes.draws_shared(),
 				},
 				// loads within the machine's free memory (crate::budget)
 				"loads": {
@@ -673,14 +1138,14 @@ fn handle_with_limit(state: &State, stream: &TcpStream, limit: usize) -> Result<
 		("POST", "/render") => {
 			let job: Job = serde_json::from_slice(&request.body).context("job JSON")?;
 			let offline = request_offline(state, &request);
-			let reply = Reply::new(stream, &request)?;
+			let reply = Reply::new(stream, &request, gen_header)?;
 			let (status, body) = crate::for_caller(reply.clone(), || run_job(state, &job, offline));
 			reply.answer(status, body.to_string().as_bytes())
 		}
 		("POST", "/video") => {
 			let job: crate::video::VideoJob = serde_json::from_slice(&request.body).context("video job JSON")?;
 			let offline = request_offline(state, &request);
-			let reply = Reply::new(stream, &request)?;
+			let reply = Reply::new(stream, &request, gen_header)?;
 			// a sheet-first clip answers once its sheet is written, and finishes on this thread
 			let mut answered: Option<std::path::PathBuf> = None;
 			let mut early = |result: &crate::video::VideoResult| {
@@ -713,30 +1178,27 @@ fn handle_with_limit(state: &State, stream: &TcpStream, limit: usize) -> Result<
 			}
 			let batch: Batch = serde_json::from_slice(&request.body).context("batch JSON")?;
 			let offline = request_offline(state, &request);
-			let results: Vec<serde_json::Value> = std::thread::scope(|scope| {
-				let handles: Vec<_> = batch.jobs.iter().map(|job| scope.spawn(move || run_job(state, job, offline).1)).collect();
-				handles.into_iter().map(|handle| handle.join().unwrap_or_else(|_| serde_json::json!({"error": "job panicked"}))).collect()
-			});
-			http::write_response(stream, 200, "application/json", serde_json::json!({ "results": results }).to_string().as_bytes())
+			// within the service's job limit, this request's own place in it included ([`side_by_side`])
+			let results: Vec<serde_json::Value> = side_by_side(batch.jobs.len(), |index| run_job(state, &batch.jobs[index], offline).1).into_iter().map(|result| result.unwrap_or_else(|| serde_json::json!({"error": "job panicked"}))).collect();
+			http::write_response_with_header(stream, 200, "application/json", Some(&gen_header), serde_json::json!({ "results": results }).to_string().as_bytes())
 		}
 		("POST", "/warm") => {
-			// one burst at a time, and none while a job draws (it is at working clocks then)
-			let warming = state.running.load(Ordering::SeqCst) == 0 && !state.shutting_down.load(Ordering::SeqCst) && !state.warming.swap(true, Ordering::SeqCst);
-			http::write_response(stream, 200, "application/json", serde_json::json!({ "ok": true, "warming": warming }).to_string().as_bytes())?;
+			let warming = begin_warm(state, |warming| http::write_response(stream, 200, "application/json", serde_json::json!({ "ok": true, "warming": warming }).to_string().as_bytes()))?;
 			let _ = stream.shutdown(std::net::Shutdown::Both);
+			// the ffmpeg the clip this comes before encodes with, readied meanwhile (once a service: one
+			// that hears of no clip starts no ffmpeg)
+			crate::video::warm_ffmpeg();
 			if warming {
-				// a dormant service makes its device now, while the caller exports or records
-				match state.awake() {
-					Ok(awake) => {
-						let (batches, took) = warm::burst(&awake.renderer.gpu, &awake.warmer, || state.running.load(Ordering::SeqCst) > 0 || state.shutting_down.load(Ordering::SeqCst));
-						if std::env::var_os("ROR_WARM_LOG").is_some() {
-							let times: Vec<String> = batches.iter().map(|batch| format!("{:.1}", batch.as_secs_f64() * 1000.0)).collect();
-							eprintln!("ror: warm-up {:.0} ms, {} batches (ms): {}", took.as_secs_f64() * 1000.0, batches.len(), times.join(" "));
+				// on a thread of its own: this one answers for the service, and a dormant service's device
+				// takes its time
+				match state.me.upgrade() {
+					Some(owned) => {
+						if std::thread::Builder::new().name("ror-warm".into()).spawn(move || warm_up(&owned)).is_err() {
+							state.warming.store(false, Ordering::SeqCst);
 						}
 					}
-					Err(error) => eprintln!("ror: making the GPU device for a warm-up: {error:#}"),
+					None => warm_up(state),
 				}
-				state.warming.store(false, Ordering::SeqCst);
 			}
 			Ok(())
 		}
@@ -751,6 +1213,43 @@ fn handle_with_limit(state: &State, stream: &TcpStream, limit: usize) -> Result<
 	}
 }
 
+/// Begins a warm-up burst unless one runs or a job draws (it is at working clocks then), and tells the
+/// caller which through `answer`; whether one begins. An answer that fails (its caller gone) begins
+/// none: the service's `warming` was left set by it, and no later `/warm` began a burst again.
+fn begin_warm(state: &State, answer: impl FnOnce(bool) -> Result<()>) -> Result<bool> {
+	// one burst at a time
+	let warming = state.running.load(Ordering::SeqCst) == 0 && !state.shutting_down.load(Ordering::SeqCst) && !state.warming.swap(true, Ordering::SeqCst);
+	if let Err(error) = answer(warming) {
+		if warming {
+			state.warming.store(false, Ordering::SeqCst);
+		}
+		return Err(error);
+	}
+	Ok(warming)
+}
+
+/// A warm-up (`POST /warm`): a dormant service makes its device now, while the caller exports or
+/// records, and the GPU is brought to its working clocks ([`warm::burst`]).
+fn warm_up(state: &State) {
+	struct Reset<'a>(&'a AtomicBool);
+	impl Drop for Reset<'_> {
+		fn drop(&mut self) {
+			self.0.store(false, Ordering::SeqCst);
+		}
+	}
+	let _reset = Reset(&state.warming);
+	match state.awake() {
+		Ok(awake) => {
+			let (batches, took) = warm::burst(&awake.renderer.gpu, &awake.warmer, || state.running.load(Ordering::SeqCst) > 0 || state.shutting_down.load(Ordering::SeqCst));
+			if std::env::var_os("ROR_WARM_LOG").is_some() {
+				let times: Vec<String> = batches.iter().map(|batch| format!("{:.1}", batch.as_secs_f64() * 1000.0)).collect();
+				eprintln!("ror: warm-up {:.0} ms, {} batches (ms): {}", took.as_secs_f64() * 1000.0, batches.len(), times.join(" "));
+			}
+		}
+		Err(error) => eprintln!("ror: making the GPU device for a warm-up: {error:#}"),
+	}
+}
+
 /// A job request's answer and what its job says before it ([`crate::say`]). A client that asks for notes
 /// (`X-ROR-Notes: 1`) hears each as it is said, in an answer of [`http::NOTES`] begun with the first
 /// (a job that says nothing is answered as before); the client's `X-ROR-Setting: NAME=value` lines are
@@ -760,12 +1259,13 @@ struct Reply {
 	stream: TcpStream,
 	notes: bool,
 	settings: Vec<(String, String)>,
+	generation: String,
 	/// The notes' answer has begun: its status goes in its last line
 	begun: std::cell::Cell<bool>,
 }
 
 impl Reply {
-	fn new(stream: &TcpStream, request: &http::Request) -> Result<std::rc::Rc<Self>> {
+	fn new(stream: &TcpStream, request: &http::Request, generation: String) -> Result<std::rc::Rc<Self>> {
 		let settings = request
 			.headers
 			.iter()
@@ -774,11 +1274,11 @@ impl Reply {
 			.filter(|(name, _)| crate::CALLER_SETTINGS.contains(&name.trim()))
 			.map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
 			.collect();
-		Ok(std::rc::Rc::new(Self { stream: stream.try_clone()?, notes: request.header("x-ror-notes") == Some("1"), settings, begun: std::cell::Cell::new(false) }))
+		Ok(std::rc::Rc::new(Self { stream: stream.try_clone()?, notes: request.header("x-ror-notes") == Some("1"), settings, generation, begun: std::cell::Cell::new(false) }))
 	}
 
 	fn answer(&self, status: u16, body: &[u8]) -> Result<()> {
-		if self.begun.get() { http::end_notes(&self.stream, status, body) } else { http::write_response(&self.stream, status, "application/json", body) }
+		if self.begun.get() { http::end_notes(&self.stream, status, body) } else { http::write_response_with_header(&self.stream, status, "application/json", Some(&self.generation), body) }
 	}
 }
 
@@ -788,7 +1288,7 @@ impl crate::Caller for Reply {
 			return;
 		}
 		if !self.begun.replace(true) {
-			let _ = http::begin_notes(&self.stream);
+			let _ = http::begin_notes_with_header(&self.stream, Some(&self.generation));
 		}
 		let _ = http::write_note(&self.stream, text);
 	}
@@ -857,7 +1357,7 @@ mod tests {
 		let server = std::thread::spawn(move || {
 			let (stream, _) = listener.accept().unwrap();
 			let request = http::read_request(&stream).unwrap();
-			let reply = Reply::new(&stream, &request).unwrap();
+			let reply = Reply::new(&stream, &request, format!("{GENERATION}: test")).unwrap();
 			let wait = crate::for_caller(reply.clone(), || {
 				for note in notes {
 					crate::say(note);
@@ -986,6 +1486,499 @@ mod tests {
 		assert_eq!(state.wakes.load(Ordering::SeqCst), 1, "the first job's wake made the device every later job drew on");
 
 		server.join().unwrap();
+		drop(state);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Jobs run on so many threads at once and the rest wait their turn, in the order they came; a
+	/// thread stays for the next job, and ends once none comes within its keep.
+	#[test]
+	fn jobs_past_the_job_threads_wait_their_turn() {
+		assert_eq!(job_threads_from(None, 8), 16);
+		assert_eq!((job_threads_from(None, 1), job_threads_from(None, 2), job_threads_from(None, 4), job_threads_from(None, 32)), (4, 4, 8, 16));
+		assert_eq!((job_threads_from(Some(" 3 "), 8), job_threads_from(Some("0"), 8), job_threads_from(Some("many"), 2)), (3, 16, 4));
+
+		// three jobs for two threads: two run side by side, the third only once one of them ends
+		let open = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
+		let (running, most, started, ended) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+		let workers = {
+			let (open, running, most, started, ended) = (open.clone(), running.clone(), most.clone(), started.clone(), ended.clone());
+			Workers::new(2, usize::MAX, Duration::from_millis(150), move |_: usize| {
+				started.fetch_add(1, Ordering::SeqCst);
+				most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+				let mut opened = open.0.lock();
+				while !*opened {
+					open.1.wait(&mut opened);
+				}
+				drop(opened);
+				running.fetch_sub(1, Ordering::SeqCst);
+				ended.fetch_add(1, Ordering::SeqCst);
+			})
+		};
+		let until = |what: &dyn Fn() -> bool| {
+			let deadline = Instant::now() + Duration::from_secs(20);
+			while !what() {
+				assert!(Instant::now() < deadline, "waited 20 s");
+				std::thread::sleep(Duration::from_millis(2));
+			}
+		};
+		for job in 0..3 {
+			workers.take(job).unwrap();
+		}
+		until(&|| running.load(Ordering::SeqCst) == 2);
+		std::thread::sleep(Duration::from_millis(100));
+		assert_eq!(started.load(Ordering::SeqCst), 2, "the third job started beside the two the threads take");
+		assert_eq!(JOBS_WAITING.load(Ordering::Relaxed).min(1), 1, "the third job waits its turn");
+		assert!(!workers.resting());
+		*open.0.lock() = true;
+		open.1.notify_all();
+		until(&|| ended.load(Ordering::SeqCst) == 3);
+		assert_eq!(most.load(Ordering::SeqCst), 2);
+		// the threads stay for the next job, then end; a job after that has a thread again
+		until(&|| workers.resting());
+		until(&|| workers.inner.lock().threads == 0);
+		workers.take(3).unwrap();
+		until(&|| ended.load(Ordering::SeqCst) == 4);
+
+		// one thread: every job in the order it came
+		let order = Arc::new(Mutex::new(Vec::new()));
+		let one = {
+			let order = order.clone();
+			Workers::new(1, usize::MAX, Duration::from_millis(50), move |job: usize| {
+				std::thread::sleep(Duration::from_millis(5));
+				order.lock().push(job);
+			})
+		};
+		for job in 0..8 {
+			one.take(job).unwrap();
+		}
+		until(&|| order.lock().len() == 8);
+		assert_eq!(*order.lock(), (0..8).collect::<Vec<_>>());
+		// a job that panics fails alone: the thread goes on to the next
+		let ran = Arc::new(AtomicUsize::new(0));
+		let fails = {
+			let ran = ran.clone();
+			Workers::new(1, usize::MAX, Duration::from_millis(50), move |job: usize| {
+				ran.fetch_add(1, Ordering::SeqCst);
+				assert!(job != 0, "the first job fails");
+			})
+		};
+		fails.take(0).unwrap();
+		fails.take(1).unwrap();
+		until(&|| ran.load(Ordering::SeqCst) == 2 && fails.resting());
+	}
+
+	/// A service that is leaving does not run a job its client sent unasked ([`UNASKED`]): it says it
+	/// is leaving, before it reads the job at all, and the client goes to the service that stays. A job
+	/// asked for it takes as before, and a service that stays takes both.
+	#[test]
+	fn a_leaving_service_refuses_a_job_sent_unasked() {
+		let dir = std::env::temp_dir().join(format!("ror-service-leaving-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let adapter = GpuAdapter::find().expect("a GPU (or software adapter)");
+		let adapter_info = adapter.adapter.get_info();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig::new(&dir));
+		let state = Arc::new_cyclic(|me| State {
+			me: me.clone(),
+			adapter,
+			adapter_info,
+			assets,
+			awake: RwLock::new(None),
+			waking: Mutex::new(()),
+			wakes: AtomicU64::new(0),
+			wake_ms: AtomicU64::new(0),
+			last_wake: Mutex::new(Instant::now()),
+			scenes: SceneCache::default(),
+			gpu: crate::budget::GpuGate::default(),
+			started: Instant::now(),
+			last_activity: Mutex::new(Instant::now()),
+			last_job: Mutex::new(Instant::now()),
+			running: AtomicU64::new(0),
+			done: AtomicU64::new(0),
+			failed: AtomicU64::new(0),
+			shutting_down: AtomicBool::new(true),
+			build: "test-build".into(),
+			warming: AtomicBool::new(false),
+			state_dir: dir.clone(),
+			offline: false,
+			source: None,
+			idle: Duration::from_secs(60),
+			handed_over: AtomicBool::new(false),
+		});
+		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server_state = state.clone();
+		let server = std::thread::spawn(move || {
+			for _ in 0..4 {
+				let (stream, _) = listener.accept().unwrap();
+				answer(&server_state, &stream);
+			}
+		});
+		// a batch of no jobs: taken or refused without a GPU device
+		let batch = br#"{"jobs":[]}"#;
+		let unasked = format!("X-ROR: 1\r\n{UNASKED}: 1");
+		let send = |header: &str, route: &str, body: &[u8]| {
+			let (status, answer) = http::request_as(port, "POST", route, header, body, Duration::from_secs(20)).unwrap();
+			(status, serde_json::from_slice::<serde_json::Value>(&answer).unwrap())
+		};
+		let (status, refusal) = send(&unasked, "/batch", batch);
+		assert_eq!((status, &refusal["leaving"]), (503, &serde_json::Value::Bool(true)), "{refusal}");
+		// refused before it is read: what follows the header need not even be a job
+		let (status, refusal) = send(&unasked, "/render", b"not a job");
+		assert_eq!((status, &refusal["leaving"]), (503, &serde_json::Value::Bool(true)), "{refusal}");
+		assert_eq!(send("X-ROR: 1", "/batch", batch), (200, serde_json::json!({ "results": [] })), "a job asked for is taken by a service that is leaving");
+		state.shutting_down.store(false, Ordering::SeqCst);
+		assert_eq!(send(&unasked, "/batch", batch), (200, serde_json::json!({ "results": [] })), "a service that stays takes a job sent unasked");
+		server.join().unwrap();
+		assert_eq!(state.wakes.load(Ordering::SeqCst), 0);
+		drop(state);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// What asks about the service itself is told from a job by the start of its first line.
+	#[test]
+	fn a_request_about_the_service_is_told_from_a_job() {
+		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let asks = |first_line: &str| {
+			let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+			if !first_line.is_empty() {
+				std::io::Write::write_all(&mut client, format!("{first_line} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).unwrap();
+			}
+			let (stream, _) = listener.accept().unwrap();
+			let control = control_request(&stream);
+			// looked at, not taken: the request is still there to read
+			if !first_line.is_empty() {
+				let request = http::read_request(&stream).unwrap();
+				assert_eq!(format!("{} {}", request.method, request.path), first_line);
+			}
+			control
+		};
+		assert!(asks("GET /health") && asks("POST /shutdown") && asks("POST /warm"));
+		assert!(!asks("POST /render") && !asks("POST /video") && !asks("POST /batch"));
+		// a connection that says nothing for now is a job's: it is read on a job thread
+		let silent = Instant::now();
+		assert!(!asks(""));
+		assert!(silent.elapsed() < Duration::from_secs(2), "{:?}", silent.elapsed());
+		// a first read that holds a part of the line is looked at again: the rest tells
+		let in_parts = |first: &'static str, rest: &'static str| {
+			let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+			client.set_nodelay(true).unwrap();
+			std::io::Write::write_all(&mut client, first.as_bytes()).unwrap();
+			let (stream, _) = listener.accept().unwrap();
+			let writer = std::thread::spawn(move || {
+				std::thread::sleep(Duration::from_millis(20));
+				std::io::Write::write_all(&mut client, format!("{rest} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).unwrap();
+				client
+			});
+			let control = control_request(&stream);
+			let _client = writer.join().unwrap();
+			let request = http::read_request(&stream).unwrap();
+			assert_eq!(format!("{} {}", request.method, request.path), format!("{first}{rest}"));
+			control
+		};
+		assert!(in_parts("POST /shu", "tdown") && in_parts("G", "ET /health") && in_parts("POST /w", "arm"));
+		assert!(!in_parts("POST /", "render") && !in_parts("POST /v", "ideo") && !in_parts("P", "OST /batch"));
+	}
+
+	/// A dormant test service: no device until a job, `build` its build.
+	fn dormant_state(dir: &Path, build: &str) -> Arc<State> {
+		let adapter = GpuAdapter::find().expect("a GPU (or software adapter)");
+		let adapter_info = adapter.adapter.get_info();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(dir) });
+		Arc::new_cyclic(|me| State {
+			me: me.clone(),
+			adapter,
+			adapter_info,
+			assets,
+			awake: RwLock::new(None),
+			waking: Mutex::new(()),
+			wakes: AtomicU64::new(0),
+			wake_ms: AtomicU64::new(0),
+			last_wake: Mutex::new(Instant::now()),
+			scenes: SceneCache::default(),
+			gpu: crate::budget::GpuGate::default(),
+			started: Instant::now(),
+			last_activity: Mutex::new(Instant::now()),
+			last_job: Mutex::new(Instant::now()),
+			running: AtomicU64::new(0),
+			done: AtomicU64::new(0),
+			failed: AtomicU64::new(0),
+			shutting_down: AtomicBool::new(false),
+			build: build.into(),
+			warming: AtomicBool::new(false),
+			state_dir: dir.to_path_buf(),
+			offline: true,
+			source: None,
+			idle: Duration::from_secs(60),
+			handed_over: AtomicBool::new(false),
+		})
+	}
+
+	/// A `/batch` runs its jobs within the service's job limit, its own place in it included: with two
+	/// job threads, eight jobs of one batch never run more than two at once, and every one is answered
+	/// in its place. (A thread for each started before: all eight counted running while the first made
+	/// the device.)
+	#[test]
+	fn a_batch_runs_within_the_job_limit() {
+		let dir = std::env::temp_dir().join(format!("ror-service-batch-limit-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let mut model = crate::scene::build::ModelBuilder::new("Block");
+		model.part(&crate::scene::build::PartSpec { name: "Block".into(), size: glam::Vec3::splat(2.0), ..Default::default() });
+		let rbxm = dir.join("block.rbxm");
+		std::fs::write(&rbxm, model.to_rbxm().unwrap()).unwrap();
+		let state = dormant_state(&dir, "test-batch-limit");
+		let workers = {
+			let state = state.clone();
+			Workers::new(2, usize::MAX, Duration::from_millis(200), move |stream: TcpStream| answer(&state, &stream))
+		};
+		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let accepting = {
+			let workers = workers.clone();
+			std::thread::spawn(move || {
+				let (stream, _) = listener.accept().unwrap();
+				workers.take(stream).ok().unwrap();
+			})
+		};
+		// the most jobs counted running at once, and the most threads of the pool running anything
+		let over = Arc::new(AtomicBool::new(false));
+		let watching = {
+			let (state, workers, over) = (state.clone(), workers.clone(), over.clone());
+			std::thread::spawn(move || {
+				let (mut jobs, mut threads) = (0, 0);
+				while !over.load(Ordering::SeqCst) {
+					jobs = jobs.max(state.running.load(Ordering::SeqCst));
+					threads = threads.max(workers.running());
+					std::thread::sleep(Duration::from_micros(200));
+				}
+				(jobs, threads)
+			})
+		};
+		let jobs: Vec<serde_json::Value> = (0..8)
+			.map(|index| {
+				serde_json::json!({
+					"input": rbxm,
+					"out": dir.join(format!("out-{index}")),
+					"views": [{ "name": "front", "width": 32 + index, "height": 32, "msaa": 1, "bloom": false, "background": { "color": [0.0, 0.0, 0.0] } }],
+					"noPng": true,
+				})
+			})
+			.collect();
+		let body = serde_json::json!({ "jobs": jobs }).to_string();
+		let (status, answer) = http::request_as(port, "POST", "/batch", "X-ROR: 1\r\nX-ROR-Offline: 1", body.as_bytes(), client::RENDER_TIMEOUT).unwrap();
+		over.store(true, Ordering::SeqCst);
+		let (most_jobs, most_threads) = watching.join().unwrap();
+		accepting.join().unwrap();
+		assert_eq!(status, 200, "{}", String::from_utf8_lossy(&answer));
+		let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+		let results = answer["results"].as_array().unwrap();
+		assert_eq!(results.len(), 8);
+		for (index, result) in results.iter().enumerate() {
+			assert_eq!(result["views"][0]["width"], 32 + index as u64, "each job answered in its place: {result}");
+		}
+		assert_eq!(state.done.load(Ordering::SeqCst), 8);
+		assert!(most_jobs <= 2 && most_threads <= 2, "{most_jobs} jobs on {most_threads} threads ran at once past the limit of 2");
+		assert_eq!(most_jobs, 2, "the batch's jobs ran side by side on the room the limit had");
+		let deadline = Instant::now() + Duration::from_secs(20);
+		while !workers.resting() {
+			assert!(Instant::now() < deadline, "the pool never came to rest");
+			std::thread::sleep(Duration::from_millis(2));
+		}
+		drop(workers);
+		drop(state);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// The helpers of an item that is many jobs come out of the pool's limit, and what came before
+	/// keeps its turn: never more threads running than the limit, no job run twice or left out, and a
+	/// pool of one thread runs a batch's jobs one after the other on that thread.
+	#[test]
+	fn a_batch_s_helpers_are_lent_from_the_limit() {
+		let (running, most, ran) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
+		let job = {
+			let (running, most, ran) = (running.clone(), most.clone(), ran.clone());
+			move |id: usize| {
+				most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+				std::thread::sleep(Duration::from_millis(4));
+				ran.lock().push(id);
+				running.fetch_sub(1, Ordering::SeqCst);
+				id
+			}
+		};
+		for limit in [1usize, 2, 3, 5] {
+			most.store(0, Ordering::SeqCst);
+			ran.lock().clear();
+			let answers = Arc::new(Mutex::new(Vec::new()));
+			let workers = {
+				let (job, answers) = (job.clone(), answers.clone());
+				// an item under 100 is a job; one from 100 a batch of twelve jobs
+				Workers::new(limit, usize::MAX, Duration::from_millis(100), move |item: usize| {
+					if item < 100 {
+						job(item);
+					} else {
+						let results = side_by_side(12, |index| job(item * 100 + index));
+						answers.lock().push((item, results));
+					}
+				})
+			};
+			// two batches at once (each holds a thread and may wait for no other) among plain jobs
+			for item in [0, 100, 1, 101, 2, 3] {
+				workers.take(item).unwrap();
+			}
+			let deadline = Instant::now() + Duration::from_secs(60);
+			while !(workers.resting() && ran.lock().len() == 4 + 24) {
+				assert!(Instant::now() < deadline, "limit {limit}: {} of 28 jobs ran", ran.lock().len());
+				std::thread::sleep(Duration::from_millis(2));
+			}
+			assert!(most.load(Ordering::SeqCst) <= limit, "limit {limit}: {} ran at once", most.load(Ordering::SeqCst));
+			if limit > 1 {
+				assert_eq!(most.load(Ordering::SeqCst), limit, "limit {limit}: the room there was is used");
+			}
+			let mut all = ran.lock().clone();
+			all.sort();
+			all.dedup();
+			assert_eq!(all.len(), 28, "limit {limit}: every job once");
+			for (item, results) in answers.lock().iter() {
+				assert_eq!(*results, (0..12).map(|index| Some(item * 100 + index)).collect::<Vec<_>>(), "limit {limit}: the answers in the jobs' order");
+			}
+		}
+		// on no pool's thread: within the count it is given, and a job that panics fails alone
+		let results = side_by_side(5, |index| {
+			assert!(index != 3, "the fourth job fails");
+			index
+		});
+		assert_eq!(results, [Some(0), Some(1), Some(2), None, Some(4)]);
+		assert!(side_by_side(0, |index| index).is_empty());
+	}
+
+	/// As many connections wait for a job thread as the queue holds; one more is given back, to be
+	/// refused, and the refusal is an answer its client reads.
+	#[test]
+	fn connections_past_the_queue_are_refused() {
+		assert_eq!((job_queue_from(None), job_queue_from(Some(" 7 ")), job_queue_from(Some("0")), job_queue_from(Some("x"))), (1024, 7, 1024, 1024));
+		let open = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
+		let workers = {
+			let open = open.clone();
+			Workers::new(1, 2, Duration::from_millis(50), move |_: usize| {
+				let mut opened = open.0.lock();
+				while !*opened {
+					open.1.wait(&mut opened);
+				}
+			})
+		};
+		let deadline = Instant::now() + Duration::from_secs(20);
+		workers.take(0).unwrap();
+		while workers.running() != 1 || !workers.inner.lock().waiting.is_empty() {
+			assert!(Instant::now() < deadline);
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		// one runs, two wait, the fourth is given back
+		assert_eq!((workers.take(1), workers.take(2), workers.take(3)), (Ok(()), Ok(()), Err(3)));
+		*open.0.lock() = true;
+		open.1.notify_all();
+		while !workers.resting() {
+			assert!(Instant::now() < deadline);
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		assert_eq!(workers.take(4), Ok(()));
+
+		// the refusal: a 503 the client reads though its job was never read, taken by ror's client as a
+		// service that does not take the job (it draws in its own process)
+		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server = std::thread::spawn(move || {
+			let mut refused = Refused::default();
+			for _ in 0..3 {
+				let (stream, _) = listener.accept().unwrap();
+				refused.refuse(stream, 2);
+			}
+			refused
+		});
+		let body = vec![b'{'; 1 << 16];
+		for _ in 0..3 {
+			let (status, answer) = http::request_hearing(port, "POST", "/render", "X-ROR: 1", &body, Duration::from_secs(10), &mut |_| {}).expect("the refusal is read");
+			let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+			assert_eq!((status, &answer["busy"]), (503, &serde_json::Value::Bool(true)), "{answer}");
+		}
+		assert!(server.join().unwrap().kept.len() <= Refused::KEPT);
+	}
+
+	/// A job that names the service it was sent for ([`GENERATION`]) is run by that service alone:
+	/// another (the next listener on a dead service's port) answers 409 before it reads the job as
+	/// one. A job that names none is taken as before.
+	#[test]
+	fn a_job_sent_for_another_service_is_refused_unrun() {
+		let dir = std::env::temp_dir().join(format!("ror-service-generation-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let state = dormant_state(&dir, "test-generation");
+		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server_state = state.clone();
+		let server = std::thread::spawn(move || {
+			for _ in 0..6 {
+				let (stream, _) = listener.accept().unwrap();
+				answer(&server_state, &stream);
+			}
+		});
+		let send = |generation: Option<String>, route: &str, body: &[u8]| {
+			let header = match generation {
+				Some(generation) => format!("X-ROR: 1\r\n{GENERATION}: {generation}"),
+				None => "X-ROR: 1".to_string(),
+			};
+			let (status, answer) = http::request_as(port, "POST", route, &header, body, Duration::from_secs(20)).unwrap();
+			(status, serde_json::from_slice::<serde_json::Value>(&answer).unwrap())
+		};
+		let batch = br#"{"jobs":[]}"#;
+		let mine = generation_of("test-generation", std::process::id(), started_at());
+		// another build's, another process's, another start's: each refused, whatever follows the header
+		for other in [generation_of("other-build", std::process::id(), started_at()), generation_of("test-generation", std::process::id() + 1, started_at()), generation_of("test-generation", std::process::id(), started_at() + 5)] {
+			let (status, refusal) = send(Some(other), "/render", b"not a job");
+			assert_eq!((status, &refusal["stale"]), (409, &serde_json::Value::Bool(true)), "{refusal}");
+		}
+		assert_eq!(state.running.load(Ordering::SeqCst) + state.done.load(Ordering::SeqCst) + state.failed.load(Ordering::SeqCst), 0, "nothing of a refused job ran");
+		assert_eq!(send(Some(mine), "/batch", batch), (200, serde_json::json!({ "results": [] })), "the service meant takes the job");
+		assert_eq!(send(None, "/batch", batch), (200, serde_json::json!({ "results": [] })), "a job that names no service is taken");
+		// what asks about the service is answered whatever it names
+		let (status, _) = http::request_as(port, "GET", "/health", &format!("X-ROR: 1\r\n{GENERATION}: other"), b"", Duration::from_secs(20)).unwrap();
+		assert_eq!(status, 200);
+		server.join().unwrap();
+		assert_eq!(state.wakes.load(Ordering::SeqCst), 0);
+		drop(state);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A `/warm` whose answer cannot be written begins no burst and leaves the service free to begin
+	/// the next one asked for.
+	#[test]
+	fn a_warm_up_whose_answer_fails_leaves_the_next_one_free() {
+		let dir = std::env::temp_dir().join(format!("ror-service-warm-flag-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let state = dormant_state(&dir, "test-warm-flag");
+		let told = std::cell::Cell::new(None);
+		assert!(begin_warm(&state, |warming| Err(anyhow::anyhow!("the caller is gone ({warming})"))).is_err());
+		assert!(!state.warming.load(Ordering::SeqCst), "a burst that never began is not under way");
+		// the next one begins, and one asked for while it runs does not
+		let tell = |warming: bool| -> anyhow::Result<()> {
+			told.set(Some(warming));
+			Ok(())
+		};
+		assert!(begin_warm(&state, tell).unwrap());
+		assert_eq!(told.get(), Some(true));
+		assert!(!begin_warm(&state, tell).unwrap());
+		assert_eq!(told.get(), Some(false));
+		// an answer that fails for a burst that did not begin leaves the one under way alone
+		assert!(begin_warm(&state, |_| Err(anyhow::anyhow!("gone"))).is_err());
+		assert!(state.warming.load(Ordering::SeqCst));
+		state.warming.store(false, Ordering::SeqCst);
+		// none while a job draws
+		state.running.store(1, Ordering::SeqCst);
+		assert!(!begin_warm(&state, |_| Ok(())).unwrap());
+		assert!(!state.warming.load(Ordering::SeqCst));
 		drop(state);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
@@ -1391,6 +2384,69 @@ mod tests {
 		assert!(note.contains("dormant, the GPU device"), "unexpected dormant note: {note}");
 		assert!(!state.handed_over.load(Ordering::SeqCst), "handover=false must not spawn a dormant copy");
 		assert!(state.awake_now().is_none(), "device should be released once quiet_release elapses");
+		drop(state);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `POST /shutdown` carrying a mismatched `X-ROR-Generation` header is rejected with 409 and
+	/// leaves the running service untouched; a matching generation shuts it down cleanly.
+	#[test]
+	fn shutdown_rejects_stale_generation() {
+		let dir = std::env::temp_dir().join(format!("ror-shutdown-gen-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let adapter = GpuAdapter::find().expect("a GPU (or software adapter)");
+		let adapter_info = adapter.adapter.get_info();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&dir) });
+		let state = Arc::new_cyclic(|me| State {
+			me: me.clone(),
+			adapter,
+			adapter_info,
+			assets,
+			awake: RwLock::new(None),
+			waking: Mutex::new(()),
+			wakes: AtomicU64::new(0),
+			wake_ms: AtomicU64::new(0),
+			last_wake: Mutex::new(Instant::now()),
+			scenes: SceneCache::default(),
+			gpu: crate::budget::GpuGate::default(),
+			started: Instant::now(),
+			last_activity: Mutex::new(Instant::now()),
+			last_job: Mutex::new(Instant::now()),
+			running: AtomicU64::new(0),
+			done: AtomicU64::new(0),
+			failed: AtomicU64::new(0),
+			shutting_down: AtomicBool::new(false),
+			build: "test-shutdown-gen".into(),
+			warming: AtomicBool::new(false),
+			state_dir: dir.clone(),
+			offline: true,
+			source: None,
+			idle: Duration::from_secs(60),
+			handed_over: AtomicBool::new(false),
+		});
+		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server_state = state.clone();
+		let server = std::thread::spawn(move || {
+			for _ in 0..2 {
+				let (stream, _) = listener.accept().unwrap();
+				handle(&server_state, &stream).unwrap();
+			}
+		});
+		let stale_header = format!("X-ROR: 1\r\n{GENERATION}: wrong-build-0-0");
+		let (status, body) = http::request_as(port, "POST", "/shutdown", &stale_header, b"{}", Duration::from_secs(5)).unwrap();
+		assert_eq!(status, 409, "stale shutdown must be refused: {}", String::from_utf8_lossy(&body));
+		let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+		assert_eq!(json["stale"], true);
+		assert!(!state.shutting_down.load(Ordering::SeqCst), "stale shutdown must not stop this service");
+
+		let mine = generation_of(&state.build, std::process::id(), started_at());
+		let good_header = format!("X-ROR: 1\r\n{GENERATION}: {mine}");
+		let (status, _) = http::request_as(port, "POST", "/shutdown", &good_header, b"{}", Duration::from_secs(5)).unwrap();
+		assert_eq!(status, 200);
+		assert!(state.shutting_down.load(Ordering::SeqCst));
+		server.join().unwrap();
 		drop(state);
 		let _ = std::fs::remove_dir_all(&dir);
 	}

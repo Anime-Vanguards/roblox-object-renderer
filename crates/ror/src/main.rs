@@ -1161,6 +1161,7 @@ fn render(mut args: RenderArgs) -> Result<()> {
 		alone: args.alone.filter(|_| args.ids),
 	};
 	let run_in_process = || -> Result<serde_json::Value> {
+		ror::work_here();
 		ror::memory_checkpoint("start");
 		let gpu = Arc::new(Gpu::new()?);
 		ror::memory_checkpoint("GPU device");
@@ -1336,7 +1337,8 @@ fn video(mut args: VideoArgs) -> Result<()> {
 		map: map_setting(args.map.as_deref(), args.map_origin.as_deref())?,
 		frame,
 		focus: args.focus,
-		ffmpeg: ror::video::find_ffmpeg(),
+		// this command's ffmpeg (its ROR_FFMPEG and PATH), looked for only by a clip that takes one
+		ffmpeg: (format.needs_ffmpeg() || !args.copy.is_empty()).then(ror::video::find_ffmpeg).flatten(),
 		camera_track: args.camera_track.as_deref().map(read_camera_track).transpose()?,
 		keep_default_camera: args.keep_default_camera,
 		sheet_first: args.sheet_first,
@@ -1352,6 +1354,7 @@ fn video(mut args: VideoArgs) -> Result<()> {
 		nvenc: args.nvenc.as_deref().map(ror::nvenc::Rate::parse).transpose()?,
 	};
 	let run_in_process = || -> Result<serde_json::Value> {
+		ror::work_here();
 		let gpu = Arc::new(Gpu::new()?);
 		let renderer = Renderer::new(gpu, assets(args.offline)?)?;
 		let value = serde_json::to_value(ror::video::run(&renderer, &SceneCache::default(), &job, None)?)?;
@@ -2418,9 +2421,11 @@ fn main() {
 	let _profiler = dhat::Profiler::new_heap();
 	ror::private_std_handles();
 	ror::report_crashes();
-	ror::cap_memory();
-	ror::init_threads();
 	let cli = Cli::parse();
+	// a command the render service works for sets up none of what working here takes
+	if !sends_its_work(&cli.command, std::env::var_os("ROR_NO_SERVICE").is_some()) {
+		ror::work_here();
+	}
 	let result = run(cli.command);
 	if std::env::var_os("ROR_MEMORY_REPORT").is_some() {
 		memory_report();
@@ -2428,6 +2433,21 @@ fn main() {
 	if let Err(error) = result {
 		eprintln!("ror: {error:#}");
 		std::process::exit(1);
+	}
+}
+
+/// Whether `command` only sends its work to the render service and prints the answer: a still or a clip
+/// of a file, and the service's own commands. It then goes without a working process's memory cap and
+/// thread pool ([`ror::work_here`]: a job object and 8 threads, for a request and its answer), and sets
+/// them up itself if it comes to do the work here after all (the service refused it). `here`: every
+/// command works in its own process (`ROR_NO_SERVICE`).
+fn sends_its_work(command: &Command, here: bool) -> bool {
+	match command {
+		// a Studio export and a script's recording are work of this process
+		Command::Render(args) => !(here || args.no_service || args.studio.is_some() || ror::script::is_script(&args.input)),
+		Command::Video(args) => !(here || args.no_service || ror::script::is_script(&args.input)),
+		Command::Service(_) => true,
+		_ => false,
 	}
 }
 
@@ -2630,5 +2650,22 @@ mod tests {
 		assert_eq!(kept.len(), 2);
 		assert_eq!(kept[0].cframe[1], 20.0);
 		let _ = std::fs::remove_file(&temp);
+	}
+
+	/// A still or a clip of a file is the render service's work, and the service's commands are
+	/// requests to it: none of them sets up a working process's memory cap and threads. A command
+	/// that works here does: one told to (`--no-service`, `ROR_NO_SERVICE`), a Studio export, a
+	/// script's recording, and every other command.
+	#[test]
+	fn a_command_the_service_works_for_sets_up_no_work_of_its_own() {
+		let sends = |args: &[&str], here: bool| sends_its_work(&Cli::try_parse_from(std::iter::once("ror").chain(args.iter().copied())).unwrap().command, here);
+		for thin in [&["render", "model.rbxm"][..], &["render", "model.rbxm", "--offline", "--views", "iso,front"], &["video", "model.rbxm", "--format", "apng"], &["service", "status"], &["service", "stop"], &["service", "warm"]] {
+			assert!(sends(thin, false), "{thin:?}");
+		}
+		for working in [&["render", "model.rbxm", "--no-service"][..], &["video", "model.rbxm", "--no-service"], &["render", "effect.luau"], &["video", "Effect.LUA"], &["render", "Workspace.Model", "--studio", "Place"], &["cost", "map.rbxl"], &["inspect", "out"], &["clean"]] {
+			assert!(!sends(working, false), "{working:?}");
+		}
+		assert!(!sends(&["render", "model.rbxm"], true) && !sends(&["video", "model.rbxm"], true), "ROR_NO_SERVICE: the work is done here");
+		assert!(sends(&["service", "status"], true));
 	}
 }

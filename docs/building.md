@@ -77,8 +77,10 @@ A standalone executable keeps its files in these folders by default:
 
 Set `ROR_STATE_DIR` to move the state, and `ROR_STORE` to move the shared store (`ROR_STORE=0`
 turns it off). `serve --state-dir` sets the service's state folder. Default render and video output
-goes under `<state dir>/out/`; `--out` names another folder. The service runs a copy of ror in
-`<state dir>/bin/` and uses the same checkout, or lack of one, as the process that started it.
+goes under `<state dir>/out/`; `--out` names another folder. The service of a ror that cargo built
+runs a copy of it in `<state dir>/bin/` (the next build writes the executable again); any other ror's
+service runs the executable itself ([service.md](service.md#process-lifecycle)). Either way it uses
+the same checkout, or lack of one, as the process that started it.
 
 ### What needs a checkout
 

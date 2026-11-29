@@ -276,26 +276,13 @@ impl Filler {
 					}
 				}
 			}
-			Fill::Volume(shape, factor) => {
-				// points half a stud apart through each cell (the factors' fit samples so)
-				let step = VOXEL / (CELLS * SPLIT) as f32;
-				for k in 0..CELLS {
-					for i in 0..CELLS {
-						let mut count = 0;
-						for b in 0..SPLIT {
-							for a in 0..SPLIT {
-								for j in 0..CELLS * SPLIT {
-									let offset = Vec3A::new((i * SPLIT + a) as f32 + 0.5, j as f32 + 0.5, (k * SPLIT + b) as f32 + 0.5) * step;
-									if inside(shape, self.inverse * (corner + offset - self.center) / self.half, self.size) {
-										count += 1;
-									}
-								}
-							}
-						}
-						cells[i + CELLS * k] = count as f32 / (SPLIT * SPLIT * CELLS * SPLIT) as f32 * factor;
-					}
-				}
-			}
+			// a voxel wholly inside the shape counts every point (each cell `factor`), one wholly past a face
+			// of its box none: its corners say so without the 512 points between them ([`Filler::whole`])
+			Fill::Volume(shape, factor) => match self.whole(shape, corner) {
+				Some(true) => cells = [factor; CELLS * CELLS],
+				Some(false) => {}
+				None => cells = self.sampled(shape, factor, corner),
+			},
 		}
 		// an upright sheet's share where it is more than its coverage, over the whole cross-section
 		let sheet = self.sheet_share(corner, top);
@@ -303,6 +290,57 @@ impl Filler {
 			cells = [sheet; CELLS * CELLS];
 		}
 		cells
+	}
+
+	/// A volume shape's share of each cell of the voxel at `corner`, counted on points half a stud apart
+	/// through each cell (the factors' fit samples so).
+	fn sampled(&self, shape: Shape, factor: f32, corner: Vec3A) -> [f32; CELLS * CELLS] {
+		let mut cells = [0.0f32; CELLS * CELLS];
+		let step = VOXEL / (CELLS * SPLIT) as f32;
+		for k in 0..CELLS {
+			for i in 0..CELLS {
+				let mut count = 0;
+				for b in 0..SPLIT {
+					for a in 0..SPLIT {
+						for j in 0..CELLS * SPLIT {
+							let offset = Vec3A::new((i * SPLIT + a) as f32 + 0.5, j as f32 + 0.5, (k * SPLIT + b) as f32 + 0.5) * step;
+							if inside(shape, self.inverse * (corner + offset - self.center) / self.half, self.size) {
+								count += 1;
+							}
+						}
+					}
+				}
+				cells[i + CELLS * k] = count as f32 / (SPLIT * SPLIT * CELLS * SPLIT) as f32 * factor;
+			}
+		}
+		cells
+	}
+
+	/// Whether every point [`Filler::sampled`] counts in the voxel at `corner` is inside the shape (`Some(true)`:
+	/// all eight of the voxel's corners are, and the shapes bulge nowhere inwards) or outside it (`Some(false)`:
+	/// the corners all lie past one face of the shape's box). `None` where the corners do not say, and far
+	/// from the origin, where a float's steps are too coarse to speak for the points between the corners (those
+	/// lie a quarter stud inside the voxel, the corners' rounding here under a hundredth).
+	fn whole(&self, shape: Shape, corner: Vec3A) -> Option<bool> {
+		const FAR: f32 = 1e4;
+		const PAST: f32 = 0.05;
+		if !(corner.abs().max_element() < FAR && self.center.abs().max_element() < FAR) {
+			return None;
+		}
+		let mut all = true;
+		let (mut low, mut high) = (Vec3A::splat(f32::MAX), Vec3A::splat(f32::MIN));
+		for index in 0..8 {
+			let offset = Vec3A::new(if index & 1 == 0 { 0.0 } else { VOXEL }, if index & 2 == 0 { 0.0 } else { VOXEL }, if index & 4 == 0 { 0.0 } else { VOXEL });
+			let local = self.inverse * (corner + offset - self.center);
+			all &= inside(shape, local / self.half, self.size);
+			low = low.min(local);
+			high = high.max(local);
+		}
+		if all {
+			return Some(true);
+		}
+		// (in studs along the shape's axes: every corner more than PAST beyond the same face)
+		((low - self.half).max_element() > PAST || (high + self.half).min_element() < -PAST).then_some(false)
 	}
 
 	/// What an upright sheet fills of the voxel at `corner` across the whole cross-section: the share of the voxel's side
@@ -549,19 +587,86 @@ fn corner(voxel: usize, min: Vec3, [nx, _, nz]: [usize; 3]) -> Vec3A {
 	Vec3A::from(min) + Vec3A::new(x as f32, y as f32, z as f32) * VOXEL
 }
 
-/// The voxels a filler covers (index x + nx (z + nz y), ascending) and the share of each, an upright sheet `top` of
-/// its share in the voxel its top edge stands in ([`Filler::sheet_share`]).
-fn voxels(filler: &Filler, min: Vec3, dims: [usize; 3], top: f32) -> Vec<(u32, f32)> {
-	let [nx, ny, nz] = dims;
-	let mut voxels = Vec::new();
+/// The voxels a filler's world box reaches within the grid: the first and the last along X, Y and Z; none
+/// where it lies outside.
+fn reach(filler: &Filler, min: Vec3, [nx, ny, nz]: [usize; 3]) -> Option<([usize; 3], [usize; 3])> {
 	let first = ((Vec3::from(filler.center - filler.extent) - min) / VOXEL).floor().max(Vec3::ZERO);
 	let last = ((Vec3::from(filler.center + filler.extent) - min) / VOXEL).floor().min(Vec3::new((nx - 1) as f32, (ny - 1) as f32, (nz - 1) as f32));
 	if first.x > last.x || first.y > last.y || first.z > last.z {
-		return voxels;
+		return None;
 	}
-	for y in first.y as usize..=last.y as usize {
-		for z in first.z as usize..=last.z as usize {
-			for x in first.x as usize..=last.x as usize {
+	Some(([first.x as usize, first.y as usize, first.z as usize], [last.x as usize, last.y as usize, last.z as usize]))
+}
+
+/// Which fillers can cover a voxel, by blocks of BLOCK voxels a side: those whose world box reaches the
+/// block, in their order (a voxel a filler covers is one its box reaches: [`voxels`]). An update asked every
+/// filler for each voxel it combined again ([`voxel_transmission`]): on a place of 30,000 parts two reads
+/// of each part's list a voxel, for the handful that reach it.
+struct Blocks {
+	dims: [usize; 3],
+	/// Each block's first number in `numbers` (and the end after the last block's)
+	starts: Vec<u32>,
+	numbers: Vec<u32>,
+}
+
+const BLOCK: usize = 4;
+
+impl Blocks {
+	fn new(fillers: &[Filler], filled: &[Vec<(u32, f32)>], min: Vec3, dims: [usize; 3]) -> Self {
+		let blocks = dims.map(|voxels| voxels.div_ceil(BLOCK));
+		let reaches: Vec<Option<([usize; 3], [usize; 3])>> = fillers.iter().zip(filled).map(|(filler, filled)| if filled.is_empty() { None } else { reach(filler, min, dims) }).collect();
+		let each = |first: [usize; 3], last: [usize; 3], visit: &mut dyn FnMut(usize)| {
+			for y in first[1] / BLOCK..=last[1] / BLOCK {
+				for z in first[2] / BLOCK..=last[2] / BLOCK {
+					for x in first[0] / BLOCK..=last[0] / BLOCK {
+						visit(x + blocks[0] * (z + blocks[2] * y));
+					}
+				}
+			}
+		};
+		let mut starts = vec![0u32; blocks[0] * blocks[1] * blocks[2] + 1];
+		for (first, last) in reaches.iter().flatten() {
+			each(*first, *last, &mut |block| starts[block + 1] += 1);
+		}
+		for block in 1..starts.len() {
+			starts[block] += starts[block - 1];
+		}
+		// (each block's numbers ascend: the fillers are placed in their order)
+		let mut next = starts.clone();
+		let mut numbers = vec![0u32; *starts.last().unwrap() as usize];
+		for (number, reach) in reaches.iter().enumerate() {
+			if let Some((first, last)) = reach {
+				each(*first, *last, &mut |block| {
+					numbers[next[block] as usize] = number as u32;
+					next[block] += 1;
+				});
+			}
+		}
+		Self { dims, starts, numbers }
+	}
+
+	/// The fillers whose box reaches `voxel`'s block, ascending.
+	fn near(&self, voxel: u32) -> &[u32] {
+		let [nx, _, nz] = self.dims;
+		let (x, rest) = (voxel as usize % nx, voxel as usize / nx);
+		let (z, y) = (rest % nz, rest / nz);
+		let blocks = self.dims.map(|voxels| voxels.div_ceil(BLOCK));
+		let block = x / BLOCK + blocks[0] * (z / BLOCK + blocks[2] * (y / BLOCK));
+		&self.numbers[self.starts[block] as usize..self.starts[block + 1] as usize]
+	}
+}
+
+/// The voxels a filler covers (index x + nx (z + nz y), ascending) and the share of each, an upright sheet `top` of
+/// its share in the voxel its top edge stands in ([`Filler::sheet_share`]).
+fn voxels(filler: &Filler, min: Vec3, dims: [usize; 3], top: f32) -> Vec<(u32, f32)> {
+	let [nx, _, nz] = dims;
+	let mut voxels = Vec::new();
+	let Some((first, last)) = reach(filler, min, dims) else {
+		return voxels;
+	};
+	for y in first[1]..=last[1] {
+		for z in first[2]..=last[2] {
+			for x in first[0]..=last[0] {
 				let voxel = x + nx * (z + nz * y);
 				let share = filler.cells(corner(voxel, min, dims), top).iter().sum::<f32>() / (CELLS * CELLS) as f32;
 				if share > 0.0 {
@@ -641,11 +746,12 @@ fn sun_transmission<'a>(fillers: &[Filler], filled: &[Vec<(u32, f32)>], transmis
 }
 
 /// The transmission [`full`] gives one voxel: the parts covering all of it in their order, then
-/// those covering some of it together.
-fn voxel_transmission(voxel: u32, fillers: &[Filler], filled: &[Vec<(u32, f32)>], min: Vec3, dims: [usize; 3], top: f32) -> f32 {
+/// those covering some of it together. `near` names the fillers that can cover it, ascending ([`Blocks::near`]).
+fn voxel_transmission(voxel: u32, near: &[u32], fillers: &[Filler], filled: &[Vec<(u32, f32)>], min: Vec3, dims: [usize; 3], top: f32) -> f32 {
 	let mut transmission = 1.0f32;
 	let mut partial: Vec<(usize, f32)> = Vec::new();
-	for (number, voxels) in filled.iter().enumerate() {
+	for number in near.iter().map(|number| *number as usize) {
+		let voxels = &filled[number];
 		let (Some(first), Some(last)) = (voxels.first(), voxels.last()) else {
 			continue;
 		};
@@ -720,7 +826,15 @@ fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>])
 	for (&number, voxels) in changed.iter().zip(fresh) {
 		detail.filled[number] = voxels;
 	}
-	let transmissions: Vec<f32> = affected.par_iter().map(|&voxel| voxel_transmission(voxel, fillers, &detail.filled, min, dims, top)).collect();
+	let transmissions: Vec<f32> = if affected.len() < 64 {
+		let all: Vec<u32> = (0..fillers.len() as u32).collect();
+		affected.par_iter().map(|&voxel| voxel_transmission(voxel, &all, fillers, &detail.filled, min, dims, top)).collect()
+	} else {
+		let blocks = Blocks::new(fillers, &detail.filled, min, dims);
+		affected.par_iter().map(|&voxel| voxel_transmission(voxel, blocks.near(voxel), fillers, &detail.filled, min, dims, top)).collect()
+	};
+	#[cfg(test)]
+	tests::UPDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	let mut columns: Vec<Option<Columns>> = vec![None; ny];
 	for (&voxel, transmission) in affected.iter().zip(transmissions) {
 		let old = &mut detail.transmission[voxel as usize];
@@ -1273,6 +1387,216 @@ mod tests {
 			assert!(state.values == expected.values, "step {step}: {} voxels differ", state.values.iter().zip(&expected.values).filter(|(a, b)| a != b).count());
 		}
 		assert!(updated >= 15, "only {updated} steps updated a kept grid");
+	}
+
+	/// How many grids came from a kept one ([`update`]).
+	pub(super) static UPDATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+	/// Parts of every kind the grid fills, moved, turned, resized, faded, parked on top of one another, taken
+	/// out and put back at random: each grid updated from the one before is the grid built anew, voxel for
+	/// voxel, the sky's light and the sun's.
+	#[test]
+	fn random_moves_removals_and_overlaps_update_to_the_grid_built_anew() {
+		let mut seed = 0x2b5f_91c3u32;
+		let mut random = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed as f32 / u32::MAX as f32
+		};
+		let kinds = [Geometry::Block, Geometry::Ball, Geometry::Cylinder, Geometry::Wedge, Geometry::CornerWedge];
+		// a floor and a tall pillar fix the grid's frame
+		let mut parts = vec![block(Vec3::new(-72.0, -1.0, -72.0), Vec3::new(72.0, 0.0, 72.0)), block(Vec3::new(-2.0, 0.0, -2.0), Vec3::new(2.0, 68.0, 2.0))];
+		for index in 0..90 {
+			let position = Vec3::new(random() * 110.0 - 55.0, random() * 44.0, random() * 110.0 - 55.0);
+			// (some big enough to hold whole voxels, some thin upright sheets)
+			let size = match index % 6 {
+				0 => Vec3::new(10.0 + random() * 14.0, 10.0 + random() * 14.0, 10.0 + random() * 14.0),
+				1 => Vec3::new(0.5, 4.0 + random() * 8.0, 4.0 + random() * 12.0),
+				_ => Vec3::new(0.5 + random() * 9.0, 0.5 + random() * 5.0, 0.5 + random() * 9.0),
+			};
+			let mut part = block(position, position + size);
+			part.geometry = if index % 6 == 1 { Geometry::Block } else { kinds[index % kinds.len()].clone() };
+			if index % 3 == 0 {
+				part.cframe = Affine3A::from_rotation_translation(glam::Quat::from_euler(glam::EulerRot::YXZ, random() * 6.0, random() * 2.0 - 1.0, 0.0), part.cframe.translation.into());
+			}
+			if index % 4 == 0 {
+				part.transparency = 0.25 + random() * 0.5;
+			}
+			parts.push(part);
+		}
+		let count = parts.len();
+		let mut scene = Scene { parts: parts.into_iter().map(Arc::new).collect(), ..Default::default() };
+		(scene.environment.clock_time, scene.environment.geographic_latitude) = (15.0, 30.0);
+		let sun = grid_sun(&scene);
+		assert!(sun.is_some(), "the sun is up");
+		let mut state = build_from(&scene, None, true, sun).unwrap();
+		let before = UPDATES.load(std::sync::atomic::Ordering::Relaxed);
+		let mut kept = 0;
+		for step in 0..60 {
+			let moved = 1 + (random() * 5.0) as usize;
+			for _ in 0..moved {
+				let index = 2 + (random() * (count - 2) as f32) as usize % (count - 2);
+				let other = 2 + (random() * (count - 2) as f32) as usize % (count - 2);
+				let onto = scene.parts[other].cframe.translation;
+				let part = Arc::make_mut(&mut scene.parts[index]);
+				match (random() * 7.0) as u32 {
+					// a small move, a far one, onto another part, a turn, another size, a fade
+					0 | 1 => part.cframe.translation += glam::Vec3A::new(random() * 4.0 - 2.0, random() * 3.0 - 1.5, random() * 4.0 - 2.0),
+					2 => part.cframe.translation = glam::Vec3A::new(random() * 110.0 - 55.0, random() * 44.0, random() * 110.0 - 55.0),
+					3 => part.cframe.translation = onto + glam::Vec3A::new(random() - 0.5, random() - 0.5, random() - 0.5),
+					4 => part.cframe.matrix3 = glam::Mat3A::from_quat(glam::Quat::from_euler(glam::EulerRot::YXZ, random() * 6.0, random() * 2.0 - 1.0, random() - 0.5)) * part.cframe.matrix3,
+					5 => part.size = (part.size * (0.6 + random() * 0.9)).max(Vec3::splat(0.3)),
+					_ => part.transparency = (random() * 1.2 - 0.1).clamp(0.0, 0.95),
+				}
+			}
+			// taken out and put back: as many fillers stay only while its place is kept by leaving the grid whole
+			if step % 9 == 4 {
+				let part = Arc::make_mut(&mut scene.parts[10 + step % 30]);
+				part.cast_shadow = !part.cast_shadow;
+			}
+			let anew = build_from(&scene, None, false, sun).unwrap();
+			let fillers = filler_count(&scene);
+			let previous = Some(state).filter(|state| state.fillers() == fillers && state.origin == anew.origin && state.dims == anew.dims);
+			kept += usize::from(previous.is_some());
+			state = build_from(&scene, previous, true, sun).unwrap();
+			assert_eq!((state.origin, state.dims), (anew.origin, anew.dims), "step {step}");
+			assert!(state.values == anew.values, "step {step}: the sky's light differs in {} voxels", state.values.iter().zip(&anew.values).filter(|(a, b)| a != b).count());
+			assert!(state.sun == anew.sun, "step {step}: the sun's light differs");
+			// and what it keeps for the next update is what a grid built anew keeps
+			let whole = build_from(&scene, None, true, sun).unwrap();
+			let (kept_detail, whole_detail) = (state.detail.as_ref().unwrap(), whole.detail.as_ref().unwrap());
+			assert!(kept_detail.transmission.iter().map(|value| value.to_bits()).eq(whole_detail.transmission.iter().map(|value| value.to_bits())), "step {step}: the kept transmissions differ");
+			assert!(kept_detail.entering.iter().map(|value| value.to_bits()).eq(whole_detail.entering.iter().map(|value| value.to_bits())), "step {step}: the kept entering light differs");
+			assert!(kept_detail.filled == whole_detail.filled, "step {step}: the kept voxel lists differ");
+		}
+		let updates = UPDATES.load(std::sync::atomic::Ordering::Relaxed) - before;
+		assert!(kept >= 40 && updates >= 30, "{kept} steps had a grid to update, {updates} updates ran");
+	}
+
+	/// The volume shapes' whole voxels ([`Filler::whole`]) are what the points count ([`Filler::sampled`]):
+	/// every voxel of random balls, ellipsoids, cylinders, wedges and corner wedges, turned and not.
+	#[test]
+	fn whole_voxels_of_volume_shapes_match_the_sampled_ones() {
+		let mut seed = 0x7f4a_7c15u32;
+		let mut random = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed as f32 / u32::MAX as f32
+		};
+		let (mut inside_count, mut outside_count, mut mixed) = (0, 0, 0);
+		for index in 0..400 {
+			let (shape, factor) = [(Shape::Ball, 0.79), (Shape::Ellipsoid, 0.89), (Shape::Cylinder, 0.93), (Shape::Wedge, 1.0), (Shape::CornerWedge, 1.0)][index % 5];
+			let size = Vec3::new(1.0 + random() * 40.0, 1.0 + random() * 40.0, 1.0 + random() * 40.0);
+			let position = Vec3::new(random() * 400.0 - 200.0, random() * 100.0, random() * 400.0 - 200.0);
+			let mut part = block(position - size * 0.5, position + size * 0.5);
+			match index % 4 {
+				// (unturned, and by quarter turns: faces and slopes through the voxels' corners; then any turn)
+				0 => part.cframe.translation = ((position / VOXEL).round() * VOXEL).into(),
+				1 => part.cframe.matrix3 = glam::Mat3A::from_rotation_y(std::f32::consts::FRAC_PI_2 * (index / 4 % 4) as f32),
+				_ => part.cframe.matrix3 = glam::Mat3A::from_quat(glam::Quat::from_euler(glam::EulerRot::YXZ, random() * 6.0, random() * 3.0, random() * 3.0)),
+			}
+			if index % 4 == 0 {
+				part.size = (size / VOXEL).ceil() * VOXEL * 2.0;
+			}
+			let filler = Filler::new(&part, Fill::Volume(shape, factor));
+			let low = ((Vec3::from(filler.center - filler.extent) / VOXEL).floor() - Vec3::ONE) * VOXEL;
+			let high = ((Vec3::from(filler.center + filler.extent) / VOXEL).ceil() + Vec3::ONE) * VOXEL;
+			let mut y = low.y;
+			while y < high.y {
+				let mut z = low.z;
+				while z < high.z {
+					let mut x = low.x;
+					while x < high.x {
+						let corner = Vec3A::new(x, y, z);
+						let sampled = filler.sampled(shape, factor, corner);
+						match filler.whole(shape, corner) {
+							Some(true) => {
+								inside_count += 1;
+								assert!(sampled.iter().all(|cell| cell.to_bits() == factor.to_bits()), "part {index}: a whole voxel at {corner} sampled {sampled:?}");
+							}
+							Some(false) => {
+								outside_count += 1;
+								assert!(sampled.iter().all(|cell| *cell == 0.0), "part {index}: a voxel past the box at {corner} sampled {sampled:?}");
+							}
+							None => mixed += 1,
+						}
+						assert!(filler.cells(corner, SHEET).iter().map(|cell| cell.to_bits()).eq(sampled.iter().map(|cell| cell.to_bits())), "part {index}: the voxel at {corner}");
+						x += VOXEL;
+					}
+					z += VOXEL;
+				}
+				y += VOXEL;
+			}
+		}
+		assert!(inside_count > 2000 && outside_count > 2000 && mixed > 2000, "{inside_count} whole voxels, {outside_count} past the box, {mixed} sampled");
+	}
+
+	/// A sparse update's cost on a place of many blocks: `cargo test --release lightgrid_update_cost -- --ignored --nocapture`
+	#[test]
+	#[ignore]
+	fn lightgrid_update_cost() {
+		let mut parts = vec![block(Vec3::new(-1024.0, -1.0, -1024.0), Vec3::new(1024.0, 0.0, 1024.0))];
+		let mut seed = 12345u32;
+		let mut random = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed as f32 / u32::MAX as f32
+		};
+		for index in 0..30000 {
+			let position = Vec3::new(random() * 1500.0 - 750.0, random() * 300.0, random() * 1500.0 - 750.0);
+			let size = Vec3::new(1.0 + random() * 12.0, 1.0 + random() * 6.0, 1.0 + random() * 12.0);
+			let mut part = block(position, position + size);
+			part.cframe = Affine3A::from_rotation_translation(glam::Quat::from_rotation_y(random() * 6.0), part.cframe.translation.into());
+			if index % 10 == 0 {
+				part.geometry = [Geometry::Ball, Geometry::Cylinder, Geometry::Wedge][index / 10 % 3].clone();
+				part.size *= 4.0;
+			}
+			parts.push(part);
+		}
+		let mut scene = Scene { parts: parts.into_iter().map(Arc::new).collect(), ..Default::default() };
+		let start = std::time::Instant::now();
+		let mut state = build_from(&scene, None, true, None).unwrap();
+		eprintln!("{} parts: {:?} voxels built in {:.1} ms", scene.parts.len(), state.dims, start.elapsed().as_secs_f64() * 1000.0);
+		// some parts' voxels combined again, asking every filler (as an update did) and those of the blocks: of the
+		// three parts the updates below move, and of 300 parts (a wave of units walking)
+		for moved in [vec![100usize, 5000, 20000], (0..300).map(|index| 50 + index * 97).collect()] {
+			let fillers: Vec<Filler> = scene.parts.iter().filter_map(|part| fill(part).map(|fill| Filler::new(part, fill))).collect();
+			let detail = state.detail.as_ref().unwrap();
+			let top = tune().sheet;
+			let every: Vec<u32> = (0..fillers.len() as u32).collect();
+			let mut affected: Vec<u32> = moved.iter().flat_map(|&number| detail.filled[number].iter().map(|&(voxel, _)| voxel)).collect();
+			affected.sort_unstable();
+			affected.dedup();
+			let mut by_every = Vec::new();
+			let mut by_blocks = Vec::new();
+			for _ in 0..9 {
+				let start = std::time::Instant::now();
+				let asked: Vec<f32> = affected.par_iter().map(|&voxel| voxel_transmission(voxel, &every, &fillers, &detail.filled, state.origin, state.dims, top)).collect();
+				by_every.push(start.elapsed().as_secs_f64() * 1000.0);
+				let start = std::time::Instant::now();
+				let blocks = Blocks::new(&fillers, &detail.filled, state.origin, state.dims);
+				let near: Vec<f32> = affected.par_iter().map(|&voxel| voxel_transmission(voxel, blocks.near(voxel), &fillers, &detail.filled, state.origin, state.dims, top)).collect();
+				by_blocks.push(start.elapsed().as_secs_f64() * 1000.0);
+				assert!(asked.iter().zip(&near).all(|(a, b)| a.to_bits() == b.to_bits()));
+			}
+			by_every.sort_by(f64::total_cmp);
+			by_blocks.sort_by(f64::total_cmp);
+			eprintln!("{} parts' {} voxels combined again: median {:.3} ms asking every filler, {:.3} ms by blocks (their index made each time)", moved.len(), affected.len(), by_every[4], by_blocks[4]);
+		}
+		let mut times = Vec::new();
+		for step in 0..20 {
+			for index in [100 + step * 37, 5000 + step * 91, 20000 + step * 13] {
+				Arc::make_mut(&mut scene.parts[index]).cframe.translation += glam::Vec3A::new(1.5, 0.5, -1.0);
+			}
+			let start = std::time::Instant::now();
+			state = build_from(&scene, Some(state), true, None).unwrap();
+			times.push(start.elapsed().as_secs_f64() * 1000.0);
+		}
+		times.sort_by(f64::total_cmp);
+		eprintln!("updates of 3 moved parts: median {:.2} ms, least {:.2} ms, most {:.2} ms", times[times.len() / 2], times[0], times[times.len() - 1]);
 	}
 
 	/// The build's cost on a place of many blocks: `cargo test --release lightgrid_cost -- --ignored --nocapture`

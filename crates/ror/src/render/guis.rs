@@ -27,7 +27,7 @@ use wgpu::util::DeviceExt;
 
 use super::camera::Camera;
 use super::ids::{Readback, copy_out};
-use super::pipelines::{DEPTH_FORMAT, HDR_FORMAT, LIGHTS, OUTPUT_FORMAT, SAMPLE_COUNTS, SHADOW, VOXEL_READ};
+use super::pipelines::{DEPTH_FORMAT, HDR_FORMAT, LIGHTS, Maker, OUTPUT_FORMAT, SAMPLE_COUNTS, SHADOW, VOXEL_READ};
 use super::gui_files::{GUI_CHUNK, GuiImage};
 use super::resources::{GpuTexture, Weighed};
 use super::{Prepared, Renderer, ViewRequest, rur};
@@ -377,8 +377,10 @@ struct WindowUniform {
 	corner: [f32; 4],
 }
 
-/// The GUI pipelines: in the scene (per MSAA sample count) and over the finished image.
+/// The GUI pipelines: in the scene (per MSAA sample count) and over the finished image, each made the
+/// first time a GUI draws with it.
 pub struct GuiPipelines {
+	maker: Maker,
 	layout: wgpu::BindGroupLayout,
 	sampler: wgpu::Sampler,
 	/// A window's world as the view sees it (group 2), and the group for a GUI without one.
@@ -389,12 +391,15 @@ pub struct GuiPipelines {
 	no_texture: wgpu::BindGroup,
 	/// 1 x 1, zero
 	blank: wgpu::TextureView,
-	scene: Vec<(u32, wgpu::RenderPipeline)>,
-	overlay: wgpu::RenderPipeline,
+	module: wgpu::ShaderModule,
+	pipeline_layout: wgpu::PipelineLayout,
+	scene: [std::sync::OnceLock<wgpu::RenderPipeline>; SAMPLE_COUNTS.len()],
+	overlay: std::sync::OnceLock<wgpu::RenderPipeline>,
 }
 
 impl GuiPipelines {
-	pub fn new(device: &wgpu::Device, frame_layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>) -> Self {
+	pub fn new(maker: Maker, frame_layout: &wgpu::BindGroupLayout) -> Self {
+		let device = &maker.device;
 		let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("gui texture"),
 			entries: &[
@@ -477,50 +482,51 @@ impl GuiPipelines {
 		});
 		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gui"), source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{SHADOW}\n{LIGHTS}\n{GUI}\n{VOXEL_READ}").into()) });
 		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gui"), bind_group_layouts: &[frame_layout, &layout, &window_layout], push_constant_ranges: &[] });
-		let premultiplied = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-		let pipeline = |label: &str, entry: &str, samples: u32, format: wgpu::TextureFormat, depth: Option<wgpu::DepthStencilState>| {
-			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-				label: Some(label),
-				layout: Some(&pipeline_layout),
-				vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_gui"), buffers: &[GuiVertex::layout()], compilation_options: Default::default() },
-				primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-				depth_stencil: depth,
-				multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
-				fragment: Some(wgpu::FragmentState {
-					module: &module,
-					entry_point: Some(entry),
-					targets: &[Some(wgpu::ColorTargetState { format, blend: premultiplied, write_mask: wgpu::ColorWrites::ALL })],
-					compilation_options: Default::default(),
-				}),
-				multiview: None,
-				cache,
-			})
-		};
-		let scene = SAMPLE_COUNTS
-			.iter()
-			.map(|&samples| {
-				// a SurfaceGui lies in its face's plane (gui.wgsl GUI_DEPTH_BIAS draws it over the face), but its quad
-				// reaches past the face by its margins, so the two are made of other vertices: thousands of studs from
-				// the origin their f32 transforms tilt one against the other by a few ulps, and seen at a grazing angle
-				// the face won over a third of the canvas (fixtures/world-guis.luau "sampling" P-fine-a75, a 300 x 300
-				// canvas 6,000 studs out at 75 degrees, its margins a thousandth of a stud wider); a pixel's own depth
-				// slope more keeps it over its face, and moves what crosses it by at most a pixel
-				let depth = wgpu::DepthStencilState {
-					format: DEPTH_FORMAT,
-					depth_write_enabled: false,
-					depth_compare: wgpu::CompareFunction::GreaterEqual,
-					stencil: Default::default(),
-					bias: wgpu::DepthBiasState { constant: 0, slope_scale: 1.0, clamp: 0.0 },
-				};
-				(samples, pipeline("gui", "fs_gui", samples, HDR_FORMAT, Some(depth)))
-			})
-			.collect();
-		let overlay = pipeline("gui overlay", "fs_gui_overlay", 1, OUTPUT_FORMAT, None);
-		Self { layout, sampler, window_layout, window_sampler, no_window, no_texture, blank, scene, overlay }
+		Self { layout, sampler, window_layout, window_sampler, no_window, no_texture, blank, module, pipeline_layout, scene: Default::default(), overlay: std::sync::OnceLock::new(), maker }
+	}
+
+	fn pipeline(&self, label: &str, entry: &str, samples: u32, format: wgpu::TextureFormat, depth: Option<wgpu::DepthStencilState>) -> wgpu::RenderPipeline {
+		self.maker.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some(label),
+			layout: Some(&self.pipeline_layout),
+			vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_gui"), buffers: &[GuiVertex::layout()], compilation_options: Default::default() },
+			primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+			depth_stencil: depth,
+			multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+			fragment: Some(wgpu::FragmentState {
+				module: &self.module,
+				entry_point: Some(entry),
+				targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+				compilation_options: Default::default(),
+			}),
+			multiview: None,
+			cache: self.maker.cache.as_ref(),
+		})
 	}
 
 	fn scene(&self, samples: u32) -> &wgpu::RenderPipeline {
-		&self.scene.iter().find(|(count, _)| *count == samples).unwrap_or(&self.scene[0]).1
+		// (a sample count the pipelines are not made for draws with the first's)
+		let index = SAMPLE_COUNTS.iter().position(|&count| count == samples).unwrap_or(0);
+		self.maker.once(&self.scene[index], &"gui", || {
+			// a SurfaceGui lies in its face's plane (gui.wgsl GUI_DEPTH_BIAS draws it over the face), but its quad
+			// reaches past the face by its margins, so the two are made of other vertices: thousands of studs from
+			// the origin their f32 transforms tilt one against the other by a few ulps, and seen at a grazing angle
+			// the face won over a third of the canvas (fixtures/world-guis.luau "sampling" P-fine-a75, a 300 x 300
+			// canvas 6,000 studs out at 75 degrees, its margins a thousandth of a stud wider); a pixel's own depth
+			// slope more keeps it over its face, and moves what crosses it by at most a pixel
+			let depth = wgpu::DepthStencilState {
+				format: DEPTH_FORMAT,
+				depth_write_enabled: false,
+				depth_compare: wgpu::CompareFunction::GreaterEqual,
+				stencil: Default::default(),
+				bias: wgpu::DepthBiasState { constant: 0, slope_scale: 1.0, clamp: 0.0 },
+			};
+			self.pipeline("gui", "fs_gui", SAMPLE_COUNTS[index], HDR_FORMAT, Some(depth))
+		})
+	}
+
+	fn overlay(&self) -> &wgpu::RenderPipeline {
+		self.maker.once(&self.overlay, &"gui overlay", || self.pipeline("gui overlay", "fs_gui_overlay", 1, OUTPUT_FORMAT, None))
 	}
 }
 
@@ -1743,6 +1749,7 @@ impl Renderer {
 					bloom: false,
 					ids: false,
 					layers: false,
+					layers_only: false,
 					gui_scale: None,
 					linear_scale: None,
 					texture: true,
@@ -1785,6 +1792,7 @@ impl Renderer {
 				bloom: false,
 				ids: false,
 				layers: false,
+				layers_only: false,
 				gui_scale: None,
 				linear_scale: None,
 				texture: true,
@@ -1952,7 +1960,7 @@ impl Renderer {
 				timestamp_writes: profile.pass("gui overlay"),
 				occlusion_query_set: None,
 			});
-			pass.set_pipeline(&self.guis.overlay);
+			pass.set_pipeline(self.guis.overlay());
 			pass.set_bind_group(0, &frame_group, &[]);
 			pass.set_bind_group(2, &self.guis.no_window, &[]);
 			pass.set_vertex_buffer(0, buffer.slice(..));

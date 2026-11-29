@@ -724,6 +724,8 @@ pub fn run(
 					msaa: 1,
 					bloom: false,
 					layers: true,
+					// (only the layers are read: no image is drawn)
+					layers_only: true,
 					lod: (!options.full_detail).then_some(crate::lod::Lod { quality: quality.level, cull: true }),
 					..Default::default()
 				};

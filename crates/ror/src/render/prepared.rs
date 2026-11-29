@@ -110,9 +110,17 @@ pub(super) struct PreparedGeometry {
 	pub held: u64,
 	/// What its parts could not load, reported again by every render that draws it
 	pub missing: Vec<String>,
+	/// The kinds of pipelines its draws take, in a view that draws by coverage and in one that does not
+	/// ([`PreparedGeometry::families`]): found when first asked for
+	pub families: std::sync::OnceLock<[super::DrawFamilies; 2]>,
 }
 
 impl PreparedGeometry {
+	/// The kinds of pipelines all its draws take together, in a view that draws by coverage (4 samples) or not.
+	pub fn families(&self, coverage: bool) -> &super::DrawFamilies {
+		&self.families.get_or_init(|| [false, true].map(|coverage| super::DrawFamilies::of(self.draws.iter(), coverage)))[coverage as usize]
+	}
+
 	/// What keeping it holds on to
 	fn kept_bytes(&self) -> u64 {
 		self.bytes + self.held
@@ -148,6 +156,7 @@ impl PreparedGeometry {
 			bytes: 0,
 			held: 0,
 			missing: self.missing.clone(),
+			families: std::sync::OnceLock::new(),
 		}
 	}
 }

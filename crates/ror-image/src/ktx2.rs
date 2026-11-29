@@ -369,7 +369,7 @@ pub(crate) fn join_packs(packs: Vec<Image>) -> Result<Image, ImageError> {
 	if !missing.is_empty() {
 		return Err(corrupt(format!("missing packs {missing:?}")));
 	}
-	let slots: Vec<Image> = slots.into_iter().flatten().collect();
+	let mut slots: Vec<Image> = slots.into_iter().flatten().collect();
 
 	// The pack holding level 0 gives the size (transcodedWidth / Height) and the image's properties
 	let top = table.iter().position(|&(start, _)| start == 0).ok_or_else(|| corrupt("no pack holds level 0"))?;
@@ -382,13 +382,14 @@ pub(crate) fn join_packs(packs: Vec<Image>) -> Result<Image, ImageError> {
 	let mut levels = Vec::with_capacity(total as usize);
 	for level in 0..total {
 		let index = table.iter().position(|&(start, count)| (start..start + count).contains(&level)).ok_or_else(|| corrupt(format!("no pack holds level {level}")))?;
-		let pack = &slots[index];
+		let pack = &mut slots[index];
 		let (w, h, _) = layout::level_dims(width, height, 1, level);
 		let local = (level - table[index].0) as usize;
 		if pack.level_size(local).0 != w || pack.level_size(local).1 != h {
 			return Err(corrupt(format!("pack {index} level {local} is not {w}x{h}")));
 		}
-		levels.push(pack.levels[local].clone());
+		// (each level is in one pack, taken once: a 1024 x 1024 chain's levels were copied whole)
+		levels.push(std::mem::take(&mut pack.levels[local]));
 	}
 	let has_alpha = slots.iter().any(|pack| pack.has_alpha);
 	let mut metadata = slots[top].metadata.clone();

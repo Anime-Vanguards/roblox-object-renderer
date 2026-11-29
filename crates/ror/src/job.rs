@@ -257,6 +257,8 @@ pub struct SceneCache {
 	videos: Mutex<Vec<(String, Arc<crate::video::FixedInput>)>>,
 	/// The file being loaded into each cache, so jobs missing the same one at once load it once
 	loading: Loading,
+	/// The draws under way, so jobs asking for the same views of a scene at once draw them once
+	drawing: Drawing,
 	/// Per file: when the run of stills of a playback began, and how many there have been
 	stills: Mutex<HashMap<PathBuf, (Instant, u32)>>,
 }
@@ -296,6 +298,121 @@ impl Loading {
 			files.remove(&key);
 		}
 		result
+	}
+}
+
+/// What a job's views draw to: their images and the draw's stats.
+type Drawn = (Vec<crate::render::ViewImage>, RenderStats);
+
+/// The draws under way, by the scene and the views drawn: a job that asks for the very same views of
+/// the very same scene while they are drawn takes that draw's images instead of drawing them again
+/// beside it (24 clients at once on six views of one file drew each view four times). Only while the
+/// draw runs: nothing is kept past it, and a job that comes after it draws anew. A draw that fails
+/// fails its own job alone: the jobs that waited for it draw for themselves.
+#[derive(Default)]
+struct Drawing {
+	draws: Mutex<HashMap<DrawKey, Arc<Draw>>>,
+	/// Jobs that took another's draw
+	shared: std::sync::atomic::AtomicU64,
+	/// Jobs waiting for another's draw now
+	waiting: std::sync::atomic::AtomicUsize,
+}
+
+/// What a draw is the draw of, for the jobs that may take its images ([`Drawing`]): two jobs with one
+/// key ask for the same pixels of the same content.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DrawKey {
+	/// The scene, by its address: the draw holds it, so the address stays its own
+	scene: usize,
+	/// The device drawn on
+	device: usize,
+	/// The handle the scene's content is read through ([`ror_assets::Assets::identity`]): its caches
+	/// and credentials, and whether it reads offline. A renderer given other assets
+	/// ([`Renderer::with_assets`]) shares the device and reads other content.
+	assets: (usize, bool),
+	/// The scene's local files as they stood when the job asked ([`crate::render::local_stamps`]): a
+	/// job that asks after a file of the scene was written again finds another key than the draw under
+	/// way, which may have read the file as it was, and draws for itself.
+	local: Vec<String>,
+	/// The views as asked ([`ViewRequest::key`])
+	views: Vec<crate::render::ViewKey>,
+}
+
+impl DrawKey {
+	fn of(renderer: &Renderer, scene: &Arc<Scene>, requests: &[ViewRequest]) -> Self {
+		Self {
+			scene: Arc::as_ptr(scene) as usize,
+			device: Arc::as_ptr(&renderer.gpu) as usize,
+			assets: renderer.assets.identity(),
+			local: crate::render::local_stamps(scene),
+			views: requests.iter().map(ViewRequest::key).collect(),
+		}
+	}
+}
+
+struct Draw {
+	_scene: Arc<Scene>,
+	state: Mutex<DrawState>,
+	ended: parking_lot::Condvar,
+}
+
+enum DrawState {
+	Drawing,
+	Done(Arc<Drawn>),
+	Failed,
+}
+
+impl Drawing {
+	/// What `draw` draws, or what the draw of `key` under way does.
+	fn once(&self, key: DrawKey, scene: &Arc<Scene>, draw: impl FnOnce() -> Result<Drawn>) -> Result<Arc<Drawn>> {
+		use std::sync::atomic::Ordering;
+		let mut draw = Some(draw);
+		loop {
+			let (under_way, mine) = {
+				let mut draws = self.draws.lock();
+				match draws.get(&key) {
+					Some(under_way) => (under_way.clone(), false),
+					None => {
+						let new = Arc::new(Draw { _scene: scene.clone(), state: Mutex::new(DrawState::Drawing), ended: parking_lot::Condvar::new() });
+						draws.insert(key.clone(), new.clone());
+						(new, true)
+					}
+				}
+			};
+			if mine {
+				// however it ends (an error, a panic), it leaves the list and wakes the jobs waiting for it
+				struct End<'a> {
+					drawing: &'a Drawing,
+					key: &'a DrawKey,
+					draw: &'a Draw,
+					drawn: Option<Arc<Drawn>>,
+				}
+				impl Drop for End<'_> {
+					fn drop(&mut self) {
+						self.drawing.draws.lock().remove(self.key);
+						*self.draw.state.lock() = self.drawn.take().map_or(DrawState::Failed, DrawState::Done);
+						self.draw.ended.notify_all();
+					}
+				}
+				let mut end = End { drawing: self, key: &key, draw: &under_way, drawn: None };
+				let drawn = Arc::new(draw.take().expect("a job's own draw, once")()?);
+				end.drawn = Some(drawn.clone());
+				return Ok(drawn);
+			}
+			// (a load this thread holds steps aside while it waits: crate::budget::park)
+			let _parked = crate::budget::park();
+			self.waiting.fetch_add(1, Ordering::AcqRel);
+			let mut state = under_way.state.lock();
+			while matches!(*state, DrawState::Drawing) {
+				under_way.ended.wait(&mut state);
+			}
+			self.waiting.fetch_sub(1, Ordering::AcqRel);
+			if let DrawState::Done(drawn) = &*state {
+				self.shared.fetch_add(1, Ordering::Relaxed);
+				return Ok(drawn.clone());
+			}
+			// it failed, for its job: this one's own draw (or the next one under way)
+		}
 	}
 }
 
@@ -383,6 +500,24 @@ impl SceneCache {
 		let input = entry.1.clone();
 		videos.push(entry);
 		Some(input)
+	}
+
+	/// The views of `requests` drawn ([`render_in_groups`]): once for the jobs that ask for the same views
+	/// of the same scene while they are drawn ([`Drawing`]). A parsed scene is the cache's one copy while
+	/// its file stands as it was read, so the jobs on one file share it; a scene a job made for itself (a
+	/// playback's, one lent another place's Lighting) is drawn for that job.
+	fn drawn(&self, renderer: &Renderer, scene: &Arc<Scene>, requests: &[ViewRequest], gpu: Option<&crate::budget::GpuGate>) -> Result<Arc<Drawn>> {
+		// an image kept on the GPU leaves with its job; scenes with GUIs have their own local GUI
+		// image snapshots and nested ViewportFrame renders outside `local_stamps`, so draw them fresh
+		if !scene.guis.is_empty() || requests.iter().any(|request| request.texture || request.opaque_share) {
+			return render_in_groups(renderer, scene, requests, gpu).map(Arc::new);
+		}
+		self.drawing.once(DrawKey::of(renderer, scene, requests), scene, || render_in_groups(renderer, scene, requests, gpu))
+	}
+
+	/// How many jobs took the images of another job's draw of the same views ([`Drawing`]).
+	pub fn draws_shared(&self) -> u64 {
+		self.drawing.shared.load(std::sync::atomic::Ordering::Relaxed)
 	}
 
 	/// Lets go of every video input kept.
@@ -600,42 +735,127 @@ fn render_in_groups(renderer: &Renderer, scene: &Scene, requests: &[ViewRequest]
 	for group in requests.chunks(VIEWS_AT_ONCE.max(1)) {
 		let (drawn, more) = renderer.render_gated(scene, group, gpu)?;
 		images.extend(drawn);
-		match stats.as_mut() {
-			None => stats = Some(more),
-			Some(stats) => {
-				stats.gpu_wait_ms += more.gpu_wait_ms;
-				stats.prepare_ms += more.prepare_ms;
-				stats.sun_shadow_ms += more.sun_shadow_ms;
-				stats.light_shadow_ms += more.light_shadow_ms;
-				stats.assets_ms += more.assets_ms;
-				stats.light_grid_ms += more.light_grid_ms;
-				stats.draw_ms += more.draw_ms;
-				stats.readback_ms += more.readback_ms;
-				stats.skinned += more.skinned;
-				stats.skin_ms += more.skin_ms;
-				stats.skin_upload_ms += more.skin_upload_ms;
-				stats.skin_upload_bytes += more.skin_upload_bytes;
-				stats.draws += more.draws;
-				stats.triangles += more.triangles;
-				stats.guis += more.guis;
-				stats.gui_ms += more.gui_ms;
-				stats.particles += more.particles;
-				stats.untrusted_stamp_hashes = stats.untrusted_stamp_hashes.max(more.untrusted_stamp_hashes);
-				for missing in more.missing {
-					if !stats.missing.contains(&missing) {
-						stats.missing.push(missing);
-					}
-				}
-				for warning in more.warnings {
-					if !stats.warnings.contains(&warning) {
-						stats.warnings.push(warning);
-					}
-				}
-				stats.gui_report.merge(&more.gui_report);
-			}
-		}
+		add_stats(&mut stats, more);
 	}
 	Ok((images, stats.unwrap_or_default()))
+}
+
+/// Adds a further draw's stats to a job's: the first as they are, the next ones' times and counts added up.
+fn add_stats(stats: &mut Option<RenderStats>, more: RenderStats) {
+	match stats.as_mut() {
+		None => *stats = Some(more),
+		Some(stats) => {
+			stats.gpu_wait_ms += more.gpu_wait_ms;
+			stats.prepare_ms += more.prepare_ms;
+			stats.sun_shadow_ms += more.sun_shadow_ms;
+			stats.light_shadow_ms += more.light_shadow_ms;
+			stats.assets_ms += more.assets_ms;
+			stats.light_grid_ms += more.light_grid_ms;
+			stats.draw_ms += more.draw_ms;
+			stats.readback_ms += more.readback_ms;
+			stats.skinned += more.skinned;
+			stats.skin_ms += more.skin_ms;
+			stats.skin_upload_ms += more.skin_upload_ms;
+			stats.skin_upload_bytes += more.skin_upload_bytes;
+			stats.draws += more.draws;
+			stats.triangles += more.triangles;
+			stats.guis += more.guis;
+			stats.gui_ms += more.gui_ms;
+			stats.particles += more.particles;
+			stats.untrusted_stamp_hashes = stats.untrusted_stamp_hashes.max(more.untrusted_stamp_hashes);
+			for missing in more.missing {
+				if !stats.missing.contains(&missing) {
+					stats.missing.push(missing);
+				}
+			}
+			for warning in more.warnings {
+				if !stats.warnings.contains(&warning) {
+					stats.warnings.push(warning);
+				}
+			}
+			stats.gui_report.merge(&more.gui_report);
+		}
+	}
+}
+
+/// Views a job of more than [`VIEWS_AT_ONCE`] draws and writes at a time ([`in_windows`]): its images are
+/// held a window at a time, twice that at most, however many views it has. A job kept every view's image
+/// until its last was drawn before: 72 views at 1920 x 1080 held 597 MB of pixels (as much again with
+/// `--ids`), a visibility sweep of thousands of views every one of its id images.
+const VIEW_WINDOW: usize = 4;
+
+/// The window a job of `views` views draws by: all of them in one draw up to [`VIEWS_AT_ONCE`] (what the
+/// jobs asking for the same views share whole, [`Drawing`]), [`VIEW_WINDOW`] past that.
+fn view_window(views: usize) -> usize {
+	if views > VIEWS_AT_ONCE { VIEW_WINDOW } else { views.max(1) }
+}
+
+/// The pixels of its views a job holds at once, for its admission: every view's of a job drawn in one
+/// window, the largest two windows' of a longer one ([`in_windows`]).
+fn pixels_held(views: &[NamedView]) -> u64 {
+	let mut pixels: Vec<u64> = views.iter().map(|named| named.view.width as u64 * named.view.height as u64 * (named.view.supersample.max(1) as u64).pow(2)).collect();
+	let window = view_window(pixels.len());
+	if pixels.len() > window {
+		pixels.sort_unstable_by(|a, b| b.cmp(a));
+		pixels.truncate(2 * window);
+	}
+	pixels.iter().sum()
+}
+
+/// `count` views in windows of `window`, in order: `draw` gives a window's views (on this thread, one
+/// window after the other) and `write` turns them into what the job keeps of them (a file's path, a
+/// camera), letting go of the rest. More than one window: `write` runs on a thread of its own while the next
+/// window is drawn, and `draw` waits with a drawn window in hand until `write` takes it, so no more than two
+/// windows' views are held at once (one being written, one drawn), and each window's results come back in
+/// the views' order. An error ends it with the windows drawn so far: `draw`'s own, else `write`'s.
+#[doc(hidden)]
+pub fn in_windows<D: Send, W: Send>(count: usize, window: usize, mut draw: impl FnMut(std::ops::Range<usize>) -> Result<D>, write: impl Fn(std::ops::Range<usize>, D) -> Result<Vec<W>> + Sync) -> Result<Vec<W>> {
+	let window = window.max(1);
+	if count == 0 {
+		return Ok(Vec::new());
+	}
+	if count <= window || rayon::current_thread_index().is_some() {
+		let mut all = Vec::with_capacity(count);
+		for first in (0..count).step_by(window) {
+			let range = first..(first + window).min(count);
+			let drawn = draw(range.clone())?;
+			all.extend(write(range, drawn)?);
+		}
+		return Ok(all);
+	}
+	std::thread::scope(|scope| {
+		let (send, receive) = std::sync::mpsc::sync_channel::<(std::ops::Range<usize>, D)>(0);
+		let write = &write;
+		let writer = std::thread::Builder::new().name("ror-views".into()).spawn_scoped(scope, move || -> Result<Vec<W>> {
+			let mut all = Vec::with_capacity(count);
+			for (range, drawn) in receive {
+				all.extend(write(range, drawn)?);
+			}
+			Ok(all)
+		})?;
+		let mut failed = None;
+		for first in (0..count).step_by(window) {
+			let range = first..(first + window).min(count);
+			match draw(range.clone()) {
+				// (the writer gone: it failed, its error below)
+				Ok(drawn) => {
+					if send.send((range, drawn)).is_err() {
+						break;
+					}
+				}
+				Err(error) => {
+					failed = Some(error);
+					break;
+				}
+			}
+		}
+		drop(send);
+		let written = writer.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+		match failed {
+			Some(error) => Err(error),
+			None => written,
+		}
+	})
 }
 
 pub fn run(renderer: &Renderer, scenes: &SceneCache, job: &Job) -> Result<JobResult> {
@@ -672,7 +892,8 @@ pub fn run_gated(renderer: &Renderer, scenes: &SceneCache, job: &Job, gpu: Optio
 	let pixels: u64 = job.views.iter().map(|named| named.view.width as u64 * named.view.height as u64 * (named.view.supersample.max(1) as u64).pow(2)).sum();
 	let key = format!("render {} {:?} {pixels}", job.input, job.select);
 	let input_bytes = crate::budget::file_bytes([Some(Path::new(&job.input)), job.playback_file.as_deref(), job.map.as_ref().map(|map| Path::new(&map.file))].into_iter().flatten());
-	let mut admitted = admit(renderer, scenes, &format!("render of {}", job.input), key, crate::budget::still_need(pixels, input_bytes))?;
+	// (its need by the views it holds at once: a long job's two windows, `pixels_held`)
+	let mut admitted = admit(renderer, scenes, &format!("render of {}", job.input), key, crate::budget::still_need(pixels_held(&job.views), input_bytes))?;
 	let result = run_admitted(renderer, scenes, job, gpu);
 	if result.is_ok() {
 		admitted.finished();
@@ -909,18 +1130,82 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &Job, gpu: Option
 		timings.gui_ms = gui_ms;
 		timings.warm_ms = warm_ms;
 	}
-	let (images, mut stats) = if cameras_only {
-		(Vec::new(), RenderStats::default())
+	// the views drawn, or those of the same draw another job has under way (Drawing), a window at a time
+	// (`in_windows`): each window's images are written and let go while the next window is drawn
+	let out = job.out.clone().unwrap_or_else(|| output::state_dir().join("out").join(input_name(&job.input)));
+	let fast = !job.compact_png;
+	let wants_ids = requests.iter().any(|request| request.ids && !request.texture);
+	/// What a job keeps of a drawn view
+	struct Written {
+		file: Option<PathBuf>,
+		ids: bool,
+		shot: (crate::render::camera::Camera, u32, u32),
+		lod: Option<crate::render::LodView>,
+		/// Its parts and the pixels each shows (visible.json), with ids
+		visible: Option<Vec<(u32, u32)>>,
+	}
+	let mut stats: Option<RenderStats> = None;
+	let mut alone_views: Vec<Alone> = Vec::new();
+	let mut draw_ms = 0.0;
+	let encode_ns = std::sync::atomic::AtomicU64::new(0);
+	let written: Vec<Written> = if cameras_only {
+		Vec::new()
 	} else {
-		render_in_groups(renderer, &scene, &requests, gpu)?
+		in_windows(
+			requests.len(),
+			view_window(requests.len()),
+			|range| {
+				let start = Instant::now();
+				let drawn = scenes.drawn(renderer, &scene, &requests[range.clone()], gpu)?;
+				if let Some(path) = &job.alone
+					&& wants_ids
+				{
+					alone_views.extend(alone(renderer, &scene, path, &requests[range], &drawn.0, gpu)?);
+				}
+				add_stats(&mut stats, drawn.1.clone());
+				draw_ms += start.elapsed().as_secs_f64() * 1000.0;
+				Ok(drawn)
+			},
+			|range, drawn: Arc<Drawn>| {
+				let start = Instant::now();
+				std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
+				let written = job.views[range]
+					.par_iter()
+					.zip(drawn.0.par_iter())
+					.map(|(view, image)| -> Result<Written> {
+						let mut file = None;
+						if !job.no_png {
+							let path = out.join(format!("{}.png", view.name));
+							output::write_png(&path, image.width, image.height, &image.rgba, fast)?;
+							if let Some(ids) = &image.ids {
+								output::write_png(&out.join(format!("{}.ids.png", view.name)), image.width, image.height, &ids_png(ids), fast)?;
+							}
+							file = Some(path);
+						}
+						// visible.json: the view's parts and the pixels each shows (what --no-png still keeps of the
+						// ids: visibility sweeps over thousands of views write no images)
+						let visible = wants_ids.then(|| {
+							let mut counts: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+							for &id in image.ids.as_deref().unwrap_or(&[]) {
+								if id > 0 {
+									*counts.entry(id - 1).or_default() += 1;
+								}
+							}
+							counts.into_iter().collect()
+						});
+						Ok(Written { file, ids: image.ids.is_some(), shot: (image.camera, image.width, image.height), lod: image.lod.clone(), visible })
+					})
+					.collect();
+				encode_ns.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+				written
+			},
+		)?
 	};
+	let mut stats = stats.unwrap_or_default();
+	let alone = alone_views;
 	let mut warned_rur = std::collections::HashSet::new();
 	crate::render::guis::warn_invalid_rur_once(&mut warned_rur, &stats.gui_report);
 	stats.untrusted_stamp_hashes += input_untrusted;
-	let alone = match &job.alone {
-		Some(path) if images.iter().any(|image| image.ids.is_some()) => alone(renderer, &scene, path, &requests, &images, gpu)?,
-		_ => Vec::new(),
-	};
 	let bounds = if cameras_only {
 		let subject = scene.framing_subject();
 		renderer.framing_bounds(subject.as_ref().unwrap_or(&scene))
@@ -931,7 +1216,7 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &Job, gpu: Option
 	let shots: Vec<(crate::render::camera::Camera, u32, u32)> = if cameras_only {
 		requests.iter().map(|request| (request.camera.place(bounds, request.width.max(1), request.height.max(1)), request.width, request.height)).collect()
 	} else {
-		images.iter().map(|image| (image.camera, image.width, image.height)).collect()
+		written.iter().map(|view| view.shot).collect()
 	};
 	// with a map, the box the views framed is the model's, not the map's
 	if job.frame.is_none() && job.focus.is_none() && scene.setting.is_some() {
@@ -942,61 +1227,30 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &Job, gpu: Option
 			warnings.push(warning.clone());
 		}
 	}
-	timings.render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+	let encode_ms = encode_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+	// (a job of one window draws, then writes: its render time is the time up to its images, as before; a
+	// longer one's is its draws', the writing beside them)
+	timings.render_ms = if written.len() > view_window(written.len()) { timings.gui_ms + timings.warm_ms + draw_ms } else { (render_start.elapsed().as_secs_f64() * 1000.0 - encode_ms).max(0.0) };
 	timings.gpu_wait_ms = stats.gpu_wait_ms;
 
-	let out = job.out.clone().unwrap_or_else(|| output::state_dir().join("out").join(input_name(&job.input)));
 	std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
 	let encode_start = Instant::now();
-	let fast = !job.compact_png;
-	let files: Vec<Result<Option<PathBuf>>> = job
-		.views
-		.par_iter()
-		.zip(images.par_iter())
-		.map(|(view, image)| {
-			if job.no_png {
-				return Ok(None);
-			}
-			let file = out.join(format!("{}.png", view.name));
-			output::write_png(&file, image.width, image.height, &image.rgba, fast)?;
-			if let Some(ids) = &image.ids {
-				output::write_png(&out.join(format!("{}.ids.png", view.name)), image.width, image.height, &ids_png(ids), fast)?;
-			}
-			Ok(Some(file))
-		})
-		.collect();
-	if images.iter().any(|image| image.ids.is_some()) {
+	if written.iter().any(|view| view.ids) {
 		let parts: Vec<serde_json::Value> = scene
 			.parts
 			.iter()
 			.map(|part| serde_json::json!({"path": part.path, "class": part.class, "material": part.material, "transparency": part.transparency, "surfaceAppearance": part.surface_appearance.is_some(), "position": Vec3::from(part.cframe.translation).to_array()}))
 			.collect();
 		output::write_atomic(&out.join("parts.json"), serde_json::to_string_pretty(&parts)?.as_bytes())?;
-		// visible.json: each view's parts and the pixels each shows (what --no-png still keeps of the ids:
-		// visibility sweeps over thousands of views write no images)
-		let visible: Vec<serde_json::Value> = job
-			.views
-			.par_iter()
-			.zip(images.par_iter())
-			.map(|(view, image)| {
-				let mut counts: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
-				for &id in image.ids.as_deref().unwrap_or(&[]) {
-					if id > 0 {
-						*counts.entry(id - 1).or_default() += 1;
-					}
-				}
-				serde_json::json!({ "name": view.name, "parts": counts.into_iter().collect::<Vec<_>>() })
-			})
-			.collect();
+		let visible: Vec<serde_json::Value> = job.views.iter().zip(&written).map(|(view, written)| serde_json::json!({ "name": view.name, "parts": written.visible.as_deref().unwrap_or(&[]) })).collect();
 		output::write_atomic(&out.join("visible.json"), serde_json::to_string(&serde_json::json!({ "views": visible }))?.as_bytes())?;
 	}
-	timings.encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
+	timings.encode_ms = encode_ms + encode_start.elapsed().as_secs_f64() * 1000.0;
 
 	let mut views = Vec::with_capacity(shots.len());
-	let mut files = files.into_iter();
 	for (index, (view, (camera, width, height))) in job.views.iter().zip(&shots).enumerate() {
-		let file = files.next().transpose()?.flatten();
-		let ids = images.get(index).is_some_and(|image| image.ids.is_some());
+		let file = written.get(index).and_then(|written| written.file.clone());
+		let ids = written.get(index).is_some_and(|written| written.ids);
 		views.push(ViewResult {
 			name: view.name.clone(),
 			ids_file: file.as_ref().filter(|_| ids).map(|_| out.join(format!("{}.ids.png", view.name))),
@@ -1006,7 +1260,7 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &Job, gpu: Option
 			camera: camera.cframe_components(),
 			fov: camera.fov,
 			near: camera.near,
-			lod: images.get(index).and_then(|image| image.lod.clone()),
+			lod: written.get(index).and_then(|written| written.lod.clone()),
 			alone: alone.get(index).copied(),
 		});
 	}
@@ -1604,5 +1858,353 @@ mod tests {
 		let err = run(&renderer, &scenes, &job).expect_err("--edits with playbackFile must not silently reload bare file without playback");
 		assert!(err.to_string().contains("not a playback"), "unexpected error: {err:#}");
 		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// Jobs that ask for a draw under way take its images, a job on other views draws beside it, nothing
+	/// is kept past a draw, and a draw that fails fails its own job: the one that waited draws for itself.
+	#[test]
+	fn jobs_asking_for_a_draw_under_way_take_its_images() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::time::Duration;
+		let drawing = Drawing::default();
+		let scene = Arc::new(Scene::default());
+		let key = |views: &str| -> DrawKey {
+			let view = ViewRequest { camera: CameraSpec::Orbit { yaw: if views == "iso" { 45.0 } else { 0.0 }, pitch: 20.0, distance: None, padding: 0.08, target: None, fov: 70.0 }, ..Default::default() };
+			DrawKey { scene: Arc::as_ptr(&scene) as usize, device: 0, assets: (0, true), local: Vec::new(), views: vec![view.key()] }
+		};
+		let drawn = |mark: usize| -> Drawn { (Vec::new(), RenderStats { draws: mark, ..Default::default() }) };
+		let draws = AtomicUsize::new(0);
+		// what a draw does: counts itself, then waits for `waiting` jobs to wait for it
+		let draw = |mark: usize, waiting: usize| -> Result<Drawn> {
+			draws.fetch_add(1, Ordering::SeqCst);
+			let start = Instant::now();
+			while drawing.waiting.load(Ordering::SeqCst) < waiting {
+				assert!(start.elapsed() < Duration::from_secs(20), "{waiting} jobs never waited for the draw");
+				std::thread::sleep(Duration::from_millis(2));
+			}
+			Ok(drawn(mark))
+		};
+		let under_way = || drawing.draws.lock().len();
+		std::thread::scope(|scope| {
+			let first = scope.spawn(|| drawing.once(key("iso"), &scene, || draw(7, 2)).unwrap());
+			while under_way() == 0 {
+				std::thread::sleep(Duration::from_millis(2));
+			}
+			// another view's draw runs beside it, and ends first
+			assert_eq!(drawing.once(key("front"), &scene, || draw(9, 0)).unwrap().1.draws, 9);
+			assert_eq!(under_way(), 1);
+			let others = [scope.spawn(|| drawing.once(key("iso"), &scene, || draw(8, 0)).unwrap()), scope.spawn(|| drawing.once(key("iso"), &scene, || draw(8, 0)).unwrap())];
+			let first = first.join().unwrap();
+			assert_eq!(first.1.draws, 7);
+			for other in others {
+				assert!(Arc::ptr_eq(&other.join().unwrap(), &first), "a job that asked for the draw under way drew its own");
+			}
+		});
+		assert_eq!((draws.load(Ordering::SeqCst), drawing.shared.load(Ordering::SeqCst), under_way(), drawing.waiting.load(Ordering::SeqCst)), (2, 2, 0, 0));
+		// past the draw nothing is kept: the same views again are drawn again
+		assert_eq!(drawing.once(key("iso"), &scene, || draw(10, 0)).unwrap().1.draws, 10);
+		assert_eq!(draws.load(Ordering::SeqCst), 3);
+		// a draw that fails: its job's error, and the job that waited for it draws
+		std::thread::scope(|scope| {
+			let failing = scope.spawn(|| {
+				drawing.once(key("iso"), &scene, || {
+					draw(0, 1)?;
+					bail!("the GPU is full")
+				})
+			});
+			while under_way() == 0 {
+				std::thread::sleep(Duration::from_millis(2));
+			}
+			let waited = scope.spawn(|| drawing.once(key("iso"), &scene, || draw(11, 0)).unwrap());
+			assert!(failing.join().unwrap().is_err_and(|error| error.to_string().contains("the GPU is full")));
+			assert_eq!(waited.join().unwrap().1.draws, 11);
+		});
+		assert_eq!((drawing.shared.load(Ordering::SeqCst), under_way()), (2, 0), "a failed draw's images are no one's");
+	}
+
+	/// A job of many views holds two windows of them at most, whatever their number ([`in_windows`]): one
+	/// being written and one drawn, waiting for the writer. Every view is written once, the results come
+	/// back in the views' order, and an error of either side ends the job with it. (Every view's image
+	/// was held until the last was drawn before.)
+	#[test]
+	fn a_long_job_holds_two_windows_of_views_at_most() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		static HELD: AtomicUsize = AtomicUsize::new(0);
+		static MOST: AtomicUsize = AtomicUsize::new(0);
+		/// A drawn view: counted while it lives
+		struct Image(usize);
+		impl Image {
+			fn new(index: usize) -> Self {
+				MOST.fetch_max(HELD.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+				Self(index)
+			}
+		}
+		impl Drop for Image {
+			fn drop(&mut self) {
+				HELD.fetch_sub(1, Ordering::SeqCst);
+			}
+		}
+		const WINDOW: usize = 4;
+		let draws = AtomicUsize::new(0);
+		let draw = |range: std::ops::Range<usize>| -> Result<Vec<Image>> {
+			draws.fetch_add(1, Ordering::SeqCst);
+			Ok(range.map(Image::new).collect())
+		};
+		// writing takes longer than drawing: the drawn windows wait for it
+		let write = |range: std::ops::Range<usize>, images: Vec<Image>| -> Result<Vec<usize>> {
+			assert_eq!(range.len(), images.len());
+			std::thread::sleep(std::time::Duration::from_millis(3));
+			Ok(images.iter().map(|image| image.0 * 10).collect())
+		};
+		let written = in_windows(70, WINDOW, draw, write).unwrap();
+		assert_eq!(written, (0..70).map(|index| index * 10).collect::<Vec<_>>(), "every view once, in order");
+		assert_eq!(draws.load(Ordering::SeqCst), 18, "70 views in windows of four");
+		assert_eq!(HELD.load(Ordering::SeqCst), 0, "nothing is held past the job");
+		let most = MOST.load(Ordering::SeqCst);
+		assert!(most > WINDOW && most <= 2 * WINDOW, "{most} views were held at once: a window being written and a window drawn, {} at most", 2 * WINDOW);
+		// a job of one window draws and writes on its own thread, all its views at once
+		MOST.store(0, Ordering::SeqCst);
+		let thread = std::thread::current().id();
+		let written = in_windows(
+			3,
+			8,
+			|range| Ok(range.map(Image::new).collect::<Vec<_>>()),
+			|_, images: Vec<Image>| {
+				assert_eq!(std::thread::current().id(), thread);
+				Ok(images.iter().map(|image| image.0).collect())
+			},
+		);
+		assert_eq!((written.unwrap(), MOST.load(Ordering::SeqCst)), (vec![0, 1, 2], 3));
+		assert!(in_windows(0, 4, |_| -> Result<()> { bail!("no view, no draw") }, |_, _| Ok(vec![0])).unwrap().is_empty());
+		// a draw that fails ends the job with its error, after the windows before it were written; a write that
+		// fails ends it before every window is drawn
+		let wrote = AtomicUsize::new(0);
+		let failed = in_windows(
+			20,
+			WINDOW,
+			|range| {
+				if range.start == 8 {
+					bail!("the GPU is full");
+				}
+				Ok(range.map(Image::new).collect::<Vec<_>>())
+			},
+			|range, _| {
+				wrote.fetch_add(range.len(), Ordering::SeqCst);
+				Ok(vec![0; range.len()])
+			},
+		);
+		assert!(failed.is_err_and(|error| error.to_string().contains("the GPU is full")));
+		assert_eq!((wrote.load(Ordering::SeqCst), HELD.load(Ordering::SeqCst)), (8, 0));
+		let drew = AtomicUsize::new(0);
+		let failed = in_windows(
+			400,
+			WINDOW,
+			|range| {
+				drew.fetch_add(1, Ordering::SeqCst);
+				Ok(range.map(Image::new).collect::<Vec<_>>())
+			},
+			|range, _| -> Result<Vec<usize>> {
+				if range.start == 4 {
+					bail!("the disk is full");
+				}
+				Ok(vec![0; range.len()])
+			},
+		);
+		assert!(failed.is_err_and(|error| error.to_string().contains("the disk is full")));
+		assert!(drew.load(Ordering::SeqCst) <= 4, "{} windows were drawn past a write that failed at the second", drew.load(Ordering::SeqCst));
+		assert_eq!(HELD.load(Ordering::SeqCst), 0);
+		// what a job is admitted by: the views it holds at once
+		let view = |side: u32| NamedView { name: side.to_string(), view: ViewRequest { width: side, height: side, ..Default::default() } };
+		let few: Vec<NamedView> = (0..8).map(|_| view(100)).collect();
+		assert_eq!((view_window(8), pixels_held(&few)), (8, 80_000));
+		let many: Vec<NamedView> = (0..72).map(|index| view(if index == 40 { 200 } else { 100 })).collect();
+		assert_eq!((view_window(72), pixels_held(&many)), (VIEW_WINDOW, 40_000 + 7 * 10_000), "the two largest windows of a long job");
+	}
+
+	/// A job of more views than one draw takes writes each view as a job of that view alone does, file for
+	/// file, with every result in the views' order ([`in_windows`]: its views drawn and written a window at a time).
+	#[test]
+	fn a_long_job_writes_the_views_shorter_jobs_write() {
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		let state = std::env::temp_dir().join(format!("ror-windows-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&state);
+		std::fs::create_dir_all(&state).unwrap();
+		let mut model = ModelBuilder::new("Model");
+		model.part(&PartSpec { name: "Block".into(), size: Vec3::new(2.0, 3.0, 4.0), ..Default::default() });
+		model.part(&PartSpec { name: "Floor".into(), cframe: glam::Affine3A::from_translation(Vec3::new(0.0, -2.0, 0.0)), size: Vec3::new(12.0, 1.0, 12.0), ..Default::default() });
+		let input = state.join("model.rbxm");
+		std::fs::write(&input, model.to_rbxm().unwrap()).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(state.join("cache")) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		const VIEWS: usize = VIEWS_AT_ONCE + 3;
+		let view = |index: usize| NamedView {
+			name: format!("v{index}"),
+			view: ViewRequest { width: 48, height: 32, ids: true, bloom: false, camera: CameraSpec::Orbit { yaw: index as f32 * 31.0, pitch: 20.0, distance: None, padding: 0.08, target: None, fov: 50.0 }, ..Default::default() },
+		};
+		let job = |out: &str, views: std::ops::Range<usize>| Job {
+			input: input.display().to_string(),
+			select: None,
+			out: Some(state.join(out)),
+			views: views.map(view).collect(),
+			no_png: false,
+			compact_png: false,
+			materials_from: None,
+			lighting_from: None,
+			playback: None,
+			playback_file: None,
+			playback_overlay: None,
+			playback_time: None,
+			frame: None,
+			focus: None,
+			collision: None,
+			map: None,
+			cost: None,
+			relative_to: None,
+			alone: Some("Model.Block".into()),
+		};
+		assert!(VIEWS > view_window(VIEWS), "the long job draws in windows");
+		let scenes = SceneCache::default();
+		let long = run(&renderer, &scenes, &job("long", 0..VIEWS)).unwrap();
+		assert_eq!(long.views.iter().map(|view| view.name.clone()).collect::<Vec<_>>(), (0..VIEWS).map(|index| format!("v{index}")).collect::<Vec<_>>());
+		let visible = |out: &str| -> Vec<serde_json::Value> { serde_json::from_slice::<serde_json::Value>(&std::fs::read(state.join(out).join("visible.json")).unwrap()).unwrap()["views"].as_array().unwrap().clone() };
+		let long_visible = visible("long");
+		assert_eq!(long_visible.len(), VIEWS);
+		for (index, shown) in long_visible.iter().enumerate() {
+			let out = format!("one{index}");
+			let one = run(&renderer, &scenes, &job(&out, index..index + 1)).unwrap();
+			for name in [format!("v{index}.png"), format!("v{index}.ids.png")] {
+				assert!(std::fs::read(state.join("long").join(&name)).unwrap() == std::fs::read(state.join(&out).join(&name)).unwrap(), "{name} of the long job is not the one its own job writes");
+			}
+			assert_eq!(long.views[index].file.as_deref(), Some(state.join("long").join(format!("v{index}.png")).as_path()));
+			assert_eq!((long.views[index].camera, long.views[index].alone.map(|alone| (alone.shown, alone.whole))), (one.views[0].camera, one.views[0].alone.map(|alone| (alone.shown, alone.whole))), "view {index}");
+			assert!(long.views[index].alone.is_some_and(|alone| alone.whole > 0));
+			assert_eq!(*shown, visible(&out)[0], "view {index}'s visible parts");
+		}
+		assert_eq!((long.stats.draws > 0, long.parts), (true, 2));
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A draw is another job's only when it is the same content read the same way: a scene whose local
+	/// file was written again since the draw began, a renderer reading through other assets, or a view
+	/// that differs in any number, each has a key of its own.
+	#[test]
+	fn a_draw_is_shared_only_for_the_same_content_and_views() {
+		let state = std::env::temp_dir().join(format!("ror-draw-key-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&state);
+		std::fs::create_dir_all(&state).unwrap();
+		let texture = state.join("label.png");
+		let write = |pixel: [u8; 4], size: u32| std::fs::write(&texture, crate::output::encode_png(size, size, &pixel.repeat((size * size) as usize), true).unwrap()).unwrap();
+		write([200, 40, 40, 255], 4);
+		let uri = format!("file://{}", texture.display());
+		let mut model = crate::scene::build::ModelBuilder::new("Model");
+		let part = model.part(&crate::scene::build::PartSpec { class: "MeshPart", name: "Sign".into(), size: glam::Vec3::new(4.0, 4.0, 1.0), ..Default::default() });
+		model.set(part, "TextureContent", rbx_dom_weak::types::Content::from_uri(uri.as_str()));
+		let scene = Arc::new(scene::extract::extract(&model.into_document()));
+		assert!(scene.parts.iter().any(|part| part.texture.as_deref() == Some(uri.as_str())), "the part names the local file");
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(state.join("cache")) });
+		let renderer = Renderer::new(gpu, assets.clone()).expect("a renderer");
+		let views = [ViewRequest { width: 64, height: 64, ..Default::default() }];
+		let key = DrawKey::of(&renderer, &scene, &views);
+		assert_eq!(key.local.len(), 1, "the scene's local file, stamped: {:?}", key.local);
+		assert_eq!(key, DrawKey::of(&renderer, &scene, &views), "the same job again asks for the same draw");
+
+		// the file written again while a draw is under way: a job asking now is not that draw's
+		write([40, 200, 40, 255], 8);
+		let edited = DrawKey::of(&renderer, &scene, &views);
+		assert_ne!(key.local, edited.local, "the file's stamp moved with its content");
+		assert_ne!(key, edited);
+		let drawing = Drawing::default();
+		let draws = std::sync::atomic::AtomicUsize::new(0);
+		let drawn = || -> Result<Drawn> {
+			draws.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			Ok((Vec::new(), RenderStats::default()))
+		};
+		let (hold, held) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+		std::thread::scope(|scope| {
+			let first = scope.spawn(|| {
+				drawing.once(key.clone(), &scene, || {
+					held.wait();
+					hold.wait();
+					drawn()
+				})
+			});
+			held.wait();
+			// under way on the file as it was: the job on the file as it is draws its own, at once
+			drawing.once(edited.clone(), &scene, drawn).unwrap();
+			assert_eq!(draws.load(std::sync::atomic::Ordering::SeqCst), 1, "it did not wait for the draw under way");
+			hold.wait();
+			first.join().unwrap().unwrap();
+		});
+		assert_eq!((draws.load(std::sync::atomic::Ordering::SeqCst), drawing.shared.load(std::sync::atomic::Ordering::SeqCst)), (2, 0));
+
+		// other assets on the same device and caches: an offline view of the same, and a handle of its own
+		let offline_view = renderer.with_assets(assets.with_offline(false));
+		assert_ne!(edited, DrawKey::of(&offline_view, &scene, &views), "the same assets read online");
+		let other = renderer.with_assets(ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(state.join("other-cache")) }));
+		assert_ne!(edited, DrawKey::of(&other, &scene, &views), "another handle's content");
+		assert_eq!(edited, DrawKey::of(&renderer.with_assets(assets.clone()), &scene, &views), "the same handle given again");
+
+		// the views, by every number: no text of them stands in for the key
+		let with = |change: &dyn Fn(&mut ViewRequest)| {
+			let mut view = views[0].clone();
+			change(&mut view);
+			DrawKey::of(&renderer, &scene, &[view])
+		};
+		let changes: [&dyn Fn(&mut ViewRequest); 9] = [
+			&|view| view.width = 65,
+			&|view| view.camera = CameraSpec::Orbit { yaw: 30.000002, pitch: 20.0, distance: None, padding: 0.08, target: None, fov: 70.0 },
+			&|view| view.camera = CameraSpec::LookAt { eye: [0.0, 0.0, -9.0], target: [0.0; 3], fov: 70.0 },
+			&|view| view.background = Background::Color([0.1, 0.2, 0.3]),
+			&|view| view.background = Background::Transparent,
+			&|view| view.msaa = 1,
+			&|view| view.ids = true,
+			&|view| view.gui_scale = Some(1.5),
+			&|view| view.quality = Some(10),
+		];
+		let mut keys = vec![edited.clone()];
+		for change in changes {
+			let changed = with(change);
+			assert!(!keys.contains(&changed), "a changed view kept a key: {changed:?}");
+			keys.push(changed);
+		}
+		assert_eq!(edited, with(&|_| {}));
+		// a scene without local files has none to stamp
+		assert!(crate::render::local_stamps(&Scene::default()).is_empty());
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// Calling `in_windows` from inside a Rayon thread pool (even a 1-thread pool where `write`
+	/// uses Rayon parallelism) must run serially on the calling thread rather than deadlocking the
+	/// synchronous channel handoff.
+	#[test]
+	fn in_windows_inside_rayon_pool_runs_serially_without_deadlock() {
+		let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+		let written = pool.install(|| {
+			let caller = std::thread::current().id();
+			in_windows(
+				10,
+				3,
+				|range| {
+					assert_eq!(std::thread::current().id(), caller);
+					Ok(range.collect::<Vec<_>>())
+				},
+				|_, items| {
+					assert_eq!(std::thread::current().id(), caller);
+					Ok(items.into_iter().map(|i| i * 2).collect())
+				},
+			)
+		});
+		assert_eq!(written.unwrap(), (0..10).map(|i| i * 2).collect::<Vec<_>>());
+	}
+
+	/// `ViewRequest::layers_only` is internal to cost passes and cannot be enabled via JSON input.
+	#[test]
+	fn view_request_json_ignores_internal_layers_only() {
+		for json in [r#"{"width":64,"height":64,"layersOnly":true}"#, r#"{"width":64,"height":64,"layers_only":true}"#] {
+			let view: ViewRequest = serde_json::from_str(json).unwrap();
+			assert!(!view.layers_only, "JSON {json} must not enable internal layers_only");
+		}
 	}
 }

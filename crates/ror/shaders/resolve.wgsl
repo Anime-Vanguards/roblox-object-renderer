@@ -78,8 +78,13 @@ fn tonemap(color: vec3<f32>, mode: f32) -> vec3<f32> {
 	}
 	let scaled = x * TONE_SCALE;
 	let rational = scaled * scaled * (TONE_A + TONE_E * scaled) / (scaled * (TONE_C * scaled + TONE_D) + 1.0);
+	// (the shoulder's powers only where a channel is on it: few pixels of most images)
+	let over = x > vec3<f32>(TONE_SHOULDER_X);
+	if (!any(over)) {
+		return rational;
+	}
 	let shoulder = TONE_CEILING - (TONE_CEILING - TONE_SHOULDER_START) * pow(1.0 + TONE_SHOULDER_K * max(x - TONE_SHOULDER_X, vec3<f32>(0.0)), vec3<f32>(-TONE_SHOULDER_POWER));
-	return select(rational, shoulder, x > vec3<f32>(TONE_SHOULDER_X));
+	return select(rational, shoulder, over);
 }
 
 @fragment

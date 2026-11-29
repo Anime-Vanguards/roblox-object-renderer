@@ -11,7 +11,9 @@
 // the workloads hide it (ror asks an ffmpeg it finds for its encoders: two more processes, and more data written) and
 // every machine runs the same processes.
 //
-// Options: --ror <exe> (default: target/release/ror beside this checkout, or ROR_BIN).
+// Options: --ror <exe> (default: target/release/ror beside this checkout, or ROR_BIN); --adapter software draws on the
+// software adapter whatever GPU the machine has (ROR_BACKEND=software), as a CI runner does: the baseline's figures
+// are that adapter's.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -72,6 +74,14 @@ function withoutFfmpeg(context) {
 	return { [key]: kept.join(path.delimiter), ...(process.platform === "win32" ? { LOCALAPPDATA: local } : {}) };
 }
 
+// `--adapter software`: every workload's ror draws on the software adapter
+function adapter(context) {
+	const given = context.args.adapter;
+	if (given === undefined) return {};
+	if (given !== "software") throw new Error(`tools/resources: --adapter ${given}: only "software" is known`);
+	return { ROR_BACKEND: "software" };
+}
+
 function workload({ id, title, about, fresh, requires, steps, expect }) {
 	return {
 		id, title, about, requires,
@@ -87,7 +97,7 @@ function workload({ id, title, about, fresh, requires, steps, expect }) {
 			const plan = path.join(context.work, id, "plan.json");
 			fs.writeFileSync(plan, JSON.stringify({ steps: [...steps(ror, fixture, out), { argv: [ror, "service", "stop"], log: path.join(out, "stop.log") }] }));
 			// the service exits a moment after `ror service stop`
-			return { argv: [context.node, context.fanout, plan], env: { ROR_STATE_DIR: state, ROR_STORE: store, ...withoutFfmpeg(context) }, folders: folders(context, id, out), out, lingerMs: 15000 };
+			return { argv: [context.node, context.fanout, plan], env: { ROR_STATE_DIR: state, ROR_STORE: store, ...adapter(context), ...withoutFfmpeg(context) }, folders: folders(context, id, out), out, lingerMs: 15000 };
 		},
 		// every still and clip it asked for is on disk
 		verify(prepared) {

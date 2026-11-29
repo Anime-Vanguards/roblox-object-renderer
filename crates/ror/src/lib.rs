@@ -15,6 +15,7 @@
 //!   video, linear fades, restraint within a form, frozen clouds, refused images, rigid beams, counts
 //!   per effect)
 
+pub(crate) mod apng;
 pub mod budget;
 pub mod clean;
 pub mod cost;
@@ -56,23 +57,55 @@ pub fn worker_threads() -> usize {
 	})
 }
 
+/// Whether [`init_threads`] has started rayon's global pool.
+static THREADS_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Starts rayon's global pool with [`worker_threads`] threads (rayon's own default is one a logical
 /// processor): the first thing a program on this library does, before any parallel work.
 pub fn init_threads() {
 	let _ = rayon::ThreadPoolBuilder::new().num_threads(worker_threads()).thread_name(|index| format!("ror-pool-{index}")).build_global();
+	THREADS_STARTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// What a process that does a command's work itself sets up, once: its memory cap ([`cap_memory`]) and
+/// its thread pool ([`init_threads`]). A command whose work the render service does goes without them
+/// (a job object and a pool of threads to send a request and print its answer) and calls this if it
+/// comes to do the work here after all.
+pub fn work_here() {
+	static ONCE: std::sync::Once = std::sync::Once::new();
+	ONCE.call_once(|| {
+		cap_memory();
+		init_threads();
+	});
 }
 
 /// Gives the system back the memory the allocator holds free: mimalloc purges free pages only on
 /// allocator activity in the thread that owns them, so a process gone quiet (the render service
 /// between jobs, rayon's workers parked) kept every page its last job freed. Each pool thread
-/// collects its own, then this one, forcing the arenas' purge.
+/// collects its own, then this one, forcing the arenas' purge. Only the pools that exist: a pool
+/// asked before its first work started its threads to free nothing.
 pub fn release_free_memory() {
 	#[cfg(windows)]
 	{
 		let collect = || unsafe { libmimalloc_sys::mi_collect(true) };
-		rayon::broadcast(|_| collect());
-		render::inner_pool().broadcast(|_| collect());
+		if THREADS_STARTED.load(std::sync::atomic::Ordering::Acquire) {
+			rayon::broadcast(|_| collect());
+		}
+		if let Some(pool) = render::inner_pool_if_started() {
+			pool.broadcast(|_| collect());
+		}
 		collect();
+	}
+}
+
+/// Gives the system back what this thread's heap holds free, after a burst that will not come again
+/// on it (a device's first views compiling their pipelines): [`release_free_memory`] asks every pool
+/// thread, and waits for each to come to it.
+pub(crate) fn release_thread_memory() {
+	#[cfg(windows)]
+	// SAFETY: frees only what the allocator holds free
+	unsafe {
+		libmimalloc_sys::mi_collect(true);
 	}
 }
 

@@ -34,6 +34,11 @@ const KEPT_FOR: Duration = Duration::from_secs(30);
 /// The most texture memory kept between renders: the least recently used goes first (a photo's
 /// targets at 2048 px with 4x MSAA take ~0.5 GB; a 1080p view's, its shadow atlas included, 0.2 GB).
 const KEPT_BYTES: u64 = 256 << 20;
+/// The most kept where the adapter draws on the CPU (Windows' WARP, llvmpipe): there a texture is the
+/// process's own memory, and what a render of one size left stayed in it beside the next size's (a
+/// still's targets, its sun's atlas among them, under the clip drawn after it). It goes as the next
+/// render starts, not only as one ends.
+const KEPT_BYTES_CPU: u64 = 48 << 20;
 /// What a render gave back this recently stays past [`KEPT_BYTES`]: a clip's frames and a batch's views
 /// draw one after another into the same targets, and a 1080p frame's (its views, AO, MSAA and sun
 /// cascades, ~0.5 GB) did not fit the budget: 27 targets and 250 MB of GPU memory were allocated
@@ -87,13 +92,20 @@ struct Kept<K, T> {
 }
 
 /// What renders gave back, for later ones.
-#[derive(Default)]
 pub struct Reuse {
 	textures: Mutex<Vec<Kept<TextureKind, wgpu::Texture>>>,
 	buffers: Mutex<Vec<Kept<BufferKind, wgpu::Buffer>>>,
 	/// The scratch targets ([`Lease::scratch`]): a render's n-th held at once of a kind is the n-th
 	/// of that kind here, whichever renders draw into it too
 	scratch: Mutex<Vec<Scratch>>,
+	/// The most texture memory kept between renders ([`KEPT_BYTES`], [`Reuse::for_adapter`])
+	kept_bytes: u64,
+}
+
+impl Default for Reuse {
+	fn default() -> Self {
+		Self { textures: Mutex::default(), buffers: Mutex::default(), scratch: Mutex::default(), kept_bytes: KEPT_BYTES }
+	}
 }
 
 /// A scratch target: its kind, its place among those of its kind, when a render last gave it back,
@@ -108,8 +120,17 @@ struct Scratch {
 }
 
 impl Reuse {
+	/// What the renders on an adapter of this kind keep: [`KEPT_BYTES_CPU`] where it draws on the CPU.
+	pub fn for_adapter(kind: wgpu::DeviceType) -> Self {
+		Self { kept_bytes: if kind == wgpu::DeviceType::Cpu { KEPT_BYTES_CPU } else { KEPT_BYTES }, ..Default::default() }
+	}
+
 	/// What one render takes, given back when it drops.
 	pub fn lease<'a>(&'a self, gpu: &'a Gpu) -> Lease<'a> {
+		// a CPU adapter's: what the renders before left past its budget goes before this one makes its own
+		if self.kept_bytes < KEPT_BYTES {
+			self.evict(Instant::now());
+		}
 		Lease { reuse: self, gpu, textures: Mutex::new(Vec::new()), released: Mutex::new(Vec::new()), buffers: Mutex::new(Vec::new()), scratch: Mutex::new(Vec::new()), held: Mutex::new(Vec::new()) }
 	}
 
@@ -205,7 +226,7 @@ impl Reuse {
 	}
 
 	/// Lets go of what has gone unused for [`KEPT_FOR`] by `now`, then of the least recently used
-	/// textures (scratch targets among them) past [`KEPT_BYTES`], but not those given back within
+	/// textures (scratch targets among them) past the budget ([`KEPT_BYTES`]), but not those given back within
 	/// [`IN_USE_FOR`]. A scratch target let go of while a render draws into it stays that render's; the
 	/// next to ask for its place gets a new one.
 	fn evict(&self, now: Instant) {
@@ -216,10 +237,10 @@ impl Reuse {
 		textures.retain(|kept| fresh(kept.used));
 		scratch.retain(|entry| fresh(entry.used));
 		let mut total: u64 = textures.iter().map(|kept| kept.bytes).sum::<u64>() + scratch.iter().map(|entry| entry.bytes).sum::<u64>();
-		if total > KEPT_BYTES {
+		if total > self.kept_bytes {
 			textures.sort_by_key(|kept| std::cmp::Reverse(kept.used));
 			scratch.sort_by_key(|entry| std::cmp::Reverse(entry.used));
-			while total > KEPT_BYTES {
+			while total > self.kept_bytes {
 				// the least recently given back of either, unless that was within IN_USE_FOR
 				let (kept, shared) = (textures.last().map(|oldest| oldest.used), scratch.last().map(|oldest| oldest.used));
 				let (used, scratch_first) = match (kept, shared) {
@@ -417,7 +438,7 @@ impl Drop for Lease<'_> {
 mod tests {
 	use std::time::{Duration, Instant};
 
-	use super::{KEPT_FOR, Reuse};
+	use super::{IN_USE_FOR, KEPT_FOR, Reuse};
 	use crate::render::gpu::Gpu;
 
 	fn target(width: u32) -> wgpu::TextureDescriptor<'static> {
@@ -486,6 +507,29 @@ mod tests {
 		assert!(lease.texture(&target(32)) == first, "this render does");
 		drop((lease, other));
 		assert_eq!(reuse.stats().0, 2, "both given back once");
+	}
+
+	/// An adapter that draws on the CPU keeps 48 MiB of targets between renders and lets go of the rest
+	/// as the next render starts; a GPU keeps what its budget takes.
+	#[test]
+	fn a_cpu_adapter_keeps_less_between_renders() {
+		let gpu = Gpu::new().expect("a GPU (or the software adapter)");
+		// just under 16 MiB each, of five kinds
+		let big = |index: u32| wgpu::TextureDescriptor { size: wgpu::Extent3d { width: 1024 - index, height: 2048, depth_or_array_layers: 1 }, ..target(32) };
+		for (kind, kept) in [(wgpu::DeviceType::Cpu, 3), (wgpu::DeviceType::DiscreteGpu, 5)] {
+			let reuse = Reuse::for_adapter(kind);
+			let lease = reuse.lease(&gpu);
+			for index in 0..5 {
+				lease.texture(&big(index));
+			}
+			drop(lease);
+			assert_eq!(reuse.stats().0, 5, "what a render just gave back stays for the one after it");
+			drop(reuse.lease(&gpu));
+			assert_eq!(reuse.stats().0, 5, "{kind:?}: a render right after it finds them");
+			std::thread::sleep(IN_USE_FOR + Duration::from_millis(50));
+			drop(reuse.lease(&gpu));
+			assert_eq!(reuse.stats().0, kept, "{kind:?}");
+		}
 	}
 
 	#[test]

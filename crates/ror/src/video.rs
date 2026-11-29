@@ -63,7 +63,8 @@ impl VideoFormat {
 		})
 	}
 
-	fn needs_ffmpeg(self) -> bool {
+	/// Whether ffmpeg encodes this format (an MP4 too, where x264 is not built in).
+	pub fn needs_ffmpeg(self) -> bool {
 		matches!(self, VideoFormat::Mp4 | VideoFormat::Webm | VideoFormat::Gif)
 	}
 
@@ -869,20 +870,26 @@ fn ffmpeg_list_file(ffmpeg: &Path) -> Option<PathBuf> {
 
 /// Readies the ffmpeg clips would use, off the caller's thread: its encoder list (from disk, else
 /// asked), and one short run of it, so the first clip's encoder starts from an executable already
-/// read in. The render service does this as it starts.
+/// read in. Once a process: the render service does this when it is told a clip is coming
+/// (`ror service warm`). As every service started, and every dormant copy's successor, it was a
+/// thread, a search of PATH and an ffmpeg started for services that never encoded a clip; a clip that
+/// comes unannounced starts its encoder while its input loads, as before.
 pub fn warm_ffmpeg() {
-	std::thread::Builder::new()
-		.name("ror-ffmpeg-warm".into())
-		.spawn(|| {
-			let Some(ffmpeg) = find_ffmpeg() else { return };
-			let _ = ffmpeg_encoders(&ffmpeg);
-			let mut command = Command::new(&ffmpeg);
-			ror_assets::hide_api_key(&mut command);
-			command.args(["-hide_banner", "-version"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-			hide_console(&mut command);
-			let _ = command.status();
-		})
-		.ok();
+	static ONCE: std::sync::Once = std::sync::Once::new();
+	ONCE.call_once(|| {
+		std::thread::Builder::new()
+			.name("ror-ffmpeg-warm".into())
+			.spawn(|| {
+				let Some(ffmpeg) = find_ffmpeg() else { return };
+				let _ = ffmpeg_encoders(&ffmpeg);
+				let mut command = Command::new(&ffmpeg);
+				ror_assets::hide_api_key(&mut command);
+				command.args(["-hide_banner", "-version"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+				hide_console(&mut command);
+				let _ = command.status();
+			})
+			.ok();
+	});
 }
 
 /// The encoder a format takes from what an ffmpeg has, best first.
@@ -1865,7 +1872,7 @@ enum Encoder {
 	X264 { encoder: crate::x264::Encoder, mp4: crate::mp4::Mp4Writer, sei: Vec<u8>, temporary: PathBuf, target: PathBuf },
 	Nvenc { encoder: crate::nvenc::Encoder, mp4: crate::mp4::Mp4Writer, temporary: PathBuf, target: PathBuf },
 	Ffmpeg { child: std::process::Child, input: Option<std::fs::File>, errors: std::thread::JoinHandle<String>, temporary: PathBuf, target: PathBuf, name: String, nv12: bool },
-	Apng { writer: Box<png::Writer<std::io::BufWriter<std::fs::File>>>, temporary: PathBuf, target: PathBuf },
+	Apng { writer: Box<crate::apng::Writer>, temporary: PathBuf, target: PathBuf },
 	Frames { dir: PathBuf, width: u32, height: u32 },
 }
 
@@ -2095,7 +2102,7 @@ impl Encoder {
 		match format {
 			VideoFormat::Mp4 if nvenc.is_some() => {
 				let target = out.join(format.file_name());
-				let temporary = target.with_extension(format!("tmp{}", std::process::id()));
+				let temporary = crate::output::temporary_of(&target);
 				let rate = crate::mp4::frame_rate(fps);
 				let mut encoder = crate::nvenc::Encoder::open(&crate::nvenc::Settings { width, height, fps: rate, rate: nvenc.expect("checked") })?;
 				let headers = encoder.headers()?;
@@ -2112,21 +2119,15 @@ impl Encoder {
 			}
 			VideoFormat::Apng => {
 				let target = out.join(format.file_name());
-				let temporary = target.with_extension(format!("tmp{}", std::process::id()));
-				let file = std::fs::File::create(&temporary).with_context(|| format!("creating {}", temporary.display()))?;
-				let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
-				encoder.set_color(png::ColorType::Rgba);
-				encoder.set_depth(png::BitDepth::Eight);
-				encoder.set_compression(png::Compression::Fast);
-				encoder.set_animated(frames as u32, 0)?;
-				encoder.set_frame_delay(100, (fps * 100.0).round().clamp(1.0, 65535.0) as u16)?;
-				let writer = Box::new(encoder.write_header()?);
+				let temporary = crate::output::temporary_of(&target);
+				// each frame the rectangle that changed, packed on the thread pool (crate::apng)
+				let writer = Box::new(crate::apng::Writer::create(&temporary, (width, height), frames as u32, (100, (fps * 100.0).round().clamp(1.0, 65535.0) as u16))?);
 				Ok(Encoder::Apng { writer, temporary, target })
 			}
 			#[cfg(ror_x264)]
 			VideoFormat::Mp4 if x264_in_process(format)? => {
 				let target = out.join(format.file_name());
-				let temporary = target.with_extension(format!("tmp{}", std::process::id()));
+				let temporary = crate::output::temporary_of(&target);
 				let rate = crate::mp4::frame_rate(fps);
 				let settings = crate::x264::Settings { width, height, fps: rate, preset: X264_PRESET.into(), crf: X264_CRF, threads: x264_threads(width, height) };
 				let mut encoder = crate::x264::Encoder::open(&settings)?;
@@ -2140,7 +2141,7 @@ impl Encoder {
 				let choice = std::env::var("ROR_VIDEO_ENCODER").unwrap_or_else(|_| "auto".into());
 				let name = video_encoder(format, ffmpeg, &listed, width, height, frames, &choice)?;
 				let target = out.join(format.file_name());
-				let temporary = target.with_extension(format!("tmp{}", std::process::id()));
+				let temporary = crate::output::temporary_of(&target);
 				let rate = format!("{}", (fps * 1000.0).round() / 1000.0);
 				let mut command = Command::new(ffmpeg);
 				ror_assets::hide_api_key(&mut command);
@@ -2358,13 +2359,22 @@ impl Encoder {
 				"png".into()
 			}
 			Encoder::Apng { mut writer, temporary, target } => {
+				let mut finish_ms = 0.0;
 				let written = (|| -> Result<()> {
 					for frame in receiver {
-						consume(frame, &mut |rgba, _| Ok(writer.write_image_data(rgba)?))?;
+						consume(frame, &mut |rgba, profile| {
+							let started = Instant::now();
+							writer.write(rgba)?;
+							profile.pipe_ms += started.elapsed().as_secs_f64() * 1000.0;
+							Ok(())
+						})?;
 					}
+					let started = Instant::now();
 					writer.finish()?;
+					finish_ms = started.elapsed().as_secs_f64() * 1000.0;
 					Ok(())
 				})();
+				profile.pipe_ms += finish_ms;
 				if let Err(error) = written {
 					let _ = std::fs::remove_file(&temporary);
 					return Err(error);
@@ -2548,8 +2558,10 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 	}
 	let mut warnings = Vec::new();
 
-	// what the files are: ffmpeg's formats need it, else an animated PNG
-	let ffmpeg = job.ffmpeg.clone().filter(|path| path.is_file()).or_else(find_ffmpeg);
+	// what the files are: ffmpeg's formats need it, else an animated PNG. It is looked for only by a
+	// clip that takes one (its format's encoder, its copies): PATH's folders and winget's packages
+	// asked for nothing by every animated PNG
+	let ffmpeg = if job.format.needs_ffmpeg() || !job.copies.is_empty() { job.ffmpeg.clone().filter(|path| path.is_file()).or_else(find_ffmpeg) } else { None };
 	let mut format = job.format;
 	if format.needs_ffmpeg() && ffmpeg.is_none() && !x264_in_process(format)? {
 		warnings.push(format!("no ffmpeg (ROR_FFMPEG, PATH or winget's Gyan.FFmpeg): an animated PNG instead of {format:?}").to_lowercase());

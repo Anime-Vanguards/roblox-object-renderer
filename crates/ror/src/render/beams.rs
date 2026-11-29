@@ -10,7 +10,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Quat, Vec3};
 
 use super::camera::Camera;
-use super::pipelines::{DEPTH_FORMAT, HDR_FORMAT, SAMPLE_COUNTS};
+use super::pipelines::{DEPTH_FORMAT, HDR_FORMAT, Maker, SAMPLE_COUNTS};
 use super::resources::TextureUse;
 use crate::scene::{Beam, Scene};
 
@@ -44,15 +44,20 @@ impl BeamVertex {
 	}
 }
 
-/// The beam pipelines (per MSAA sample count), their texture bind group layout and sampler.
+/// The beam pipelines (per MSAA sample count, each made the first time a beam or a trail draws with
+/// it), their texture bind group layout and sampler.
 pub struct BeamPipelines {
+	maker: Maker,
 	layout: wgpu::BindGroupLayout,
 	sampler: wgpu::Sampler,
-	pipelines: Vec<(u32, wgpu::RenderPipeline)>,
+	module: wgpu::ShaderModule,
+	pipeline_layout: wgpu::PipelineLayout,
+	pipelines: [std::sync::OnceLock<wgpu::RenderPipeline>; SAMPLE_COUNTS.len()],
 }
 
 impl BeamPipelines {
-	pub fn new(device: &wgpu::Device, frame_layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>) -> Self {
+	pub fn new(maker: Maker, frame_layout: &wgpu::BindGroupLayout) -> Self {
+		let device = &maker.device;
 		let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("beam texture"),
 			entries: &[
@@ -79,41 +84,38 @@ impl BeamPipelines {
 		});
 		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("beam"), source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{BEAM}\n{}", super::pipelines::VOXEL_READ).into()) });
 		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("beam"), bind_group_layouts: &[frame_layout, &layout], push_constant_ranges: &[] });
-		// premultiplied in √x; the alpha written is opacity · (1 - LightEmission): 0 adds the beam
-		let blend = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
-		let pipelines = SAMPLE_COUNTS
-			.iter()
-			.map(|&samples| {
-				let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-					label: Some("beam"),
-					layout: Some(&pipeline_layout),
-					vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_beam"), buffers: &[BeamVertex::layout()], compilation_options: Default::default() },
-					primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-					depth_stencil: Some(wgpu::DepthStencilState {
-						format: DEPTH_FORMAT,
-						depth_write_enabled: false,
-						depth_compare: wgpu::CompareFunction::GreaterEqual,
-						stencil: Default::default(),
-						bias: Default::default(),
-					}),
-					multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
-					fragment: Some(wgpu::FragmentState {
-						module: &module,
-						entry_point: Some("fs_beam"),
-						targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: Some(wgpu::BlendState { color: blend, alpha: blend }), write_mask: wgpu::ColorWrites::ALL })],
-						compilation_options: Default::default(),
-					}),
-					multiview: None,
-					cache,
-				});
-				(samples, pipeline)
-			})
-			.collect();
-		Self { layout, sampler, pipelines }
+		Self { layout, sampler, module, pipeline_layout, pipelines: Default::default(), maker }
 	}
 
 	pub fn pipeline(&self, samples: u32) -> &wgpu::RenderPipeline {
-		&self.pipelines.iter().find(|(count, _)| *count == samples).unwrap_or(&self.pipelines[0]).1
+		// (a sample count the pipelines are not made for draws with the first's)
+		let index = SAMPLE_COUNTS.iter().position(|&count| count == samples).unwrap_or(0);
+		self.maker.once(&self.pipelines[index], &"beam", || {
+			// premultiplied in √x; the alpha written is opacity · (1 - LightEmission): 0 adds the beam
+			let blend = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+			self.maker.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+				label: Some("beam"),
+				layout: Some(&self.pipeline_layout),
+				vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_beam"), buffers: &[BeamVertex::layout()], compilation_options: Default::default() },
+				primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+				depth_stencil: Some(wgpu::DepthStencilState {
+					format: DEPTH_FORMAT,
+					depth_write_enabled: false,
+					depth_compare: wgpu::CompareFunction::GreaterEqual,
+					stencil: Default::default(),
+					bias: Default::default(),
+				}),
+				multisample: wgpu::MultisampleState { count: SAMPLE_COUNTS[index], mask: !0, alpha_to_coverage_enabled: false },
+				fragment: Some(wgpu::FragmentState {
+					module: &self.module,
+					entry_point: Some("fs_beam"),
+					targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: Some(wgpu::BlendState { color: blend, alpha: blend }), write_mask: wgpu::ColorWrites::ALL })],
+					compilation_options: Default::default(),
+				}),
+				multiview: None,
+				cache: self.maker.cache.as_ref(),
+			})
+		})
 	}
 
 	/// A texture's bind group for beams and trails.

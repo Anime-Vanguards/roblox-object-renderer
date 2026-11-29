@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use wgpu::util::DeviceExt;
 
 use super::camera::Camera;
-use super::pipelines::{AO_BLURRED_FORMAT, AO_DEPTH_FORMAT, AO_FORMAT, AO_NORMAL_FORMAT, AO_SURFACE_FORMAT, AO_SAMPLES, DEPTH_FORMAT, Pipelines};
+use super::pipelines::{AO_BLURRED_FORMAT, AO_DEPTH_FORMAT, AO_FORMAT, AO_NORMAL_FORMAT, AO_SURFACE_FORMAT, AO_SAMPLES, DEPTH_FORMAT, Key, Pipelines, Wanted};
 use super::reuse::Lease;
 
 /// The disk's radius in pixels of the render, whatever its size: the same in pixels at every distance and
@@ -55,7 +55,8 @@ const BLUR: f32 = 4.0;
 const BLUR_TOLERANCE: f32 = 3.38;
 const BLUR_POWER: f32 = 2.0;
 /// The widest blur the compute pass takes (ao.wgsl `BLUR_BORDER`); a wider one (`ROR_TUNE_AO` blur) or
-/// the plane's measure (blur_depth=0) runs `fs_ao_blur`, as does `ROR_AO_BLUR=fragment`.
+/// the plane's measure (blur_depth=0) runs `fs_ao_blur`, as does an adapter that draws on the CPU
+/// ([`compute_blur`]).
 const TILE_BLUR_MAX: f32 = 4.0;
 /// The compute blur's workgroup size (ao.wgsl `BLUR_TILE`)
 const BLUR_TILE: u32 = 16;
@@ -244,6 +245,16 @@ pub struct AoTargets<'a> {
 	history: Option<HistoryUse<'a>>,
 }
 
+/// The prepass's pipeline for the opaque parts of a side, into one sample per pixel or several.
+fn prepass_key(multisampled: bool, double_sided: bool) -> Key {
+	if multisampled { Key::AoPrepassSamples(double_sided) } else { Key::AoPrepass(double_sided) }
+}
+
+/// The same for the parts drawn by coverage.
+fn prepass_coverage_key(multisampled: bool, double_sided: bool) -> Key {
+	if multisampled { Key::AoPrepassCoverageSamples(double_sided) } else { Key::AoPrepassCoverage(double_sided) }
+}
+
 fn color(view: &wgpu::TextureView) -> wgpu::RenderPassColorAttachment<'_> {
 	wgpu::RenderPassColorAttachment {
 		view,
@@ -295,9 +306,31 @@ fn reach(tune: &Tune, factor: f32) -> (f32, f32) {
 	(tune.radius / factor, blur)
 }
 
-/// Whether the blur runs as the compute pass (`cs_ao_blur`)
-fn tile_blur(tune: &Tune) -> bool {
-	tune.blur_depth > 0.5 && tune.blur.trunc() <= TILE_BLUR_MAX && std::env::var("ROR_AO_BLUR").map_or(true, |value| value != "fragment")
+/// Whether the blur runs as the compute pass (`cs_ao_blur`): where the renderer's adapter takes it
+/// (`compute`: [`compute_blur`]) and the blur is one it does.
+fn tile_blur(tune: &Tune, compute: bool) -> bool {
+	compute && tune.blur_depth > 0.5 && tune.blur.trunc() <= TILE_BLUR_MAX
+}
+
+/// Whether an adapter of `kind` blurs its occlusion in the compute pass: one that draws on a GPU. The
+/// pass is there for the GPU time it saves a frame (0.37 ms of a 1440p frame's 2.0) and gives
+/// `fs_ao_blur`'s bytes. An adapter that draws on the CPU (Windows' WARP, llvmpipe) has none to save,
+/// and compiling the pass for it (DX12's shader compiler on the workgroup's array, then the adapter's
+/// own of the result) held up the first still of every process: 26-36 s for two 1024 px views of
+/// fixtures/shapes.rbxmx on four CPUs, 11-19 s with `fs_ao_blur`; a 30-frame clip 51-64 s against
+/// 38-47 s. Its clips then keep no occlusion between frames ([`AoHistory`], whose passes are compute
+/// passes too): each frame's is made whole, the same bytes. `ROR_AO_BLUR=fragment` and `=compute`
+/// choose either on any adapter.
+pub fn compute_blur(kind: wgpu::DeviceType) -> bool {
+	compute_blur_of(kind, std::env::var("ROR_AO_BLUR").ok().as_deref())
+}
+
+fn compute_blur_of(kind: wgpu::DeviceType, setting: Option<&str>) -> bool {
+	match setting {
+		Some("fragment") => false,
+		Some("compute") => true,
+		_ => kind != wgpu::DeviceType::Cpu,
+	}
 }
 
 impl<'a> AoTargets<'a> {
@@ -311,7 +344,8 @@ impl<'a> AoTargets<'a> {
 		((width, height), if tune().samples > 1.0 { AO_SAMPLES } else { 1 })
 	}
 
-	pub fn new(lease: &Lease, render_width: u32, render_height: u32, history: Option<HistoryUse<'a>>) -> Self {
+	/// `compute`: whether the renderer's adapter blurs in the compute pass ([`compute_blur`]).
+	pub fn new(lease: &Lease, render_width: u32, render_height: u32, history: Option<HistoryUse<'a>>, compute: bool) -> Self {
 		let working = std::env::var("ROR_AO_HEIGHT").ok().and_then(|value| value.parse::<f32>().ok()).unwrap_or(WORKING_HEIGHT);
 		let factor = (render_height as f32 / working).round().max(1.0);
 		let ((width, height), _) = Self::size(render_width, render_height);
@@ -339,7 +373,7 @@ impl<'a> AoTargets<'a> {
 			textures.push(texture);
 			view
 		};
-		let blurred = tile_blur(&tune).then(|| stored(&mut textures, "ao blurred", AO_BLURRED_FORMAT));
+		let blurred = tile_blur(&tune, compute).then(|| stored(&mut textures, "ao blurred", AO_BLURRED_FORMAT));
 		let (radius, blur) = reach(&tune, factor);
 		// read by the main pass: not released; a clip's kept one when it keeps its occlusion (only with
 		// the compute blur, which its tiles run)
@@ -398,9 +432,10 @@ impl<'a> AoTargets<'a> {
 		let buffer = lease.buffer("ao params", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&uniform));
 		{
 			// one sample per pixel: depths and normals; several: normals and depth, resolved below
-			let (colors, depth, prepass, prepass_coverage) = match &self.samples {
-				Some((normals, depth)) => (vec![Some(color(normals))], depth, &pipelines.ao_prepass_samples, &pipelines.ao_prepass_coverage_samples),
-				None => (vec![Some(color(&self.surfaces)), Some(color(&self.normals))], self.depth.as_ref().expect("the single-sampled prepass's depth"), &pipelines.ao_prepass, &pipelines.ao_prepass_coverage),
+			let multisampled = self.samples.is_some();
+			let (colors, depth) = match &self.samples {
+				Some((normals, depth)) => (vec![Some(color(normals))], depth),
+				None => (vec![Some(color(&self.surfaces)), Some(color(&self.normals))], self.depth.as_ref().expect("the single-sampled prepass's depth")),
 			};
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 				label: Some("ao prepass"),
@@ -414,24 +449,27 @@ impl<'a> AoTargets<'a> {
 				occlusion_query_set: None,
 			});
 			pass.set_bind_group(0, frame_group, &[]);
-			for (double_sided, pipeline) in [(false, &prepass.0), (true, &prepass.1)] {
-				pass.set_pipeline(pipeline);
+			for double_sided in [false, true] {
+				// (a pipeline none of them draws with is not made: Pipelines::get)
+				let mut sided = draws.clone().filter(|draw| draw.4 == double_sided).peekable();
+				if sided.peek().is_none() {
+					continue;
+				}
+				pass.set_pipeline(pipelines.get(prepass_key(multisampled, double_sided)));
 				let mut runs = super::runs::Runs::new(1);
-				for (vertices, indices, range, instance, two_sided) in draws.clone() {
-					if two_sided != double_sided {
-						continue;
-					}
+				for (vertices, indices, range, instance, _) in sided {
 					runs.draw(&mut pass, vertices, indices, range, instance, None);
 				}
 				runs.finish(&mut pass);
 			}
-			for (double_sided, pipeline) in [(false, &prepass_coverage.0), (true, &prepass_coverage.1)] {
-				pass.set_pipeline(pipeline);
+			for double_sided in [false, true] {
+				let mut sided = coverage.clone().filter(|draw| draw.4 == double_sided).peekable();
+				if sided.peek().is_none() {
+					continue;
+				}
+				pass.set_pipeline(pipelines.get(prepass_coverage_key(multisampled, double_sided)));
 				let mut runs = super::runs::Runs::new(1);
-				for (vertices, indices, range, instance, two_sided, material) in coverage.clone() {
-					if two_sided != double_sided {
-						continue;
-					}
+				for (vertices, indices, range, instance, _, material) in sided {
 					runs.draw(&mut pass, vertices, indices, range, instance, Some(material));
 				}
 				runs.finish(&mut pass);
@@ -454,7 +492,7 @@ impl<'a> AoTargets<'a> {
 				timestamp_writes: profile.pass("ao resolve"),
 				occlusion_query_set: None,
 			});
-			pass.set_pipeline(&pipelines.ao_resolve);
+			pass.set_pipeline(pipelines.get(Key::AoResolve));
 			pass.set_bind_group(0, &bind_group, &[]);
 			pass.draw(0..3, 0..1);
 		}
@@ -479,6 +517,28 @@ impl<'a> AoTargets<'a> {
 		self.encode_whole(device, encoder, pipelines, &buffer, profile);
 	}
 
+	/// What [`AoTargets::encode`] draws with, the opaque parts and those drawn by coverage being of these
+	/// sides (single-sided, double-sided): for [`Pipelines::ensure`]. Not what a clip's kept occlusion
+	/// draws with ([`AoHistory`]), whose passes are chosen as they are encoded.
+	pub fn wanted(&self, wanted: &mut Wanted, opaque: [bool; 2], coverage: [bool; 2]) {
+		let multisampled = self.samples.is_some();
+		for (index, double_sided) in [false, true].into_iter().enumerate() {
+			if opaque[index] {
+				wanted.keys.push(prepass_key(multisampled, double_sided));
+			}
+			if coverage[index] {
+				wanted.keys.push(prepass_coverage_key(multisampled, double_sided));
+			}
+		}
+		if multisampled {
+			wanted.keys.push(Key::AoResolve);
+		}
+		if self.history.is_none() {
+			wanted.keys.extend([Key::Ao, if self.blurred.is_some() { Key::AoBlurred } else { Key::AoBlur }]);
+			wanted.ao_blur_tile = self.blurred.is_some();
+		}
+	}
+
 	/// The occlusion and its blur of every pixel.
 	fn encode_whole(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, pipelines: &Pipelines, buffer: &wgpu::Buffer, profile: &super::profile::Profile) {
 		let group = |occlusion: &wgpu::TextureView, depths: &wgpu::TextureView| {
@@ -496,7 +556,7 @@ impl<'a> AoTargets<'a> {
 		};
 		// the occlusion pass reads neither occlusion nor view depths (it writes the view depths the blur
 		// reads): the blurred target stands in for bindings 3 and 7
-		fullscreen(encoder, profile, "ao disk", &pipelines.ao, &group(&self.occlusion, &self.occlusion), &[white(&self.raw), white(&self.view_depths)]);
+		fullscreen(encoder, profile, "ao disk", pipelines.get(Key::Ao), &group(&self.occlusion, &self.occlusion), &[white(&self.raw), white(&self.view_depths)]);
 		match &self.blurred {
 			Some(blurred) => {
 				let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -511,13 +571,13 @@ impl<'a> AoTargets<'a> {
 				});
 				{
 					let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ao blur"), timestamp_writes: profile.compute_pass("ao blur") });
-					pass.set_pipeline(&pipelines.ao_blur_tile);
+					pass.set_pipeline(pipelines.ao_blur_tile());
 					pass.set_bind_group(0, &bind_group, &[]);
 					pass.dispatch_workgroups(self.size.0.div_ceil(BLUR_TILE), self.size.1.div_ceil(BLUR_TILE), 1);
 				}
-				fullscreen(encoder, profile, "ao blur copy", &pipelines.ao_blurred, &group(blurred, &self.view_depths), &[white(&self.occlusion)]);
+				fullscreen(encoder, profile, "ao blur copy", pipelines.get(Key::AoBlurred), &group(blurred, &self.view_depths), &[white(&self.occlusion)]);
 			}
-			None => fullscreen(encoder, profile, "ao blur", &pipelines.ao_blur, &group(&self.raw, &self.view_depths), &[white(&self.occlusion)]),
+			None => fullscreen(encoder, profile, "ao blur", pipelines.get(Key::AoBlur), &group(&self.raw, &self.view_depths), &[white(&self.occlusion)]),
 		}
 	}
 
@@ -743,13 +803,20 @@ mod tests {
 	use super::super::camera::CameraSpec;
 	use super::super::{Renderer, ViewRequest};
 
+	/// A clip's kept occlusion is its frames drawn whole, and the fragment blur's frame (an adapter that
+	/// draws on the CPU, which keeps none) is the compute blur's, byte for byte.
 	#[test]
 	fn a_clip_s_kept_occlusion_is_its_frames_drawn_whole() {
+		use std::sync::atomic::Ordering;
+		assert!(!super::compute_blur_of(wgpu::DeviceType::Cpu, None) && super::compute_blur_of(wgpu::DeviceType::DiscreteGpu, None) && super::compute_blur_of(wgpu::DeviceType::IntegratedGpu, None));
+		assert!(super::compute_blur_of(wgpu::DeviceType::Cpu, Some("compute")) && !super::compute_blur_of(wgpu::DeviceType::DiscreteGpu, Some("fragment")));
 		let state = std::env::temp_dir().join(format!("ror-ao-history-test-{}", std::process::id()));
 		std::fs::create_dir_all(&state).unwrap();
 		let gpu = crate::render::test_gpu();
 		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
 		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		// the compute blur, whatever the adapter the tests draw on (a runner's draws on the CPU)
+		renderer.ao_compute.store(true, Ordering::Relaxed);
 		// a floor and a wall, and a block moving along the crease between them, from a still camera
 		let scene_at = |x: f32| {
 			let mut model = crate::scene::build::ModelBuilder::new("Crease");
@@ -779,6 +846,14 @@ mod tests {
 			}
 		}
 		assert!(history.ao.kept.lock().as_ref().is_some_and(|kept| kept.uniform.is_some() && kept.inputs.is_some()), "frames were made from the kept occlusion");
+		assert!(renderer.pipelines.ao_blur_tile_made(), "the compute blur drew them");
+		// the fragment blur: the same frame, whole or as a clip's (which then keeps nothing)
+		renderer.ao_compute.store(false, Ordering::Relaxed);
+		let unkept = crate::render::ClipKept::new();
+		let last = last.expect("the frames above");
+		assert!(frame(4.0, None) == last, "the fragment blur's frame is the compute blur's");
+		assert!(frame(4.0, Some(&unkept)) == last, "a clip's frame under the fragment blur is the compute blur's");
+		assert!(unkept.ao.kept.lock().is_none(), "the fragment blur kept an occlusion");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}

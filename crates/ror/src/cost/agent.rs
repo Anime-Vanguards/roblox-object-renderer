@@ -226,7 +226,7 @@ fn cost_inner(setup: &Setup, scene: &Scene, document: &Document, ids: &InstanceI
 		};
 		let culls = !options.full_detail && setup.quality.level < 21;
 		if culls {
-			let requests: Vec<crate::render::ViewRequest> = setup.shots.iter().map(|(camera, _, _)| crate::render::ViewRequest { width, height, camera: camera.spec(), msaa: 1, bloom: false, layers: true, ..Default::default() }).collect();
+			let requests: Vec<crate::render::ViewRequest> = setup.shots.iter().map(|(camera, _, _)| crate::render::ViewRequest { width, height, camera: camera.spec(), msaa: 1, bloom: false, layers: true, layers_only: true, ..Default::default() }).collect();
 			for chunk in requests.chunks(8) {
 				let (images, _) = setup.renderer.render_gated(scene, chunk, setup.gpu)?;
 				for image in &images {

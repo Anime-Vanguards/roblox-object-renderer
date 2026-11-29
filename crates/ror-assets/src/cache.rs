@@ -187,7 +187,8 @@ impl DiskCache {
 	pub(crate) fn write(&self, key: &str, bytes: &[u8], meta: &Meta) -> std::io::Result<()> {
 		let (bin, json) = self.paths(key);
 		write_atomic(&bin, bytes)?;
-		let text = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
+		// (compact: nothing reads it but `read`, and every asset has one)
+		let text = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
 		write_atomic(&json, &text)?;
 		self.publish(&hash_key(key));
 		Ok(())
@@ -314,9 +315,10 @@ impl MemoryCache {
 		if stamp.is_some() && entry.stamp != stamp {
 			return None;
 		}
-		self.order.remove(&entry.tick);
+		// (its name moves to the new tick: a hit copied the key each time)
+		let name = self.order.remove(&entry.tick).unwrap_or_else(|| key.to_string());
 		entry.tick = tick;
-		self.order.insert(tick, key.to_string());
+		self.order.insert(tick, name);
 		Some(entry.value.clone())
 	}
 

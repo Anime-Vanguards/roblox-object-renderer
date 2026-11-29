@@ -1447,6 +1447,7 @@ dependencies = [
  "blake3",
  "bytemuck",
  "clap",
+ "crc32fast",
  "dhat",
  "foldhash 0.2.0",
  "glam",

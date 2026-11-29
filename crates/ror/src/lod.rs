@@ -62,7 +62,7 @@ pub fn parse_client_bar(text: &str) -> Option<u32> {
 
 /// Draw what Roblox draws at a graphics quality level (1-21): each mesh's level of detail for the
 /// view's camera, and (`cull`) none of the parts the quality's view distance and size cull leave out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Lod {
 	pub quality: u32,
 	/// Leave out what the quality culls; without, only the meshes' levels change (`levels`: an A/B

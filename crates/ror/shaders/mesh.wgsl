@@ -345,7 +345,12 @@ fn studio_mips(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, dx: vec2<f3
 // Wang cells jump.
 fn material_texel(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, layers: OrganicLayers, wang: bool) -> vec4<f32> {
 	if (!layers.on) {
-		return studio_mips(map, size, select(uv, wang_uv(uv), wang), layers.dx, layers.dy);
+		// the Wang index is read only for a Wang-tiled material
+		var at = uv;
+		if (wang) {
+			at = wang_uv(uv);
+		}
+		return studio_mips(map, size, at, layers.dx, layers.dy);
 	}
 	let a = studio_mips(map, size, layers.a, layers.dx, layers.dy);
 	let b = studio_mips(map, size, layers.b, layers.dx, layers.dy);
@@ -397,18 +402,31 @@ fn specular_fade(world_position: vec3<f32>) -> vec2<f32> {
 // direction at n·v 0.09: 1.5-2.5 x the law before, Schlick's rise), sa-sun's and ibl-scale's spheres
 // and a ship close-up's parts. `wrap` raises the diffuse term's n·l (at most 1; a SurfaceLight's
 // face, `local_lights`).
-fn direct_light(surface: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>, wrap: f32) -> vec3<f32> {
+// With `bare` the same light on the surface with a black albedo comes beside it (`glint`: no diffuse, a
+// metal's share rising from black; what Part.Reflectance and Glass keep on top of their mirror image,
+// shade_surface): the terms the albedo is in worked out once more, every other shared, each sum in the order
+// a second call with that surface took, so both are that call's to the bit.
+struct Lit {
+	light: vec3<f32>,
+	glint: vec3<f32>,
+}
+
+fn direct_light(surface: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>, wrap: f32, bare: bool) -> Lit {
+	var lit: Lit;
+	lit.light = vec3<f32>(0.0);
+	lit.glint = vec3<f32>(0.0);
 	let diffuse_cos = min(dot(n, l) + wrap, 1.0);
 	// no light (in the sun's shadow, outside a cone): its terms times 0
 	if (diffuse_cos <= 0.0 || all(radiance == vec3<f32>(0.0))) {
-		return vec3<f32>(0.0);
+		return lit;
 	}
 	// plain Lambert: Studio's sun-lit tiles show no Fresnel loss on the diffuse term, and metals keep
 	// it (material-swatches: a sun-lit Metal swatch, metalness 1, is 0.975 x Lambert of its albedo)
 	let diffuse = surface.diffuse_weight * surface.albedo / PI * diffuse_cos;
 	let n_dot_l = max(dot(n, l), 0.0);
 	if (n_dot_l <= 0.0) {
-		return diffuse * radiance;
+		lit.light = diffuse * radiance;
+		return lit;
 	}
 	let h = normalize(v + l);
 	let n_dot_v = max(dot(n, v), 1e-4);
@@ -416,16 +434,17 @@ fn direct_light(surface: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radi
 	let v_dot_h = max(dot(v, h), 0.0);
 	let lobe = frame.direct_specular;
 	let reflectance = frame.direct_reflectance;
-	var visibility = visibility_smith(n_dot_v, n_dot_l, surface.roughness);
+	// (correlated Smith's two roots only for the surfaces of that mode)
+	var visibility = 0.25;
 	let mode = u32(surface.visibility_mode);
-	if (mode == 1u) {
+	if (mode == 0u || mode > 4u) {
+		visibility = visibility_smith(n_dot_v, n_dot_l, surface.roughness);
+	} else if (mode == 1u) {
 		// uncorrelated Smith with Schlick-GGX, k = α / 2
 		let k = surface.roughness * surface.roughness * 0.5;
 		visibility = 0.25 / ((n_dot_v * (1.0 - k) + k) * (n_dot_l * (1.0 - k) + k));
-	} else if (mode == 2u) {
-		// implicit (G = n·l n·v)
-		visibility = 0.25;
 	} else if (mode == 3u) {
+		// (2: implicit, G = n·l n·v, the 0.25 above)
 		// Kelemen
 		visibility = 0.25 / max(v_dot_h * v_dot_h, 1e-4);
 	} else if (mode == 4u) {
@@ -447,6 +466,7 @@ fn direct_light(surface: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radi
 	let f_d = vec3<f32>(gain * (surface.f0 + (1.0 - surface.f0) * rise));
 	let d_d = distribution_ggx(n_dot_h, alpha);
 	var specular = d_d * f_d * (1.0 + surface.f0 * scatter) * (1.0 - surface.metalness);
+	var glint = specular;
 	if (surface.metalness > 0.0 || metal.w < 0.5) {
 		let table_m = textureSampleLevel(brdf_lut, linear_sampler, vec2<f32>(clamp(metal.x + metal.y * surface.roughness, 0.0, 1.0), n_dot_v), 0.0).rg;
 		let scatter_m = 1.0 / max(table_m.x + table_m.y, 0.05) - 1.0;
@@ -457,20 +477,47 @@ fn direct_light(surface: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radi
 		} else {
 			specular = mix(d_d * f_d, d_m * f_m, surface.metalness) * (1.0 + mix(surface.f0, reflectance.w, surface.metalness) * scatter_m);
 		}
+		if (bare) {
+			// a black albedo's metal reflectance is the rise alone
+			let f_bare = vec3<f32>(rise);
+			if (metal.w > 0.5) {
+				glint += d_m * f_bare * (1.0 + reflectance.w * scatter_m) * surface.metalness;
+			} else {
+				glint = mix(d_d * f_d, d_m * f_bare, surface.metalness) * (1.0 + mix(surface.f0, reflectance.w, surface.metalness) * scatter_m);
+			}
+		}
 	}
 	specular *= visibility;
-	return (diffuse + specular * n_dot_l) * radiance;
+	lit.light = (diffuse + specular * n_dot_l) * radiance;
+	if (bare) {
+		glint *= visibility;
+		lit.glint = (glint * n_dot_l) * radiance;
+	}
+	return lit;
 }
 
-// What one light adds at a surface point, into the light's own share (`sum`) and the far surfaces'
-// voxels (`voxels`); nothing at all beyond its Range and its voxels' reach (lights.wgsl `local_light_share`)
-fn local_light(index: u32, surface: Surface, world_position: vec3<f32>, n: vec3<f32>, v: vec3<f32>, geometric_normal: vec3<f32>, far: f32, distant: f32, read_at: vec3<f32>, sum: ptr<function, vec3<f32>>, voxels: ptr<function, vec3<f32>>) {
+// What one light adds at a surface point, into the light's own share (`sum`: its light, and with `bare` its
+// glint, `direct_light`) and the far surfaces' voxels (`voxels`); nothing at all beyond its Range and its
+// voxels' reach (lights.wgsl `local_light_share`)
+fn local_light(index: u32, surface: Surface, world_position: vec3<f32>, n: vec3<f32>, v: vec3<f32>, geometric_normal: vec3<f32>, far: f32, distant: f32, read_at: vec3<f32>, bare: bool, sum: ptr<function, Lit>, voxels: ptr<function, vec3<f32>>) {
 	let share = local_light_share(index, world_position, geometric_normal, far, distant, read_at);
 	*voxels += share.voxels;
-	*sum += direct_light(surface, n, v, share.l, share.radiance, share.wrap);
+	let lit = direct_light(surface, n, v, share.l, share.radiance, share.wrap, bare);
+	(*sum).light += lit.light;
+	(*sum).glint += lit.glint;
 }
 
-fn local_lights(surface: Surface, world_position: vec3<f32>, n: vec3<f32>, v: vec3<f32>, geometric_normal: vec3<f32>, pixel: vec2<f32>) -> vec3<f32> {
+// The local lights' light on a surface, and with `bare` their glint (`direct_light`: the lights' voxels give a
+// black albedo nothing)
+fn local_lights(surface: Surface, world_position: vec3<f32>, n: vec3<f32>, v: vec3<f32>, geometric_normal: vec3<f32>, pixel: vec2<f32>, bare: bool) -> Lit {
+	var sum: Lit;
+	sum.light = vec3<f32>(0.0);
+	sum.glint = vec3<f32>(0.0);
+	// a view with no local light: nothing, without the reach, the cluster and the voxels (no field is baked
+	// without lights, and the lights' own voxels are none)
+	if (frame.counts.x == 0u) {
+		return sum;
+	}
 	// far from the camera the lights' voxels light surfaces instead, read 6 studs out along the
 	// geometric normal whichever way the surface faces, no shadows, the diffuse alone (light-far: walls
 	// and a ball lit by PointLights of Range 8-60 1,000-2,400 studs off, rms 0.015 of full strength;
@@ -493,10 +540,10 @@ fn local_lights(surface: Surface, world_position: vec3<f32>, n: vec3<f32>, v: ve
 	if (lights_from_voxels() && far <= 0.0) {
 		let field = voxel_field_light(read_at);
 		if (field.w > 0.0) {
-			return surface.diffuse_weight * surface.albedo * field.rgb * VOXEL_LIGHT_SURFACES;
+			sum.light = surface.diffuse_weight * surface.albedo * field.rgb * VOXEL_LIGHT_SURFACES;
+			return sum;
 		}
 	}
-	var sum = vec3<f32>(0.0);
 	var voxels = vec3<f32>(0.0);
 	// the cluster's lights, lowest first: the view's own order; a view without clusters walks every
 	// light the same way (one copy of the light's code in the shader)
@@ -510,10 +557,12 @@ fn local_lights(surface: Surface, world_position: vec3<f32>, n: vec3<f32>, v: ve
 		while (bits != 0u) {
 			let i = word * 32u + firstTrailingBit(bits);
 			bits &= bits - 1u;
-			local_light(i, surface, world_position, n, v, geometric_normal, far, distant, read_at, &sum, &voxels);
+			local_light(i, surface, world_position, n, v, geometric_normal, far, distant, read_at, bare, &sum, &voxels);
 		}
 	}
-	return sum * (1.0 - far) + surface.diffuse_weight * surface.albedo * voxels * (VOXEL_LIGHT_SURFACES * select(far, 1.0, lights_from_voxels()));
+	sum.light = sum.light * (1.0 - far) + surface.diffuse_weight * surface.albedo * voxels * (VOXEL_LIGHT_SURFACES * select(far, 1.0, lights_from_voxels()));
+	sum.glint = sum.glint * (1.0 - far);
+	return sum;
 }
 
 // ForceField (notes/render.md "ForceField"): unlit, radiance `radiance` · c² (albedo is c²), blended
@@ -749,7 +798,12 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	// and every colour texture lands 2.9 % darker than its decode (texture-decode: Decal, TextureID
 	// and SpecialMesh textures 0.968 / 0.974 / 0.973 of ror's radiance per channel, constant over the
 	// range; material-swatches: material maps 0.966-0.972)
-	let texel = vec4<f32>(select(raw_texel.rgb * raw_texel.rgb, srgb_to_linear(raw_texel.rgb), (flags & TEX_SRGB) != 0u) * TEXTURE_ALBEDO_SCALE, raw_texel.a);
+	// (the sRGB curve's powers only for a map that takes it)
+	var decoded = raw_texel.rgb * raw_texel.rgb;
+	if ((flags & TEX_SRGB) != 0u) {
+		decoded = srgb_to_linear(raw_texel.rgb);
+	}
+	let texel = vec4<f32>(decoded * TEXTURE_ALBEDO_SCALE, raw_texel.a);
 	var normal_sample = vec4<f32>(0.5, 0.5, 1.0, 1.0);
 	if ((flags & TEX_NORMAL) != 0u) {
 		normal_sample = material_texel(normal_map, material_info.sizes[0].zw, uv, organic, wang);
@@ -822,7 +876,10 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 			// under Color (0.3, 0.6, 0.9) within 2.1 of 255 of that mix on average, the gamma-2 mix 3.4,
 			// the linear mix 6.8)
 			let stored = raw_texel.rgb * mix(vec3<f32>(1.0), sqrt(instance.color.rgb), texel.a);
-			colour_map = select(stored * stored, srgb_to_linear(stored), (flags & TEX_SRGB) != 0u);
+			colour_map = stored * stored;
+			if ((flags & TEX_SRGB) != 0u) {
+				colour_map = srgb_to_linear(stored);
+			}
 			base = colour_map * TEXTURE_ALBEDO_SCALE;
 		} else {
 			// a MeshPart's or SpecialMesh's own texture replaces its colour (a MeshPart's vertex colours tint
@@ -934,6 +991,14 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 		return forcefield(surface.albedo, instance.params.w, alpha, abs(dot(normalize(input.world_normal), view)), depth_gap(input.clip));
 	}
 
+	// Part.Reflectance (reflectance): a mirror image of the sky lit by half the diffuse light there,
+	// blended over the diffuse shading (direct and sky specular stay on top); metals show none
+	var reflectance = instance.params.z * (1.0 - map_metalness);
+	if (shading_term(8u) && high < 1.0) {
+		reflectance *= high;
+	}
+	// it and Glass keep the sun's and the local lights' specular on top: the lights give it beside their light
+	let bare = reflectance > 0.0 || shading == SHADING_GLASS;
 	let v = normalize(frame.camera_position.xyz - input.world_position);
 	// the geometric normal of the side drawn (double-sided meshes show both)
 	let geometric_normal = normalize(input.world_normal) * select(-1.0, 1.0, front_facing);
@@ -941,7 +1006,8 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	let sky_open = light_grid_visibility(input.world_position, geometric_normal);
 	// past the sun's shadow maps the sun reaches as far as the grid lets it through
 	let shadow = sun_shade(input.world_position, geometric_normal) * cloud_sun(input.world_position);
-	var color = direct_light(surface, n, v, frame.sun_direction.xyz, frame.sun_color.rgb * shadow, 0.0);
+	let sun = direct_light(surface, n, v, frame.sun_direction.xyz, frame.sun_color.rgb * shadow, 0.0, bare);
+	var color = sun.light;
 	if (lowest && shading_term(32u)) {
 		// the lowest shading: diffuse light, and its glint lit by vertex, shaded here
 		color = surface.diffuse_weight * surface.albedo / PI * max(dot(n, frame.sun_direction.xyz), 0.0) * frame.sun_color.rgb * shadow;
@@ -952,7 +1018,8 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	if (back > 0.0) {
 		color += surface.diffuse_weight * surface.albedo / PI * back * frame.sun_color.rgb;
 	}
-	color += local_lights(surface, input.world_position, n, v, geometric_normal, input.clip.xy);
+	let local = local_lights(surface, input.world_position, n, v, geometric_normal, input.clip.xy, bare);
+	color += local.light;
 	let lit = color;
 
 	// ambient: the flat Ambient / OutdoorAmbient terms plus the sky's irradiance
@@ -1020,17 +1087,10 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	color += sky_diffuse;
 
 	let r = reflect(-v, n);
-	// Part.Reflectance (reflectance): a mirror image of the sky lit by half the diffuse light there,
-	// blended over the diffuse shading (direct and sky specular stay on top); metals show none
-	var reflectance = instance.params.z * (1.0 - map_metalness);
-	if (shading_term(8u) && high < 1.0) {
-		reflectance *= high;
-	}
+	// Part.Reflectance's and Glass's direct specular (`bare`, above the lights)
 	var direct_spec = vec3<f32>(0.0);
-	if (reflectance > 0.0 || shading == SHADING_GLASS) {
-		var bare = surface;
-		bare.albedo = vec3<f32>(0.0);
-		direct_spec = direct_light(bare, n, v, frame.sun_direction.xyz, frame.sun_color.rgb * shadow, 0.0) + local_lights(bare, input.world_position, n, v, geometric_normal, input.clip.xy);
+	if (bare) {
+		direct_spec = sun.glint + local.glint;
 	}
 	// Glass reflects the sky by a Fresnel of its own (glass_reflection) whatever EnvironmentSpecularScale,
 	// tinted by its colour, mix(GLASS_TINT_FLOOR, 1, albedo), giving up that share of the ambient and sky
@@ -1112,6 +1172,30 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 		color += instance.material.rgb * colour_map * emissive_texel;
 	}
 	return vec4<f32>(color, alpha);
+}
+
+// A surface's alpha alone, as `shade_surface` leaves it, for the passes that keep or drop a fragment by it and
+// draw no colour (the depth, coverage and occlusion prepasses): the part's, its vertices' in a ViewportFrame,
+// and its own colour map's where that map is coverage (not under a built-in pack, a TintMask, an Overlay or
+// TEX_ALPHA_IGNORED), read at the same coordinate with the same gradients; ForceField's with its glow. None of
+// the maps, lights, sky or fog those passes shaded before, for an alpha that is the same to the bit.
+fn surface_alpha(input: VertexOutput) -> f32 {
+	let instance = instances[input.instance];
+	let flags = instance.flags.y;
+	var alpha = instance.color.a;
+	if ((flags & TEX_VERTEX_ALPHA) != 0u) {
+		alpha *= input.color.a;
+	}
+	// the coordinate's derivatives above the branch, as in shade_surface
+	let coordinates = material_coordinates(input, instance, false);
+	if ((flags & TEX_COLOR) != 0u && (flags & (TEX_ALPHA_OVERLAY | TEX_ALPHA_TINTMASK | TEX_MATERIAL | TEX_ALPHA_IGNORED)) == 0u) {
+		alpha *= material_texel(color_map, material_info.sizes[0].xy, coordinates.uv, coordinates.organic, coordinates.wang).a;
+	}
+	if (instance.flags.x == SHADING_FORCEFIELD) {
+		let view = normalize(frame.camera_position.xyz - input.world_position);
+		return forcefield(vec3<f32>(0.0), 0.0, alpha, abs(dot(normalize(input.world_normal), view)), depth_gap(input.clip)).a;
+	}
+	return alpha;
 }
 
 // A surface's colour as seen through the Atmosphere or the fog (Neon and unlit surfaces too:
@@ -1362,9 +1446,8 @@ fn fs_coverage(input: VertexOutput, @builtin(front_facing) front_facing: bool) -
 // the 4 samples (particle-sa-coverage: behind a quad's texels on 1 sample a particle fades by the
 // panel behind it as it does alone, on 2 or 3 by its distance to the quad)
 @fragment
-fn fs_coverage_prepass(input: VertexOutput, @builtin(front_facing) front_facing: bool) {
-	let shaded = shade(input, front_facing, false, false);
-	if (coverage_samples(shaded.a) < 2u) {
+fn fs_coverage_prepass(input: VertexOutput) {
+	if (coverage_samples(surface_alpha(input)) < 2u) {
 		discard;
 	}
 }
@@ -1373,17 +1456,15 @@ fn fs_coverage_prepass(input: VertexOutput, @builtin(front_facing) front_facing:
 // what is drawn after it stays behind those texels (notes/render.md "Particles", occlusion)
 // The scene depth prepass for parts that write depth only where their texels are opaque
 @fragment
-fn fs_cutout_prepass(input: VertexOutput, @builtin(front_facing) front_facing: bool) {
-	let shaded = shade(input, front_facing, false, false);
-	if (shaded.a < 0.5) {
+fn fs_cutout_prepass(input: VertexOutput) {
+	if (surface_alpha(input) < 0.5) {
 		discard;
 	}
 }
 
 @fragment
-fn fs_cutout_depth(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-	let shaded = shade(input, front_facing, false, false);
-	if (shaded.a < 0.5) {
+fn fs_cutout_depth(input: VertexOutput) -> @location(0) vec4<f32> {
+	if (surface_alpha(input) < 0.5) {
 		discard;
 	}
 	return vec4<f32>(0.0);
@@ -1425,8 +1506,7 @@ fn fs_ao_prepass_samples(input: VertexOutput, @builtin(front_facing) front_facin
 @fragment
 fn fs_ao_prepass_coverage_samples(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
 	let output = ao_prepass_output(input, front_facing);
-	let shaded = shade(input, front_facing, false, false);
-	if (coverage_samples(shaded.a) < 4u) {
+	if (coverage_samples(surface_alpha(input)) < 4u) {
 		discard;
 	}
 	return output.normal;
@@ -1442,8 +1522,7 @@ const AO_FACE_NORMALS: bool = true;
 @fragment
 fn fs_ao_prepass_coverage(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> AoPrepassOutput {
 	let output = ao_prepass_output(input, front_facing);
-	let shaded = shade(input, front_facing, false, false);
-	if (coverage_samples(shaded.a) < 4u) {
+	if (coverage_samples(surface_alpha(input)) < 4u) {
 		discard;
 	}
 	return output;

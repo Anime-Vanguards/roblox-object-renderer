@@ -67,16 +67,34 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 	if let Some(parent) = path.parent() {
 		std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
 	}
-	let temporary = path.with_extension(format!("tmp{}", std::process::id()));
-	{
+	let temporary = temporary_of(path);
+	let written = (|| -> Result<()> {
 		use std::io::Write;
 		let file = std::fs::File::create(&temporary).with_context(|| format!("creating {}", temporary.display()))?;
 		let mut writer = BufWriter::new(file);
 		writer.write_all(bytes)?;
 		writer.flush()?;
+		Ok(())
+	})();
+	if let Err(error) = written {
+		let _ = std::fs::remove_file(&temporary);
+		return Err(error);
 	}
-	std::fs::rename(&temporary, path).with_context(|| format!("writing {}", path.display()))?;
+	if let Err(error) = std::fs::rename(&temporary, path) {
+		let _ = std::fs::remove_file(&temporary);
+		return Err(error).with_context(|| format!("writing {}", path.display()));
+	}
 	Ok(())
+}
+
+/// The temporary file a write of `path` goes through: beside it (a rename there replaces `path` in one
+/// step), named by this process and by which of its writes this is, so that two writes of one path under
+/// way at once (two devices' pipeline caches, two jobs' summaries of one folder) each have their own and
+/// neither renames the other's half-written file into place. Its extension begins with `tmp`
+/// ([`crate::clean`] knows a leftover one by that).
+pub(crate) fn temporary_of(path: &Path) -> PathBuf {
+	static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+	path.with_extension(format!("tmp{}-{}", std::process::id(), WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
 }
 
 /// [`write_atomic`] of `value` as JSON (pretty or compact), written as it serializes rather than
@@ -100,7 +118,7 @@ pub fn write_atomic_with(path: &Path, write: impl FnOnce(&mut BufWriter<std::fs:
 	if let Some(parent) = path.parent() {
 		std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
 	}
-	let temporary = path.with_extension(format!("tmp{}", std::process::id()));
+	let temporary = temporary_of(path);
 	let written = (|| -> Result<()> {
 		let file = std::fs::File::create(&temporary).with_context(|| format!("creating {}", temporary.display()))?;
 		let mut writer = BufWriter::with_capacity(1 << 20, file);
@@ -116,7 +134,10 @@ pub fn write_atomic_with(path: &Path, write: impl FnOnce(&mut BufWriter<std::fs:
 		let _ = std::fs::remove_file(&temporary);
 		return Ok(());
 	}
-	std::fs::rename(&temporary, path).with_context(|| format!("writing {}", path.display()))?;
+	if let Err(error) = std::fs::rename(&temporary, path) {
+		let _ = std::fs::remove_file(&temporary);
+		return Err(error).with_context(|| format!("writing {}", path.display()));
+	}
 	Ok(())
 }
 
@@ -399,6 +420,38 @@ pub fn shared_state_dirs() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Two writes of one path under way at once go through temporary files of their own: the file is
+	/// always one write's whole bytes, and no temporary stays behind. (Both named `<stem>.tmp<pid>`
+	/// before: one write's rename took the other's half-written file, or failed for want of its own.)
+	#[test]
+	fn writes_of_one_path_at_once_have_a_temporary_each() {
+		let folder = std::env::temp_dir().join(format!("ror-write-atomic-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&folder);
+		std::fs::create_dir_all(&folder).unwrap();
+		let file = folder.join("cache.bin");
+		assert_ne!(temporary_of(&file), temporary_of(&file), "a temporary of its own for each write");
+		assert!(temporary_of(&file).extension().is_some_and(|extension| extension.to_string_lossy().starts_with("tmp")));
+		let contents: Vec<Vec<u8>> = (0..8u8).map(|writer| vec![writer; 1 << 18]).collect();
+		std::thread::scope(|scope| {
+			for content in &contents {
+				let file = &file;
+				scope.spawn(move || {
+					for _ in 0..20 {
+						// a rename over a file another write replaces at that moment may be refused (Windows):
+						// it then fails as a whole, its temporary removed
+						let _ = write_atomic(file, content);
+						let _ = write_atomic_with(file, |writer| Ok(std::io::Write::write_all(writer, content)?));
+					}
+				});
+			}
+		});
+		let written = std::fs::read(&file).unwrap();
+		assert!(contents.contains(&written), "the file holds one write's whole bytes");
+		let left: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|entry| entry.file_name()).filter(|name| name != "cache.bin").collect();
+		assert!(left.is_empty(), "temporaries left behind: {left:?}");
+		let _ = std::fs::remove_dir_all(&folder);
+	}
 
 	#[test]
 	fn only_a_binary_without_a_checkout_uses_the_standalone_store() {

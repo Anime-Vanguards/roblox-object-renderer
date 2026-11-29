@@ -36,6 +36,7 @@ blake3 = "1.8"
 libloading = "0.8"
 clap = { version = "4.5.50", features = ["derive"] }
 png = "0.18"
+crc32fast = "1.5"
 lz4_flex = { version = "0.13.1", default-features = false, features = ["std"] }
 zstd = { version = "0.13.3", default-features = false }
 pollster = "0.4.0"

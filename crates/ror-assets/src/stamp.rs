@@ -435,7 +435,23 @@ fn read_os_stamp(path: &Path) -> std::io::Result<(OsStamp, bool, Option<SystemTi
 		}
 	}
 
-	let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+	// the path as null-terminated UTF-16, on the stack when it fits (a stamp is taken for every local file a
+	// scene names, each time it is drawn)
+	let mut short = [0u16; 261];
+	let mut long = Vec::new();
+	let mut length = 0;
+	for unit in path.as_os_str().encode_wide() {
+		if length < short.len() - 1 {
+			short[length] = unit;
+		}
+		length += 1;
+	}
+	let wide: &[u16] = if length < short.len() {
+		&short[..=length]
+	} else {
+		long.extend(path.as_os_str().encode_wide().chain(std::iter::once(0)));
+		&long
+	};
 	// SAFETY: `wide` is null-terminated UTF-16; all output buffers are properly aligned and sized.
 	unsafe {
 		let raw = CreateFileW(

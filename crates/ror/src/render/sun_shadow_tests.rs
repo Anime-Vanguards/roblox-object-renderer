@@ -193,3 +193,69 @@ fn a_cut_out_checkerboard_shadows_as_one_built_from_parts() {
 		assert!(holes.abs() < 0.03 && mean.abs() < 0.05, "{count} x {count} squares: the alpha checkerboard's holes {alpha_holes} and mean {alpha_mean} as the parts' {parts_holes} and {parts_mean} ({holes}, {mean} of the open floor apart)");
 	}
 }
+
+/// A cascade's blurs drawn over its casters' texels alone, into an atlas of those places ([`SunPlace`]),
+/// shade every pixel as its whole square drawn does: casters near and far, turned and round, a view whose
+/// first cascades hold none of them, one in a scene with no caster at all.
+#[test]
+fn cascades_drawn_by_their_casters_texels_shade_as_their_whole_squares() {
+	use std::sync::atomic::Ordering;
+	struct Whole;
+	impl Drop for Whole {
+		fn drop(&mut self) {
+			SUN_ATLAS_WHOLE.store(false, Ordering::Relaxed);
+		}
+	}
+	let sun = Sun::new();
+	let scene = |casters: usize, maps: bool| {
+		let mut model = ModelBuilder::new("Casters");
+		model.part(&PartSpec { name: "Floor".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)), size: Vec3::new(700.0, 1.0, 700.0), color: [255; 3], cast_shadow: false, ..Default::default() });
+		let mut seed = 0x2b5e_91d3u32;
+		let mut random = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed as f32 / u32::MAX as f32
+		};
+		for index in 0..casters {
+			// most of them within 60 studs of the middle, the rest out to 300
+			let spread = if index % 4 == 3 { 300.0 } else { 60.0 };
+			let size = Vec3::new(1.0 + random() * 9.0, 1.0 + random() * 14.0, 1.0 + random() * 9.0);
+			let at = Vec3::new((random() * 2.0 - 1.0) * spread, size.y / 2.0 + random() * 6.0, (random() * 2.0 - 1.0) * spread);
+			let turn = glam::Quat::from_euler(glam::EulerRot::YXZ, random() * 6.0, random() * 0.8, random() * 0.8);
+			model.part(&PartSpec { name: format!("Caster{index}"), cframe: Affine3A::from_rotation_translation(turn, at), size, color: [90, 120, 200], shape: (index % 5 == 0).then_some(0), ..Default::default() });
+		}
+		let mut scene = Sun::lit(crate::scene::extract::extract(&model.into_document()));
+		scene.environment.sun_shadow_maps = maps;
+		scene
+	};
+	let look = |eye: [f32; 3], target: [f32; 3], width: u32, height: u32| ViewRequest { width, height, camera: CameraSpec::LookAt { eye, target, fov: 70.0 }, background: Background::Color([0.0, 0.0, 1.0]), bloom: false, ..Default::default() };
+	let views = [
+		look([20.0, 12.0, -30.0], [0.0, 2.0, 0.0], 640, 360),
+		look([0.0, 320.0, -10.0], [0.0, 0.0, 0.0], 512, 512),
+		// (the casters far behind it or far ahead: none in its first cascades)
+		look([-330.0, 6.0, -330.0], [-345.0, 2.0, -345.0], 480, 270),
+		look([250.0, 40.0, 250.0], [0.0, 0.0, 0.0], 640, 360),
+		ViewRequest { msaa: 1, supersample: 2, ..look([-40.0, 5.0, 10.0], [60.0, 3.0, -20.0], 320, 240) },
+	];
+	let draw = |scene: &Scene| -> Vec<Vec<u8>> { sun.renderer.render(scene, &views).unwrap().0.into_iter().map(|image| image.rgba).collect() };
+	let (some, none) = (scene(48, true), scene(0, true));
+	let by_texels = [draw(&some), draw(&none)];
+	let whole = {
+		let _whole = Whole;
+		SUN_ATLAS_WHOLE.store(true, Ordering::Relaxed);
+		[draw(&some), draw(&none)]
+	};
+	for (casters, (texels, whole)) in ["48 casters", "no caster"].into_iter().zip(by_texels.iter().zip(&whole)) {
+		for (view, (texels, whole)) in texels.iter().zip(whole).enumerate() {
+			let apart = texels.as_chunks::<4>().0.iter().zip(whole.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+			assert_eq!(apart, 0, "{casters}, view {view}: {apart} pixels are not those of the whole squares");
+		}
+	}
+	// (and the maps shade what is seen: without them the views differ)
+	let unshaded = draw(&scene(48, false));
+	for view in [0, 1, 3, 4] {
+		let apart = by_texels[0][view].as_chunks::<4>().0.iter().zip(unshaded[view].as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+		assert!(apart > 200, "view {view}: the sun's maps shade {apart} pixels");
+	}
+}

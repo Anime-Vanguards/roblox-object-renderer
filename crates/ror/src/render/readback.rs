@@ -250,8 +250,29 @@ impl<'a> PendingView<'a> {
 	}
 
 	/// Waits only for this view's submission, copies its rows and applies the CPU overlays.
+	/// The view's layers, when it drew them ([`super::ViewRequest::layers`]), into its image.
+	fn read_layers(&mut self) -> Result<()> {
+		let (gpu, submission) = (&self.renderer.gpu, self.submission);
+		if let Some(layers) = &mut self.layers {
+			let (width, height) = (self.image.width, self.image.height);
+			self.image.layers = Some(ids::Layers {
+				width,
+				height,
+				opaque: layers.opaque.read(gpu, submission, width)?,
+				depth: layers.depth.read(gpu, submission, width)?,
+				blended: layers.pixels.read(gpu, submission, width)?,
+				part_blended: layers.parts.read(gpu, submission, layers.part_count)?,
+			});
+		}
+		Ok(())
+	}
+
 	pub fn finish(mut self, stats: &mut RenderStats) -> Result<ViewImage> {
 		let Some(mut readback) = self.rgba.take() else {
+			// (a view of its layers alone has no image: ViewRequest::layers_only)
+			let started = Instant::now();
+			self.read_layers()?;
+			stats.readback_ms += started.elapsed().as_secs_f64() * 1000.0;
 			return Ok(self.image);
 		};
 		let started = Instant::now();
@@ -267,17 +288,7 @@ impl<'a> PendingView<'a> {
 		if let Some(ids) = &mut self.ids {
 			self.image.ids = Some(ids.read(gpu, submission, self.image.width)?);
 		}
-		if let Some(layers) = &mut self.layers {
-			let (width, height) = (self.image.width, self.image.height);
-			self.image.layers = Some(ids::Layers {
-				width,
-				height,
-				opaque: layers.opaque.read(gpu, submission, width)?,
-				depth: layers.depth.read(gpu, submission, width)?,
-				blended: layers.pixels.read(gpu, submission, width)?,
-				part_blended: layers.parts.read(gpu, submission, layers.part_count)?,
-			});
-		}
+		self.read_layers()?;
 		// The staging buffer was detached from the render's lease until its mapping finished.
 		let buffer = readback.readback.buffer.clone();
 		drop(readback);

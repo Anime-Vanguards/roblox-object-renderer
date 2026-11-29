@@ -58,8 +58,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Mesh, MeshError> {
 	let mut mesh = match version {
 		2 | 4 if obfuscated => {
 			let mut plain = bytes.to_vec();
-			for (offset, byte) in plain.iter_mut().enumerate() {
-				*byte ^= KEY[offset % KEY.len()];
+			// (a key's length at a time: no remainder taken for every byte)
+			for run in plain.chunks_mut(KEY.len()) {
+				for (byte, key) in run.iter_mut().zip(KEY.iter()) {
+					*byte ^= key;
+				}
 			}
 			decode_v2_v4(&plain[HEADER_SIZE..], version)?
 		}

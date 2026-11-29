@@ -9,18 +9,20 @@
 // it in g (needs `linear_sampler` declared)
 @group(0) @binding(15) var light_grid: texture_3d<f32>;
 
-// A cascade's blurred moments at `uv` (0..1 over its square), bilinear between its texels
-fn sun_moments_at(region: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
+// A cascade's blurred moments at `uv` (0..1 over its square), bilinear between its texels: those the
+// atlas holds (`rect`, frame.shadow_rects), the others as the nearest of them
+fn sun_moments_at(region: vec4<f32>, rect: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
 	let side = region.y;
 	let position = uv * side - 0.5;
 	let base = floor(position);
 	let f = position - base;
-	let last = i32(side) - 1;
+	let low = vec2<i32>(rect.xy);
+	let high = vec2<i32>(rect.zw);
 	let column = i32(region.x);
-	let x0 = clamp(i32(base.x), 0, last) + column;
-	let x1 = clamp(i32(base.x) + 1, 0, last) + column;
-	let y0 = clamp(i32(base.y), 0, last);
-	let y1 = clamp(i32(base.y) + 1, 0, last);
+	let x0 = clamp(i32(base.x), low.x, high.x) + column;
+	let x1 = clamp(i32(base.x) + 1, low.x, high.x) + column;
+	let y0 = clamp(i32(base.y), low.y, high.y) - low.y;
+	let y1 = clamp(i32(base.y) + 1, low.y, high.y) - low.y;
 	let top = mix(textureLoad(sun_moments, vec2<i32>(x0, y0), 0), textureLoad(sun_moments, vec2<i32>(x1, y0), 0), f.x);
 	let bottom = mix(textureLoad(sun_moments, vec2<i32>(x0, y1), 0), textureLoad(sun_moments, vec2<i32>(x1, y1), 0), f.x);
 	return mix(top, bottom, f.y);
@@ -67,7 +69,7 @@ fn shadow_factor(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
 	let sphere = frame.shadow_spheres[cascade];
 	let clip = frame.shadow_cascades[cascade] * vec4<f32>(world_position, 1.0);
 	let uv = vec2<f32>(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
-	let moments = sun_moments_at(region, uv);
+	let moments = sun_moments_at(region, frame.shadow_rects[cascade], uv);
 	// the receiver's depth as the moments warp it: -1 at the sphere's sunward side, +1 at the far one
 	let z = clamp(-dot(world_position - sphere.xyz, frame.sun_direction.xyz) / sphere.w, -1.0, 1.0);
 	let exponent = frame.shadow.y;

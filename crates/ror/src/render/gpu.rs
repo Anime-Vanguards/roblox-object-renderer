@@ -28,8 +28,10 @@ pub struct Gpu {
 	/// `None` where the backend has none (DX12) or `ROR_PIPELINE_CACHE=0`.
 	pub pipeline_cache: Option<wgpu::PipelineCache>,
 	cache_file: Option<PathBuf>,
-	/// The size of what was last written (written again only when it grew).
-	cache_written: Mutex<usize>,
+	/// Counts the pipelines made on the device, each the first time something draws with it
+	/// (render::pipelines), and how many of them the file on disk holds ([`Gpu::save_pipeline_cache`])
+	pub(super) pipelines_made: Arc<std::sync::atomic::AtomicU64>,
+	cache_saves: CacheSaves,
 	/// Bytes written through the queue since its last submission ([`Gpu::uploaded`])
 	pending_uploads: std::sync::atomic::AtomicU64,
 	/// The submissions made through [`Gpu::submit`] and which the GPU has done, and the one thread that
@@ -441,6 +443,14 @@ async fn find_adapter() -> Result<(wgpu::Instance, wgpu::Adapter)> {
 	};
 	super::renderdoc::load();
 	headless_layers();
+	// `ROR_BACKEND=software`: the system's software adapter, what a machine without a GPU draws on (a CI
+	// runner: Windows' WARP through DX12, elsewhere the CPU device a backend offers), whatever GPUs
+	// this one has
+	if std::env::var("ROR_BACKEND").is_ok_and(|value| value == "software") {
+		let instance = wgpu::Instance::new(&instance_descriptor(if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::PRIMARY }));
+		let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: true, ..options }).await.context("ROR_BACKEND=software: no software GPU adapter is available")?;
+		return Ok((instance, adapter));
+	}
 	// Vulkan first: a discrete GPU there is what every backend together would choose (wgpu prefers
 	// Vulkan, and a discrete GPU for HighPerformance)
 	if given.is_none() {
@@ -614,7 +624,8 @@ impl Gpu {
 			features,
 			pipeline_cache,
 			cache_file,
-			cache_written: Mutex::new(written),
+			pipelines_made: Default::default(),
+			cache_saves: CacheSaves::new(written),
 			pending_uploads: std::sync::atomic::AtomicU64::new(0),
 			tracker,
 			poller: Mutex::new(None),
@@ -827,42 +838,184 @@ impl Gpu {
 		}
 	}
 
-	/// Writes the pipeline cache to disk once when it holds meaningfully more than the file (after
-	/// the renderer made its pipelines, and after any lazy pipeline added later).
-	pub fn save_pipeline_cache(&self) {
+	/// Writes the pipeline cache to disk when a pipeline was made on the device since this last wrote
+	/// it and the cache holds meaningfully more than the file ([`CacheSaves`]). Renderers make each
+	/// pipeline the first time a view draws with it (render::pipelines) and ask once their views are
+	/// recorded: nothing made since, nothing asked of the driver, which copies its whole cache out to
+	/// answer. Whether one was made since.
+	pub fn save_pipeline_cache(&self) -> bool {
+		let made = self.pipelines_made.load(std::sync::atomic::Ordering::Acquire);
 		let (Some(cache), Some(file)) = (&self.pipeline_cache, &self.cache_file) else {
-			return;
+			return self.cache_saves.nothing_to_write(made);
 		};
-		let Some(data) = cache.get_data() else {
-			return;
-		};
-		let mut written = self.cache_written.lock();
-		if data.len() > MAX_PIPELINE_CACHE || (*written > 0 && data.len() <= *written + 1024) {
-			return;
-		}
-		if let Some(parent) = file.parent() {
-			let _ = std::fs::create_dir_all(parent);
-		}
-		if crate::output::write_atomic(file, &data).is_ok() {
-			*written = data.len();
-		} else if let Some(name) = file.file_name() {
-			// Fall back to the state dir if the shared store is unwritable.
-			let fallback = crate::output::state_dir().join("pipelines").join(name);
-			if fallback != *file {
-				if let Some(parent) = fallback.parent() {
-					let _ = std::fs::create_dir_all(parent);
-				}
-				if crate::output::write_atomic(&fallback, &data).is_ok() {
-					*written = data.len();
-				}
-			}
-		}
+		self.cache_saves.save(made, CacheSaves::RETRY, || cache.get_data(), |data| write_cache_file(file, data))
 	}
+}
+
+/// What of a device's pipeline cache is on disk: the pipelines made when it was last saved, and the
+/// bytes written then. The pipelines count as saved only once the driver's copy is taken and written
+/// (or found to add nothing to the file): a write that fails, and a driver that gives no data, are
+/// asked for again by a later draw, [`CacheSaves::RETRY`] after a failed write. (They were marked
+/// saved before either: after one failed write, a full disk say, the cache stayed unwritten until
+/// another pipeline was made.) One save at a time: an asker meanwhile leaves it to the one under way,
+/// and asks again with its next draw.
+pub(super) struct CacheSaves {
+	saved_at: std::sync::atomic::AtomicU64,
+	state: Mutex<CacheSaved>,
+}
+
+struct CacheSaved {
+	/// The bytes the file holds (0: none, or a file the driver refused)
+	written: usize,
+	/// When a write last failed
+	failed: Option<Instant>,
+}
+
+impl CacheSaves {
+	/// How long after a failed write the next is tried.
+	const RETRY: Duration = Duration::from_secs(30);
+
+	fn new(written: usize) -> Self {
+		Self { saved_at: Default::default(), state: Mutex::new(CacheSaved { written, failed: None }) }
+	}
+
+	/// A device without a cache or a file for it: whether a pipeline was made since the last ask.
+	fn nothing_to_write(&self, made: u64) -> bool {
+		self.saved_at.swap(made, std::sync::atomic::Ordering::AcqRel) != made
+	}
+
+	/// Saves the cache when `made` pipelines are more than were saved: `data` is the driver's copy of
+	/// it, `write` puts it on disk (whether it did). Whether a pipeline was made since the last save.
+	fn save(&self, made: u64, retry: Duration, data: impl FnOnce() -> Option<Vec<u8>>, write: impl FnOnce(&[u8]) -> bool) -> bool {
+		use std::sync::atomic::Ordering;
+		if self.saved_at.load(Ordering::Acquire) == made {
+			return false;
+		}
+		let Some(mut state) = self.state.try_lock() else {
+			return true;
+		};
+		if self.saved_at.load(Ordering::Acquire) == made {
+			return false;
+		}
+		if state.failed.is_some_and(|at| at.elapsed() < retry) {
+			return true;
+		}
+		let Some(data) = data() else {
+			return true;
+		};
+		if data.len() > MAX_PIPELINE_CACHE || (state.written > 0 && data.len() <= state.written + 1024) {
+			self.saved_at.store(made, Ordering::Release);
+			return true;
+		}
+		if write(&data) {
+			state.written = data.len();
+			state.failed = None;
+			self.saved_at.store(made, Ordering::Release);
+		} else {
+			state.failed = Some(Instant::now());
+		}
+		true
+	}
+}
+
+/// Writes a pipeline cache's `data` to `file`, else (a shared store that cannot be written) to the
+/// state dir's copy of it; whether either holds it now.
+fn write_cache_file(file: &std::path::Path, data: &[u8]) -> bool {
+	if let Some(parent) = file.parent() {
+		let _ = std::fs::create_dir_all(parent);
+	}
+	if crate::output::write_atomic(file, data).is_ok() {
+		return true;
+	}
+	let Some(name) = file.file_name() else {
+		return false;
+	};
+	let fallback = crate::output::state_dir().join("pipelines").join(name);
+	if fallback == *file {
+		return false;
+	}
+	if let Some(parent) = fallback.parent() {
+		let _ = std::fs::create_dir_all(parent);
+	}
+	crate::output::write_atomic(&fallback, data).is_ok()
 }
 
 impl Drop for Gpu {
 	fn drop(&mut self) {
 		self.stop();
+	}
+}
+
+#[cfg(test)]
+mod cache_tests {
+	use super::*;
+
+	/// The pipelines made count as saved once their cache is written, never before: a write that
+	/// fails is tried again once its retry is due, a driver without data is asked again, and a second
+	/// ask after a successful write asks the driver nothing.
+	#[test]
+	fn a_pipeline_cache_counts_as_saved_only_once_written() {
+		let saves = CacheSaves::new(0);
+		let asked = std::cell::Cell::new(0);
+		let data = |bytes: usize| {
+			asked.set(asked.get() + 1);
+			Some(vec![7u8; bytes])
+		};
+		// nothing made: nothing asked of the driver
+		assert!(!saves.save(0, Duration::ZERO, || data(4096), |_| panic!("nothing to write")));
+		assert_eq!(asked.get(), 0);
+		// a pipeline made, and its write fails: not saved
+		assert!(saves.save(1, Duration::ZERO, || data(4096), |_| false));
+		assert_eq!(asked.get(), 1);
+		// within the retry the driver is left alone, and the pipeline still counts as unsaved
+		assert!(saves.save(1, Duration::from_secs(3600), || data(4096), |_| panic!("not yet due")));
+		assert_eq!(asked.get(), 1);
+		// once due it is written, with what the driver holds now
+		let written = std::cell::Cell::new(0);
+		assert!(saves.save(1, Duration::ZERO, || data(4096), |bytes| {
+			written.set(bytes.len());
+			true
+		}));
+		assert_eq!((asked.get(), written.get()), (2, 4096));
+		// saved: the same pipelines ask nothing more
+		assert!(!saves.save(1, Duration::ZERO, || data(4096), |_| panic!("already written")));
+		assert_eq!(asked.get(), 2);
+		// a driver that gives no data for a new pipeline is asked again
+		assert!(saves.save(2, Duration::ZERO, || None, |_| panic!("no data")));
+		assert!(saves.save(2, Duration::ZERO, || data(4096 + 512), |_| panic!("no more than the file holds")), "a cache that grew by under 1 KB is left as written");
+		assert!(!saves.save(2, Duration::ZERO, || data(1 << 20), |_| panic!("counted as saved")));
+		// one that grew is written
+		assert!(saves.save(3, Duration::ZERO, || data(1 << 16), |bytes| {
+			written.set(bytes.len());
+			true
+		}));
+		assert_eq!(written.get(), 1 << 16);
+		// a device without a cache: whether a pipeline was made since the last ask
+		let none = CacheSaves::new(0);
+		assert!(none.nothing_to_write(1) && !none.nothing_to_write(1) && none.nothing_to_write(2));
+	}
+
+	/// Two devices of one adapter write one cache file: each through a temporary of its own.
+	#[test]
+	fn two_writers_of_one_cache_file_do_not_collide() {
+		let folder = std::env::temp_dir().join(format!("ror-pipeline-cache-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&folder);
+		let file = folder.join("pipelines").join("adapter.bin");
+		let (first, second) = (vec![1u8; 1 << 20], vec![2u8; 1 << 20]);
+		std::thread::scope(|scope| {
+			for data in [&first, &second] {
+				let file = &file;
+				scope.spawn(move || {
+					for _ in 0..10 {
+						write_cache_file(file, data);
+					}
+				});
+			}
+		});
+		let written = std::fs::read(&file).unwrap();
+		assert!(written == first || written == second, "one writer's whole cache");
+		assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "no temporary left");
+		let _ = std::fs::remove_dir_all(&folder);
 	}
 }
 

@@ -19,6 +19,11 @@ pub const BUFFER_WIDTH: u32 = 256;
 /// How far outside a triangle (in barycentric weight) a pixel centre still counts as inside it.
 const EDGE: f32 = 1e-5;
 
+/// The side of the tiles [`Culler::visible`] reads the furthest depth of, in pixels, and the fewest pixels
+/// of a box's rectangle it reads by tiles (a smaller one's pixels are read as quickly one by one).
+const TILE: u32 = 8;
+const TILED_PIXELS: i64 = 4 * (TILE * TILE) as i64;
+
 /// The view as the culling sees it: world-to-view transform, projection and the depth buffer.
 #[derive(Clone)]
 pub struct Culler {
@@ -33,6 +38,9 @@ pub struct Culler {
 	owner: Vec<u16>,
 	/// The occluder [`Culler::occlude`] writes as.
 	writer: u16,
+	/// The furthest depth in each tile of TILE x TILE pixels, row by row: made when a box is first tested
+	/// after an occluder was drawn ([`Culler::furthest`]).
+	tiles: std::sync::OnceLock<Vec<f32>>,
 	/// Frustum planes (inward normals, w the offset) in world space.
 	planes: [Vec4; 6],
 	pub eye: Vec3,
@@ -57,6 +65,7 @@ impl Culler {
 			depth: vec![f32::INFINITY; (width * height) as usize],
 			owner: vec![u16::MAX; (width * height) as usize],
 			writer: u16::MAX,
+			tiles: std::sync::OnceLock::new(),
 			planes,
 			eye: camera.eye,
 			forward: -Vec3::from(camera.world.matrix3.z_axis),
@@ -146,6 +155,10 @@ impl Culler {
 			return;
 		}
 		let inverse = [1.0 / a.2.max(1e-6), 1.0 / b.2.max(1e-6), 1.0 / c.2.max(1e-6)];
+		// (the tiles' furthest depths are of the buffer before this triangle)
+		if self.tiles.get().is_some() {
+			self.tiles = std::sync::OnceLock::new();
+		}
 		for y in min_y..=max_y {
 			let py = y as f32 + 0.5;
 			for x in min_x..=max_x {
@@ -260,6 +273,54 @@ impl Culler {
 		let (x1, y1) = (x1.max(x0), y1.max(y0));
 		// an occluder at the box's own nearest depth (its front face) does not hide it
 		let limit = nearest * (1.0 - 1e-4) - 1e-3;
+		if (x1 - x0 + 1) * (y1 - y0 + 1) < TILED_PIXELS {
+			return self.shows((x0, y0), (x1, y1), limit);
+		}
+		// a wide rectangle by tiles: one whose furthest depth is nearer than the limit holds no pixel that
+		// shows, one wholly inside the rectangle whose furthest is not holds one, and of the rest (those the
+		// rectangle's edges cross) the pixels inside it are read. A hidden box read every pixel of its
+		// rectangle: a wall across the view all of the buffer's, for each box behind it.
+		let furthest = self.furthest();
+		let (tile, across) = (TILE as i64, self.width.div_ceil(TILE) as i64);
+		for ty in y0 / tile..=y1 / tile {
+			for tx in x0 / tile..=x1 / tile {
+				if furthest[(ty * across + tx) as usize] >= limit {
+					let (left, top) = (tx * tile, ty * tile);
+					let (right, bottom) = ((left + tile - 1).min(self.width as i64 - 1), (top + tile - 1).min(self.height as i64 - 1));
+					let whole = left >= x0 && right <= x1 && top >= y0 && bottom <= y1;
+					if whole || self.shows((left.max(x0), top.max(y0)), (right.min(x1), bottom.min(y1)), limit) {
+						return true;
+					}
+				}
+			}
+		}
+		false
+	}
+
+	/// [`Culler::visible`] reading every pixel of the box's rectangle, as it did before the tiles.
+	#[cfg(test)]
+	fn visible_by_pixels(&self, (min, max): (Vec3, Vec3)) -> bool {
+		let mut nearest = f32::INFINITY;
+		let (mut low_x, mut low_y, mut high_x, mut high_y) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+		for corner in 0..8 {
+			let point = Vec3::new(if corner & 1 == 0 { min.x } else { max.x }, if corner & 2 == 0 { min.y } else { max.y }, if corner & 4 == 0 { min.z } else { max.z });
+			let view_point = self.view.transform_point3(point);
+			if -view_point.z <= self.near {
+				return true;
+			}
+			let (x, y, depth) = self.project(view_point);
+			nearest = nearest.min(depth);
+			low_x = low_x.min(x);
+			low_y = low_y.min(y);
+			high_x = high_x.max(x);
+			high_y = high_y.max(y);
+		}
+		let x0 = (low_x.floor().max(0.0) as i64).min(self.width as i64 - 1);
+		let x1 = (high_x.ceil() as i64 - 1).clamp(0, self.width as i64 - 1);
+		let y0 = (low_y.floor().max(0.0) as i64).min(self.height as i64 - 1);
+		let y1 = (high_y.ceil() as i64 - 1).clamp(0, self.height as i64 - 1);
+		let (x1, y1) = (x1.max(x0), y1.max(y0));
+		let limit = nearest * (1.0 - 1e-4) - 1e-3;
 		for y in y0..=y1 {
 			let row = (y as u32 * self.width) as usize;
 			for x in x0..=x1 {
@@ -269,6 +330,39 @@ impl Culler {
 			}
 		}
 		false
+	}
+
+	/// Whether a pixel of the rectangle (first and last, both in) has nothing nearer than `limit`.
+	fn shows(&self, (x0, y0): (i64, i64), (x1, y1): (i64, i64), limit: f32) -> bool {
+		for y in y0..=y1 {
+			let row = (y as u32 * self.width) as usize;
+			for x in x0..=x1 {
+				if self.depth[row + x as usize] >= limit {
+					return true;
+				}
+			}
+		}
+		false
+	}
+
+	/// The furthest depth in each tile, as the buffer is now.
+	fn furthest(&self) -> &[f32] {
+		self.tiles.get_or_init(|| {
+			let (across, down) = (self.width.div_ceil(TILE), self.height.div_ceil(TILE));
+			let mut tiles = vec![f32::NEG_INFINITY; (across * down) as usize];
+			for y in 0..self.height {
+				let row = &self.depth[(y * self.width) as usize..((y + 1) * self.width) as usize];
+				let tile_row = &mut tiles[(y / TILE * across) as usize..((y / TILE + 1) * across) as usize];
+				for (tile, pixels) in tile_row.iter_mut().zip(row.chunks(TILE as usize)) {
+					for depth in pixels {
+						if *depth > *tile {
+							*tile = *depth;
+						}
+					}
+				}
+			}
+			tiles
+		})
 	}
 }
 
@@ -358,6 +452,48 @@ mod tests {
 		let mut culler = Culler::new(&camera(), 4.0 / 3.0);
 		culler.occlude_as(&block_triangles(&Affine3A::from_translation(Vec3::new(0.0, 0.0, -30.0)), Vec3::new(10.0, 10.0, 1.0)), 0);
 		assert!(!culler.visible((Vec3::new(-1.1, -1.1, -37.1), Vec3::new(1.1, 1.1, -34.9))));
+	}
+
+	/// Boxes of every size among random occluders, tested between the occluders' draws too: by tiles a box
+	/// shows exactly when one of its rectangle's pixels does.
+	#[test]
+	fn boxes_show_by_tiles_as_by_their_pixels() {
+		let mut seed = 0x51ed_270bu32;
+		let mut random = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed as f32 / u32::MAX as f32
+		};
+		let (mut shown, mut hidden, mut wide) = (0, 0, 0);
+		for (view, aspect) in [1.0f32, 16.0 / 9.0, 0.6, 4.0 / 3.0].into_iter().enumerate() {
+			let mut culler = Culler::new(&camera(), aspect);
+			for round in 0..40 {
+				// walls, pillars and slabs at random depths, some turned, some with gaps between them
+				for _ in 0..3 {
+					let center = Vec3::new(random() * 120.0 - 60.0, random() * 80.0 - 40.0, -(8.0 + random() * 150.0));
+					let size = match (random() * 4.0) as u32 {
+						0 => Vec3::new(20.0 + random() * 200.0, 20.0 + random() * 200.0, 1.0),
+						1 => Vec3::new(1.0 + random() * 6.0, 30.0 + random() * 100.0, 1.0 + random() * 6.0),
+						2 => Vec3::new(30.0 + random() * 100.0, 1.0 + random() * 4.0, 30.0 + random() * 100.0),
+						_ => Vec3::splat(2.0 + random() * 25.0),
+					};
+					let turn = glam::Quat::from_euler(glam::EulerRot::YXZ, random() * 6.0 * (view % 2) as f32, random() * 0.6, 0.0);
+					culler.occlude_as(&block_triangles(&Affine3A::from_rotation_translation(turn, center), size), round as u16);
+				}
+				for _ in 0..400 {
+					let center = Vec3::new(random() * 300.0 - 150.0, random() * 200.0 - 100.0, -(1.0 + random() * 260.0));
+					let half = Vec3::new(random(), random(), random()) * if random() < 0.3 { 60.0 } else { 6.0 } + Vec3::splat(0.05);
+					let bounds = (center - half, center + half);
+					let (by_tiles, by_pixels) = (culler.visible(bounds), culler.visible_by_pixels(bounds));
+					assert_eq!(by_tiles, by_pixels, "view {view} round {round}: the box {bounds:?}");
+					shown += usize::from(by_tiles);
+					hidden += usize::from(!by_tiles);
+					wide += usize::from(culler.screen_extent(bounds).0 >= TILED_PIXELS as f32);
+				}
+			}
+		}
+		assert!(shown > 5000 && hidden > 5000 && wide > 5000, "{shown} boxes shown, {hidden} hidden, {wide} wide enough for the tiles");
 	}
 
 	#[test]

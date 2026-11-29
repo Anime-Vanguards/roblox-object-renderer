@@ -107,18 +107,27 @@ pub fn read_request_with_limit(stream: &TcpStream, limit: usize) -> std::result:
 	Ok(Request { method, path, headers, body })
 }
 
-pub fn write_response(mut stream: &TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
+pub fn write_response(stream: &TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
+	write_response_with_header(stream, status, content_type, None, body)
+}
+
+pub fn write_response_with_header(mut stream: &TcpStream, status: u16, content_type: &str, extra_header: Option<&str>, body: &[u8]) -> Result<()> {
 	let reason = match status {
 		200 => "OK",
 		400 => "Bad Request",
 		403 => "Forbidden",
 		404 => "Not Found",
+		409 => "Conflict",
 		413 => "Payload Too Large",
 		500 => "Internal Server Error",
 		503 => "Service Unavailable",
 		_ => "Status",
 	};
-	let head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+	let extra = match extra_header {
+		Some(line) => format!("{line}\r\n"),
+		None => String::new(),
+	};
+	let head = format!("HTTP/1.1 {status} {reason}\r\n{extra}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
 	stream.write_all(head.as_bytes())?;
 	stream.write_all(body)?;
 	stream.flush()?;
@@ -165,8 +174,16 @@ pub fn write_response_and_drain(stream: &TcpStream, status: u16, content_type: &
 pub const NOTES: &str = "application/x-ror-notes";
 
 /// Starts an answer that carries notes ([`NOTES`]); its status is the last line's.
-pub fn begin_notes(mut stream: &TcpStream) -> Result<()> {
-	stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {NOTES}\r\nConnection: close\r\n\r\n").as_bytes())?;
+pub fn begin_notes(stream: &TcpStream) -> Result<()> {
+	begin_notes_with_header(stream, None)
+}
+
+pub fn begin_notes_with_header(mut stream: &TcpStream, extra_header: Option<&str>) -> Result<()> {
+	let extra = match extra_header {
+		Some(line) => format!("{line}\r\n"),
+		None => String::new(),
+	};
+	stream.write_all(format!("HTTP/1.1 200 OK\r\n{extra}Content-Type: {NOTES}\r\nConnection: close\r\n\r\n").as_bytes())?;
 	stream.flush()?;
 	Ok(())
 }
@@ -218,6 +235,11 @@ pub enum Unanswered {
 /// it comes, and the answer's status and body returned. `header` is the request's own header lines
 /// (`X-ROR: 1` and what goes with it).
 pub fn request_hearing(port: u16, method: &str, path: &str, header: &str, body: &[u8], timeout: Duration, hear: &mut dyn FnMut(&str)) -> std::result::Result<(u16, Vec<u8>), Unanswered> {
+	request_hearing_tagged(port, method, path, header, body, timeout, hear).map(|(status, _, body)| (status, body))
+}
+
+/// [`request_hearing`], also returning the server's `X-ROR-Generation` header if present.
+pub fn request_hearing_tagged(port: u16, method: &str, path: &str, header: &str, body: &[u8], timeout: Duration, hear: &mut dyn FnMut(&str)) -> std::result::Result<(u16, Option<String>, Vec<u8>), Unanswered> {
 	let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500))
 		.with_context(|| format!("connecting to 127.0.0.1:{port}"))
 		.map_err(Unanswered::NotSent)?;
@@ -249,7 +271,7 @@ pub fn request_hearing(port: u16, method: &str, path: &str, header: &str, body: 
 	read_response_hearing(stream, hear)
 }
 
-fn read_response_hearing(stream: TcpStream, hear: &mut dyn FnMut(&str)) -> std::result::Result<(u16, Vec<u8>), Unanswered> {
+fn read_response_hearing(stream: TcpStream, hear: &mut dyn FnMut(&str)) -> std::result::Result<(u16, Option<String>, Vec<u8>), Unanswered> {
 	let broke = |error: std::io::Error| match error.kind() {
 		std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Unanswered::TimedOut,
 		_ => Unanswered::Closed(error.to_string()),
@@ -260,7 +282,7 @@ fn read_response_hearing(stream: TcpStream, hear: &mut dyn FnMut(&str)) -> std::
 		return Err(Unanswered::Closed("no answer".into()));
 	}
 	let status: u16 = line.split_whitespace().nth(1).and_then(|code| code.parse().ok()).ok_or_else(|| Unanswered::Closed(format!("a broken answer: {line:?}")))?;
-	let (mut length, mut content_type) = (None, None);
+	let (mut length, mut content_type, mut generation) = (None, None, None);
 	loop {
 		line.clear();
 		if reader.read_line(&mut line).map_err(broke)? == 0 {
@@ -275,6 +297,8 @@ fn read_response_hearing(stream: TcpStream, hear: &mut dyn FnMut(&str)) -> std::
 				length = value.trim().parse::<usize>().ok();
 			} else if key.trim().eq_ignore_ascii_case("content-type") {
 				content_type = Some(value.trim().to_ascii_lowercase());
+			} else if key.trim().eq_ignore_ascii_case(super::GENERATION) {
+				generation = Some(value.trim().to_string());
 			}
 		}
 	}
@@ -289,7 +313,7 @@ fn read_response_hearing(stream: TcpStream, hear: &mut dyn FnMut(&str)) -> std::
 				hear(note);
 			} else if let Some(status) = value.get("status").and_then(|status| status.as_u64()) {
 				let answer = serde_json::to_vec(value.get("answer").unwrap_or(&serde_json::Value::Null)).map_err(|error| Unanswered::Closed(error.to_string()))?;
-				return Ok((status as u16, answer));
+				return Ok((status as u16, generation, answer));
 			}
 		}
 	}
@@ -303,7 +327,7 @@ fn read_response_hearing(stream: TcpStream, hear: &mut dyn FnMut(&str)) -> std::
 			reader.read_to_end(&mut body).map_err(broke)?;
 		}
 	}
-	Ok((status, body))
+	Ok((status, generation, body))
 }
 
 /// A request to the local service; returns the status and body.

@@ -474,6 +474,14 @@ impl Assets {
 		Self { inner: self.inner.clone(), offline }
 	}
 
+	/// What tells this handle from every other: the state it shares with its views (its caches, its
+	/// credentials, its configuration: [`Assets::with_offline`] keeps them, [`Assets::new`] makes them
+	/// anew) and whether it reads offline. Two handles with the same identity read the same content
+	/// the same way; the first part holds only while either lives.
+	pub fn identity(&self) -> (usize, bool) {
+		(Arc::as_ptr(&self.inner) as usize, self.offline)
+	}
+
 	/// Whether this handle is a per-request offline view of an online [`Assets`] instance (so
 	/// offline misses should not poison failure caches shared with online callers).
 	pub fn is_offline_view(&self) -> bool {

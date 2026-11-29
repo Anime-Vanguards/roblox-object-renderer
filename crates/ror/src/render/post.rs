@@ -6,7 +6,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use super::pipelines::HDR_FORMAT;
+use super::pipelines::{HDR_FORMAT, Lazy, Maker};
 use super::reuse::Lease;
 use crate::scene::environment::PostEffect;
 
@@ -122,23 +122,40 @@ pub struct SunRaysUniform {
 	profile: [[f32; 4]; 6],
 }
 
-pub struct PostPipelines {
-	layout: wgpu::BindGroupLayout,
-	down: wgpu::RenderPipeline,
-	blur: wgpu::RenderPipeline,
-	radiance: wgpu::RenderPipeline,
-	dof: wgpu::RenderPipeline,
-	/// a premultiplied layer (the level binding) over the source
-	over: wgpu::RenderPipeline,
+/// The post effects' passes ([`PostPipelines::pipeline`]).
+#[derive(Clone, Copy, Debug)]
+enum Pass {
+	Down,
+	Blur,
+	Radiance,
+	Dof,
+	/// A premultiplied layer (the level binding) over the source
+	Over,
 	/// BlurEffect: the scene into the blur's space, and back with the blurred level laid over it
-	blur_in: wgpu::RenderPipeline,
-	blur_out: wgpu::RenderPipeline,
-	sun_rays: wgpu::RenderPipeline,
+	BlurIn,
+	BlurOut,
+	SunRays,
+}
+
+pub struct PostPipelines {
+	maker: Maker,
+	layout: wgpu::BindGroupLayout,
+	pipeline_layout: wgpu::PipelineLayout,
+	common: &'static str,
+	fullscreen: &'static str,
+	/// The effects' module (post.wgsl) and SunRaysEffect's (sun_rays.wgsl), each read the first time a
+	/// pass of its is made
+	modules: [std::sync::OnceLock<wgpu::ShaderModule>; 2],
+	/// Each [`Pass`]'s pipeline, made the first time an effect draws with it
+	pipelines: [std::sync::OnceLock<wgpu::RenderPipeline>; 8],
 	sampler: wgpu::Sampler,
 }
 
 impl PostPipelines {
-	pub fn new(device: &wgpu::Device, common: &str, fullscreen: &str, cache: Option<&wgpu::PipelineCache>) -> Self {
+	/// The layout the effects' passes bind by and their sampler: no pipeline yet
+	/// ([`PostPipelines::pipeline`]).
+	pub fn new(maker: Maker, common: &'static str, fullscreen: &'static str) -> Self {
+		let device = &maker.device;
 		let float = wgpu::TextureSampleType::Float { filterable: true };
 		let texture = |binding: u32, sample_type: wgpu::TextureSampleType| wgpu::BindGroupLayoutEntry {
 			binding,
@@ -163,19 +180,41 @@ impl PostPipelines {
 				texture(6, float),
 			],
 		});
-		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-			label: Some("post"),
-			source: wgpu::ShaderSource::Wgsl(format!("{common}\n{fullscreen}\n{}", include_str!("../../shaders/post.wgsl")).into()),
-		});
-		let rays_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-			label: Some("sun rays"),
-			source: wgpu::ShaderSource::Wgsl(format!("{fullscreen}\n{}", include_str!("../../shaders/sun_rays.wgsl")).into()),
-		});
 		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("post"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
-		let pipeline_in = |module: &wgpu::ShaderModule, entry: &str, format: wgpu::TextureFormat| {
+		let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+			label: Some("post"),
+			mag_filter: wgpu::FilterMode::Linear,
+			min_filter: wgpu::FilterMode::Linear,
+			..Default::default()
+		});
+		Self { layout, pipeline_layout, common, fullscreen, modules: Default::default(), pipelines: Default::default(), sampler, maker }
+	}
+
+	fn pipeline(&self, pass: Pass) -> &wgpu::RenderPipeline {
+		self.maker.once(&self.pipelines[pass as usize], &pass, || {
+			let device = &self.maker.device;
+			let rays = matches!(pass, Pass::SunRays);
+			let module = self.modules[rays as usize].get_or_init(|| {
+				let (label, source) = if rays {
+					("sun rays", format!("{}\n{}", self.fullscreen, include_str!("../../shaders/sun_rays.wgsl")))
+				} else {
+					("post", format!("{}\n{}\n{}", self.common, self.fullscreen, include_str!("../../shaders/post.wgsl")))
+				};
+				device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) })
+			});
+			let entry = match pass {
+				Pass::Down => "fs_post_down",
+				Pass::Blur => "fs_post_blur",
+				Pass::Radiance => "fs_post_radiance",
+				Pass::Dof => "fs_post_dof",
+				Pass::Over => "fs_post_over",
+				Pass::BlurIn => "fs_post_blur_in",
+				Pass::BlurOut => "fs_post_blur_out",
+				Pass::SunRays => "fs_sun_rays",
+			};
 			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 				label: Some(entry),
-				layout: Some(&pipeline_layout),
+				layout: Some(&self.pipeline_layout),
 				vertex: wgpu::VertexState { module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
 				primitive: Default::default(),
 				depth_stencil: None,
@@ -183,32 +222,13 @@ impl PostPipelines {
 				fragment: Some(wgpu::FragmentState {
 					module,
 					entry_point: Some(entry),
-					targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+					targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
 					compilation_options: Default::default(),
 				}),
 				multiview: None,
-				cache,
+				cache: self.maker.cache.as_ref(),
 			})
-		};
-		let pipeline = |entry: &str, format: wgpu::TextureFormat| pipeline_in(&module, entry, format);
-		let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-			label: Some("post"),
-			mag_filter: wgpu::FilterMode::Linear,
-			min_filter: wgpu::FilterMode::Linear,
-			..Default::default()
-		});
-		Self {
-			down: pipeline("fs_post_down", HDR_FORMAT),
-			blur: pipeline("fs_post_blur", HDR_FORMAT),
-			radiance: pipeline("fs_post_radiance", HDR_FORMAT),
-			dof: pipeline("fs_post_dof", HDR_FORMAT),
-			over: pipeline("fs_post_over", HDR_FORMAT),
-			blur_in: pipeline("fs_post_blur_in", HDR_FORMAT),
-			blur_out: pipeline("fs_post_blur_out", HDR_FORMAT),
-			sun_rays: pipeline_in(&rays_module, "fs_sun_rays", HDR_FORMAT),
-			layout,
-			sampler,
-		}
+		})
 	}
 }
 
@@ -330,13 +350,14 @@ pub fn depth_of_field(effects: &[PostEffect]) -> Option<[f32; 4]> {
 
 /// Render targets and passes of the post effects, encoded in order.
 pub struct PostPasses<'a> {
-	pipelines: &'a PostPipelines,
+	/// Made by the first effect a view draws ([`Lazy`])
+	pipelines: &'a Lazy<PostPipelines>,
 	views: Vec<wgpu::TextureView>,
 	passes: Vec<(wgpu::BindGroup, &'a wgpu::RenderPipeline, usize)>,
 }
 
 impl<'a> PostPasses<'a> {
-	pub fn new(pipelines: &'a PostPipelines) -> Self {
+	pub fn new(pipelines: &'a Lazy<PostPipelines>) -> Self {
 		Self { pipelines, views: Vec::new(), passes: Vec::new() }
 	}
 
@@ -395,7 +416,7 @@ impl<'a> PostPasses<'a> {
 		while sigma / texels > MAX_SIGMA && level_size.0.min(level_size.1) > 8 {
 			let next = (level_size.0.div_ceil(2), level_size.1.div_ceil(2));
 			let target = self.target(lease, label, next, HDR_FORMAT);
-			self.pass(lease, &self.pipelines.down, &level, PostUniform::default(), filler, filler, depth, target);
+			self.pass(lease, self.pipelines.pipeline(Pass::Down), &level, PostUniform::default(), filler, filler, depth, target);
 			level = self.views[target].clone();
 			level_size = next;
 			texels *= 2.0;
@@ -405,10 +426,10 @@ impl<'a> PostPasses<'a> {
 		let remaining = ((sigma * sigma - (texels * texels - 1.0) / 12.0 - upsampling).max(0.0)).sqrt() / texels;
 		let uniform = |direction: f32| PostUniform { blur: [remaining.max(0.3), direction, (remaining * 3.5).ceil(), 0.0], ..Default::default() };
 		let horizontal = self.target(lease, label, level_size, HDR_FORMAT);
-		self.pass(lease, &self.pipelines.blur, &level, uniform(0.0), filler, filler, depth, horizontal);
+		self.pass(lease, self.pipelines.pipeline(Pass::Blur), &level, uniform(0.0), filler, filler, depth, horizontal);
 		let vertical = self.target(lease, label, level_size, HDR_FORMAT);
 		let input = self.views[horizontal].clone();
-		self.pass(lease, &self.pipelines.blur, &input, uniform(1.0), filler, filler, depth, vertical);
+		self.pass(lease, self.pipelines.pipeline(Pass::Blur), &input, uniform(1.0), filler, filler, depth, vertical);
 		(vertical, texels)
 	}
 
@@ -416,12 +437,12 @@ impl<'a> PostPasses<'a> {
 	/// render pixels), into a new target of the same kind; returns its index.
 	pub fn blur(&mut self, lease: &Lease, color: &wgpu::TextureView, size: (u32, u32), blur: Blur, filler: &wgpu::TextureView, depth: &wgpu::TextureView) -> usize {
 		let space = self.target(lease, "blur space", size, HDR_FORMAT);
-		self.pass(lease, &self.pipelines.blur_in, color, PostUniform::default(), filler, filler, depth, space);
+		self.pass(lease, self.pipelines.pipeline(Pass::BlurIn), color, PostUniform::default(), filler, filler, depth, space);
 		let input = self.views[space].clone();
 		let (blurred, texels) = self.gaussian(lease, &input, size, blur.sigma, filler, depth, "blur level");
 		let level = self.views[blurred].clone();
 		let output = self.target(lease, "blurred", size, HDR_FORMAT);
-		self.pass(lease, &self.pipelines.blur_out, color, PostUniform { blur: [blur.share, blur.gain, 0.0, 0.0], texels: [texels, 0.0, 0.0, 0.0], ..Default::default() }, &level, filler, depth, output);
+		self.pass(lease, self.pipelines.pipeline(Pass::BlurOut), color, PostUniform { blur: [blur.share, blur.gain, 0.0, 0.0], texels: [texels, 0.0, 0.0, 0.0], ..Default::default() }, &level, filler, depth, output);
 		output
 	}
 
@@ -439,7 +460,7 @@ impl<'a> PostPasses<'a> {
 		let mut layers = Vec::new();
 		for (which, label) in [(0.0, "dof middle"), (1.0, "dof widest"), (2.0, "dof near")] {
 			let target = self.target(lease, label, working, HDR_FORMAT);
-			self.pass(lease, &self.pipelines.radiance, color, layer(which), filler, filler, depth, target);
+			self.pass(lease, self.pipelines.pipeline(Pass::Radiance), color, layer(which), filler, filler, depth, target);
 			layers.push(self.views[target].clone());
 		}
 		let (mid, mid_texels) = self.gaussian(lease, &layers[0], working, DOF_MID_SIGMA * scale / factor as f32, filler, depth, "dof level");
@@ -448,7 +469,7 @@ impl<'a> PostPasses<'a> {
 		let output = self.target(lease, "dof", size, HDR_FORMAT);
 		let uniform = PostUniform { focus, lens, texels: [mid_texels * factor as f32, wide_texels * factor as f32, 0.0, near_texels * factor as f32], ..Default::default() };
 		let (mid, wide, near) = (self.views[mid].clone(), self.views[wide].clone(), self.views[near].clone());
-		self.pass_near(lease, &self.pipelines.dof, color, uniform, [&mid, &wide, &near], depth, output);
+		self.pass_near(lease, self.pipelines.pipeline(Pass::Dof), color, uniform, [&mid, &wide, &near], depth, output);
 		output
 	}
 
@@ -473,7 +494,7 @@ impl<'a> PostPasses<'a> {
 			};
 			let below = self.views[current].clone();
 			let over = self.target(lease, "dof and what blends", size, HDR_FORMAT);
-			self.pass(lease, &self.pipelines.over, &below, PostUniform { texels: [texels, 0.0, 0.0, 0.0], ..Default::default() }, &level, filler, depth, over);
+			self.pass(lease, self.pipelines.pipeline(Pass::Over), &below, PostUniform { texels: [texels, 0.0, 0.0, 0.0], ..Default::default() }, &level, filler, depth, over);
 			current = over;
 		}
 		if focus[3] > 0.0 {
@@ -501,7 +522,7 @@ impl<'a> PostPasses<'a> {
 				wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(filler) },
 			],
 		});
-		self.passes.push((group, &self.pipelines.sun_rays, target));
+		self.passes.push((group, self.pipelines.pipeline(Pass::SunRays), target));
 		target
 	}
 

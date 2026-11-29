@@ -457,6 +457,30 @@ mod tests {
 		let total: u32 = layers.blended.iter().sum();
 		assert_eq!(layers.part_blended[left] + layers.part_blended[all] + layers.part_blended[wall], total, "each part's fragments add up to the pixels' layers");
 		assert!(layers.part_blended[all] > layers.part_blended[left] * 3 / 2, "the full sheet covers about twice the half one");
+		// the layers alone (ViewRequest::layers_only: no image drawn) are the same numbers, at this camera, one
+		// inside the scene, under levels of detail, and with a part moved between the two
+		let same = |scene: &crate::scene::Scene, view: &ViewRequest, what: &str| {
+			let (whole, _) = renderer.render(scene, std::slice::from_ref(view)).expect("a render");
+			let alone = ViewRequest { layers_only: true, ..view.clone() };
+			let (images, _) = renderer.render(scene, std::slice::from_ref(&alone)).expect("a render of the layers alone");
+			assert!(images[0].rgba.is_empty() && !whole[0].rgba.is_empty(), "{what}: no image with the layers alone");
+			let (a, b) = (whole[0].layers.as_ref().expect("the layers"), images[0].layers.as_ref().expect("the layers alone"));
+			assert_eq!((a.width, a.height), (b.width, b.height), "{what}");
+			assert!(a.opaque == b.opaque, "{what}: the opaque parts differ");
+			assert!(a.depth.iter().map(|depth| depth.to_bits()).eq(b.depth.iter().map(|depth| depth.to_bits())), "{what}: the depths differ");
+			assert!(a.blended == b.blended && a.part_blended == b.part_blended, "{what}: the see-through layers differ");
+			a.opaque.iter().filter(|id| **id > 0).count()
+		};
+		assert!(same(&scene, &view, "the wall") > 500);
+		let inside = ViewRequest { camera: CameraSpec::LookAt { eye: [1.0, 0.5, 2.5], target: [-3.0, 0.0, -8.0], fov: 70.0 }, width: 128, height: 72, ..view.clone() };
+		same(&scene, &inside, "between the sheets");
+		let detailed = ViewRequest { lod: Some(crate::lod::Lod { quality: 3, cull: true }), ..view.clone() };
+		same(&scene, &detailed, "under levels of detail");
+		let orbit = ViewRequest { camera: CameraSpec::default(), ..view.clone() };
+		same(&scene, &orbit, "the default orbit");
+		let mut moved = scene.clone();
+		Arc::make_mut(&mut moved.parts[left]).cframe.translation.x += 3.0;
+		same(&moved, &view, "a sheet moved");
 		let _ = std::fs::remove_dir_all(&state);
 	}
 

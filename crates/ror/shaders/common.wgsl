@@ -45,6 +45,11 @@ struct Frame {
 	shadow_cascades: array<mat4x4<f32>, 4>,
 	shadow_spheres: array<vec4<f32>, 4>,
 	shadow_regions: array<vec4<f32>, 4>,
+	// the texels of each cascade's square the atlas holds (render::SunPlace): xy the first and zw the last,
+	// in the square's own columns and rows. Every texel past them is as the nearest of them (no caster
+	// reaches there). shadow_regions' x is then the atlas column of the first less its own column, and
+	// the atlas holds the square's row y at y less the first's
+	shadow_rects: array<vec4<f32>, 4>,
 	// the Atmosphere's fog: x extinction per stud, y the sky chain level the nearest surfaces fade
 	// into, z the sharpest level Offset allows, w the level's power of the transmission (0 without an
 	// Atmosphere, which replaces the fog)
