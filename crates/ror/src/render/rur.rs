@@ -691,7 +691,7 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 }
 
 /// Roblox's own GUI over a recording of play, for rur to draw ([`render_chrome`]): the fixture that puts the
-/// recording's state in a play-mode client (scene::chrome::Chrome::fixture), the view in GUI pixels, the device pixels
+/// recording's state in a play-mode client (scene::chrome::Chrome::drawn_by), the view in GUI pixels, the device pixels
 /// per GUI pixel and the client's device.
 pub struct Chrome<'a> {
 	pub fixture: &'a [u8],
@@ -713,8 +713,9 @@ pub(crate) fn old_rur_chrome(rur: &Path) -> String {
 static TIMINGS: Mutex<Vec<(String, Option<Timing>)>> = Mutex::new(Vec::new());
 
 /// The run [`chrome_timing`] asks a rur: a character hurt (a run's first hit, over by its 60th frame), then in its Heartbeats
-/// chat turned off, the player list off and on, and a later hit.
-const TIMING_FIXTURE: &str = r#"-- which calls a rur shows a frame late (ror render::rur::chrome_timing)
+/// chat turned off, the player list off and on, chat on and off in two frames running, a later hit, and one in its fade with
+/// another three frames after.
+const TIMING_FIXTURE: &str = r#"-- what a rur does with a run's calls and hits (ror render::rur::chrome_timing)
 return function()
 	local StarterGui = game:GetService("StarterGui")
 	local Character = Instance.new("Model")
@@ -724,11 +725,15 @@ return function()
 	game:GetService("Players").LocalPlayer.Character = Character
 	local Drawn = Instance.new("IntValue")
 	local Changes = {
-		[2] = function() Humanoid.Health = 60 end,
+		[2] = function() Humanoid.Health = 90 end,
 		[62] = function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, false) end,
 		[80] = function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, false) end,
 		[90] = function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, true) end,
-		[110] = function() Humanoid.Health = 40 end,
+		[102] = function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, true) end,
+		[103] = function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, false) end,
+		[114] = function() Humanoid.Health = 70 end,
+		[134] = function() Humanoid.Health = 50 end,
+		[137] = function() Humanoid.Health = 30 end,
 	}
 	local Frame = 0
 	local Connection = game:GetService("RunService").Heartbeat:Connect(function()
@@ -742,7 +747,7 @@ end
 "#;
 
 /// The frames it draws, from the 60th on.
-const TIMING_FRAMES: u32 = 61;
+const TIMING_FRAMES: u32 = 83;
 
 /// A rur's timing from the frames of [`TIMING_FIXTURE`] drawn (the first is the 60th) that show the same as the frame before
 /// them; `None` when all do: Roblox's own GUI is not drawn.
@@ -757,11 +762,16 @@ fn timing_of(repeats: &[u32]) -> Option<Timing> {
 		// the list comes back
 		calls: !changes(90) && changes(91),
 		// the flash comes up over six frames, then shows the same in two more: they end a frame later
-		hits: changes(116) && !changes(118),
+		hits: changes(120) && !changes(122),
+		// the second hit of two starts it again, or the first one's comes up to its end (then shows the same in two more)
+		bursts: changes(140) && !changes(141),
+		// chat off has eight steps from where it settles; those of on and off a frame apart are nearly one another's, over by the
+		// seventh
+		adds: changes(104) && !changes(110),
 	})
 }
 
-/// Which calls of a run `rur` shows a frame late, `None` when it draws no Roblox GUI in play mode (v0.14.0 and older:
+/// What `rur` does with a run's calls and hits, `None` when it draws no Roblox GUI in play mode (v0.14.0 and older:
 /// [`OLD_RUR_CHROME`]). rur's builds differ in it and its version and scene.json do not say so: one short run does, once a
 /// build (kept in `base` and by this process).
 pub(crate) fn chrome_timing(rur: &Path, base: &Path, offline: bool) -> Result<Option<Timing>> {
@@ -1590,19 +1600,22 @@ mod tests {
 		}
 	}
 
-	/// The frames of the timing run that show the same as the one before them, as rur v0.15.0, d828959 (chat late) and
-	/// 301350c (all late) and a rur with no Roblox GUI drew them.
+	/// The frames of the timing run that show the same as the one before them, as rur v0.15.0, d828959 (chat late), 301350c
+	/// (calls and hits late), 9817fc4 (bursts of hits, calls of chat that add up) and a rur with no Roblox GUI drew them.
 	#[test]
 	fn a_rurs_timing_is_read_from_the_frames_that_change() {
 		let repeats = |changes: &[std::ops::RangeInclusive<u32>]| (61..60 + TIMING_FRAMES).filter(|frame| !changes.iter().any(|range| range.contains(frame))).map(|frame| frame - 60).collect::<Vec<_>>();
-		let early = [62..=69, 80..=80, 90..=98, 110..=115, 118..=120];
+		let early = [62..=69, 80..=80, 90..=96, 98..=98, 102..=110, 114..=119, 122..=142];
 		assert_eq!(timing_of(&repeats(&early)), Some(Timing::default()));
-		let chat = [63..=70, 80..=80, 90..=98, 110..=115, 118..=120];
+		let chat = [63..=70, 80..=80, 90..=96, 98..=98, 103..=111, 114..=119, 122..=142];
 		assert_eq!(timing_of(&repeats(&chat)), Some(Timing { chat: true, ..Timing::default() }));
-		let late = [63..=70, 80..=80, 91..=99, 110..=116, 119..=120];
-		assert_eq!(timing_of(&repeats(&late)), Some(Timing { chat: true, calls: true, hits: true }));
+		let late = [63..=70, 80..=80, 91..=97, 99..=99, 103..=111, 114..=120, 123..=142];
+		let calls = Timing { chat: true, calls: true, hits: true, ..Timing::default() };
+		assert_eq!(timing_of(&repeats(&late)), Some(calls));
+		let client = [63..=70, 80..=80, 91..=97, 99..=99, 103..=106, 108..=109, 114..=120, 123..=140];
+		assert_eq!(timing_of(&repeats(&client)), Some(Timing { bursts: true, adds: true, ..calls }));
 		// without Roblox's textures there is no flash
-		assert_eq!(timing_of(&repeats(&[63..=70, 80..=80, 91..=99])), Some(Timing { chat: true, calls: true, hits: false }));
+		assert_eq!(timing_of(&repeats(&[63..=70, 80..=80, 91..=99, 103..=106, 108..=109])), Some(Timing { chat: true, calls: true, adds: true, ..Timing::default() }));
 		assert_eq!(timing_of(&repeats(&[])), None);
 	}
 

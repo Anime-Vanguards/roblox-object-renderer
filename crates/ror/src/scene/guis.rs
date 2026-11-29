@@ -751,9 +751,10 @@ pub fn name_tag(document: &Document, referent: Ref, instance: &Instance, warning
 	})
 }
 
-/// Roblox's own GUI as a GUI the view draws over every other ([`GuiKind::Chrome`]): its content the fixture rur runs.
+/// Roblox's own GUI as a GUI the view draws over every other ([`GuiKind::Chrome`]): its content what it shows
+/// ([`super::chrome::Chrome::picture`]).
 pub fn chrome(chrome: super::chrome::Chrome) -> Gui {
-	let content = chrome.fixture().into_bytes();
+	let content = chrome.picture().into_bytes();
 	let hash = fnv1a(&content);
 	Gui {
 		path: "CoreGui".into(),

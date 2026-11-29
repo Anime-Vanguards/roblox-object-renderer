@@ -1801,6 +1801,9 @@ pub struct Resolved<'a> {
 	/// Every instance reference set (a beam given its attachments after it appeared): (instance,
 	/// property, (time, the instance it names; none for null) in time order).
 	refs: Vec<(Ref, &'a str, Vec<(f32, Ref)>)>,
+	/// Where the file has each of `parents`' instances, and what it has each of `refs`' references name.
+	homes: Vec<Ref>,
+	named: Vec<Ref>,
 	/// The forced switches of every instance they reach ([`Action::force`]): (time, on), in time order.
 	forced: std::collections::HashMap<Ref, Vec<(f32, bool)>>,
 	/// Each Rate emitter's monotonic accumulator and live-birth ring through the last grid frame
@@ -1815,7 +1818,7 @@ pub struct Resolved<'a> {
 	/// Each emitter's viewer-masked timeline (with precomputed [`ScaleCurve`]s) over the grid
 	/// ([`Resolved::watched_timeline`]), worked out once per grid.
 	views: parking_lot::Mutex<std::collections::HashMap<(Ref, u64, u64), std::sync::Arc<Timeline>>>,
-	/// What Roblox's own GUI is read from over the recording, with the local character's Humanoid and the stats it was read
+	/// What Roblox's own GUI is read from over the recording, with the local player and the stats it was read
 	/// for ([`Resolved::chrome_track`]).
 	chrome: parking_lot::Mutex<Option<(ChromePlaces, std::sync::Arc<super::chrome::Track>)>>,
 	#[cfg(test)]
@@ -1824,7 +1827,7 @@ pub struct Resolved<'a> {
 	trail_frames_scanned: std::sync::atomic::AtomicUsize,
 }
 
-/// The local character's Humanoid and the local player's stats.
+/// The local player and its stats.
 type ChromePlaces = (Option<Ref>, Vec<Ref>);
 
 struct Movers {
@@ -2716,6 +2719,8 @@ impl Playback {
 		for (_, _, events) in &mut refs {
 			events.sort_by(|a, b| a.0.total_cmp(&b.0));
 		}
+		let homes = parents.iter().map(|(referent, _)| document.dom.get_by_ref(*referent).map_or(Ref::none(), |instance| instance.parent())).collect();
+		let named = refs.iter().map(|(referent, property, _)| document.dom.get_by_ref(*referent).and_then(|instance| props::reference(instance, property)).unwrap_or(Ref::none())).collect();
 		let mut track_by_ref = std::collections::HashMap::with_capacity(tracks.len());
 		for (index, track) in tracks.iter().enumerate() {
 			track_by_ref.entry(track.referent).or_insert(index);
@@ -2738,6 +2743,8 @@ impl Playback {
 			parents,
 			parent_by_ref,
 			refs,
+			homes,
+			named,
 			forced,
 			scans: Default::default(),
 			trails: Default::default(),
@@ -3222,7 +3229,20 @@ impl Resolved<'_> {
 		&self.grid
 	}
 
-	/// What Roblox's own GUI is read from over the recording, made once for a Humanoid and stats.
+	/// What the file has a reference of an instance's name, and what the playback sets it to (time, instance: none for
+	/// null), oldest first; `None` when it never sets it.
+	pub(super) fn reference_steps(&self, referent: Ref, property: &str) -> Option<(Ref, &[(f32, Ref)])> {
+		let index = self.refs.iter().position(|(of, name, _)| *of == referent && *name == property)?;
+		Some((self.named[index], &self.refs[index].2))
+	}
+
+	/// Every instance the playback parents elsewhere: where the file has it, and where it is put (none: out of the world),
+	/// oldest first.
+	pub(super) fn parent_steps(&self) -> impl Iterator<Item = (Ref, Ref, &[(f32, Ref)])> {
+		self.parents.iter().zip(&self.homes).map(|((referent, changes), home)| (*referent, *home, changes.as_slice()))
+	}
+
+	/// What Roblox's own GUI is read from over the recording, made once for a local player and its stats.
 	pub(super) fn chrome_track(&self, places: ChromePlaces, make: impl FnOnce() -> super::chrome::Track) -> std::sync::Arc<super::chrome::Track> {
 		let mut kept = self.chrome.lock();
 		match kept.as_ref() {

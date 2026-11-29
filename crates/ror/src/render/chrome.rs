@@ -214,19 +214,19 @@ mod tests {
 
 	#[test]
 	fn a_clips_states_are_drawn_in_one_run_with_the_first_it_misses() {
-		// full health for 30 frames, the hit's 39, then settled: 41 states
+		// full health for 30 frames, the hit's flash (35 of its 38 frames differ), then settled: 37 states
 		let hits = clip(1280.0, 1.0, 0.5);
-		assert_eq!(planned(&hits, 4, |_| false), [(41, 1, Some(41))]);
-		assert_eq!(planned(&hits, 40, |_| false), [(41, 11, Some(41))]);
+		assert_eq!(planned(&hits, 4, |_| false), [(37, 1, Some(39))]);
+		assert_eq!(planned(&hits, 40, |_| false), [(37, 9, Some(39))]);
 		// the clip's later states are drawn already, or those before: what is left
 		assert_eq!(planned(&hits, 4, |key| *key != hits[0].0), [(1, 1, None)]);
 		let first = hits[0].0;
-		assert_eq!(planned(&hits, 31, |key| *key == first), [(40, 1, Some(40))]);
+		assert_eq!(planned(&hits, 31, |key| *key == first), [(36, 1, Some(38))]);
 		// a phone's frames are bigger: fewer in a run
 		let phone = clip(2532.0, 3.0, 0.5);
-		assert_eq!(planned(&phone, 4, |_| false), [(41, 1, Some(41))]);
+		assert_eq!(planned(&phone, 4, |_| false), [(37, 1, Some(39))]);
 		let huge = clip(4080.0, 3.0, 0.5);
-		assert_eq!(planned(&huge, 4, |_| false), [(41, 1, Some(41))]);
+		assert_eq!(planned(&huge, 4, |_| false), [(37, 1, Some(39))]);
 	}
 
 	#[test]
