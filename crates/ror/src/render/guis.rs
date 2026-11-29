@@ -26,7 +26,7 @@ use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
 use super::camera::Camera;
-use super::chrome::{ChromeJob, ClipGuis, ahead, jobs, states};
+use super::chrome::{ChromeJob, ChromeState, ClipGuis, ahead, jobs, states};
 use super::ids::{Readback, copy_out};
 use super::pipelines::{DEPTH_FORMAT, HDR_FORMAT, LIGHTS, Maker, OUTPUT_FORMAT, SAMPLE_COUNTS, SHADOW, VOXEL_READ};
 use super::gui_files::{GUI_CHUNK, GuiImage};
@@ -1405,17 +1405,43 @@ impl Renderer {
 		let rur_start = Instant::now();
 		let (chromes, left): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, _, gui, ..)| matches!(gui.kind, GuiKind::Chrome(_)));
 		let missing: std::collections::HashSet<GuiKey> = chromes.iter().map(|&(_, key, ..)| key).collect();
-		// (a clip whose frames miss Roblox's own GUI has the frames to come drawn with it)
-		let ahead = clip.as_deref_mut().filter(|_| !missing.is_empty()).map(|clip| ahead(frames, clip.look())).unwrap_or_default();
-		let states = states(frames, &ahead, &missing, |key| self.gui_textures.get(key).is_some() || (revision != UNBUILT && directory.join(key.file_name()).is_file()));
-		let chromes = jobs(states);
 		let batches = frame_batches(left);
 		let offline = self.assets.offline();
-		let calls = chromes.len() + batches.len();
-		let next = std::sync::atomic::AtomicUsize::new(0);
 		let finished: Mutex<Vec<(GuiKey, GuiImage, bool)>> = Mutex::new(Vec::new());
 		let problems: Mutex<Vec<String>> = Mutex::new(Vec::new());
 		let key_errors: Mutex<Vec<(GuiKey, String)>> = Mutex::new(Vec::new());
+		let failed = |key: GuiKey, gui: &Gui, snaps: &[(PathBuf, Option<ror_assets::FileSnapshot>)], error: &anyhow::Error| {
+			let reason = format!("{error:#}");
+			problems.lock().push(format!("{}: not drawn ({reason})", gui.path));
+			key_errors.lock().push((key, format!("rur failed: {reason}")));
+			if !self.assets.is_offline_view() && snaps_still_unchanged(snaps) {
+				self.gui_failures.keys.lock().insert(key, (Instant::now(), reason));
+			}
+		};
+		// (a clip whose frames miss Roblox's own GUI has the frames to come drawn with it)
+		let ahead = clip.as_deref_mut().filter(|_| !missing.is_empty()).map(|clip| ahead(frames, clip.look())).unwrap_or_default();
+		// Roblox's own GUI's runs, for what this rur shows when (found once for its build)
+		let plan = || match rur::chrome_timing(&rur, &directory, offline) {
+			Ok(Some(timing)) => {
+				let states = states(frames, &ahead, &missing, |key| self.gui_textures.get(key).is_some() || (revision != UNBUILT && directory.join(key.file_name()).is_file()));
+				(jobs(states, timing), timing)
+			}
+			// (a rur without it: the picture is as without)
+			Ok(None) => {
+				let reason = rur::old_rur_chrome(&rur);
+				key_errors.lock().extend(missing.iter().map(|key| (*key, reason.clone())));
+				problems.lock().push(reason);
+				Default::default()
+			}
+			Err(error) => {
+				for (_, key, gui, _, snaps) in &chromes {
+					failed(*key, gui, snaps, &error);
+				}
+				Default::default()
+			}
+		};
+		let planned: std::sync::OnceLock<(Vec<ChromeJob>, crate::scene::chrome::Timing)> = std::sync::OnceLock::new();
+		let next = [(); 2].map(|_| std::sync::atomic::AtomicUsize::new(0));
 		let room = clip.as_deref().map(|clip| &clip.room);
 		// images as rur drew them, made ready for the GPU and written to the disk cache on every core (an image whose local
 		// inputs moved between key-stamp and read is drawn once without writing to disk, store, or the GPU cache); those of
@@ -1456,42 +1482,27 @@ impl Renderer {
 			}
 			problems.lock().extend(found);
 		};
-		let failed = |key: GuiKey, gui: &Gui, snaps: &[(PathBuf, Option<ror_assets::FileSnapshot>)], error: &anyhow::Error| {
-			let reason = format!("{error:#}");
-			problems.lock().push(format!("{}: not drawn ({reason})", gui.path));
-			key_errors.lock().push((key, format!("rur failed: {reason}")));
-			if !self.assets.is_offline_view() && snaps_still_unchanged(snaps) {
-				self.gui_failures.keys.lock().insert(key, (Instant::now(), reason));
-			}
-		};
-		let draw_chrome = |job: &ChromeJob| {
-			let device = |gui: &Gui| match &gui.kind {
-				GuiKind::Chrome(chrome) => chrome.device.name(),
-				_ => crate::scene::chrome::Device::Desktop.name(),
-			};
-			// none from a rur without Roblox's own GUI (its report says so)
-			let none = |states: &mut dyn Iterator<Item = GuiKey>, report: rur::Report| {
-				let reason = report.warnings.first().cloned().unwrap_or_default();
-				problems.lock().extend(report.warnings);
-				key_errors.lock().extend(states.map(|key| (key, reason.clone())));
+		let draw_chrome = |job: &ChromeJob, timing: crate::scene::chrome::Timing| {
+			let chrome = |state: &ChromeState| match &state.gui.kind {
+				GuiKind::Chrome(chrome) => (chrome.device.name(), chrome.drawn_by(timing)),
+				_ => Default::default(),
 			};
 			if let Some((fixture, frames)) = &job.run {
 				let first = &job.states[0].0;
 				let wanted: Vec<u32> = job.states.iter().map(|(_, frame)| *frame).collect();
-				let run = rur::ChromeRun { fixture: fixture.as_bytes(), canvas: first.key.canvas(), scale: first.key.scale(), device: device(first.gui), frames: *frames, wanted: &wanted };
+				let run = rur::ChromeRun { fixture: fixture.as_bytes(), canvas: first.key.canvas(), scale: first.key.scale(), device: chrome(first).0, frames: *frames, wanted: &wanted };
 				match rur::render_chrome_run(&rur, &run, &directory, offline) {
-					Ok((Some(pieces), report)) => return finish(job.states.iter().zip(pieces).map(|((state, _), piece)| (state.key, state.gui, piece)).collect(), report.warnings, true),
-					Ok((None, report)) => return none(&mut job.states.iter().filter(|(state, _)| state.wanted).map(|(state, _)| state.key), report),
+					Ok((pieces, report)) => return finish(job.states.iter().zip(pieces).map(|((state, _), piece)| (state.key, state.gui, piece)).collect(), report.warnings, true),
 					// each state by its own run then, as without runs
 					Err(error) if profile => eprintln!("profile: rur chrome run failed ({error:#}): its states one by one"),
 					Err(_) => {}
 				}
 			}
 			for (state, _) in job.states.iter().filter(|(state, _)| state.wanted) {
-				let request = rur::Chrome { fixture: state.gui.content.as_slice(), canvas: state.key.canvas(), scale: state.key.scale(), device: device(state.gui) };
+				let (device, fixture) = chrome(state);
+				let request = rur::Chrome { fixture: fixture.as_bytes(), canvas: state.key.canvas(), scale: state.key.scale(), device };
 				match rur::render_chrome(&rur, &request, &directory, offline) {
-					Ok((Some(image), report)) => finish(vec![(state.key, state.gui, image)], report.warnings, true),
-					Ok((None, report)) => none(&mut std::iter::once(state.key), report),
+					Ok((image, report)) => finish(vec![(state.key, state.gui, image)], report.warnings, true),
 					Err(error) => failed(state.key, state.gui, &[], &error),
 				}
 			}
@@ -1512,20 +1523,36 @@ impl Renderer {
 				}
 			}
 		};
+		let take = |from: usize| next[from].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let draw_chromes = || {
+			while let Some((jobs, timing)) = planned.get()
+				&& let Some(job) = jobs.get(take(0))
+			{
+				draw_chrome(job, *timing);
+			}
+		};
 		std::thread::scope(|scope| {
-			for _ in 0..RUR_WORKERS.min(calls) {
+			let mut workers = RUR_WORKERS;
+			if !missing.is_empty() {
+				workers -= 1;
 				scope.spawn(|| {
-					loop {
-						let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-						match (chromes.get(index), batches.get(index.wrapping_sub(chromes.len()))) {
-							(Some(job), _) => draw_chrome(job),
-							(None, Some((_, members, _))) => draw_atlas(members),
-							(None, None) => break,
-						}
+					let jobs = planned.get_or_init(plan).0.len();
+					for _ in 1..RUR_WORKERS.min(jobs) {
+						scope.spawn(draw_chromes);
+					}
+					draw_chromes();
+				});
+			}
+			for _ in 0..workers.min(batches.len()) {
+				scope.spawn(|| {
+					while let Some((_, members, _)) = batches.get(take(1)) {
+						draw_atlas(members);
 					}
 				});
 			}
 		});
+		let chromes = planned.into_inner().unwrap_or_default().0;
+		let calls = chromes.len() + batches.len();
 		// (what every call reports, such as a rur without an option, once)
 		for problem in problems.into_inner() {
 			if !warnings.contains(&problem) {

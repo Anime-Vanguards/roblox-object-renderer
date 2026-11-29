@@ -27,6 +27,8 @@ use parking_lot::Mutex;
 use rbx_dom_weak::types::{ContentType, Enum, UDim, UDim2, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
+use crate::scene::chrome::Timing;
+
 /// A path without Windows' verbatim prefix ([`crate::output::plain_path`]): rur.mjs runs only when
 /// Node's resolved argument equals its own path.
 fn plain(path: &Path) -> PathBuf {
@@ -707,14 +709,112 @@ pub struct Chrome<'a> {
 /// recording's picture is drawn without it, as before.
 pub const OLD_RUR_CHROME: &str = "draws no Roblox GUI in play mode (rur v0.14.0 or older): the top bar, player list and health bar a Roblox client shows over a game are left out of recordings of play (update rur)";
 
-/// The rur builds found drawing no Roblox GUI in play mode (their [`revision`]): not asked again in this process.
-static WITHOUT_CHROME: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// The rur builds found drawing it ([`render_chrome_run`]).
-static WITH_CHROME: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-fn old_rur_chrome(rur: &Path) -> String {
+/// [`OLD_RUR_CHROME`] of a rur.
+pub(crate) fn old_rur_chrome(rur: &Path) -> String {
 	format!("rur at {} {OLD_RUR_CHROME}", rur.display())
+}
+
+/// What [`chrome_timing`] found of the rur builds asked in this process, by their [`revision`].
+static TIMINGS: Mutex<Vec<(String, Option<Timing>)>> = Mutex::new(Vec::new());
+
+/// The run [`chrome_timing`] asks a rur: a character hurt (a run's first hit, over by its 60th frame), then in its Heartbeats
+/// chat turned off, the player list off and on, and a later hit.
+const TIMING_FIXTURE: &str = r#"-- which calls a rur shows a frame late (ror render::rur::chrome_timing)
+return function()
+	local StarterGui = game:GetService("StarterGui")
+	local Character = Instance.new("Model")
+	local Humanoid = Instance.new("Humanoid")
+	Humanoid.Parent = Character
+	Character.Parent = workspace
+	game:GetService("Players").LocalPlayer.Character = Character
+	local Drawn = Instance.new("IntValue")
+	local Changes = {
+		[2] = function() Humanoid.Health = 60 end,
+		[62] = function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, false) end,
+		[80] = function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, false) end,
+		[90] = function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, true) end,
+		[110] = function() Humanoid.Health = 40 end,
+	}
+	local Frame = 0
+	local Connection = game:GetService("RunService").Heartbeat:Connect(function()
+		Frame += 1
+		Drawn.Value = Frame
+		local Change = Changes[Frame]
+		if Change then Change() end
+	end)
+	return function() Connection:Disconnect() end
+end
+"#;
+
+/// The frames it draws, from the 60th on.
+const TIMING_FRAMES: u32 = 61;
+
+/// A rur's timing from the frames of [`TIMING_FIXTURE`] drawn (the first is the 60th) that show the same as the frame before
+/// them; `None` when all do: Roblox's own GUI is not drawn.
+fn timing_of(repeats: &[u32]) -> Option<Timing> {
+	let changes = |frame: u32| !repeats.contains(&(frame - 60));
+	if !(61..60 + TIMING_FRAMES).any(changes) {
+		return None;
+	}
+	Some(Timing {
+		// its first step, the frame of the call or the one after
+		chat: !changes(62) && changes(63),
+		// the list comes back
+		calls: !changes(90) && changes(91),
+		// the flash comes up over six frames, then shows the same in two more: they end a frame later
+		hits: changes(116) && !changes(118),
+	})
+}
+
+/// Which calls of a run `rur` shows a frame late, `None` when it draws no Roblox GUI in play mode (v0.14.0 and older:
+/// [`OLD_RUR_CHROME`]). rur's builds differ in it and its version and scene.json do not say so: one short run does, once a
+/// build (kept in `base` and by this process).
+pub(crate) fn chrome_timing(rur: &Path, base: &Path, offline: bool) -> Result<Option<Timing>> {
+	let mut known = TIMINGS.lock();
+	let find = |known: &[(String, Option<Timing>)], build: &str| known.iter().find(|(of, _)| of == build).map(|(_, timing)| *timing);
+	let build = revision(rur);
+	if let Some(timing) = find(&known, &build) {
+		return Ok(timing);
+	}
+	let file = base.join("chrome-timing.json");
+	if build != "unbuilt"
+		&& let Some(timing) = std::fs::read(&file).ok().and_then(|bytes| serde_json::from_slice::<Option<Timing>>(&bytes).ok())
+	{
+		known.push((build, timing));
+		return Ok(timing);
+	}
+	let slot = Slot::take();
+	let work = plain(&slot.directory(base));
+	std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
+	let fixture = work.join("chrome-timing.luau");
+	std::fs::write(&fixture, TIMING_FIXTURE)?;
+	let out = work.join("chrome-timing");
+	let empty = plain(&crate::output::state_dir().join("guis").join("project"));
+	std::fs::create_dir_all(&empty)?;
+	let play = Play { device: "desktop", sequence: Some(Sequence { frames: TIMING_FRAMES, images: false }) };
+	let run = Atlas { model: &fixture, viewport: "640x360".into(), scale: "1".into(), glyph_scale: None, empty: &empty, out: &out, offline, play: Some(play) };
+	let call = Instant::now();
+	let (summary, how) = match direct::sequence(rur, &run) {
+		Some(summary) => (summary, "service"),
+		None => {
+			let summary = through_node(rur, &run)?;
+			direct::found_after_node(rur);
+			(summary, "node")
+		}
+	};
+	let _ = std::fs::remove_dir_all(&out);
+	let repeats: Vec<u32> = summary["repeats"].as_array().context("rur's sequence said nothing of its frames")?.iter().filter_map(|index| Some(index.as_u64()? as u32)).collect();
+	let timing = timing_of(&repeats);
+	if std::env::var_os("ROR_PROFILE").is_some() {
+		eprintln!("profile: rur chrome timing {timing:?} {:.1} ms ({how})", call.elapsed().as_secs_f64() * 1000.0);
+	}
+	// (rur may have rebuilt itself for it)
+	let drawn_by = revision(rur);
+	if drawn_by == build && build != "unbuilt" {
+		let _ = crate::output::write_atomic(&file, &serde_json::to_vec(&timing)?);
+	}
+	known.push((drawn_by, timing));
+	Ok(timing)
 }
 
 /// What a call's summary says went wrong, as a report's warnings (`of`: in what, after script errors).
@@ -729,33 +829,12 @@ fn report_problems(summary: &serde_json::Value, report: &mut Report, of: &str) {
 	}
 }
 
-/// Whether the scene rur wrote for a play-mode run (its `scene.json`) holds Roblox's own GUI: a rur that draws it
-/// exports its ScreenGuis' layers with `roblox: true`; an older one has none.
-fn draws_roblox_gui(scene: &[u8]) -> bool {
-	#[derive(serde::Deserialize)]
-	struct Scene {
-		#[serde(default)]
-		layers: Vec<Layer>,
-	}
-	#[derive(serde::Deserialize)]
-	struct Layer {
-		#[serde(default)]
-		roblox: bool,
-	}
-	serde_json::from_slice::<Scene>(scene).is_ok_and(|scene| scene.layers.iter().any(|layer| layer.roblox))
-}
-
 /// Roblox's own GUI drawn by rur as a play-mode client running `chrome`'s fixture draws it, alone over a transparent
-/// background: the image of the view (`canvas` at `scale`, straight alpha). `None` with a rur that draws none in play
-/// mode (the report says so: [`OLD_RUR_CHROME`]). `base` holds the work directories (`<base>/work`).
-pub fn render_chrome(rur: &Path, chrome: &Chrome, base: &Path, offline: bool) -> Result<(Option<Image>, Report)> {
+/// background: the image of the view (`canvas` at `scale`, straight alpha). `base` holds the work directories
+/// (`<base>/work`).
+pub fn render_chrome(rur: &Path, chrome: &Chrome, base: &Path, offline: bool) -> Result<(Image, Report)> {
 	let started = Instant::now();
 	let mut report = Report::default();
-	let build = revision(rur);
-	if build != "unbuilt" && WITHOUT_CHROME.lock().contains(&build) {
-		report.warnings.push(old_rur_chrome(rur));
-		return Ok((None, report));
-	}
 	let slot = Slot::take();
 	let work = plain(&slot.directory(base));
 	std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
@@ -791,14 +870,6 @@ pub fn render_chrome(rur: &Path, chrome: &Chrome, base: &Path, offline: bool) ->
 	if std::env::var_os("ROR_PROFILE").is_some() {
 		eprintln!("profile: rur chrome {width}x{height} {:.1} ms ({how}) seconds {}", call.elapsed().as_secs_f64() * 1000.0, summary["seconds"]);
 	}
-	if !std::fs::read(out.join("scene.json")).is_ok_and(|scene| draws_roblox_gui(&scene)) {
-		let build = revision(rur);
-		if build != "unbuilt" {
-			WITHOUT_CHROME.lock().push(build);
-		}
-		report.warnings.push(old_rur_chrome(rur));
-		return Ok((None, report));
-	}
 	report_problems(&summary, &mut report, " in Roblox's own GUI");
 	let (drawn_width, drawn_height, rgba) = match pixels {
 		Some(pixels) => pixels,
@@ -808,7 +879,7 @@ pub fn render_chrome(rur: &Path, chrome: &Chrome, base: &Path, offline: bool) ->
 		bail!("rur drew Roblox's own GUI at {drawn_width}x{drawn_height}, expected {width}x{height}");
 	}
 	report.milliseconds = started.elapsed().as_secs_f64() * 1000.0;
-	Ok((Some(Image { width, height, rgba, stable: true }), report))
+	Ok((Image { width, height, rgba, stable: true }, report))
 }
 
 /// Several states of Roblox's own GUI for rur to draw in one run ([`render_chrome_run`]): the fixture that goes through them
@@ -830,16 +901,10 @@ pub(crate) fn draws_runs(canvas: [f32; 2], scale: f32) -> bool {
 }
 
 /// Roblox's own GUI in several states, drawn by one `rur sequence` of a run that goes through them: the wanted frames'
-/// images, each as [`render_chrome`] of its state draws it (rur's frames are its renders of their moments). `None` with a
-/// rur that draws none in play mode, as [`render_chrome`].
-pub(crate) fn render_chrome_run(rur: &Path, chrome: &ChromeRun, base: &Path, offline: bool) -> Result<(Option<Vec<Image>>, Report)> {
+/// images, each as [`render_chrome`] of its state draws it (rur's frames are its renders of their moments).
+pub(crate) fn render_chrome_run(rur: &Path, chrome: &ChromeRun, base: &Path, offline: bool) -> Result<(Vec<Image>, Report)> {
 	let started = Instant::now();
 	let mut report = Report::default();
-	let build = revision(rur);
-	if build != "unbuilt" && WITHOUT_CHROME.lock().contains(&build) {
-		report.warnings.push(old_rur_chrome(rur));
-		return Ok((None, report));
-	}
 	let slot = Slot::take();
 	let work = plain(&slot.directory(base));
 	std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
@@ -859,8 +924,7 @@ pub(crate) fn render_chrome_run(rur: &Path, chrome: &ChromeRun, base: &Path, off
 		empty: &empty,
 		out: &out,
 		offline,
-		// (the first run of a build says whether it draws Roblox's own GUI)
-		play: Some(Play { device: chrome.device, sequence: Some(Sequence { frames: chrome.frames, scenes: build == "unbuilt" || !WITH_CHROME.lock().contains(&build) }) }),
+		play: Some(Play { device: chrome.device, sequence: Some(Sequence { frames: chrome.frames, images: true }) }),
 	};
 	let call = Instant::now();
 	let (summary, how) = match direct::sequence(rur, &run) {
@@ -874,23 +938,6 @@ pub(crate) fn render_chrome_run(rur: &Path, chrome: &ChromeRun, base: &Path, off
 	let profile = std::env::var_os("ROR_PROFILE").is_some();
 	if profile {
 		eprintln!("profile: rur chrome run of {} frames, {} wanted, {width}x{height} {:.1} ms ({how}) seconds {}", chrome.frames, chrome.wanted.len(), call.elapsed().as_secs_f64() * 1000.0, summary["seconds"]);
-	}
-	if run.play.and_then(|play| play.sequence).is_some_and(|sequence| sequence.scenes) {
-		let build = revision(rur);
-		let scene = std::fs::read(out.join("scenes").join("00000.json")).context("rur's first scene")?;
-		if !draws_roblox_gui(&scene) {
-			if build != "unbuilt" {
-				WITHOUT_CHROME.lock().push(build);
-			}
-			report.warnings.push(old_rur_chrome(rur));
-			return Ok((None, report));
-		}
-		if !String::from_utf8_lossy(&scene).contains("\"background\":null") {
-			bail!("rur at {} has no transparent backgrounds (update it)", rur.display());
-		}
-		if build != "unbuilt" {
-			WITH_CHROME.lock().push(build);
-		}
 	}
 	if summary["size"] != serde_json::json!([width, height]) {
 		bail!("rur drew Roblox's own GUI at {}, expected {width}x{height}", summary["size"]);
@@ -915,7 +962,7 @@ pub(crate) fn render_chrome_run(rur: &Path, chrome: &ChromeRun, base: &Path, off
 		eprintln!("profile: rur chrome run's {} frames decoded in {:.1} ms", chrome.wanted.len(), decode.elapsed().as_secs_f64() * 1000.0);
 	}
 	report.milliseconds = started.elapsed().as_secs_f64() * 1000.0;
-	Ok((Some(images.into_iter().collect::<Result<Vec<_>>>()?), report))
+	Ok((images.into_iter().collect::<Result<Vec<_>>>()?, report))
 }
 
 /// Keeps the rur services this process drew GUIs with from going idle while it runs (the render
@@ -948,11 +995,11 @@ struct Play<'a> {
 	sequence: Option<Sequence>,
 }
 
-/// The frames a run draws from [`CHROME_TIME`] on, 60 a second, and whether it writes their scenes too.
+/// The frames a run draws from [`CHROME_TIME`] on, 60 a second, and whether it writes their images.
 #[derive(Clone, Copy)]
 struct Sequence {
 	frames: u32,
-	scenes: bool,
+	images: bool,
 }
 
 /// The fixture's frame a play-mode run draws ([`render_chrome`]): `--time 1`, 60 frames after its mount
@@ -1027,8 +1074,8 @@ fn through_node(rur: &Path, atlas: &Atlas) -> Result<serde_json::Value> {
 		.stderr(Stdio::piped());
 	if let Some(sequence) = atlas.sequence() {
 		command.args(["--from", CHROME_TIME, "--fps", "60", "--no-video", "--frames"]).arg(sequence.frames.to_string());
-		if sequence.scenes {
-			command.arg("--scenes");
+		if !sequence.images {
+			command.arg("--no-png");
 		}
 	}
 	if atlas.offline {
@@ -1301,7 +1348,7 @@ mod direct {
 	/// directory, with what its summary would say of them; `None` as [`render`].
 	pub(super) fn sequence(rur: &Path, atlas: &Atlas) -> Option<serde_json::Value> {
 		let sequence = atlas.sequence()?;
-		let frames = serde_json::json!({"from": CHROME_TIME, "fps": "60", "frames": sequence.frames.to_string(), "video": false, "scenes": sequence.scenes});
+		let frames = serde_json::json!({"from": CHROME_TIME, "fps": "60", "frames": sequence.frames.to_string(), "video": false, "png": sequence.images});
 		let body = serde_json::json!({"argv": engine_argv(rur, atlas), "out": atlas.out.to_string_lossy(), "offline": atlas.offline, "sequence": frames, "env": engine_env()});
 		let started = Instant::now();
 		let (status, _, reply) = post(rur, "/sequence", &body)?;
@@ -1322,6 +1369,7 @@ mod direct {
 		Some(serde_json::json!({
 			"status": result["status"],
 			"size": result["size"],
+			"repeats": result["repeats"],
 			"missingImages": missing,
 			"missingFonts": diagnostics["missingFontAssets"].as_array().cloned().unwrap_or_default(),
 			"scriptErrors": script_errors,
@@ -1487,19 +1535,26 @@ mod tests {
 		}
 		assert_eq!(&direct::engine_argv(Path::new("rur"), &run)[5..7], ["--fixture", "chrome.luau"]);
 		// a run of frames says its first one apart from the engine's arguments
-		let frames = Atlas { play: Some(Play { device: "gamepad", sequence: Some(Sequence { frames: 40, scenes: false }) }), ..run };
+		let frames = Atlas { play: Some(Play { device: "gamepad", sequence: Some(Sequence { frames: 40, images: true }) }), ..run };
 		for args in [frames.draw_args(), direct::engine_argv(Path::new("rur"), &frames)] {
 			assert!(!args.iter().any(|arg| arg == "--time") && args.iter().any(|arg| arg == "--mode"), "{args:?}");
 		}
 	}
 
-	/// rur that draws Roblox's own GUI exports its layers marked `roblox`; an older one has none.
+	/// The frames of the timing run that show the same as the one before them, as rur v0.15.0, d828959 (chat late) and
+	/// 301350c (all late) and a rur with no Roblox GUI drew them.
 	#[test]
-	fn a_scene_tells_whether_rur_drew_roblox_gui() {
-		assert!(draws_roblox_gui(br#"{"background":null,"layers":[{"displayOrder":0,"root":1},{"displayOrder":6,"roblox":true,"root":9}]}"#));
-		assert!(!draws_roblox_gui(br#"{"background":null,"layers":[{"displayOrder":0,"root":1}]}"#));
-		assert!(!draws_roblox_gui(br#"{"background":null,"nodes":[]}"#));
-		assert!(!draws_roblox_gui(b"not json"));
+	fn a_rurs_timing_is_read_from_the_frames_that_change() {
+		let repeats = |changes: &[std::ops::RangeInclusive<u32>]| (61..60 + TIMING_FRAMES).filter(|frame| !changes.iter().any(|range| range.contains(frame))).map(|frame| frame - 60).collect::<Vec<_>>();
+		let early = [62..=69, 80..=80, 90..=98, 110..=115, 118..=120];
+		assert_eq!(timing_of(&repeats(&early)), Some(Timing::default()));
+		let chat = [63..=70, 80..=80, 90..=98, 110..=115, 118..=120];
+		assert_eq!(timing_of(&repeats(&chat)), Some(Timing { chat: true, ..Timing::default() }));
+		let late = [63..=70, 80..=80, 91..=99, 110..=116, 119..=120];
+		assert_eq!(timing_of(&repeats(&late)), Some(Timing { chat: true, calls: true, hits: true }));
+		// without Roblox's textures there is no flash
+		assert_eq!(timing_of(&repeats(&[63..=70, 80..=80, 91..=99])), Some(Timing { chat: true, calls: true, hits: false }));
+		assert_eq!(timing_of(&repeats(&[])), None);
 	}
 
 	/// A glyph-scaled atlas starts every GUI on a whole pixel of its layout (a SurfaceGui drawn at 6 at glyph scale 1: every

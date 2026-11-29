@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use super::gui_files::GuiImage;
 use super::guis::{GuiKey, Members};
 use super::rur;
-use crate::scene::chrome::{Stretch, runs};
+use crate::scene::chrome::{Stretch, Timing, runs};
 use crate::scene::guis::{Gui, GuiKind};
 
 /// The frames one run of Roblox's own GUI draws at most ([`jobs`]), and their pixels together: what it writes for
@@ -88,8 +88,8 @@ pub(super) struct ChromeJob<'a> {
 	pub run: Option<(String, u32)>,
 }
 
-/// The fewest runs that draw `states` (in the frames' order): a state to come only with others.
-pub(super) fn jobs<'a>(mut states: Vec<ChromeState<'a>>) -> Vec<ChromeJob<'a>> {
+/// The fewest runs that draw `states` (in the frames' order) with a rur of `timing`: a state to come only with others.
+pub(super) fn jobs<'a>(mut states: Vec<ChromeState<'a>>, timing: Timing) -> Vec<ChromeJob<'a>> {
 	let mut jobs = Vec::new();
 	let Some(first) = states.first().map(|state| state.key) else {
 		return jobs;
@@ -110,7 +110,7 @@ pub(super) fn jobs<'a>(mut states: Vec<ChromeState<'a>>) -> Vec<ChromeJob<'a>> {
 			_ => None,
 		})
 		.collect();
-	let runs = runs(&stretches, most);
+	let runs = runs(&stretches, most, timing);
 	let mut together: Vec<Option<ChromeState>> = together.into_iter().map(Some).collect();
 	for run in runs {
 		let mut states: Vec<(ChromeState, u32)> = run.drawn.iter().filter_map(|&(index, frame)| Some((together.get_mut(index)?.take()?, frame))).collect();
@@ -208,7 +208,7 @@ mod tests {
 		// (what the frames to come show is told by the frames there are)
 		assert!(to_come.iter().zip(&clip[resolving..]).all(|((told, _), (key, _))| told == key));
 		let missing: HashSet<GuiKey> = clip[..resolving].iter().map(|(key, _)| *key).filter(|key| !have(key)).collect();
-		let jobs = jobs(states(&batch, &to_come, &missing, have));
+		let jobs = jobs(states(&batch, &to_come, &missing, have), Timing::default());
 		jobs.iter().map(|job| (job.states.len(), job.states.iter().filter(|(state, _)| state.wanted).count(), job.run.as_ref().map(|(_, frames)| *frames))).collect()
 	}
 
