@@ -169,3 +169,28 @@ test("a measured process tree reports its processes, the data they wrote and the
 	assert.equal(measured.leftRunning, 0);
 	fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("a tree measured in its own folder keeps its figures under a relative TMPDIR, and a run without them is an error, not zeros", { skip: process.platform !== "linux" }, async () => {
+	const dir = temp("relative-tmpdir");
+	const command = path.join(dir, "command");
+	for (const folder of [command, path.join(dir, "tmp")]) fs.mkdirSync(folder);
+	const script = path.join(dir, "write.mjs");
+	fs.writeFileSync(script, "import fs from 'node:fs';\nfs.writeFileSync('out.bin', Buffer.alloc(1 << 20, 1));\n");
+	const run = () => measure({ argv: [process.execPath, script], cwd: command, env: process.env, log: path.join(dir, "log.txt"), toolsDir: path.join(dir, "tools") });
+	const [cwd, tmpdir] = [process.cwd(), process.env.TMPDIR];
+	try {
+		// tmp/ is beside the command's folder, not in it: only a path resolved from here finds it
+		process.chdir(dir);
+		process.env.TMPDIR = "tmp";
+		const measured = await run();
+		assert.equal(measured.exitCode, 0);
+		assert.ok(measured.ioWriteBytes >= 1 << 20 && measured.pageFaults > 0 && measured.cpuMs > 0, `wrote ${measured.ioWriteBytes}, ${measured.pageFaults} faults, ${measured.cpuMs} ms`);
+		process.env.TMPDIR = path.join(dir, "missing");
+		await assert.rejects(run(), /without its figures/);
+	} finally {
+		process.chdir(cwd);
+		if (tmpdir === undefined) delete process.env.TMPDIR;
+		else process.env.TMPDIR = tmpdir;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});

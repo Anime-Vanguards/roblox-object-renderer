@@ -151,13 +151,30 @@ function ioField(text, name) {
 	return match ? Number(match[1]) : 0;
 }
 
+// Where the shell (Linux) or time (macOS) leaves the tree's totals. Absolute: the writer runs in the command's folder,
+// where a relative TMPDIR names another file than the one this process reads, and every figure would then read 0.
+function totalsFile() {
+	return path.resolve(os.tmpdir(), `resources-${process.pid}-${Date.now()}.txt`);
+}
+
+// The totals the writer left, removed once read. Without them the run has no figures: an error, as on Windows, rather
+// than zeros that pass every budget.
+function readTotals(file, ended) {
+	if (!fs.existsSync(file)) throw new Error(`tools/resources: the command ended (exit ${ended}) without its figures (${file})`);
+	const text = fs.readFileSync(file, "utf8");
+	fs.rmSync(file, { force: true });
+	return text;
+}
+
 async function measureLinux({ argv, cwd, env, log }) {
 	const ticks = Number(spawnSync("getconf", ["CLK_TCK"], { encoding: "utf8" }).stdout.trim()) || 100;
 	const pageSize = Number(spawnSync("getconf", ["PAGESIZE"], { encoding: "utf8" }).stdout.trim()) || 4096;
-	const totals = path.join(os.tmpdir(), `resources-${process.pid}-${Date.now()}.txt`);
+	const totals = totalsFile();
 	const out = fs.openSync(log, "w");
 	const started = performance.now();
-	// The shell's own stat and io, read once its command has been waited for: they then include the whole waited tree
+	// The shell's own stat and io, read once its command has been waited for: they then include the whole waited tree.
+	// The command and the totals path reach the shell only as data ("$@" and "$RESOURCES_TOTALS", both quoted), never
+	// as part of the script, so spaces or shell characters in a path are never split or run.
 	const script = '"$@"; status=$?; { cat /proc/$$/stat; echo; cat /proc/$$/io; } > "$RESOURCES_TOTALS" 2>/dev/null; exit $status';
 	const child = spawn("/bin/sh", ["-c", script, "resources", ...argv], { cwd, env: { ...env, RESOURCES_TOTALS: totals }, stdio: ["ignore", out, out] });
 	const seen = new Map();
@@ -192,8 +209,7 @@ async function measureLinux({ argv, cwd, env, log }) {
 	clearInterval(timer);
 	fs.closeSync(out);
 	const wallMs = performance.now() - started;
-	const text = fs.existsSync(totals) ? fs.readFileSync(totals, "utf8") : "";
-	fs.rmSync(totals, { force: true });
+	const text = readTotals(totals, code ?? signal);
 	const fields = statFields(text.split("\n")[0] || "");
 	// stat fields (from the state field, 0-based): 7 minflt 8 cminflt 9 majflt 10 cmajflt 11 utime 12 stime 13 cutime 14 cstime
 	const num = index => Number(fields[index] || 0);
@@ -273,7 +289,7 @@ function collect(root, parents) {
 }
 
 async function measureMac({ argv, cwd, env, log }) {
-	const totals = path.join(os.tmpdir(), `resources-${process.pid}-${Date.now()}.txt`);
+	const totals = totalsFile();
 	const out = fs.openSync(log, "w");
 	const started = performance.now();
 	const child = spawn("/usr/bin/time", ["-l", "-o", totals, ...argv], { cwd, env, stdio: ["ignore", out, out] });
@@ -297,8 +313,7 @@ async function measureMac({ argv, cwd, env, log }) {
 	clearInterval(timer);
 	fs.closeSync(out);
 	const wallMs = performance.now() - started;
-	const text = fs.existsSync(totals) ? fs.readFileSync(totals, "utf8") : "";
-	fs.rmSync(totals, { force: true });
+	const text = readTotals(totals, code ?? signal);
 	const value = label => Number((text.match(new RegExp(`(\\d+)\\s+${label}`)) || [0, 0])[1]);
 	const seconds = label => Number((text.match(new RegExp(`([\\d.]+)\\s+${label}`)) || [0, 0])[1]) * 1000;
 	return {
