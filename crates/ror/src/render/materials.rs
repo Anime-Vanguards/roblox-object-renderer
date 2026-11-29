@@ -13,10 +13,9 @@ pub const SHADING_FORCEFIELD: u32 = 3;
 pub const PLASTIC: u32 = 256;
 pub const NEON: u32 = 288;
 
-/// ForceField's radiance as a multiple of c² (c the part colour in 0..1): where its rim saturates
-/// the alpha at 1 (Transparency -1 and -2), white reads x = 1.92-1.94 and a ship model's green
-/// 1.91-1.93 · c² per channel at -2 and 0 EV (forcefield-basics; notes/render.md "ForceField").
-pub const FORCEFIELD_RADIANCE: f32 = 1.93;
+/// ForceField's radiance as a multiple of c² (c the part colour in 0..1): a client's own unit, light c²
+/// (render/bloom.rs LIGHT_CAP over LIGHT_AT_CAP; notes/render.md "ForceField").
+pub const FORCEFIELD_RADIANCE: f32 = 1.9375;
 
 /// Studs per tile of the built-in materials' textures (material-swatches: every pattern repeats
 /// every 8 studs).

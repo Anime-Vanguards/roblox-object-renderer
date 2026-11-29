@@ -589,33 +589,32 @@ fn local_lights(surface: Surface, world_position: vec3<f32>, n: vec3<f32>, v: ve
 
 // ForceField (notes/render.md "ForceField"): unlit, radiance `radiance` · c² (albedo is c²), blended
 // like other transparency in Roblox's gamma-2 space with an alpha of (1 - Transparency) times a glow,
-// capped at 1. The glow is the larger of a rim, rising below n·v 0.42 (forcefield-angles: single
-// quads turned 0-87°; the interior 0.052 also fits forcefield-blend's six backgrounds), and a
-// contact glow of the same shape within 0.27 studs (view depth) of the opaque surface behind
-// (forcefield-depth, -contact; forcefield-neon: a ship model's green quads at Transparency -0.5 and
-// 0.5 parallel to black, gray and green Neon at gaps of 0.03-3 studs, each quad within 0.8 of 255 on
-// average, where 0.3 left them 3.0 off, 14 at 0.1 studs: over bright Neon the glow's colour darkens
-// what shows through). TextureIDs only show as an animated band (forcefield-time), so the rest state
-// drawn here is untextured.
-const FORCEFIELD_ALPHA: f32 = 0.052;
-const FORCEFIELD_RIM_EDGE: f32 = 0.42;
-const FORCEFIELD_CONTACT_REACH: f32 = 0.27;
-const FORCEFIELD_GLOW_POWER: f32 = 1.7;
+// capped at 1: the square of the larger of a rim, 1 - 2 n·v, and a contact, 1 - 3 times the studs of view
+// depth to the opaque surface behind, and 0.05 at the least. Read in a Roblox client's scene target (0.747):
+// slabs turned 0-89 degrees over black and white (the square root of the alpha within 0.005 of 1 - 2 n·v), and
+// blocks 0.005-0.5 studs in front of a wall at 15-100 studs (rms 0.0007 in the alpha; 0.0065 as the glow^1.7
+// of 0.27 studs before). Both faces draw. TextureIDs only show as an animated band (forcefield-time), so the
+// rest state drawn here is untextured.
+const FORCEFIELD_ALPHA: f32 = 0.05;
+const FORCEFIELD_RIM: f32 = 2.0;
+const FORCEFIELD_CONTACT: f32 = 3.0;
 
 fn forcefield(albedo: vec3<f32>, radiance: f32, opacity: f32, n_dot_v: f32, gap: f32) -> vec4<f32> {
-	let rim = saturate(1.0 - n_dot_v / FORCEFIELD_RIM_EDGE);
-	let contact = saturate(1.0 - gap / FORCEFIELD_CONTACT_REACH);
-	let glow = pow(max(rim, contact), FORCEFIELD_GLOW_POWER);
-	let alpha = min(opacity * mix(FORCEFIELD_ALPHA, 1.0, glow), 1.0);
+	let glow = max(saturate(1.0 - n_dot_v * FORCEFIELD_RIM), saturate(1.0 - gap * FORCEFIELD_CONTACT));
+	let alpha = min(opacity * max(FORCEFIELD_ALPHA, glow * glow), 1.0);
 	return vec4<f32>(albedo * radiance, max(alpha, 0.0));
 }
 
 // The view-depth distance (studs) from a fragment to the opaque surface behind it: the projection is
-// reversed-Z infinite, depth = near / view depth (camera_position.w is near; nothing behind reads 0)
+// reversed-Z infinite, depth = near / view depth (camera_position.w is near; nothing behind reads 0). A
+// client keeps the depth behind as a 65535th of 500 studs, to the nearest (a 0.0076-stud step).
+const DEPTH_STEPS: f32 = 131.07;
+
 fn depth_gap(position: vec4<f32>) -> f32 {
-	let behind = textureLoad(scene_depth, vec2<i32>(position.xy), 0);
 	let near = frame.camera_position.w;
-	return near / max(behind, 1e-9) - near / max(position.z, 1e-9);
+	let behind = near / max(textureLoad(scene_depth, vec2<i32>(position.xy), 0), 1e-9);
+	let kept = select(behind, floor(behind * DEPTH_STEPS + 0.5) / DEPTH_STEPS, behind < 500.0);
+	return kept - near / max(position.z, 1e-9);
 }
 
 // Where a surface reads its material maps (shade_surface; the residency feedback, fs_residency): its

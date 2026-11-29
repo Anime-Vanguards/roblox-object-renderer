@@ -1000,6 +1000,15 @@ fn neon_emission(_color: Vec3) -> f32 {
 	25.75
 }
 
+/// Where a pixel's first sample lies, pixels from its middle (the standard places of 1, 2 and 4 samples).
+fn first_sample(samples: u32) -> (f32, f32) {
+	match samples {
+		4 => (-0.125, -0.375),
+		2 => (0.25, 0.25),
+		_ => (0.0, 0.0),
+	}
+}
+
 /// Studio's level of detail for effects far from the camera: 1 within 200 studs, falling linearly to
 /// 0 at 1,000. A beam keeps that share of its segments (at least a tenth; `beams::lod_segments`), an
 /// emitter that share of what it emits by Rate (`particles::quads`; bursts keep all).
@@ -6647,6 +6656,11 @@ impl Renderer {
 				timestamp_writes: profile.pass("scene depth"),
 				occlusion_query_set: None,
 			});
+			// a client's is the first of each pixel's samples (forcefield's contact on a wall 54 degrees off the
+			// view: 96 % of its pixels that sample's depth to the 16th bit, 49 % the middle's, 14 % the farthest's):
+			// the picture moved so that the pixel's middle is drawn where that sample lies
+			let (x, y) = first_sample(samples);
+			pass.set_viewport(-x, -y, render_width as f32, render_height as f32, 0.0, 1.0);
 			pass.set_bind_group(0, group, &[]);
 			for double_sided in [false, true] {
 				// (a pipeline no part in view draws with is not made: Pipelines::get)
