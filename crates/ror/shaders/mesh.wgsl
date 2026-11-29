@@ -56,6 +56,7 @@ const SOFT_SKY_OCCLUSION: f32 = 0.80;
 @group(1) @binding(2) var metalness_map: texture_2d<f32>;
 @group(1) @binding(3) var roughness_map: texture_2d<f32>;
 @group(1) @binding(4) var material_sampler: sampler;
+@group(1) @binding(7) var own_sampler: sampler;
 @group(1) @binding(5) var emissive_map: texture_2d<f32>;
 // The material maps' full sizes (texels): the mips are chosen by these, whatever levels of a map the
 // GPU holds (render::texture_files: a map whose finest levels no view samples is held without them)
@@ -318,18 +319,21 @@ fn wang_uv(uv: vec2<f32>) -> vec2<f32> {
 // The LOD of a read of a map of `size` texels with the derivatives `dx`, `dy`: the pixel's footprint is the
 // ellipse they span. A read along its long axis (anisotropic) takes its short axis' LOD, unless the long one
 // is more than ANISOTROPY times it (the sampler's clamp; render::ANISOTROPY); an `isotropic` one (a
-// MeshPart's or SpecialMesh's own texture) its long axis'. The derivatives' own lengths are that ellipse's
-// axes only where they stand square to each other, on surfaces turned away along the screen's axes
-// (fixtures/oblique-textures.luau).
+// MeshPart's or SpecialMesh's own texture, `own_texture`) the longer derivative's. The derivatives' own
+// lengths are that ellipse's axes only where they stand square to each other, on surfaces turned away along
+// the screen's axes (fixtures/oblique-textures.luau).
 const ANISOTROPY: f32 = 8.0;
 fn sampled_lod(size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, isotropic: bool) -> f32 {
 	let x = dx * size;
 	let y = dy * size;
 	let sum = dot(x, x) + dot(y, y);
+	if (isotropic) {
+		return 0.5 * log2(max(max(dot(x, x), dot(y, y)), 1e-16));
+	}
 	let area = abs(x.x * y.y - x.y * y.x);
 	let long = sqrt(max(0.5 * (sum + sqrt(max(sum * sum - 4.0 * area * area, 0.0))), 1e-16));
 	let short = max(area / long, 1e-8);
-	return log2(max(long / select(min(long / short, ANISOTROPY), 1.0, isotropic), 1e-8));
+	return log2(max(long / min(long / short, ANISOTROPY), 1e-8));
 }
 
 // Mip filtering as Studio's renders show it: the two levels around the LOD, the upper weighted
@@ -358,14 +362,11 @@ fn studio_mips(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, dx: vec2<f3
 	return mix(lower, upper, weight);
 }
 
-// A MeshPart's or SpecialMesh's own texture (TEX_ISOTROPIC) at `uv`: the same levels and weights, without
-// anisotropy. Its colour map alone, so the other maps' reads carry none of it.
+// A MeshPart's or SpecialMesh's own texture (TEX_ISOTROPIC) at `uv`: the sampler's own trilinear read, without
+// anisotropy (fixtures/oblique-textures.luau as SpecialMeshes: 91.6 % of a client's pixels within 2 of 255 so,
+// 69 % with `studio_mips`' levels and weights). Its colour map alone, so the other maps' reads carry none of it.
 fn own_texture(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
-	let lod = max(sampled_lod(material_info.sizes[0].xy, dx, dy, true), 0.0);
-	let level = floor(lod);
-	let lower = textureSampleLevel(color_map, material_sampler, uv, level);
-	let upper = textureSampleLevel(color_map, material_sampler, uv, level + 1.0);
-	return mix(lower, upper, saturate((lod - level - 0.25) * 2.0));
+	return textureSampleGrad(color_map, own_sampler, uv, dx, dy);
 }
 
 // A material map at `uv` (through the Wang atlas on Wang-tiled materials), or its two Organic layers

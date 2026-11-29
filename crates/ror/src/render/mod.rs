@@ -1629,6 +1629,8 @@ struct Defaults {
 	material_sampler: wgpu::Sampler,
 	/// The material sampler clamped at the edges (Decals)
 	clamped_sampler: wgpu::Sampler,
+	/// The same two without anisotropy (repeating, clamped): a MeshPart's or SpecialMesh's own texture's
+	own_samplers: [wgpu::Sampler; 2],
 	linear_sampler: wgpu::Sampler,
 	shadow_sampler: wgpu::Sampler,
 	brdf_lut: wgpu::TextureView,
@@ -2500,6 +2502,17 @@ impl Renderer {
 			anisotropy_clamp: ANISOTROPY,
 			..Default::default()
 		});
+		let own_samplers = [wgpu::AddressMode::Repeat, wgpu::AddressMode::ClampToEdge].map(|mode| {
+			device.create_sampler(&wgpu::SamplerDescriptor {
+				label: Some("a part's own texture"),
+				address_mode_u: mode,
+				address_mode_v: mode,
+				mag_filter: wgpu::FilterMode::Linear,
+				min_filter: wgpu::FilterMode::Linear,
+				mipmap_filter: wgpu::FilterMode::Linear,
+				..Default::default()
+			})
+		});
 		let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
 			label: Some("linear"),
 			mag_filter: wgpu::FilterMode::Linear,
@@ -2609,6 +2622,7 @@ impl Renderer {
 			black: black.into(),
 			material_sampler,
 			clamped_sampler,
+			own_samplers,
 			linear_sampler,
 			shadow_sampler,
 			brdf_lut: brdf_texture.create_view(&Default::default()),
@@ -3646,6 +3660,7 @@ impl Renderer {
 				wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(if material.clamped { &self.defaults.clamped_sampler } else { &self.defaults.material_sampler }) },
 				wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&views[4]) },
 				wgpu::BindGroupEntry { binding: 6, resource: material.info.as_entire_binding() },
+				wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&self.defaults.own_samplers[material.clamped as usize]) },
 			],
 		});
 		*group = Some((bases, made.clone()));

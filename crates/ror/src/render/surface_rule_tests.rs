@@ -1,6 +1,7 @@
 //! Rules of surfaces as a Roblox client draws them, on a scene each that needs no Roblox content: how far a
 //! texture's footprint on a tilted surface is read (notes/materials.md "Texture footprints"), what the ambient
-//! occlusion is on (notes/render.md "Ambient occlusion") and how large a classic head is ("Parts").
+//! occlusion is on (notes/render.md "Ambient occlusion"), how large a classic head is ("Parts") and how opaque a
+//! ForceField is ("ForceField").
 
 use super::*;
 use crate::scene::build::{ModelBuilder, PartSpec};
@@ -121,14 +122,15 @@ fn a_footprint_is_its_ellipse_and_a_part_s_own_texture_reads_its_long_axis() {
 		model.child(part, InstanceBuilder::new("Decal").with_property("Texture", ContentId::from(texture.as_str())).with_property("Face", Enum::from_u32(5)));
 		let decal = middle(model);
 		assert!(decal > 110, "a Decal tilted about {about} degrees reads level 0: {decal}");
-		// a MeshPart's TextureContent reads the long axis' level: 1
+		// a MeshPart's TextureContent reads the long axis' level, 1, as near as the adapter's own level goes: on the
+		// diagonals some take the longer derivative's, 0.65 (a software adapter 26 of 255, a GPU under 20)
 		let mut model = ModelBuilder::new("TextureContent");
 		let part = model.part(&PartSpec { class: "MeshPart", cframe: tilted(about), size: Vec3::new(4.0, 4.0, 0.05), cast_shadow: false, ..Default::default() });
 		model.set(part, "MeshContent", Content::from_uri(quad.as_str()));
 		model.set(part, "InitialSize", Vector3::new(4.0, 4.0, 0.05));
 		model.set(part, "TextureContent", Content::from_uri(texture.as_str()));
 		let own = middle(model);
-		assert!(own < 20, "a MeshPart's own texture tilted about {about} degrees reads level 1: {own}");
+		assert!(own < if about == 0.0 { 20 } else { 64 }, "a MeshPart's own texture tilted about {about} degrees reads level 1: {own}");
 	}
 }
 
@@ -157,3 +159,61 @@ fn decals_take_no_ambient_occlusion() {
 	assert!((at(&covered, near, 90) - at(&covered, far, 90)).abs() <= 1, "the Decal on it does not: {} against {}", at(&covered, near, 90), at(&covered, far, 90));
 }
 
+/// What a ForceField of `gray` shows over black through layers of these alphas, as the gray of a SmoothPlastic part
+/// under `flat`'s Ambient that shows the same: √(1.9375) c times what they cover, over √(1.9815 · 0.5²).
+fn forcefield_gray(gray: f32, alphas: &[f32]) -> f32 {
+	let covered = 1.0 - alphas.iter().map(|alpha| 1.0 - alpha).product::<f32>();
+	gray * covered * (1.9375f32 / (1.9815 * 0.25)).sqrt()
+}
+
+#[test]
+fn a_forcefield_is_as_opaque_as_its_rim_and_its_contact_squared() {
+	let rules = Rules::new("forcefield");
+	let reference = |gray: f32| {
+		let mut model = ModelBuilder::new("Reference");
+		let channel = gray.round().clamp(0.0, 255.0) as u8;
+		model.part(&PartSpec { name: "Tile".into(), size: Vec3::new(40.0, 40.0, 1.0), color: [channel; 3], material: 272, ..Default::default() });
+		at(&rules.flat(model, [0.0, 0.0, -20.0], [0.0; 3], 50.0), 160, 90)
+	};
+	// a slab far off, turned from the view: both faces at 1 - 2 n·v, squared, 0.05 at the least
+	for (degrees, n_dot_v) in [(0.0f32, 1.0f32), (70.0, 0.34202), (80.0, 0.17365)] {
+		let mut model = ModelBuilder::new("Slab");
+		model.part(&PartSpec { name: "Slab".into(), cframe: Affine3A::from_rotation_y(degrees.to_radians()), size: Vec3::new(8.0, 8.0, 0.05), color: [128; 3], material: 1584, cast_shadow: false, ..Default::default() });
+		let alpha = (1.0 - 2.0 * n_dot_v).max(0.0).powi(2).max(0.05);
+		let (shown, expected) = (at(&rules.flat(model, [0.0, 0.0, -200.0], [0.0; 3], 4.0), 160, 90), reference(forcefield_gray(128.0, &[alpha; 2])));
+		assert!((shown - expected).abs() <= 2, "a slab turned {degrees} degrees shows {shown}, {expected} expected");
+	}
+	// slabs facing the eye before a black wall on a step of the kept depth (2622 of 131.07 a stud): 1 - 3 gaps, squared
+	let wall = 2622.0 / 131.07;
+	for gap in [0.1f32, 0.2, 0.28] {
+		let mut model = ModelBuilder::new("Contact");
+		model.part(&PartSpec { name: "Wall".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, wall + 0.5)), size: Vec3::new(40.0, 40.0, 1.0), color: [0; 3], material: 288, cast_shadow: false, ..Default::default() });
+		model.part(&PartSpec { name: "Slab".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, wall - gap - 0.025)), size: Vec3::new(8.0, 8.0, 0.05), color: [128; 3], material: 1584, cast_shadow: false, ..Default::default() });
+		let alphas = [gap + 0.05, gap].map(|gap| (1.0 - 3.0 * gap).max(0.0).powi(2).max(0.05));
+		let (shown, expected) = (at(&rules.flat(model, [0.0; 3], [0.0, 0.0, wall], 50.0), 160, 90), reference(forcefield_gray(128.0, &alphas)));
+		assert!((shown - expected).abs() <= 2, "a slab {gap} studs before a wall shows {shown}, {expected} expected");
+	}
+}
+
+#[test]
+fn a_part_s_own_texture_blends_its_levels() {
+	let rules = Rules::new("own");
+	let texture = rules.file("levels.dds", &white_then_black());
+	let quad = rules.file("quad.mesh", &vertex_colour_tests::quad_mesh([255; 4]));
+	// 4 studs of 128 texels facing the eye from where a pixel is `texels` of them: between level 0 (white) and level
+	// 1 (black) by the base-2 logarithm
+	for texels in [1.0f32, 1.19, 1.41, 1.68, 2.0] {
+		let distance = 180.0 / (2.0 * 10f32.to_radians().tan() * 32.0 / texels);
+		let mut model = ModelBuilder::new("TextureContent");
+		let part = model.part(&PartSpec { class: "MeshPart", size: Vec3::new(4.0, 4.0, 0.05), cast_shadow: false, ..Default::default() });
+		model.set(part, "MeshContent", Content::from_uri(quad.as_str()));
+		model.set(part, "InitialSize", Vector3::new(4.0, 4.0, 0.05));
+		model.set(part, "TextureContent", Content::from_uri(texture.as_str()));
+		let shown = at(&rules.flat(model, [0.0, 0.0, -distance], [0.0; 3], 20.0), 160, 90);
+		let mut model = ModelBuilder::new("Reference");
+		let channel = (255.0 * (1.0 - texels.log2())).round().clamp(0.0, 255.0) as u8;
+		model.part(&PartSpec { name: "Tile".into(), size: Vec3::new(4.0, 4.0, 0.05), color: [channel; 3], material: 272, cast_shadow: false, ..Default::default() });
+		let expected = at(&rules.flat(model, [0.0, 0.0, -distance], [0.0; 3], 20.0), 160, 90);
+		assert!((shown - expected).abs() <= 2, "{texels} texels a pixel: {shown}, {expected} expected");
+	}
+}

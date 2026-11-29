@@ -425,6 +425,8 @@ impl Pipelines {
 				texture_entry(5, wgpu::TextureViewDimension::D2, float),
 				// each map's full size (mesh.wgsl MaterialInfo)
 				buffer_entry(6, wgpu::BufferBindingType::Uniform),
+				// a part's own texture's, without anisotropy
+				sampler_entry(7, wgpu::SamplerBindingType::Filtering),
 			],
 		});
 		let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
