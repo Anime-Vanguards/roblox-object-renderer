@@ -62,6 +62,7 @@ A `MeshPart`'s `TextureID` / `TextureContent` and a `SpecialMesh`'s `TextureId` 
 ## Decals and Textures
 
 - Rendered on their assigned face using the host part's lighting, tinted by `Color3` and `Transparency`, and ordered per face by `ZIndex`. `Texture` tiles via `StudsPerTileU` / `StudsPerTileV` and offsets.
+- **Filtering:** Material, `SurfaceAppearance`, `Decal` and `Texture` maps are read with up to 8 times anisotropy, a pixel's footprint being the ellipse its derivatives span, as the Roblox engine does. *Verification:* `fixtures/oblique-textures.luau` in a Roblox 0.747 client (quality level 21): panels tilted 50 to 78 degrees every way under a fine noise texture, 87-89 % of pixels within 2 of 255 for `Decal`s and `Texture`s where no occlusion falls (66-68 % before); what remains is the GPU's own choice of level on such surfaces.
 - **`Decal.UVOffset` and `UVScale`:** Map face UVs as `uv * UVScale + UVOffset`, clipped to the face bounds (e.g., `UVScale = (2, 2)` confines the image to the top-left quarter; `UVOffset = (0.25, 0)` shifts it left by a quarter).
 - On `MeshPart`s and `SpecialMesh`es, decals follow per-mesh projection rules implemented in `fs_decal` (`shaders/mesh.wgsl`) and `render/mod.rs`.
 

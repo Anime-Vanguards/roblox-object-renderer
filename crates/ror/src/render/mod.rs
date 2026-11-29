@@ -961,6 +961,10 @@ const HEAD_MESH: &str = "rbxasset://avatar/heads/head.mesh";
 /// 0.958 and 0.962 (a Roblox client, 0.747: ten sizes and Scales from the front and the side, 0.798-0.801
 /// on both axes).
 const HEAD_SCALE: f32 = 0.8;
+/// How much longer than wide a surface's texture footprint is read (mesh.wgsl ANISOTROPY too): a texture of one
+/// level of grey a mip on Decals tilted 50-78 degrees reads 7.1 of 255 off a client's at 8, 7.6 at 7, 7.5 at 9,
+/// 8.1 at 16 (fixtures/oblique-textures.luau)
+const ANISOTROPY: u16 = 8;
 
 /// Neon emits 25.75 · c⁴ per channel (c the colour in 0..1), unlit (notes/render.md "Neon"); the
 /// shader squares the instance colour (c²), this is the multiplier. 3 % over the first 25 fit:
@@ -2411,7 +2415,7 @@ impl Renderer {
 			mag_filter: wgpu::FilterMode::Linear,
 			min_filter: wgpu::FilterMode::Linear,
 			mipmap_filter: wgpu::FilterMode::Linear,
-			anisotropy_clamp: 16,
+			anisotropy_clamp: ANISOTROPY,
 			..Default::default()
 		});
 		let clamped_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2421,7 +2425,7 @@ impl Renderer {
 			mag_filter: wgpu::FilterMode::Linear,
 			min_filter: wgpu::FilterMode::Linear,
 			mipmap_filter: wgpu::FilterMode::Linear,
-			anisotropy_clamp: 16,
+			anisotropy_clamp: ANISOTROPY,
 			..Default::default()
 		});
 		let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {

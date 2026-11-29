@@ -309,6 +309,22 @@ fn wang_uv(uv: vec2<f32>) -> vec2<f32> {
 	return (atlas + cells - cell) * 0.25;
 }
 
+// The LOD of an anisotropic read of a map of `size` texels with the derivatives `dx`, `dy`: the pixel's
+// footprint is the ellipse they span, its short axis the LOD unless the long one is more than ANISOTROPY
+// times it (the sampler's clamp; render::ANISOTROPY). The derivatives' own lengths are that ellipse's axes
+// only where they stand square to each other, on surfaces turned away along the screen's axes
+// (fixtures/oblique-textures.luau).
+const ANISOTROPY: f32 = 8.0;
+fn sampled_lod(size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> f32 {
+	let x = dx * size;
+	let y = dy * size;
+	let sum = dot(x, x) + dot(y, y);
+	let area = abs(x.x * y.y - x.y * y.x);
+	let long = sqrt(max(0.5 * (sum + sqrt(max(sum * sum - 4.0 * area * area, 0.0))), 1e-16));
+	let short = max(area / long, 1e-8);
+	return log2(max(long / min(long / short, ANISOTROPY), 1e-8));
+}
+
 // Mip filtering as Studio's renders show it: the two levels around the LOD, the upper weighted
 // 2 (f - 0.25) clamped to 0..1 for the LOD's fraction f (a narrowed trilinear blend). material-zoom
 // (slabs straight down from 6 to 96 studs) against ror's own levels: Studio shows level 0.60-0.71 at
@@ -319,12 +335,7 @@ fn wang_uv(uv: vec2<f32>) -> vec2<f32> {
 // level is read at its whole LOD (gradients scaled to it, anisotropic filtering kept) and mixed by
 // hand.
 fn studio_mips(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
-	let x = length(dx * size);
-	let y = length(dy * size);
-	let major = max(x, y);
-	let minor = max(min(x, y), 1e-8);
-	// the anisotropic LOD: the major axis over the anisotropy (at most 16, the sampler's clamp)
-	let lod = log2(max(major / min(major / minor, 16.0), 1e-8));
+	let lod = sampled_lod(size, dx, dy);
 	if (lod <= 0.0) {
 		return textureSampleGrad(map, material_sampler, uv, dx, dy);
 	}
@@ -1542,12 +1553,7 @@ fn record_level(slot: u32, size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) {
 	if (slot == 0u) {
 		return;
 	}
-	// studio_mips' LOD
-	let x = length(dx * size);
-	let y = length(dy * size);
-	let major = max(x, y);
-	let minor = max(min(x, y), 1e-8);
-	let lod = log2(max(major / min(major / minor, 16.0), 1e-8));
+	let lod = sampled_lod(size, dx, dy);
 	// level 0 too where the LOD is no number
 	let level = select(0u, u32(min(floor(lod), 31.0)), lod > 0.0);
 	let code = 32u - level;

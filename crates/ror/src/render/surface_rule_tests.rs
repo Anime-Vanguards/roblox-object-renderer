@@ -5,7 +5,7 @@
 use super::*;
 use crate::scene::build::{ModelBuilder, PartSpec};
 use rbx_dom_weak::InstanceBuilder;
-use rbx_dom_weak::types::{Enum, Vector3};
+use rbx_dom_weak::types::{ContentId, Enum, Vector3};
 
 struct Rules {
 	renderer: Renderer,
@@ -19,6 +19,12 @@ impl Rules {
 		let gpu = crate::render::test_gpu();
 		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
 		Self { renderer: Renderer::new(gpu, assets).expect("a renderer"), state }
+	}
+
+	fn file(&self, name: &str, bytes: &[u8]) -> String {
+		let path = self.state.join(name);
+		std::fs::write(&path, bytes).unwrap();
+		format!("file:///{}", path.display().to_string().replace('\\', "/"))
 	}
 
 	/// `model` under Ambient alone, from `eye` towards `target`: its 320 x 180 picture's red channel.
@@ -43,6 +49,22 @@ impl Drop for Rules {
 
 fn at(picture: &[u8], x: usize, y: usize) -> i32 {
 	picture[y * 320 + x] as i32
+}
+
+/// An uncompressed DDS file, 128 texels a side, level 0 white and every other level black.
+fn white_then_black() -> Vec<u8> {
+	let mut bytes = b"DDS ".to_vec();
+	let mut word = |value: u32| bytes.extend_from_slice(&value.to_le_bytes());
+	[124, 0x2_100f, 128, 128, 512, 0, 8].into_iter().for_each(&mut word);
+	(0..11).for_each(|_| word(0));
+	[32, 0x41, 0, 32, 0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000].into_iter().for_each(&mut word);
+	[0x40_1008, 0, 0, 0, 0].into_iter().for_each(&mut word);
+	for level in 0..8 {
+		let side = 128usize >> level;
+		let texel = if level == 0 { [255u8; 4] } else { [0, 0, 0, 255] };
+		bytes.extend(std::iter::repeat_n(texel, side * side).flatten());
+	}
+	bytes
 }
 
 #[test]
@@ -78,3 +100,26 @@ fn a_classic_head_is_0_8_of_its_mesh() {
 	assert!((across - 1.1975 * stud(20.0)).abs() <= 1.5, "{across} pixels across, {} expected", 1.1975 * stud(20.0));
 	assert!((tall - 1.2025 * stud(19.5)).abs() <= 2.5, "{tall} pixels tall, {} expected", 1.2025 * stud(19.5));
 }
+
+#[test]
+fn a_footprint_is_its_ellipse() {
+	let rules = Rules::new("footprints");
+	let texture = rules.file("levels.dds", &white_then_black());
+	// 4 studs of 128 texels from where a stud is 45 pixels, 0.7 texels a pixel facing on, tilted 70 degrees about an
+	// axis: the footprint is an ellipse of 0.7 by 2.1 texels, its axes along the screen's (`0`) or the diagonals' (`45`)
+	let distance = 180.0 / (2.0 * 10f32.to_radians().tan() * 45.25);
+	let tilted = |about: f32| {
+		let (sin, cos) = about.to_radians().sin_cos();
+		Affine3A::from_axis_angle(Vec3::new(cos, sin, 0.0), 70f32.to_radians())
+	};
+	let middle = |model: ModelBuilder| at(&rules.flat(model, [0.0, 0.0, -distance], [0.0; 3], 20.0), 160, 90);
+	for about in [0.0, 45.0, 20.0, 70.0] {
+		// a Decal reads along the long axis: level 0
+		let mut model = ModelBuilder::new("Decal");
+		let part = model.part(&PartSpec { cframe: tilted(about), size: Vec3::new(4.0, 4.0, 0.05), color: [0; 3], cast_shadow: false, ..Default::default() });
+		model.child(part, InstanceBuilder::new("Decal").with_property("Texture", ContentId::from(texture.as_str())).with_property("Face", Enum::from_u32(5)));
+		let decal = middle(model);
+		assert!(decal > 110, "a Decal tilted about {about} degrees reads level 0: {decal}");
+	}
+}
+
