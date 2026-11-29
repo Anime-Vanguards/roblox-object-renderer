@@ -243,13 +243,13 @@ impl Chrome {
 	}
 
 	/// Where the top bar's band right of Roblox's buttons starts at the moment (GuiService.TopbarInset's left edge, where
-	/// a TopbarSafeInsets ScreenGui is laid out; rur's chrome::band_start): 164, 120 with chat off, 0 on a gamepad, which
+	/// a TopbarSafeInsets ScreenGui is laid out): where the Unibar's right edge was a frame before, 164, 120 with chat off and
+	/// between them while it moves (19 calls, alone and in trains, frame by frame in two 0.747 clients); 0 on a gamepad, which
 	/// shows no buttons.
 	pub fn band_start(&self) -> f32 {
 		match self.device {
 			Device::Gamepad => 0.0,
-			_ if self.on(Switch::Chat) => 164.0,
-			_ => 120.0,
+			_ => self.unibar(1).edge() as f32,
 		}
 	}
 
@@ -1289,7 +1289,16 @@ pub(crate) mod tests {
 	fn the_band_follows_chat_and_the_device() {
 		let mut chrome = chrome();
 		assert_eq!(chrome.band_start(), 164.0);
-		chrome.turns.push((3, Switch::Chat, false));
+		// (a frame after the Unibar)
+		for (before, off, on) in [(0, 164.0, 120.0), (1, 164.0, 120.0), (2, 138.0, 145.0), (4, 128.0, 155.0), (9, 120.0, 163.0)] {
+			chrome.turns = vec![(before, Switch::Chat, false)];
+			chrome.switches[0] = true;
+			assert_eq!(chrome.band_start(), off, "{before} frames after chat is turned off");
+			chrome.turns = vec![(before, Switch::Chat, true)];
+			chrome.switches[0] = false;
+			assert_eq!(chrome.band_start(), on, "{before} frames after chat is turned on");
+		}
+		chrome.turns = vec![(9, Switch::Chat, false)];
 		chrome.device = Device::Gamepad;
 		assert_eq!(chrome.band_start(), 0.0);
 	}
