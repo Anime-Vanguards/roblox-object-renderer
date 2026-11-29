@@ -488,73 +488,31 @@ pub struct DirectLight {
 	pub strength: Vec3,
 }
 
-/// The sun's strength per channel by ClockTime from 5.25 to 18.75, whether it is up or not yet: it
-/// comes up within half an hour of sunrise, yellow first (blue from 6.15 to 6.5), and goes down within
-/// half an hour before sunset, by the time, not the sun's height (light-night-sky, light-night-terms,
-/// light-night-twilight: a white wall facing -Z over the noon sun's, every 0.05 hours; 6.25 at
-/// latitudes 0, 30 and 60 alike, the sun 3.0-3.7 degrees up); below the horizon it still lights what
-/// faces it, little.
-const SUN_STRENGTH: [(f32, [f32; 3]); 31] = [
-	(5.25, [0.008, 0.008, 0.008]),
-	(5.4, [0.007, 0.007, 0.007]),
-	(5.5, [0.005, 0.005, 0.005]),
-	(5.75, [0.002, 0.002, 0.002]),
-	(6.0, [0.0, 0.0, 0.0]),
-	(6.05, [0.105, 0.105, 0.0]),
-	(6.1, [0.41, 0.41, 0.0]),
-	(6.15, [0.663, 0.663, 0.005]),
-	(6.2, [0.707, 0.707, 0.042]),
-	(6.25, [0.752, 0.752, 0.113]),
-	(6.3, [0.801, 0.801, 0.221]),
-	(6.35, [0.849, 0.849, 0.364]),
-	(6.4, [0.896, 0.896, 0.538]),
-	(6.45, [0.953, 0.953, 0.752]),
-	(6.5, [1.0, 1.0, 1.0]),
-	(17.5, [1.0, 1.0, 1.0]),
-	(17.55, [0.688, 0.688, 0.672]),
-	(17.6, [0.427, 0.427, 0.409]),
-	(17.65, [0.233, 0.233, 0.216]),
-	(17.7, [0.097, 0.097, 0.081]),
-	(17.75, [0.018, 0.018, 0.011]),
-	(17.8, [0.018, 0.014, 0.008]),
-	(17.85, [0.018, 0.011, 0.008]),
-	(17.9, [0.018, 0.008, 0.007]),
-	(17.95, [0.018, 0.007, 0.005]),
-	(18.0, [0.018, 0.005, 0.005]),
-	(18.25, [0.018, 0.011, 0.011]),
-	(18.5, [0.018, 0.018, 0.018]),
-	(18.6, [0.020, 0.020, 0.020]),
-	(18.7, [0.020, 0.020, 0.020]),
-	(18.75, [0.020, 0.020, 0.020]),
+/// The directional light's strength per channel by ClockTime, as its square root (a display value), linear
+/// between, round the clock, whatever the light's height or the latitude. Read in a Roblox client's scene
+/// target (0.747: a white plate turned to the light at 64 ClockTimes, against the same at noon, every value the
+/// keys' to 0.0001): yellow first at sunrise, the half hour's blue a quarter hour behind; 2/15 in the evening,
+/// rising to 4/15 at midnight and falling to 2/15 at 5, none at 6.
+const LIGHT_STRENGTH: [(f32, [f32; 3]); 10] = [
+	(0.0, [4.0 / 15.0; 3]),
+	(5.0, [2.0 / 15.0; 3]),
+	(6.0, [0.0; 3]),
+	(6.125, [0.8, 0.8, 0.0]),
+	(6.5, [1.0; 3]),
+	(17.5, [1.0; 3]),
+	(17.75, [2.0 / 15.0, 2.0 / 15.0, 0.1]),
+	(18.0, [2.0 / 15.0, 1.0 / 15.0, 1.0 / 15.0]),
+	(18.5, [2.0 / 15.0; 3]),
+	(24.0, [4.0 / 15.0; 3]),
 ];
-/// The moon's strength by ClockTime from 19.375 to 4.625 (hours past 19.375; 24 + the morning
-/// hours): it follows the time, not the moon's height, the evening a little brighter than the
-/// morning (light-night, light-night-twilight: white floors and walls over ror's; at midnight
-/// 0.071-0.073 at latitudes -30, 0, 23.5 and 60, the moon 36 to 90 degrees up).
-const MOON_STRENGTH: [(f32, f32); 14] = [
-	(19.375, 0.026),
-	(19.75, 0.029),
-	(20.0, 0.0298),
-	(21.0, 0.0383),
-	(22.0, 0.0485),
-	(23.0, 0.0586),
-	(24.0, 0.0714),
-	(25.0, 0.0578),
-	(26.0, 0.0465),
-	(27.0, 0.0351),
-	(28.0, 0.0263),
-	(28.25, 0.025),
-	(28.5, 0.023),
-	(28.625, 0.023),
-];
-/// With the sky's light on, the night is lit at this much of Brightness · EnvironmentDiffuseScale²
-/// from the moon's direction, whatever the hour, when the moon alone gives less, the dimmed sun too
-/// (light-night-terms, -twilight: a white wall's light with it over without it, 0.206 ± 0.003 from
-/// 19.5 to 4.5 and from 5.3 to 6 and 17.75 to 18.7 at the default Lighting, where the sky specular
-/// keeps 0.961 of the noon sun's; 0.052-0.068 at EnvironmentDiffuseScale 0.5, 0.206 · 0.25 = 0.052,
-/// the moon alone 0.072 at midnight; white, shadowing as the sun, ColorShift_Top tinting it; none of
-/// it from Ambient, OutdoorAmbient or EnvironmentSpecularScale).
-const NIGHT_SKY_LIGHT: f32 = 0.214;
+/// With the sky's light on, the light is at least this much of EnvironmentDiffuseScale (as its square root),
+/// whatever the hour (the client's: 0.21775-0.21777 of noon's at 0, 4.5, 5.75, 18, 18.5 and 20 o'clock at
+/// EnvironmentDiffuseScale 1); white, shadowing as the sun, ColorShift_Top tinting it; none of it from
+/// Ambient, OutdoorAmbient or EnvironmentSpecularScale (light-night-terms, -twilight).
+const NIGHT_SKY_LIGHT: f32 = 7.0 / 15.0;
+/// The sun lights from this ClockTime to as long before midnight, below the horizon at either end, the moon
+/// the rest (the client: the moon at 4.6875 and 19.3125, the sun at 4.75 and 19.25, at latitudes 0 and 45).
+const SUN_FROM: f32 = 4.70;
 
 fn table(points: &[(f32, f32)], at: f32) -> f32 {
 	let next = points.iter().position(|&(time, _)| time >= at).unwrap_or(points.len() - 1);
@@ -574,25 +532,19 @@ fn table3(points: &[(f32, [f32; 3])], at: f32) -> Vec3 {
 	Vec3::from(v0).lerp(Vec3::from(v1), ((at - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0))
 }
 
-/// Lighting's directional light at a ClockTime and latitude with EnvironmentDiffuseScale
-/// `diffuse_scale`: the sun from 5.25 to 18.75 (below the horizon at either end), the moon from
-/// 19.375 to 4.625, nothing between (light-night-twilight: neither lights a white ball or wall from
-/// 4.75 to 5.2 and 18.8 to 19.25, the moon at 4.5 and 19.5, the sun below the horizon at 5.3 and 18.7).
-pub fn direct_light(clock_time: f32, latitude_degrees: f32, diffuse_scale: f32) -> DirectLight {
-	let hours = clock_time.rem_euclid(24.0);
-	let night_sky = Vec3::splat(NIGHT_SKY_LIGHT * diffuse_scale.clamp(0.0, 1.0).powi(2));
-	if (5.25..18.75).contains(&hours) {
-		return DirectLight { direction: sun_direction(clock_time, latitude_degrees), strength: table3(&SUN_STRENGTH, hours).max(night_sky) };
-	}
-	let since = if hours < 12.0 { hours + 24.0 } else { hours };
-	if MOON_HOURS.contains(&since) {
-		return DirectLight { direction: moon_direction(clock_time, latitude_degrees), strength: Vec3::splat(table(&MOON_STRENGTH, since)).max(night_sky) };
-	}
-	DirectLight { direction: moon_direction(clock_time, latitude_degrees), strength: Vec3::ZERO }
+/// Whether the moon is Lighting's directional light at a ClockTime in 0-24.
+fn moonlit(hours: f32) -> bool {
+	!(SUN_FROM..24.0 - SUN_FROM).contains(&hours)
 }
 
-/// The moon's hours, 19.375 to 4.625 o'clock (the morning's counted on past 24).
-const MOON_HOURS: std::ops::Range<f32> = 19.375..28.625;
+/// Lighting's directional light at a ClockTime and latitude with EnvironmentDiffuseScale
+/// `diffuse_scale`: towards the sun or the moon, and its strength.
+pub fn direct_light(clock_time: f32, latitude_degrees: f32, diffuse_scale: f32) -> DirectLight {
+	let hours = clock_time.rem_euclid(24.0);
+	let shown = table3(&LIGHT_STRENGTH, hours).max(Vec3::splat(NIGHT_SKY_LIGHT * diffuse_scale.clamp(0.0, 1.0)));
+	let direction = if moonlit(hours) { moon_direction(clock_time, latitude_degrees) } else { sun_direction(clock_time, latitude_degrees) };
+	DirectLight { direction, strength: shown * shown }
+}
 
 /// A ViewportFrame's light in Lighting's units (notes/render.md "ViewportFrames"): a white surface
 /// facing a `LightColor` c reaches VIEWPORT_LIGHT · c², its `Ambient` a gives the flat ambient
@@ -645,82 +597,66 @@ pub fn viewport_neon() -> f32 {
 }
 
 /// Where the Atmosphere's glare sits and how bright it is as a share of the day's, per channel, at a
-/// ClockTime and latitude: about the sun, at the sun's strength by the hour ([`SUN_STRENGTH`]) but
+/// ClockTime and latitude: about the sun, at the sun's strength by the hour ([`LIGHT_STRENGTH`]) but
 /// never below [`GLARE_NIGHT`], and about the moon at [`GLARE_NIGHT`] in the moon's hours
 /// (atmosphere-sky, atmosphere-night-glare: a dark skybox under haze, Decay (1, 0.5, 0); the red,
 /// even, reads the sun's table to 0.003 at 17.6, 6.1, 6.25 and 6.4; the glare about the moon from
 /// 19.5 to 4.5, about the sun below the horizon at 4.75-5.5 and 18-19.25, at latitudes 0 and 45).
 pub fn glare_light(clock_time: f32, latitude_degrees: f32) -> (Vec3, Vec3) {
 	let hours = clock_time.rem_euclid(24.0);
-	let night = Vec3::splat(GLARE_NIGHT);
-	let since = if hours < 12.0 { hours + 24.0 } else { hours };
-	if MOON_HOURS.contains(&since) {
-		return (moon_direction(clock_time, latitude_degrees), night);
-	}
-	let strength = if (5.25..18.75).contains(&hours) { table3(&SUN_STRENGTH, hours) } else { Vec3::ZERO };
-	(sun_direction(clock_time, latitude_degrees), strength.max(night))
+	let shown = table3(&LIGHT_STRENGTH, hours);
+	let strength = (shown * shown).max(Vec3::splat(GLARE_NIGHT));
+	(if moonlit(hours) { moon_direction(clock_time, latitude_degrees) } else { sun_direction(clock_time, latitude_degrees) }, strength)
 }
 
-/// Studio tints the skybox by the time of day, from a colour above to one below the horizon (sky-time,
-/// sky-night, sky-elements dim: a white skybox per channel; a ball lit by the sky alone follows it):
-/// none from 6.5 to 17.5, orange at dawn and dusk, purple near the horizon early in the night.
-/// (ClockTime, above, below) as display (√) multipliers, linear between, round the clock; fitted to
-/// every sky pixel within 0.002 rms ([`tint_at`] blends them).
-const SKY_TINT: [(f32, [f32; 3], [f32; 3]); 28] = [
-	(0.0, [0.202, 0.202, 0.202], [0.093, 0.093, 0.093]),
-	(2.0, [0.147, 0.147, 0.147], [0.162, 0.162, 0.162]),
-	(4.0, [0.086, 0.086, 0.084], [0.207, 0.207, 0.278]),
-	(4.5, [0.123, 0.124, 0.139], [0.271, 0.238, 0.284]),
-	(5.0, [0.159, 0.163, 0.192], [0.334, 0.267, 0.291]),
-	(5.25, [0.227, 0.202, 0.143], [0.365, 0.283, 0.295]),
-	(5.5, [0.294, 0.246, 0.099], [0.397, 0.297, 0.296]),
-	(5.75, [0.295, 0.248, 0.097], [0.348, 0.248, 0.297]),
-	(6.0, [0.296, 0.249, 0.099], [0.296, 0.197, 0.296]),
-	(6.125, [0.473, 0.436, 0.322], [0.473, 0.398, 0.472]),
-	(6.25, [0.649, 0.624, 0.549], [0.649, 0.598, 0.647]),
-	(6.375, [0.830, 0.816, 0.774], [0.830, 0.802, 0.829]),
-	(6.5, [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]),
-	(17.5, [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]),
-	(17.625, [0.879, 0.830, 0.786], [0.851, 0.830, 0.802]),
-	(17.75, [0.751, 0.649, 0.571], [0.700, 0.649, 0.598]),
-	(17.875, [0.627, 0.473, 0.358], [0.547, 0.473, 0.398]),
-	(18.0, [0.500, 0.296, 0.143], [0.398, 0.296, 0.197]),
-	(18.25, [0.193, 0.143, 0.102], [0.322, 0.222, 0.272]),
-	(18.5, [0.092, 0.093, 0.092], [0.296, 0.196, 0.296]),
-	(18.75, [0.094, 0.095, 0.094], [0.297, 0.197, 0.297]),
-	(19.0, [0.101, 0.102, 0.101], [0.297, 0.196, 0.297]),
-	(19.5, [0.108, 0.110, 0.108], [0.297, 0.197, 0.297]),
-	(20.0, [0.120, 0.122, 0.120], [0.296, 0.196, 0.296]),
-	(21.0, [0.137, 0.137, 0.137], [0.197, 0.197, 0.197]),
-	(22.0, [0.162, 0.162, 0.162], [0.162, 0.162, 0.162]),
-	(23.0, [0.184, 0.184, 0.184], [0.126, 0.126, 0.126]),
-	(24.0, [0.202, 0.202, 0.202], [0.093, 0.093, 0.093]),
+/// Roblox tints the skybox by the time of day, from a colour above to one below the horizon: none from 6.5 to
+/// 17.5, orange at dawn and dusk, purple below the horizon early in the night. (ClockTime, colour, how much
+/// EnvironmentDiffuseScale adds to every channel) as display (√) multipliers, linear between, round the clock.
+/// Read in a Roblox client's scene target (0.747: the default skybox, its bodies off, at 51 ClockTimes, against
+/// the same at noon, at EnvironmentDiffuseScale 1, and at 0 and 0.5 through the nights' ends: the keys' values to
+/// 0.001; a white floor and wall lit by the sky alone follow them, to 0.0002) ([`tint_at`] blends them).
+const SKY_ABOVE: [(f32, [f32; 3], f32); 10] = [
+	(0.0, [0.0; 3], 0.2),
+	(4.0, [0.0; 3], 0.1),
+	(5.0, [0.07, 0.07, 0.1], 0.1),
+	(5.5, [0.2, 0.15, 0.01], 0.1),
+	(6.0, [0.2, 0.15, 0.01], 0.1),
+	(6.5, [1.0; 3], 0.0),
+	(17.5, [1.0; 3], 0.0),
+	(18.0, [0.4, 0.2, 0.05], 0.1),
+	(18.0 + 1.0 / 3.0, [0.0; 3], 0.1),
+	(24.0, [0.0; 3], 0.2),
+];
+const SKY_BELOW: [(f32, [f32; 3], f32); 12] = [
+	(0.0, [0.0; 3], 0.1),
+	(3.0, [0.0; 3], 0.2),
+	(4.0, [0.21, 0.21, 0.28], 0.0),
+	(5.5, [0.4, 0.3, 0.3], 0.0),
+	(6.0, [0.3, 0.2, 0.3], 0.0),
+	(6.5, [1.0; 3], 0.0),
+	(17.5, [1.0; 3], 0.0),
+	(18.0, [0.4, 0.3, 0.2], 0.0),
+	(18.0 + 1.0 / 3.0, [0.3, 0.2, 0.3], 0.0),
+	(20.0, [0.3, 0.2, 0.3], 0.0),
+	(21.0, [0.0; 3], 0.2),
+	(24.0, [0.0; 3], 0.1),
 ];
 
-/// How much of the night's sky, drawn and as light, is the sky's light itself, by ClockTime: all of
-/// it from 20.75 to 3.25, none from 4 to 20 (light-night-sky, -sky2: at EnvironmentDiffuseScale 0 the
-/// default sky is black at 21-3 o'clock and as it is at 4-6 and 18-20; 2-5 of 255 at 3.5 and 20.5).
-const NIGHT_SKY_SHARE: [(f32, f32); 6] = [(3.25, 1.0), (3.5, 0.9), (4.0, 0.0), (20.0, 0.0), (20.5, 0.9), (20.75, 1.0)];
-
-/// The skybox's display tint above and below the horizon at a ClockTime ([`SKY_TINT`]) under
-/// EnvironmentDiffuseScale `diffuse_scale`: the night's own sky light scales with its square, as the
-/// moon's does (light-night-sky2: the sky's light on a white wall at midnight 0.10-0.18 of itself at
-/// 0.5, the scale and the square together; the sky drawn 1-2 of 255 where it shows 3-9); None by day.
+/// The skybox's display tint above and below the horizon at a ClockTime ([`SKY_ABOVE`], [`SKY_BELOW`]) under
+/// EnvironmentDiffuseScale `diffuse_scale`; None by day.
 pub fn sky_tint(clock_time: f32, diffuse_scale: f32) -> Option<(Vec3, Vec3)> {
 	let clock = clock_time.rem_euclid(24.0);
 	if (6.5..=17.5).contains(&clock) {
 		return None;
 	}
-	let share = if (3.25..20.75).contains(&clock) { table(&NIGHT_SKY_SHARE, clock) } else { 1.0 };
-	let scale = (1.0 - share * (1.0 - diffuse_scale.clamp(0.0, 1.0).powi(2))).sqrt();
-	for pair in SKY_TINT.windows(2) {
-		let ((c0, a0, b0), (c1, a1, b1)) = (pair[0], pair[1]);
-		if clock <= c1 {
-			let t = (clock - c0) / (c1 - c0);
-			return Some((Vec3::from(a0).lerp(Vec3::from(a1), t) * scale, Vec3::from(b0).lerp(Vec3::from(b1), t) * scale));
-		}
-	}
-	None
+	let scale = diffuse_scale.clamp(0.0, 1.0);
+	let at = |keys: &[(f32, [f32; 3], f32)]| {
+		let next = keys.iter().position(|&(time, ..)| time >= clock).unwrap_or(keys.len() - 1).max(1);
+		let ((t0, c0, e0), (t1, c1, e1)) = (keys[next - 1], keys[next]);
+		let t = ((clock - t0) / (t1 - t0)).clamp(0.0, 1.0);
+		Vec3::from(c0).lerp(Vec3::from(c1), t) + (e0 + (e1 - e0) * t) * scale
+	};
+	Some((at(&SKY_ABOVE), at(&SKY_BELOW)))
 }
 
 /// The most stars a Sky draws: StarCount above it draws as many as this (the Roblox client 0.747, a dark
@@ -786,29 +722,6 @@ pub fn star_light(clock_time: f32, diffuse_scale: f32) -> f32 {
 	let since = if hours < STAR_TIME[0].0 { hours + 24.0 } else { hours };
 	table(&STAR_TIME, since) * (STAR_DIFFUSE + (1.0 - STAR_DIFFUSE) * diffuse_scale.clamp(0.0, 1.0))
 }
-
-/// The sky's light through the half hours of dawn (6 to 6.5) and dusk (17.5 to 18), against what the
-/// drawn sky's tint gives it ([`CubeImage::tinted_by_halves`]): 1 - 0.02 sin(π s), s the share of the
-/// half hour gone (the Roblox client 0.747: light-night-sky's white floor and back wall under the
-/// sky's light alone, settled, two sessions alike; ror's light over the client's against the same at
-/// the half hour's ends: the default sky every 1/16 hour, floor 1.011-1.027 and wall 1.015-1.040 from
-/// 17.5625 to 17.9375 and 6.0625 to 6.4375; at 17.75 and 6.25 the floor 1.018 / 1.019 under the
-/// default sky, 1.014 / 1.014 under a white skybox, 1.025 / 1.020 under its Up face alone and 1.012 /
-/// 1.011 under its sides alone; Studio's light-night-sky t17.75-sky and t6.25-sky 1.02-1.1). The sky
-/// drawn keeps its tint (sky-time, sky-night).
-pub fn sky_light_twilight(clock_time: f32) -> f32 {
-	let hours = clock_time.rem_euclid(24.0);
-	let start = if (6.0..6.5).contains(&hours) {
-		6.0
-	} else if (17.5..18.0).contains(&hours) {
-		17.5
-	} else {
-		return 1.0;
-	};
-	1.0 - SKY_LIGHT_TWILIGHT * (std::f32::consts::PI * (hours - start) / 0.5).sin()
-}
-
-const SKY_LIGHT_TWILIGHT: f32 = 0.02;
 
 /// The radiance tint along `direction`: the display tints above and below the horizon blend linearly
 /// on the sky's cube, by saturate(0.75 (1 - y / max(|x|, |z|))): all "above" from the side faces' top
@@ -1138,14 +1051,22 @@ mod tests {
 		}
 	}
 
+	/// The client's light and sky by ClockTime (LIGHT_STRENGTH, SKY_ABOVE, SKY_BELOW) between their keys.
 	#[test]
-	fn the_sky_light_dips_through_the_twilights() {
-		for clock in [0.0f32, 5.99, 6.5, 12.0, 17.49, 18.0, 23.0] {
-			assert_eq!(sky_light_twilight(clock), 1.0, "{clock}");
+	fn the_light_and_the_sky_follow_the_clients_keys() {
+		for (clock, red, blue) in [(0.0f32, 0.07111, 0.07111), (4.0, 0.0256, 0.0256), (5.5, 0.00444, 0.00444), (6.1875, 0.69444, 0.02778), (6.375, 0.87111, 0.44444), (12.0, 1.0, 1.0), (17.625, 0.32111, 0.3025), (17.875, 0.01778, 0.00694), (19.5, 0.02483, 0.02483), (23.0, 0.05877, 0.05877)] {
+			let light = direct_light(clock, 0.0, 0.0);
+			assert!((light.strength.x - red).abs() < 2e-4 && (light.strength.z - blue).abs() < 2e-4, "{clock}: {:?}", light.strength);
+			// and at least the sky's own light with EnvironmentDiffuseScale 1
+			assert!((direct_light(clock, 0.0, 1.0).strength.x - red.max(0.21778)).abs() < 2e-4, "{clock}");
 		}
-		assert!((sky_light_twilight(6.25) - 0.98).abs() < 1e-5 && (sky_light_twilight(17.75) - 0.98).abs() < 1e-5);
-		assert!((sky_light_twilight(17.625) - (1.0 - 0.02 * std::f32::consts::FRAC_1_SQRT_2)).abs() < 1e-5);
-		assert_eq!(sky_light_twilight(-6.25), sky_light_twilight(17.75));
+		let moonlit = |clock: f32| (direct_light(clock, 40.0, 0.0).direction - moon_direction(clock, 40.0)).length() < 1e-4;
+		assert!(moonlit(4.6875) && !moonlit(4.75) && !moonlit(19.25) && moonlit(19.3125));
+		for (clock, scale, above, below) in [(0.0f32, 1.0f32, [0.2, 0.2, 0.2], [0.1, 0.1, 0.1]), (4.5, 1.0, [0.135, 0.135, 0.15], [0.27333, 0.24, 0.28667]), (5.25, 1.0, [0.235, 0.21, 0.155], [0.36833, 0.285, 0.29667]), (5.25, 0.0, [0.135, 0.11, 0.055], [0.36833, 0.285, 0.29667]), (18.25, 1.0, [0.2, 0.15, 0.1125], [0.325, 0.225, 0.275]), (20.5, 0.5, [0.0691, 0.0691, 0.0691], [0.2, 0.15, 0.2]), (22.0, 0.0, [0.0; 3], [0.0; 3])] {
+			let (a, b) = sky_tint(clock, scale).expect("a tint by night");
+			assert!((a - Vec3::from(above)).abs().max_element() < 1e-3 && (b - Vec3::from(below)).abs().max_element() < 1e-3, "{clock} at {scale}: {a:?} {b:?}");
+		}
+		assert!(sky_tint(6.5, 1.0).is_none() && sky_tint(12.0, 1.0).is_none() && sky_tint(17.5, 1.0).is_none());
 	}
 
 	#[test]

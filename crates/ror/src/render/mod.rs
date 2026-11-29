@@ -3665,9 +3665,7 @@ impl Renderer {
 		// the time of day tints the skybox and its light (sky-time, sky-night), at night by the sky's
 		// light too (light-night-sky2)
 		let tint = environment::sky_tint(lighting.clock_time, lighting.environment_diffuse_scale);
-		// and through the twilights its light less than the drawn sky's tint gives (sky_light_twilight)
-		let twilight = environment::sky_light_twilight(lighting.clock_time);
-		let tint_key = tint.map(|tint| format!("{tint:.4?}|{twilight:.4}"));
+		let tint_key = tint.map(|tint| format!("{tint:.4?}"));
 		let sky_snaps: [Option<(std::path::PathBuf, ror_assets::FileSnapshot)>; 6] = std::array::from_fn(|index| local_snapshot_for(&sky.skybox[index]));
 		let mut untrusted_sky = std::collections::HashSet::new();
 		for (path, snap) in sky_snaps.iter().flatten() {
@@ -3706,7 +3704,7 @@ impl Renderer {
 							}
 						};
 						let stable = base.stable;
-						let maps = inner_pool().install(|| self.environment_maps(&sky, &base, tint, twilight, atmosphere, glare_light, glare_tint, lighting.brightness));
+						let maps = inner_pool().install(|| self.environment_maps(&sky, &base, tint, atmosphere, glare_light, glare_tint, lighting.brightness));
 						Ok(resources::LoadOutcome { value: maps, keep: stable, offline_fallback: false })
 					})
 				})
@@ -3754,7 +3752,7 @@ impl Renderer {
 
 	/// A Lighting's sky maps from its skybox's base ([`Renderer::environment`]).
 	#[allow(clippy::too_many_arguments)]
-	fn environment_maps(&self, sky: &crate::scene::environment::Sky, base: &SkyBase, tint: Option<(Vec3, Vec3)>, twilight: f32, atmosphere: Option<crate::scene::environment::Atmosphere>, glare_light: (Vec3, Vec3), glare_tint: Vec3, brightness: f32) -> EnvironmentMaps {
+	fn environment_maps(&self, sky: &crate::scene::environment::Sky, base: &SkyBase, tint: Option<(Vec3, Vec3)>, atmosphere: Option<crate::scene::environment::Atmosphere>, glare_light: (Vec3, Vec3), glare_tint: Vec3, brightness: f32) -> EnvironmentMaps {
 		// SkyboxOrientation turns the skybox drawn and reflected, not the sky light nor what distant
 		// surfaces fade into (sky-orientation: Studio's ball lit alike and a far sphere fading into
 		// the same unturned sky under five orientations, its reflections turning)
@@ -3766,7 +3764,7 @@ impl Renderer {
 		}
 		let light = base.upright.as_ref().map_or(&base.light, |(_, light)| light);
 		let ambient = match tint {
-			Some(tint) => light.tinted_by_halves(tint).ambient_cube().map(|light| light * twilight),
+			Some(tint) => light.tinted_by_halves(tint).ambient_cube(),
 			None => light.ambient_cube(),
 		};
 		let cube = tinted(&base.cube, tint);
@@ -3792,13 +3790,22 @@ impl Renderer {
 		let drawn_params = drawn.as_ref().or(hazed.as_ref()).map(|drawn| drawn.shader_params());
 		// the images are the sky base's, counted with it
 		let images = base.images.clone().map(|(view, _)| SkyImages { view, bytes: 0, rotation: environment::sky_rotation(sky.skybox_orientation), tint, atmosphere: drawn_params });
+		// what surfaces reflect is the sky drawn, its haze and all, under the tint once more (a Roblox client's
+		// scene target, 0.747: a black floor reflecting the default sky at 17.75, 6.25 and 18 o'clock reads
+		// 0.541, 0.421 and 0.223 of noon's root in red, 0.422, 0.382 and 0.089 in green, where the floor's
+		// light reads 0.75, 0.65 and 0.5, 0.65, 0.625 and 0.3)
+		let shown = match tint {
+			Some(tint) => Some(drawn_cube.as_ref().or(shown.as_ref()).unwrap_or(cube).tinted(tint)),
+			None => shown,
+		};
 		let reflected = shown.as_ref().unwrap_or(cube);
 		let faded = upright.as_ref().map(|upright| match &hazed {
 			Some(hazed) => environment::atmosphere_cube(upright, hazed),
 			None => upright.as_ref().clone(),
 		});
 		let skybox = upright.as_deref().unwrap_or(cube);
-		self.upload_environment(drawn_cube.as_ref().unwrap_or(reflected), reflected, faded.as_ref(), images, skybox, ambient, haze)
+		let drawn_cube = drawn_cube.as_ref().unwrap_or(if tint.is_some() { cube } else { reflected });
+		self.upload_environment(drawn_cube, reflected, faded.as_ref(), images, skybox, ambient, haze)
 	}
 
 	/// A skybox's six images decoded: the cubes its maps start from and the images the sky pass draws.
