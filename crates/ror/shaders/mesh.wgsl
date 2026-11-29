@@ -1269,7 +1269,9 @@ fn glass_vertex_sky(input: VertexOutput, color: vec3<f32>) -> vec3<f32> {
 // a decal's opacity, 1 - Transparency times its texel's alpha, stops at 1 (vfx-decal-negative)
 @fragment
 fn fs_decal(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-	let shaded = shade(input, front_facing, true, true);
+	// drawn with the transparent surfaces: the occlusion of the part under it is not on it (a client's Decals stay
+	// flat through contacts where their parts darken, fixtures/oblique-textures.luau)
+	let shaded = shade(input, front_facing, false, true);
 	let alpha = saturate(shaded.a);
 	return vec4<f32>(sqrt(max(shaded.rgb, vec3<f32>(0.0))) * alpha, alpha);
 }

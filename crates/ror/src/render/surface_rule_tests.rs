@@ -132,3 +132,28 @@ fn a_footprint_is_its_ellipse_and_a_part_s_own_texture_reads_its_long_axis() {
 	}
 }
 
+
+#[test]
+fn decals_take_no_ambient_occlusion() {
+	let rules = Rules::new("decals");
+	let path = rules.state.join("white.png");
+	crate::output::write_png(&path, 8, 8, &[255; 8 * 8 * 4], false).unwrap();
+	let white = format!("file:///{}", path.display().to_string().replace('\\', "/"));
+	// a wall facing the eye and a block standing 1.5 studs before it: the wall's pixels beside the block
+	let wall = |decal: bool| {
+		let mut model = ModelBuilder::new("Wall");
+		let part = model.part(&PartSpec { name: "Wall".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, 4.5)), size: Vec3::new(40.0, 40.0, 1.0), color: [255; 3], ..Default::default() });
+		if decal {
+			model.child(part, InstanceBuilder::new("Decal").with_property("Texture", ContentId::from(white.as_str())).with_property("Face", Enum::from_u32(5)));
+		}
+		model.part(&PartSpec { name: "Block".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, 2.0)), size: Vec3::new(3.0, 3.0, 1.0), color: [255; 3], ..Default::default() });
+		rules.flat(model, [0.0, 0.0, -12.0], [0.0; 3], 50.0)
+	};
+	let (bare, covered) = (wall(false), wall(true));
+	// the block's edge: 1.5 studs of 180 / (2 tan 25) / 13.5 pixels from the middle
+	let edge = 160 + (1.5 * 180.0 / (2.0 * 25f32.to_radians().tan()) / 13.5f32).ceil() as usize;
+	let (near, far) = (edge + 3, 300);
+	assert!(at(&bare, near, 90) < at(&bare, far, 90) - 20, "the wall darkens beside the block: {} against {}", at(&bare, near, 90), at(&bare, far, 90));
+	assert!((at(&covered, near, 90) - at(&covered, far, 90)).abs() <= 1, "the Decal on it does not: {} against {}", at(&covered, near, 90), at(&covered, far, 90));
+}
+
