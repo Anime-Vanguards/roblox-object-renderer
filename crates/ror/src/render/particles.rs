@@ -1323,7 +1323,7 @@ mod tests {
 			seed: 7,
 			emit_count: None,
 			mount: None,
-			cap: 7.84,
+			cap: crate::scene::particles::EMISSION_CAP,
 			linear: false,
 			premultiplied: false,
 			alpha_ramp: (0.0, 0.0),

@@ -142,7 +142,7 @@ fn particle_light(input: ParticleOutput, texel: vec4<f32>) -> ParticleLight {
 	}
 	let weight = sqrt(input.params.y);
 	// capped per channel like transparent Neon once the texture's alpha is in, before Transparency: √x
-	// times the texel's alpha at most √7.84 once exposed, as surfaces are (particle-bright: faint red
+	// times the texel's alpha at most √7.75 once exposed, as surfaces are (particle-bright: faint red
 	// squares stop brightening at Brightness 4, x = 7.74, alpha and additive alike; in a Roblox client
 	// at -2 EV they brighten to Brightness 15-25 and at +2 EV stop at Brightness 1, each EV's plateau
 	// as this cap gives it; particle-sheets: an effect's soft blue sheets at Brightness 10-25 keep their

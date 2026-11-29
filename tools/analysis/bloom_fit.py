@@ -15,7 +15,7 @@ ror's render, each sample clamped as Studio clamps it: run the experiment with
     python tools/analysis/bloom_fit.py halos <experiment> ...  # halo pixels within 2 / 8 of 255
     python tools/analysis/bloom_fit.py fov         # halos through 20, 40 and 70 degree views
 
-The model (render/bloom.rs, shaders/bloom.wgsl): x clamped at CAP, a half float (`half`); level 1 at half
+The model is the chain ror drew until 2026-11-29 (now the client's own passes, notes/render.md "Bloom"): x clamped at CAP, a half float (`half`); level 1 at half
 resolution, each texel the 4 x 4 pixels around its centre (a pixel corner) weighted per axis (a, 0.5 -
 a, 0.5 - a, a), a LEVEL_TAPS[0], and by 1 / (1 + s m), m a pixel's brightest channel (normalised: a
 weighted Karis average, s WEIGHTING[0]), then its brightest channel's excess over the threshold (soft

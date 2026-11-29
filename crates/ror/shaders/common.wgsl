@@ -371,13 +371,14 @@ const FACE_DOWN = array<vec3<f32>, 6>(vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 
 const PI: f32 = 3.14159265359;
 // colour textures' albedo relative to their decode (texture-decode, material-swatches)
 const TEXTURE_ALBEDO_SCALE: f32 = 0.971;
-// transparent Neon's emission limit (√ 7.84 = 2.8; neon-transparency)
-const NEON_TRANSPARENT_CAP: f32 = 7.84;
-// Studio clamps every surface's exposed radiance at the same 7.84 per channel before it blends or
-// the MSAA resolve averages it: a Neon line's quarter-covered edge row reads 0.50-0.53 (7.84 / 16)
-// at EV -1, 0 and +1 alike, 0.40 (6.44 / 16) at EV -2 (bloom-lines), and the bloom sees the clamped
-// edges (bloom-phase: 2.5 and 3.5 px lines glow alike at EV 0 and -1)
-const EXPOSED_CAP: f32 = 7.84;
+// transparent Neon's emission limit (neon-transparency)
+const NEON_TRANSPARENT_CAP: f32 = 7.75;
+// Roblox clamps every surface's exposed radiance at the same 7.75 per channel before it blends or
+// the MSAA resolve averages it, what a full channel of its scene target stands for (a client's, 0.747:
+// √x over √7.75 in 10 bits; render/bloom.rs LIGHT_CAP): a Neon line's quarter-covered edge row reads
+// 0.50-0.53 (a sixteenth of it) at EV -1, 0 and +1 alike, 0.40 (6.44 / 16) at EV -2 (bloom-lines), and the
+// bloom sees the clamped edges (bloom-phase: 2.5 and 3.5 px lines glow alike at EV 0 and -1)
+const EXPOSED_CAP: f32 = 7.75;
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 	let low = c / 12.92;

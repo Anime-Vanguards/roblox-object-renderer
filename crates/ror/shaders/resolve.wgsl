@@ -6,7 +6,7 @@ struct ResolveParams {
 	// colour correction: x brightness, y contrast, z saturation, w enabled
 	correction: vec4<f32>,
 	tint: vec4<f32>,
-	// the bloom: x its weight, y render pixels per texel of its first level, z 1 with the bloom on
+	// the bloom: x its scale (a client's light to this one's), z 1 with the bloom on
 	bloom: vec4<f32>,
 	// x 1 with SunRaysEffect's rays to add, y 1 to show non-finite light in magenta (ROR_NAN_CHECK)
 	rays: vec4<f32>,
@@ -100,9 +100,7 @@ fn fs_resolve(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	let premultiplied = sum / f32(factor * factor);
 	var glow = vec3<f32>(0.0);
 	if (resolve.bloom.z > 0.5) {
-		// the output pixel's centre in render pixels, on the bloom's grid
-		let position = input.clip.xy * f32(factor);
-		let uv = position / (vec2<f32>(textureDimensions(bloom_texture)) * resolve.bloom.y);
+		let uv = input.clip.xy * f32(factor) / vec2<f32>(textureDimensions(hdr));
 		glow = textureSampleLevel(bloom_texture, bloom_sampler, uv, 0.0).rgb * resolve.bloom.x;
 	}
 	// SunRaysEffect adds to the radiance, under the exposure (post-sunrays-sky ev-2: a quarter at -2 EV)

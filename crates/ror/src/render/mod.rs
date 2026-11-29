@@ -578,8 +578,7 @@ struct ResolveUniform {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct BloomUniform {
 	source: [f32; 4],
-	footprint: [f32; 4],
-	blur: [f32; 4],
+	step: [f32; 4],
 }
 
 /// Roblox holds Lighting.FogEnd to 100000: a client draws FogEnd 200000, 500000, 10⁶, 10⁷ and 10⁸ as
@@ -6277,7 +6276,7 @@ impl Renderer {
 		// frame's memory going round instead of doubling (a 1080p view's AO took 4-sample colour and depth
 		// as big as the main pass's, 95 MB beside them)
 		let coverage = samples > 1;
-		let bloom = bloom::bloom_parameters(environment, &quality);
+		let bloom = bloom::bloom_parameters(environment, &quality, (width, height));
 		let bloom_count = bloom.level_count();
 		let bloom_on = request.bloom && request.linear_scale.is_none() && bloom_count > 0 && environment.viewport.is_none();
 		// the pipelines the passes from here on draw with, made side by side where this view is the first
@@ -6292,7 +6291,7 @@ impl Renderer {
 				if bloom_on {
 					wanted.keys.extend([Key::BloomExtract, Key::BloomDown]);
 					if bloom_count > 1 {
-						wanted.keys.extend([Key::BloomUp, Key::BloomBlur, Key::BloomBlurAdd]);
+						wanted.keys.push(Key::BloomUp);
 					}
 				}
 				if let Some(targets) = &ao_targets {
@@ -6535,14 +6534,14 @@ impl Renderer {
 			lease.hand_out(&output);
 		}
 		let mut output_view = output.create_view(&Default::default());
-		let bloom_target = |label: &str, (width, height): (u32, u32)| {
+		let bloom_target = |label: &str, (width, height): (u32, u32), format: wgpu::TextureFormat| {
 			lease.scratch_view(&wgpu::TextureDescriptor {
 				label: Some(label),
 				size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
 				mip_level_count: 1,
 				sample_count: 1,
 				dimension: wgpu::TextureDimension::D2,
-				format: HDR_FORMAT,
+				format,
 				usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
 				view_formats: &[],
 			})
@@ -6552,6 +6551,7 @@ impl Renderer {
 			let mut entries = vec![
 				wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(input) },
 				wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() },
+				wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.defaults.linear_sampler) },
 			];
 			if let Some(addend) = addend {
 				entries.push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(addend) });
@@ -6559,66 +6559,43 @@ impl Renderer {
 			let layout = if addend.is_some() { &self.pipelines.bloom_pair_layout } else { &self.pipelines.bloom_layout };
 			device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("bloom"), layout, entries: &entries })
 		};
-		// the exposed scene clamped and averaged onto the working grid (1116 px tall), the chain of
-		// half-resolution levels down (the first keeping the excess over the threshold), then back up:
-		// each level adds the coarser one, upsampled and blurred by a tent, to its own texels; the
-		// resolve samples the first level
+		// the scene as a client keeps it, at the image's own size (the render's supersamples averaged); the
+		// chain of half-resolution levels down (the first keeping the excess over the threshold), then back
+		// up: each level adds the coarser one, through a tent, to its own texels; the resolve samples the
+		// first level
 		let mut bloom_views: Vec<wgpu::TextureView> = Vec::new();
 		let mut bloom_steps: Vec<(wgpu::BindGroup, &wgpu::RenderPipeline, usize, &str)> = Vec::new();
 		let mut bloom_output = usize::MAX;
-		// render pixels per texel of the first level, and the weight the resolve gives it (the first
-		// level's own when it is the only one)
-		let mut bloom_texel = 1.0f32;
-		let mut bloom_weight = 1.0f32;
 		if bloom_on {
-			let footprint = render_height as f32 / bloom.grid_height;
-			let working = (((render_width as f32 / footprint).ceil() as u32).max(1), bloom.grid_height as u32);
-			bloom_texel = 2.0 * footprint;
-			// (source.w past 1: how much of the threshold's peak reads the luminance; footprint.z how much of the
-			// weighting does)
-			let uniform = |threshold: bool, blur: [f32; 4]| BloomUniform {
-				source: [frame.environment[2], bloom.threshold, bloom.cap, if threshold { 1.0 + bloom.luminance[1] } else { 0.0 }],
-				footprint: [footprint, footprint, bloom.luminance[0], bloom.weighting[if threshold { 0 } else { 1 }]],
-				blur,
+			let uniform = |first: bool, weight: f32| BloomUniform {
+				source: [frame.environment[2] / bloom::LIGHT_CAP, bloom.threshold, bloom.intensity, 0.0],
+				step: [supersample as f32, weight, if first { 1.0 } else { 0.0 }, 0.0],
 			};
-			// the textures: the working grid, each level's texels, then for each level below the last
-			// two more of its size: the coarser one upsampled, and its horizontal blur; the level's sum
-			// (that blur along the columns plus the level's own texels) goes back into the first of the
-			// two, which nothing reads once it is blurred (a third texture per level held the sum before:
-			// 5.8 MB more at 1080p with the built-in bloom's four levels: 4.4 MB at the first, a quarter of that at each below)
-			bloom_views.push(bloom_target("bloom source", working));
-			let mut size = working;
+			// the textures: the source, each level's texels, then each level but the last again, with the
+			// coarser ones added
+			bloom_views.push(bloom_target("bloom source", (width, height), pipelines::BLOOM_SOURCE_FORMAT));
+			let mut size = (width, height);
 			let mut levels = Vec::new();
 			for _ in 0..bloom_count {
-				size = (size.0.div_ceil(2), size.1.div_ceil(2));
-				bloom_views.push(bloom_target("bloom level", size));
+				size = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+				bloom_views.push(bloom_target("bloom level", size, HDR_FORMAT));
 				levels.push((bloom_views.len() - 1, size));
 			}
-			let mut sums = Vec::new();
-			for &(_, size) in &levels[..levels.len() - 1] {
-				for label in ["bloom up", "bloom pass"] {
-					bloom_views.push(bloom_target(label, size));
-				}
-				sums.push(bloom_views.len() - 2);
-			}
-			bloom_steps.push((step(&bloom_source, None, uniform(false, [0.0; 4])), self.pipelines.get(Key::BloomExtract), 0, "bloom extract"));
+			bloom_steps.push((step(&bloom_source, None, uniform(false, 0.0)), self.pipelines.get(Key::BloomExtract), 0, "bloom extract"));
 			let mut previous = 0;
 			for (index, &(level, _)) in levels.iter().enumerate() {
-				bloom_steps.push((step(&bloom_views[previous], None, uniform(index == 0, [0.0, 0.0, 0.0, bloom.taps[index]])), self.pipelines.get(Key::BloomDown), level, "bloom down"));
+				bloom_steps.push((step(&bloom_views[previous], None, uniform(index == 0, 0.0)), self.pipelines.get(Key::BloomDown), level, "bloom down"));
 				previous = level;
 			}
-			// the last level enters with its weight
-			let (mut upper, mut weight) = (previous, bloom.levels[levels.len() - 1]);
+			let mut upper = previous;
 			for index in (0..levels.len() - 1).rev() {
-				let up = sums[index];
-				let tent = bloom.tents[index];
-				bloom_steps.push((step(&bloom_views[upper], None, uniform(false, [0.0, 0.0, weight, 0.0])), self.pipelines.get(Key::BloomUp), up, "bloom up"));
-				bloom_steps.push((step(&bloom_views[up], None, uniform(false, [tent, 0.0, 0.0, 0.0])), self.pipelines.get(Key::BloomBlur), up + 1, "bloom blur"));
-				let addend = Some(&bloom_views[levels[index].0]);
-				bloom_steps.push((step(&bloom_views[up + 1], addend, uniform(false, [tent, 1.0, bloom.levels[index], 0.0])), self.pipelines.get(Key::BloomBlurAdd), up, "bloom add"));
-				(upper, weight) = (up, 1.0);
+				let (level, size) = levels[index];
+				bloom_views.push(bloom_target("bloom sum", size, HDR_FORMAT));
+				let up = bloom_views.len() - 1;
+				bloom_steps.push((step(&bloom_views[upper], Some(&bloom_views[level]), uniform(false, bloom.levels[index + 1])), self.pipelines.get(Key::BloomUp), up, "bloom up"));
+				upper = up;
 			}
-			(bloom_output, bloom_weight) = (upper, weight);
+			bloom_output = upper;
 		}
 		let (mut correction, tint) = color_correction(environment);
 		// calibration: the exposed radiance as it is, scaled, without the tone curve
@@ -6639,7 +6616,7 @@ impl Renderer {
 			}],
 			correction,
 			tint,
-			bloom: [bloom_weight, bloom_texel, if bloom_on { 1.0 } else { 0.0 }, 0.0],
+			bloom: [bloom::LIGHT_CAP / bloom::LIGHT_AT_CAP, 0.0, if bloom_on { 1.0 } else { 0.0 }, 0.0],
 			rays: [if rays_view.is_some() { 1.0 } else { 0.0 }, if nan_check() { 1.0 } else { 0.0 }, 0.0, 0.0],
 		};
 		let resolve_buffer = lease.buffer("resolve params", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&resolve_uniform));

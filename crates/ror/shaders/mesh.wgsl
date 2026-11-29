@@ -1231,7 +1231,7 @@ fn surface_alpha(input: VertexOutput) -> f32 {
 
 // A surface's colour as seen through the Atmosphere or the fog (Neon and unlit surfaces too:
 // atmosphere-explore's Neon tiles fade like any part), at most EXPOSED_CAP once exposed, before it
-// blends or the MSAA resolve averages it (transparent Neon at 7.84: neon-transparency)
+// blends or the MSAA resolve averages it (transparent Neon at 7.75: neon-transparency)
 fn shade(input: VertexOutput, front_facing: bool, occluded: bool, is_decal: bool) -> vec4<f32> {
 	var shaded = shade_surface(input, front_facing, occluded, is_decal);
 	if (frame.atmosphere.w > 0.0) {

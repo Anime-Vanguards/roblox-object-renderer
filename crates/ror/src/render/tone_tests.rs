@@ -146,15 +146,15 @@ fn nothing_under_the_bloom_threshold_glows() {
 	assert!(halo(3.93) >= 2.0, "x 3.93 glows in the client (7.7 of 255 4-10 px out)");
 }
 
-/// A BloomEffect at Threshold 0 lets a uniform area glow by 3.42 (x - 0.001) in the client: gray 16
-/// tiles at EV -2 (x 0.0019) under Intensity 1, Size 24 show 2.3 of 255 (2 without the effect, which
-/// rounds 1.9), where ror's threshold of 0 made them 4.
+/// A BloomEffect at Threshold 0 spares the faintest areas in the client (bloom.wgsl FAINT): of two tiles of gray
+/// 16 and 32 at EV -2 (x 0.0019 and 0.0078) under Intensity 1, Size 24 it shows 2.01 and 12 of 255 (1 and 3
+/// without the effect), where their whole light glowing made them 3.5 and 14.
 #[test]
 fn a_bloom_effect_at_threshold_0_spares_faint_areas() {
 	let mut tone = Tone::new();
 	let (mut scene, points) = tiles(&[16, 32]);
 	scene.environment = Environment { fog_color: Vec3::ZERO, effects: vec![PostEffect::Bloom { intensity: 1.0, size: 24.0, threshold: 0.0 }], ..flat(1.0, -2.0) };
 	let levels = tone.levels(&scene, Vec3::ZERO, &points, 9);
-	assert!(levels[0] <= 3.0, "gray 16 at EV -2: {}, the client 2.3", levels[0]);
-	assert!((levels[1] - 12.6).abs() <= 1.0, "gray 32 at EV -2: {}, the client 12.6", levels[1]);
+	assert!((levels[0] - 2.01).abs() <= 0.1, "gray 16 at EV -2: {}, the client 2.01", levels[0]);
+	assert!((levels[1] - 12.0).abs() <= 0.1, "gray 32 at EV -2: {}, the client 12", levels[1]);
 }

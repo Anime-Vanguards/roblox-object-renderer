@@ -44,7 +44,7 @@ A `MeshPart`'s `TextureID` / `TextureContent` and a `SpecialMesh`'s `TextureId` 
 ## Neon
 
 - Unlit by sun or ambient light, but still affected by `Lighting.ExposureCompensation`.
-- Emissive radiance is `25.75 * c⁴` per channel (`c` in `0..1`), clamped at `7.84` before blending like all surfaces. Saturated colors shift toward white/yellow as channels clip (e.g., bright orange looks yellow).
+- Emissive radiance is `25.75 * c⁴` per channel (`c` in `0..1`), clamped at `7.75` before blending like all surfaces. Saturated colors shift toward white/yellow as channels clip (e.g., bright orange looks yellow).
 - Feeds into the bloom pass ([rendering.md](rendering.md#post-effects-and-bloom)).
 
 ## Glass
