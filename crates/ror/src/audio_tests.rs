@@ -1,0 +1,473 @@
+//! audio.rs's tests: the sound log ree's tests share with this one (fixtures/sound-log, from its
+//! tests/data/sound-log: every kind of row, a loop, a playback and a loop region, a seek, a group and two
+//! voices on one path) read as voices; the mix's playheads against ree's rules; and, where there is an
+//! ffmpeg, the tones decoded to the frames a client plays and the sound track a file comes out with,
+//! decoded and laid against what the tones' known samples say it must be.
+
+use super::*;
+
+const FIXTURE: &[u8] = include_bytes!("../../../fixtures/sound-log/events.json");
+/// The log's tones (ffmpeg's lavfi sine, 440 Hz at 1/8, Ogg Vorbis): 2 s and 0.5 s at 44.1 kHz, mono
+const TWO: &[u8] = include_bytes!("../../../fixtures/sounds/two_44k_mono.ogg");
+const HALF: &[u8] = include_bytes!("../../../fixtures/sounds/half_44k_mono.ogg");
+const TWO_ID: &str = "rbxassetid://9100000007";
+const HALF_ID: &str = "rbxassetid://9100000006";
+
+fn fixture() -> Log {
+	let file: LogFile = serde_json::from_slice(FIXTURE).unwrap();
+	assert_eq!(file.sound_version.as_ref().and_then(|version| version.as_u64()), Some(2));
+	spans(&file.sounds, Version::Two)
+}
+
+#[test]
+fn the_shared_log_reads_as_each_voice_s_spans() {
+	let log = fixture();
+	assert!(log.warnings.is_empty(), "{:?}", log.warnings);
+	let got: Vec<(u64, f64, f64, f64, f64, f64)> = log.spans.iter().map(|span| (span.voice, span.from, span.to, span.play.position, span.play.gain, span.play.speed)).collect();
+	let open = f64::INFINITY;
+	assert_eq!(
+		got,
+		vec![
+			// played when it loaded, then a seek
+			(1, 0.01667, 0.1, 0.0, 0.25, 1.0),
+			// the volume set and a pause at one moment: nothing heard between them
+			(1, 0.1, 0.15, 1.5, 0.25, 1.0),
+			// resumed where it held, at its new volume, to its natural end
+			(1, 0.2, 0.65, 1.55, 0.125, 1.0),
+			// the other Sound of that path: its own voice, from its playback region's start
+			(2, 0.2, 1.2, 0.1, 0.5, 1.0),
+			(2, 1.2, 1.25, 0.32, 0.5, 2.0),
+			// the local play: on to its end, with no row closing it
+			(3, 1.25, open, 1.5, 0.125, 1.0),
+			(4, 1.25, 1.28333, 1.5, 0.125, 1.0),
+		]
+	);
+	for span in &log.spans {
+		assert_eq!(span.play.sound_id, if span.voice == 2 { HALF_ID } else { TWO_ID });
+		assert_eq!(span.play.looped, span.voice == 2);
+	}
+	assert_eq!((log.spans[3].play.playback_region, log.spans[3].play.loop_region), (Some((0.1, 0.4)), Some((0.2, 0.33))));
+}
+
+/// A source whose every frame holds its own index (plus 1000, over 2^17: exact in f32, under 1): a mix of it
+/// at gain 1 tells which frame each frame of the mix played.
+fn ramp(frames: usize) -> Source {
+	Source { rate: 44_100, channels: 1, samples: (0..frames).map(|index| (index + 1000) as f32 / 131_072.0).collect() }
+}
+
+/// The frame of its asset (fractional) each frame of the clip plays of `voice`, by mixing its spans at gain 1
+/// from ramps as long as the tones; None where it is silent.
+fn played(log: &Log, voice: u64, clip: &Clip) -> Vec<Option<f64>> {
+	let (two, half) = (ramp(88_200), ramp(22_050));
+	let spans: Vec<Span> = log.spans.iter().filter(|span| span.voice == voice).map(|span| Span { play: Play { gain: 1.0, ..span.play.clone() }, ..span.clone() }).collect();
+	let mut voices: Vec<Voice> = spans.iter().map(|span| Voice::new(span, if span.play.sound_id == HALF_ID { &half } else { &two }, clip)).collect();
+	let mut out = Vec::new();
+	mix(&mut voices, clip, &AtomicBool::new(false), &mut |block| {
+		out.extend(block.chunks(2).map(|frame| (frame[0] != 0.0).then(|| frame[0] as f64 * 131_072.0 - 1000.0)));
+		Ok(())
+	})
+	.unwrap();
+	out
+}
+
+/// Where ree's playhead has `voice` of the shared log at the recording's moment `time` (seconds of its
+/// asset), by its rules written out here: None where it is not heard.
+fn ree_playhead(voice: u64, time: f64) -> Option<f64> {
+	// voice 2's loop: from its playback region's start into the loop region 0.2..0.33, round it
+	let looping = |at: f64| if at >= 0.33 { 0.2 + (at - 0.33) % 0.13 } else { at };
+	let to_end = |at: f64| (at < 2.0).then_some(at);
+	match voice {
+		1 if (0.01667..0.1).contains(&time) => to_end(time - 0.01667),
+		1 if (0.1..0.15).contains(&time) => to_end(1.5 + (time - 0.1)),
+		1 if (0.2..0.65).contains(&time) => to_end(1.55 + (time - 0.2)),
+		2 if (0.2..1.2).contains(&time) => Some(looping(0.1 + (time - 0.2))),
+		2 if (1.2..1.25).contains(&time) => Some(looping(0.32 + 2.0 * (time - 1.2))),
+		3 if time >= 1.25 => to_end(1.5 + (time - 1.25)),
+		4 if (1.25..1.28333).contains(&time) => to_end(1.5 + (time - 1.25)),
+		_ => None,
+	}
+}
+
+/// The moments a voice's sound changes (a row, a loop's turn, an end), where a frame of the mix may fall
+/// either side by rounding.
+const CHANGES: [f64; 12] = [0.01667, 0.1, 0.15, 0.2, 0.43, 0.56, 0.65, 1.2, 1.25, 1.28333, 1.75, 0.3];
+
+#[test]
+fn each_voice_plays_where_ree_s_playhead_is() {
+	let log = fixture();
+	// the whole recording; a clip starting half way through voice 2's loop; a quarter-speed one
+	for clip in [Clip::new(0.0, 1.0, 108, 60.0), Clip::new(0.5, 1.0, 60, 60.0), Clip::new(0.1, 0.25, 120, 60.0)] {
+		for voice in 1..=4 {
+			let played = played(&log, voice, &clip);
+			assert_eq!(played.len(), clip.frames);
+			let mut heard = 0;
+			for (frame, got) in played.iter().enumerate() {
+				let time = clip.time(frame);
+				if CHANGES.iter().any(|&change| (time - change).abs() * RATE as f64 / clip.speed <= 1.5) {
+					continue;
+				}
+				let want = ree_playhead(voice, time).map(|seconds| seconds * 44_100.0);
+				// (the asset's first and last frames are drawn towards the silence past them)
+				if want.is_some_and(|want| !(2.0..(if voice == 2 { 22_048.0 } else { 88_198.0 })).contains(&want)) {
+					continue;
+				}
+				match (want, got) {
+					(None, None) => {}
+					(Some(want), Some(got)) if (want - got).abs() < 0.02 => heard += 1,
+					_ => panic!("voice {voice}, clip from {} at {}x: frame {frame} ({time:.5} s) played {got:?} of its asset, where ree's playhead is at frame {want:?}", clip.start, clip.speed),
+				}
+			}
+			let expected = (0..clip.frames).filter(|&frame| ree_playhead(voice, clip.time(frame)).is_some()).count();
+			assert!(heard + 64 >= expected && (expected == 0) == (heard == 0), "voice {voice}: {heard} of {expected} frames heard");
+		}
+	}
+}
+
+#[test]
+fn a_crop_after_a_voice_s_end_hears_nothing_of_it() {
+	let log = fixture();
+	// voice 3 (local, no closing row) ends with its asset at 1.75
+	let clip = Clip::new(1.8, 1.0, 30, 60.0);
+	for voice in 1..=4 {
+		assert!(played(&log, voice, &clip).iter().all(Option::is_none), "voice {voice}");
+	}
+	let (two, half) = (ramp(88_200), ramp(22_050));
+	let heard: Vec<u64> = log.spans.iter().map(|span| Voice::new(span, if span.play.sound_id == HALF_ID { &half } else { &two }, &clip)).filter(|voice| voice.from < voice.to).map(|voice| voice.span.voice).collect();
+	assert!(heard.is_empty(), "{heard:?}");
+}
+
+#[test]
+fn a_version_1_log_plays_and_stops_by_path() {
+	let rows: Vec<Row> = serde_json::from_value(serde_json::json!([
+		{"time": 0.0, "frame": 0, "event": "play", "local": false, "sound": "Workspace.Hit", "soundId": "rbxassetid://1", "volume": 0.5, "playbackSpeed": 1.0},
+		{"time": 0.25, "frame": 15, "event": "play", "local": true, "sound": "Workspace.Hit", "soundId": "rbxassetid://1", "volume": 1.0, "playbackSpeed": 1.0},
+		{"time": 0.5, "frame": 30, "event": "play", "local": false, "sound": "Workspace.Hit", "soundId": "rbxassetid://1", "volume": 0.25, "playbackSpeed": 2.0},
+		{"time": 0.75, "frame": 45, "event": "stop", "local": false, "sound": "Workspace.Hit", "soundId": "rbxassetid://1", "volume": 0.25, "playbackSpeed": 2.0},
+		{"time": 0.8, "frame": 48, "event": "stop", "local": false, "sound": "Workspace.Other", "soundId": "rbxassetid://2", "volume": 0.5, "playbackSpeed": 1.0}
+	]))
+	.unwrap();
+	let log = spans(&rows, Version::One);
+	let got: Vec<(f64, f64, f64, f64, f64)> = log.spans.iter().map(|span| (span.from, span.to, span.play.position, span.play.gain, span.play.speed)).collect();
+	// a play again of a path that plays starts it over; the local play is on its own
+	assert_eq!(got, vec![(0.0, 0.5, 0.0, 0.5, 1.0), (0.25, f64::INFINITY, 0.0, 1.0, 1.0), (0.5, 0.75, 0.0, 0.25, 2.0)]);
+	assert_eq!(log.spans.iter().map(|span| span.voice).collect::<std::collections::HashSet<_>>().len(), 3);
+	assert!(log.warnings.len() == 1 && log.warnings[0].contains("version 1"), "{:?}", log.warnings);
+}
+
+#[test]
+fn rows_this_does_not_know_are_skipped_and_said_and_an_unknown_version_refused() {
+	let rows: Vec<Row> = serde_json::from_value(serde_json::json!([
+		{"time": 0.0, "event": "play", "voice": 1, "soundId": "rbxassetid://1", "timePosition": 0.0, "spatial": {"emitter": null}},
+		{"time": 0.1, "event": "duck", "voice": 1, "soundId": "rbxassetid://1"},
+		{"time": 0.2, "event": "play", "soundId": "rbxassetid://1"}
+	]))
+	.unwrap();
+	let log = spans(&rows, Version::Two);
+	assert_eq!(log.spans.len(), 1);
+	assert!(log.warnings.iter().any(|warning| warning.contains("\"duck\"")), "{:?}", log.warnings);
+	assert!(log.warnings.iter().any(|warning| warning.contains("without a voice")), "{:?}", log.warnings);
+	let dir = scratch("version");
+	let file = dir.join("events.json");
+	std::fs::write(&file, r#"{"output": [], "soundVersion": 3, "sounds": [{"time": 0, "event": "play"}]}"#).unwrap();
+	let error = read_log(&file).unwrap_err().to_string();
+	assert!(error.contains("version 3"), "{error}");
+	std::fs::write(&file, r#"{"output": [{"text": "hi"}], "soundVersion": 2, "sounds": []}"#).unwrap();
+	assert!(read_log(&file).unwrap().is_none(), "no rows: nothing to say");
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_clip_s_mix_lasts_as_long_as_its_video() {
+	assert_eq!(Clip::new(0.0, 1.0, 45, 30.0).frames, 72_000);
+	assert_eq!(Clip::new(0.0, 0.25, 240, 60.0).frames, 192_000);
+	assert_eq!(Clip::new(0.0, 1.0, 100, 29.97).frames, 160_160);
+	let clip = Clip::new(0.5, 0.5, 60, 60.0);
+	assert_eq!((clip.frame_at(0.5), clip.frame_at(0.5 + 0.5 / 60.0), clip.frame_at(0.0), clip.frame_at(f64::INFINITY)), (0, 800, 0, clip.frames));
+}
+
+// ---- with ffmpeg
+
+fn scratch(name: &str) -> PathBuf {
+	static NEXT: AtomicUsize = AtomicUsize::new(0);
+	let dir = std::env::temp_dir().join(format!("ror-audio-{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+	std::fs::create_dir_all(&dir).unwrap();
+	dir
+}
+
+/// An offline asset resolver whose cache holds `assets` (as a download leaves them).
+pub(crate) fn cached(state: &Path, assets: &[(&str, &[u8])]) -> ror_assets::Assets {
+	for (uri, bytes) in assets {
+		let mut hash = 0x6c62272e07bb014262b821756295c58du128;
+		for byte in uri.as_bytes() {
+			hash ^= *byte as u128;
+			hash = hash.wrapping_mul(0x0000000001000000000000000000013b);
+		}
+		let hex = format!("{hash:032x}");
+		let dir = state.join("assets").join(&hex[..2]);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(format!("{hex}.bin")), bytes).unwrap();
+		let meta = serde_json::json!({"uri": uri, "fetched_at": 1, "source_host": "test", "size": bytes.len(), "kind": "ogg"});
+		std::fs::write(dir.join(format!("{hex}.json")), meta.to_string()).unwrap();
+	}
+	ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, studio_content: Some(state.join("no-studio")), ..ror_assets::AssetConfig::new(state) })
+}
+
+fn run_ffmpeg(ffmpeg: &Path, arguments: &[&str]) -> Vec<u8> {
+	let mut command = Command::new(ffmpeg);
+	ror_assets::hide_api_key(&mut command);
+	let output = command.args(["-hide_banner", "-loglevel", "error", "-y"]).args(arguments).stdin(Stdio::null()).output().unwrap();
+	assert!(output.status.success(), "ffmpeg {arguments:?}: {}", String::from_utf8_lossy(&output.stderr));
+	output.stdout
+}
+
+/// A video of `seconds` with no sound, as a clip's encoder leaves it (H.264 in MP4, VP9 in WebM).
+fn video_file(ffmpeg: &Path, dir: &Path, extension: &str, seconds: f64) -> PathBuf {
+	let file = dir.join(format!("video.{extension}"));
+	let listed = crate::video::ffmpeg_encoders(ffmpeg).unwrap();
+	let has = |name: &str| listed.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
+	let codec = match extension {
+		"webm" if has("libvpx-vp9") => "libvpx-vp9",
+		"webm" => "libvpx",
+		_ if has("libx264") => "libx264",
+		_ => "mpeg4",
+	};
+	let length = seconds.to_string();
+	run_ffmpeg(ffmpeg, &["-f", "lavfi", "-i", "testsrc2=s=64x48:r=30", "-t", &length, "-c:v", codec, "-pix_fmt", "yuv420p", file.to_str().unwrap()]);
+	file
+}
+
+/// A file's sound track decoded: 48 kHz stereo, its left channel.
+fn heard_in(ffmpeg: &Path, file: &Path) -> Vec<f32> {
+	let raw = run_ffmpeg(ffmpeg, &["-i", file.to_str().unwrap(), "-map", "0:a:0", "-ac", "2", "-ar", "48000", "-c:a", "pcm_f32le", "-f", "f32le", "-"]);
+	raw.chunks_exact(8).map(|frame| f32::from_le_bytes(frame[0..4].try_into().unwrap())).collect()
+}
+
+/// The hash of a file's video packets (ffmpeg's streamhash of a stream copy).
+fn video_hash(ffmpeg: &Path, file: &Path) -> String {
+	String::from_utf8(run_ffmpeg(ffmpeg, &["-i", file.to_str().unwrap(), "-map", "0:v:0", "-c", "copy", "-f", "streamhash", "-hash", "sha256", "-"])).unwrap()
+}
+
+/// What the shared log's sound must be at the recording's moment `time`, from the tones' own samples
+/// (`sin(2π 440 n / rate) / 8` at frame `n`) and each voice's gain where ree's playhead has it.
+fn tone_at(time: f64) -> f64 {
+	let gain = |voice: u64| match voice {
+		1 if time < 0.15 => 0.25,
+		2 => 0.5,
+		_ => 0.125,
+	};
+	(1..=4).filter_map(|voice| ree_playhead(voice, time).map(|at| gain(voice) * 0.125 * (std::f64::consts::TAU * 440.0 * at).sin())).sum()
+}
+
+fn rms(samples: impl Iterator<Item = f64>) -> f64 {
+	let (sum, count) = samples.fold((0.0, 0usize), |(sum, count), sample| (sum + sample * sample, count + 1));
+	(sum / count.max(1) as f64).sqrt()
+}
+
+fn request(log: PathBuf, assets: ror_assets::Assets, ffmpeg: &Path, out: &Path, clip: Clip, codec: Codec) -> Request {
+	Request { log, format: if codec == Codec::Aac { VideoFormat::Mp4 } else { VideoFormat::Webm }, montage: false, ffmpeg: Some(ffmpeg.to_path_buf()), assets, out: out.to_path_buf(), clip, codecs: vec![codec] }
+}
+
+#[test]
+fn the_tones_decode_to_the_frames_a_client_plays() {
+	let Some(ffmpeg) = crate::video::find_ffmpeg() else {
+		eprintln!("skipped: no ffmpeg");
+		return;
+	};
+	// ree's sound_length.rs reads these lengths (a 0.747 client's TimeLength × rate); ffmpeg's own trims
+	// give the single-page half-second tone 21,922
+	for (bytes, frames) in [(TWO, 88_200), (HALF, 22_050)] {
+		let source = decode(&ffmpeg, bytes).unwrap();
+		assert_eq!((source.rate, source.channels, source.frames()), (44_100, 1, frames));
+		// its first frame the tone's first: sin(2π 440 n / 44100) / 8
+		let error = rms((0..4_000).map(|frame| source.samples[frame] as f64 - 0.125 * (std::f64::consts::TAU * 440.0 * frame as f64 / 44_100.0).sin()));
+		assert!(error < 0.004, "{error}");
+	}
+}
+
+/// The shared log's sound through the whole path (assets from the cache, decoded, mixed, encoded, put
+/// into a video file), decoded from the file: no lag against the tones' known samples, each change where
+/// ree's playhead has it, each voice at its gain, silence after the last.
+#[test]
+fn a_file_s_sound_track_lies_on_the_tones_known_samples() {
+	let Some(ffmpeg) = crate::video::find_ffmpeg() else {
+		eprintln!("skipped: no ffmpeg");
+		return;
+	};
+	for codec in [Codec::Aac, Codec::Opus] {
+		let dir = scratch("track");
+		let log = dir.join("events.json");
+		std::fs::write(&log, FIXTURE).unwrap();
+		let assets = cached(&dir.join("state"), &[(TWO_ID, TWO), (HALF_ID, HALF)]);
+		let video = video_file(&ffmpeg, &dir, if codec == Codec::Aac { "mp4" } else { "webm" }, 1.8);
+		let before = video_hash(&ffmpeg, &video);
+		let clip = Clip::new(0.0, 1.0, 54, 30.0);
+		let report = Sound::start(request(log, assets, &ffmpeg, &dir, clip, codec)).finish(Some(&ffmpeg), &video, &[]).0.unwrap();
+		assert_eq!(report, AudioReport { status: AudioStatus::Mixed, voices: 4, skipped: 0, warnings: Vec::new() }, "{codec:?}");
+		assert_eq!(tracks_in(&video, muxer(&video).unwrap()).unwrap(), (1, 1));
+		assert_eq!(video_hash(&ffmpeg, &video), before, "{codec:?}: the video's packets as they were");
+		let heard = heard_in(&ffmpeg, &video);
+		assert!(heard.len() >= clip.frames, "{} frames of {}", heard.len(), clip.frames);
+		let want: Vec<f64> = (0..clip.frames).map(|frame| tone_at(clip.time(frame))).collect();
+		// no lag: the decoded track lies on the tones best where it starts on their frames
+		let fit = |lag: isize| (0..clip.frames).filter_map(|frame| heard.get((frame as isize + lag) as usize).map(|&got| got as f64 * want[frame])).sum::<f64>();
+		let best = (-1_000..=1_000).max_by(|&a, &b| fit(a).total_cmp(&fit(b))).unwrap();
+		assert_eq!(best, 0, "{codec:?}: the track lags the tones by {best} frames");
+		// each change: the sound either side of it as the tones say, which a change a few frames early or
+		// late is not (a loop's turn jumps the tone by a fifth of a cycle)
+		for change in CHANGES {
+			let at = (change * RATE as f64) as usize;
+			let window = at.saturating_sub(480)..(at + 480).min(clip.frames);
+			let error = rms(window.clone().map(|frame| heard[frame] as f64 - want[frame]));
+			let level = rms(window.map(|frame| want[frame]));
+			assert!(error <= 0.2 * level + 0.0015, "{codec:?}: at {change} s the track is {error:.5} off a sound of {level:.5}");
+		}
+		// each stretch at its gain
+		for (from, to) in [(0.03, 0.09), (0.11, 0.14), (0.21, 0.6), (0.7, 1.15), (1.29, 1.7)] {
+			let frames = (from * 48_000.0) as usize..(to * 48_000.0) as usize;
+			let (got, want) = (rms(frames.clone().map(|frame| heard[frame] as f64)), rms(frames.map(|frame| want[frame])));
+			assert!((got / want - 1.0).abs() < 0.05, "{codec:?}: {from}..{to} s at {got:.5} where the tones give {want:.5}");
+		}
+		assert!(rms(((1.76 * 48_000.0) as usize..clip.frames).map(|frame| heard[frame] as f64)) < 0.001, "{codec:?}: silence after the last voice's end");
+		let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|entry| entry.file_name().to_string_lossy().contains(".tmp")).collect();
+		assert!(leftovers.is_empty(), "no temporary file left: {leftovers:?}");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+}
+
+#[test]
+fn a_missing_asset_leaves_its_voice_out_and_says_so() {
+	let Some(ffmpeg) = crate::video::find_ffmpeg() else {
+		eprintln!("skipped: no ffmpeg");
+		return;
+	};
+	let dir = scratch("partial");
+	let log = dir.join("events.json");
+	std::fs::write(&log, FIXTURE).unwrap();
+	// the half-second tone not cached, and offline
+	let assets = cached(&dir.join("state"), &[(TWO_ID, TWO)]);
+	let video = video_file(&ffmpeg, &dir, "mp4", 1.0);
+	let report = Sound::start(request(log.clone(), assets.clone(), &ffmpeg, &dir, Clip::new(0.0, 1.0, 30, 30.0), Codec::Aac)).finish(Some(&ffmpeg), &video, &[]).0.unwrap();
+	assert_eq!((report.status, report.voices, report.skipped), (AudioStatus::Partial, 2, 1));
+	assert!(report.warnings.iter().any(|warning| warning.contains(HALF_ID) && warning.contains("offline")), "{:?}", report.warnings);
+	assert_eq!(tracks_in(&video, "mp4").unwrap(), (1, 1));
+	// voice 1 alone: from its onset, at its gain
+	let heard = heard_in(&ffmpeg, &video);
+	let level = rms((1_440..4_320).map(|frame| heard[frame] as f64));
+	assert!((level / (0.25 * 0.125 / 2f64.sqrt()) - 1.0).abs() < 0.05, "{level}");
+	// every asset missing: nothing mixed, the video as it was
+	let video = video_file(&ffmpeg, &dir, "mp4", 1.0);
+	let before = std::fs::read(&video).unwrap();
+	let none = cached(&dir.join("empty"), &[]);
+	let report = Sound::start(request(log, none, &ffmpeg, &dir, Clip::new(0.0, 1.0, 30, 30.0), Codec::Aac)).finish(Some(&ffmpeg), &video, &[]).0.unwrap();
+	assert_eq!((report.status, report.voices, report.skipped), (AudioStatus::Silent, 2, 2));
+	assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+	assert_eq!(std::fs::read(&video).unwrap(), before);
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_clip_with_nothing_to_hear_keeps_its_video_and_says_why() {
+	let Some(ffmpeg) = crate::video::find_ffmpeg() else {
+		eprintln!("skipped: no ffmpeg");
+		return;
+	};
+	let dir = scratch("silent");
+	let log = dir.join("events.json");
+	std::fs::write(&log, FIXTURE).unwrap();
+	let assets = cached(&dir.join("state"), &[(TWO_ID, TWO), (HALF_ID, HALF)]);
+	let video = video_file(&ffmpeg, &dir, "mp4", 0.5);
+	let before = std::fs::read(&video).unwrap();
+	let finish = |request: Request| Sound::start(request).finish(Some(&ffmpeg), &video, &[]).0.unwrap();
+	// after every voice's end (the local voice ends with its asset at 1.75 s)
+	let report = finish(request(log.clone(), assets.clone(), &ffmpeg, &dir, Clip::new(1.8, 1.0, 15, 30.0), Codec::Aac));
+	assert_eq!(report, AudioReport { status: AudioStatus::Silent, voices: 0, skipped: 0, warnings: Vec::new() });
+	// a montage of moments
+	let report = finish(Request { montage: true, ..request(log.clone(), assets.clone(), &ffmpeg, &dir, Clip::new(0.0, 1.0, 15, 30.0), Codec::Aac) });
+	assert!(report.status == AudioStatus::Silent && report.warnings.iter().any(|warning| warning.contains("--times")), "{report:?}");
+	// a GIF
+	let report = finish(Request { format: VideoFormat::Gif, codecs: Vec::new(), ..request(log.clone(), assets.clone(), &ffmpeg, &dir, Clip::new(0.0, 1.0, 15, 30.0), Codec::Aac) });
+	assert!(report.status == AudioStatus::Silent && report.voices == 2 && report.skipped == 2 && report.warnings.iter().any(|warning| warning.contains("gif holds no sound")), "{report:?}");
+	// no ffmpeg (an MP4 x264 encodes in the process)
+	let report = Sound::start(Request { ffmpeg: None, ..request(log.clone(), assets, &ffmpeg, &dir, Clip::new(0.0, 1.0, 15, 30.0), Codec::Aac) }).finish(None, &video, &[]).0.unwrap();
+	assert!(report.status == AudioStatus::Silent && report.voices == 2 && report.warnings.iter().any(|warning| warning.contains("no ffmpeg")), "{report:?}");
+	assert_eq!(std::fs::read(&video).unwrap(), before);
+	// a log with no rows: nothing said of sound
+	std::fs::write(&log, r#"{"output": [], "soundVersion": 2, "sounds": []}"#).unwrap();
+	assert_eq!(Sound::start(request(log, cached(&dir.join("state"), &[]), &ffmpeg, &dir, Clip::new(0.0, 1.0, 15, 30.0), Codec::Aac)).finish(Some(&ffmpeg), &video, &[]).0, None);
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A clip of a recording with sounds (`ror video take/scene.rbxm --playback take/playback.json`) carries
+/// them, as does a copy that does not say `-an`; its video packets are those of the clip without the log.
+#[test]
+fn a_clip_of_a_recording_with_sounds_carries_them() {
+	use crate::scene::build::{ModelBuilder, PartSpec};
+	use crate::video::{VideoCopy, VideoJob};
+	let Some(ffmpeg) = crate::video::find_ffmpeg() else {
+		eprintln!("skipped: no ffmpeg");
+		return;
+	};
+	let dir = scratch("clip");
+	let assets = cached(&dir.join("state"), &[(TWO_ID, TWO), (HALF_ID, HALF)]);
+	let renderer = crate::render::Renderer::new(crate::render::test_gpu(), assets).expect("a renderer");
+	let take = dir.join("take");
+	std::fs::create_dir_all(&take).unwrap();
+	let mut model = ModelBuilder::new("Scene");
+	model.part(&PartSpec::default());
+	std::fs::write(take.join("scene.rbxm"), model.to_rbxm().unwrap()).unwrap();
+	std::fs::write(take.join("playback.json"), r#"{"actions": []}"#).unwrap();
+	std::fs::write(take.join("events.json"), FIXTURE).unwrap();
+	let job = |out: &str, copies: Vec<VideoCopy>| VideoJob {
+		input: take.join("scene.rbxm").display().to_string(),
+		select: None,
+		out: Some(dir.join(out)),
+		view: crate::render::ViewRequest { width: 96, height: 64, ..Default::default() },
+		name: "video".into(),
+		playback: None,
+		playback_file: Some(take.join("playback.json")),
+		playback_overlay: None,
+		start: 0.0,
+		duration: 1.0,
+		fps: 30.0,
+		speed: 1.0,
+		times: None,
+		orbit: 0.0,
+		format: VideoFormat::Mp4,
+		sheet: 0,
+		materials_from: None,
+		lighting_from: None,
+		map: None,
+		frame: None,
+		focus: None,
+		ffmpeg: Some(ffmpeg.clone()),
+		camera_track: None,
+		keep_default_camera: false,
+		sheet_first: false,
+		copies,
+		relative_to: None,
+		nvenc: None,
+	};
+	let (small, quiet) = (dir.join("copies").join("small.mp4"), dir.join("copies").join("quiet.mp4"));
+	let copy = |file: &Path, extra: &[&str]| VideoCopy { file: file.to_path_buf(), args: ["-vf", "scale=48:32", "-c:v", "mpeg4", "-q:v", "5"].iter().chain(extra).map(|arg| arg.to_string()).collect() };
+	let result = crate::video::run(&renderer, &crate::job::SceneCache::default(), &job("clip", vec![copy(&small, &[]), copy(&quiet, &["-an"])]), None).unwrap();
+	// voices 1 and 2 are heard in its second
+	assert_eq!(result.audio, Some(AudioReport { status: AudioStatus::Mixed, voices: 2, skipped: 0, warnings: Vec::new() }));
+	let summary: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("clip").join("summary.json")).unwrap()).unwrap();
+	assert_eq!(summary["audio"], serde_json::json!({"status": "mixed", "voices": 2, "skipped": 0, "warnings": []}));
+	assert_eq!(tracks_in(&result.video, "mp4").unwrap(), (1, 1));
+	assert!(result.copies.iter().all(|copy| copy.written), "{:?}", result.copies);
+	assert_eq!((tracks_in(&small, "mp4").unwrap(), tracks_in(&quiet, "mp4").unwrap()), ((1, 1), (1, 0)));
+	let heard = heard_in(&ffmpeg, &result.video);
+	let level = rms((1_440..4_320).map(|frame| heard[frame] as f64));
+	assert!((level / (0.25 * 0.125 / 2f64.sqrt()) - 1.0).abs() < 0.05, "voice 1 at its gain: {level}");
+	// without the log: nothing said of sound, and the same video
+	std::fs::rename(take.join("events.json"), take.join("events.off")).unwrap();
+	let plain = crate::video::run(&renderer, &crate::job::SceneCache::default(), &job("plain", Vec::new()), None).unwrap();
+	assert_eq!(plain.audio, None);
+	let summary: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("plain").join("summary.json")).unwrap()).unwrap();
+	assert!(summary.get("audio").is_none());
+	assert_eq!(tracks_in(&plain.video, "mp4").unwrap(), (1, 0));
+	assert_eq!(video_hash(&ffmpeg, &plain.video), video_hash(&ffmpeg, &result.video), "the clip's video packets with sound and without");
+	drop(renderer);
+	let _ = std::fs::remove_dir_all(&dir);
+}

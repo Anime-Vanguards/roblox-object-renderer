@@ -16,6 +16,7 @@
 //!   per effect)
 
 pub(crate) mod apng;
+pub mod audio;
 pub mod budget;
 pub mod clean;
 pub mod cost;

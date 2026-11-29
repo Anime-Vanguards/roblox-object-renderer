@@ -2,7 +2,7 @@
 
 `ror video` (and `POST /video` on the [render service](service.md)) renders animated timelines, effect playbacks, or camera turntables to video files and contact sheets.
 
-Implementation: `crates/ror/src/video.rs`, `mp4.rs` (built-in MP4 muxer), `x264.rs` (optional in-process encoder), `nvenc.rs` (optional hardware NVENC), and `render/nv12.rs` (GPU RGB-to-NV12 conversion).
+Implementation: `crates/ror/src/video.rs`, `audio.rs` (a recording's sounds), `mp4.rs` (built-in MP4 muxer), `x264.rs` (optional in-process encoder), `nvenc.rs` (optional hardware NVENC), and `render/nv12.rs` (GPU RGB-to-NV12 conversion).
 
 ## Quick examples
 
@@ -51,6 +51,25 @@ For MP4 clips, pass `--copy '{"file": "small.mp4", "args": [...]}'` (repeatable;
 
 Every format also writes `sheet.png` (a contact sheet of 12 labeled frames by default; configure with `--sheet N`) and `summary.json`.
 
+## Sound
+
+A clip of a recording plays the recording's sounds. `ror video take/scene.rbxm --playback take/playback.json` reads `events.json` beside the playback file (the sound log `ree record` writes, described in ree's [docs/cli.md](https://github.com/Anime-Vanguards/roblox-engine-emulator/blob/main/docs/cli.md#the-sound-log-eventsjson-sounds)), and so does `POST /video` with `playbackFile`, which the service reads on its own side. A playback given inline, or a playback file without an `events.json` beside it, makes the same clip as before.
+
+- **What is mixed:** every playback (voice) in the log, applied from the recording's start, so a clip that starts in the middle of a voice (in a loop, after a seek or a speed change) plays it from where the recording had it. Each voice plays at `volume × groupVolume`, at its `playbackSpeed`, with its loop and its playback and loop regions. The clip's `--speed` slows its sounds with the picture: a quarter-speed clip plays them four times slower and two octaves lower. The mix is flat: the same in both ears, with no emitter position or roll-off. It is 48 kHz stereo, AAC at 128 kbps in an MP4 and Opus at 96 kbps in a WebM.
+- **Assets:** fetched as any other asset (the cache, `--offline`) and decoded by the `ffmpeg` the clip uses. An Ogg Vorbis stream plays from its first frame to its last granule, the frames a Roblox client plays (its `TimeLength`); ffmpeg's own trims end a stream of a single Ogg page up to 128 frames early or 1,018 frames late.
+- **How it gets into the file:** the mix is encoded while the frames are drawn. Once the video is written, its stream and the sound track are copied into a new file that replaces it, so the video's packets are the same as without sound, whichever encoder made them (x264 in the process, NVENC or ffmpeg). A `--copy` gets the same track unless its arguments include `-an`.
+- **When there is no sound:** a missing or undecodable asset leaves its voice out. No `ffmpeg`, an encoder or muxer error, a clip of `--times` moments (which can repeat or reorder moments) and the image formats (GIF, APNG, PNG) leave the video without a sound track. `summary.json` says why in each case.
+- **Older logs:** a log from a ree whose log had no voices (no `soundVersion`) is mixed by path: each play starts its sound from the beginning, a resume too, and the summary says so.
+
+`summary.json` has `audio` when the playback file's `events.json` has sound rows:
+
+| Field | Meaning |
+|---|---|
+| `status` | `mixed`: the clip has a sound track with every voice heard in it. `partial`: some voices were left out. `silent`: no sound track, because none could be made or no voice is heard in the clip. |
+| `voices` | The voices heard in some part of the clip. |
+| `skipped` | How many of them were left out. |
+| `warnings` | Why: missing asset ids, ffmpeg's decoder or muxer errors, log rows or versions this ror does not read, a `--times` clip, a format without sound. |
+
 ## Encoders
 
 Select the MP4 encoder with `ROR_VIDEO_ENCODER=auto|x264|libx264|h264_nvenc`:
@@ -74,7 +93,7 @@ Select the MP4 encoder with `ROR_VIDEO_ENCODER=auto|x264|libx264|h264_nvenc`:
 
 ## What the summary measures
 
-`summary.json` records frame counts, timings, framed bounds, peak/per-sheet particle counts, active part/emitter/beam/trail counts, `guis` (`drawn` and `skipped` with reasons), missing assets, warnings, and the first-frame camera. Set `ROR_VIDEO_PROFILE=1` to include detailed stage timings under `outputProfile`.
+`summary.json` records frame counts, timings, framed bounds, peak/per-sheet particle counts, active part/emitter/beam/trail counts, `guis` (`drawn` and `skipped` with reasons), missing assets, warnings, the first-frame camera, and for a recording with sounds `audio` ([Sound](#sound)). Set `ROR_VIDEO_PROFILE=1` to include detailed stage timings under `outputProfile`.
 
 Built-in VFX review lints (`crates/ror/src/lint.rs`, summarized to stderr and listed in `lines`):
 

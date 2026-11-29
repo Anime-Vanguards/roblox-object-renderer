@@ -735,6 +735,11 @@ pub struct OutputProfile {
 	pub flatten_ms: f64,
 	/// Measuring each frame's brightness (`frameStats`), after its pixels went to the encoder.
 	pub measure_ms: f64,
+	/// Waiting for the clip's sound once its frames were encoded, and putting it in the clip's file and its
+	/// copies' ([`crate::audio`]).
+	pub audio_ms: f64,
+	/// Making the sound beside the frames: the log read, its assets fetched and decoded, the mix encoded.
+	pub audio_made_ms: f64,
 	/// Frames that were the frame before's image again ([`same_scene`]): not drawn (drawn and compared
 	/// with `ROR_FRAME_REUSE=check`).
 	pub repeated: usize,
@@ -798,6 +803,10 @@ pub struct VideoResult {
 	/// The job's copies, in its order.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub copies: Vec<CopyResult>,
+	/// The recording's sounds in the clip, for a playback file with a sound log beside it
+	/// ([`crate::audio`]): whether they were mixed into its sound track, and why not.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub audio: Option<crate::audio::AudioReport>,
 }
 
 /// ffmpeg's executable: `ROR_FFMPEG`, else the first on PATH, else winget's (Gyan.FFmpeg) install.
@@ -829,7 +838,7 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
 /// (`<state dir>/ffmpeg/<path, size and time of the executable>.txt`) for every process after,
 /// until ffmpeg itself changes (a launch each, 15-55 ms; the 2.76 s one once seen was the network
 /// lookup [`crate::output::work_from`] explains, paid by every ffmpeg the service started).
-fn ffmpeg_encoders(ffmpeg: &Path) -> Result<Arc<String>> {
+pub(crate) fn ffmpeg_encoders(ffmpeg: &Path) -> Result<Arc<String>> {
 	static KNOWN: OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<String>>>> = OnceLock::new();
 	let known = KNOWN.get_or_init(Default::default);
 	if let Some(listed) = known.lock().get(ffmpeg) {
@@ -2425,7 +2434,7 @@ impl Encoder {
 }
 
 #[cfg(windows)]
-fn encoder_input(command: &mut Command) -> Option<std::fs::File> {
+pub(crate) fn encoder_input(command: &mut Command) -> Option<std::fs::File> {
 	use std::os::windows::io::FromRawHandle;
 	use windows_sys::Win32::System::Pipes::CreatePipe;
 	let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
@@ -2441,7 +2450,7 @@ fn encoder_input(command: &mut Command) -> Option<std::fs::File> {
 }
 
 #[cfg(not(windows))]
-fn encoder_input(_: &mut Command) -> Option<std::fs::File> {
+pub(crate) fn encoder_input(_: &mut Command) -> Option<std::fs::File> {
 	None
 }
 
@@ -2459,17 +2468,17 @@ fn hide_console(_: &mut Command) {}
 /// (eight clips at once: every frame's recording 2.3 -> 4.8 ms). Its output is the same whatever
 /// gets the CPU first. Without a window too, as [`hide_console`] (one call sets both).
 #[cfg(windows)]
-fn below_normal(command: &mut Command) {
+pub(crate) fn below_normal(command: &mut Command) {
 	use std::os::windows::process::CommandExt;
 	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 	command.creation_flags(CREATE_NO_WINDOW | windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS);
 }
 
 #[cfg(not(windows))]
-fn below_normal(_: &mut Command) {}
+pub(crate) fn below_normal(_: &mut Command) {}
 
 /// The calling thread below the draws (the encoder's: measuring, thumbnails, the pipe).
-fn thread_below_normal() {
+pub(crate) fn thread_below_normal() {
 	#[cfg(windows)]
 	// SAFETY: the calling thread's own pseudo-handle
 	unsafe {
@@ -2606,6 +2615,29 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 		warnings.push(format!("copies come from an mp4 clip's frames: none made for {format:?}").to_lowercase());
 		CopyRuns::none()
 	};
+	// the recording's sounds, mixed and encoded beside the frames (crate::audio): a clip of a playback file
+	// with a sound log beside it. A copy takes them unless its arguments say `-an`
+	let copies_with_sound: Vec<bool> = job.copies.iter().map(|copy| !copy.args.iter().any(|arg| arg == "-an")).collect();
+	let sound = crate::audio::sidecar(job.playback_file.as_deref()).map(|log| {
+		// the clip's codec, then any other its copies take
+		let made = job.copies.iter().zip(&copies_with_sound).filter(|(_, sound)| !copies.is_empty() && **sound);
+		let mut codecs = Vec::new();
+		for codec in crate::audio::Codec::of(&out.join(format.file_name())).into_iter().chain(made.filter_map(|(copy, _)| crate::audio::Codec::of(&copy.file))) {
+			if !codecs.contains(&codec) {
+				codecs.push(codec);
+			}
+		}
+		crate::audio::Sound::start(crate::audio::Request {
+			log,
+			format,
+			montage: job.times.is_some(),
+			ffmpeg: ffmpeg.clone(),
+			assets: renderer.assets.clone(),
+			out: out.clone(),
+			clip: crate::audio::Clip::new(job.start, job.speed, count, job.fps),
+			codecs,
+		})
+	});
 
 	let camera_track = job.camera_track.as_ref().filter(|track| !track.is_empty()).map(|track| {
 		let (keys, skipped) = normalize_camera_track(track.clone(), job.keep_default_camera);
@@ -2721,6 +2753,7 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 			warnings: early_warnings,
 			timings: early_timings,
 			copies: Vec::new(),
+			audio: None,
 		});
 		sent = true;
 	}
@@ -2947,6 +2980,14 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 	let counts = effects.counts(&builder.roots);
 	let mut lines: Vec<String> = frames_line(&frame_stats, view.width as u64 * view.height as u64).into_iter().chain(counts.line()).collect();
 	lines.extend(lint.lines());
+	// the sound track into the clip's file and its copies', now their video is written
+	let audio_start = Instant::now();
+	let (audio, made_ms) = sound.map_or((None, 0.0), |sound| {
+		let written: Vec<(PathBuf, bool)> = copies.iter().zip(&copies_with_sound).filter(|(copy, _)| copy.written).map(|(copy, takes)| (copy.file.clone(), *takes)).collect();
+		sound.finish(ffmpeg.as_deref(), &out.join(format.file_name()), &written)
+	});
+	profile.audio_made_ms = made_ms;
+	profile.audio_ms = audio_start.elapsed().as_secs_f64() * 1000.0;
 	timings.total_ms = started.elapsed().as_secs_f64() * 1000.0;
 	if stats.emitters > 0 && stats.particles_max == 0 {
 		warnings.push("no frame drew a particle: the effect's emitters never emitted in this stretch (an emit, or another --start / --duration)".into());
@@ -2985,6 +3026,7 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 		warnings,
 		timings,
 		copies,
+		audio,
 	};
 	output::write_json_atomic(&out.join("summary.json"), &result, true)?;
 	if sent {
