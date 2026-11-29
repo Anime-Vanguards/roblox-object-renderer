@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::job::{SceneCache, ViewResult, input_bytes, input_name};
 use crate::output;
 use crate::render::camera::CameraSpec;
+use crate::render::chrome::ClipGuis;
 use crate::render::guis::FrameGuis;
 use crate::render::{Background, PartsKey, PendingView, PreparedSky, RenderStats, Renderer, VideoReadback, ViewRequest};
 use crate::scene::load::Document;
@@ -1636,11 +1637,13 @@ impl Drop for Producing {
 
 /// The GUI stage between the producer and the draws: the GUI images of every batch of scenes the
 /// producer has ready (as many as wait, up to [`GUI_FRAMES`]), found in one go
-/// ([`Renderer::resolve_frame_guis`]: from the GPU cache, disk or one set of rur calls), so that an
+/// ([`Renderer::resolve_clip_guis`]: from the GPU cache, disk or one set of rur calls), so that an
 /// animated GUI costs a share of a few rur calls rather than one each frame, and no draw waits on
-/// rur with its GPU memory admitted. Frames go on in order, each with its camera's GUIs.
-fn find_guis(renderer: &Renderer, view: &ViewRequest, cameras: &[CameraSpec], receiver: Receiver<Result<(Scene, PreparedSky, FrameTiming)>>, sender: SyncSender<Result<(Scene, PreparedSky, FrameTiming, FrameGuis)>>) {
+/// rur with its GPU memory admitted. Frames go on in order, each with its camera's GUIs. `times` are the clip's moments
+/// (Roblox's own GUI over a recording of play is drawn for frames to come too: [`ClipGuis`]).
+fn find_guis(renderer: &Renderer, view: &ViewRequest, cameras: &[CameraSpec], times: &[f32], receiver: Receiver<Result<(Scene, PreparedSky, FrameTiming)>>, sender: SyncSender<Result<(Scene, PreparedSky, FrameTiming, FrameGuis)>>) {
 	let mut index = 0;
+	let mut clip = ClipGuis::new(times);
 	while let Ok(first) = receiver.recv() {
 		let mut batch = vec![first];
 		while batch.len() < GUI_FRAMES
@@ -1658,7 +1661,8 @@ fn find_guis(renderer: &Renderer, view: &ViewRequest, cameras: &[CameraSpec], re
 			})
 			.collect();
 		let frames: Vec<(&Scene, &ViewRequest)> = batch.iter().zip(&requests).filter_map(|(built, request)| built.as_ref().ok().map(|(scene, ..)| (scene, request))).collect();
-		let mut found = renderer.resolve_frame_guis(&frames).into_iter();
+		clip.resolving(index + batch.len());
+		let mut found = renderer.resolve_clip_guis(&frames, Some(&mut clip)).into_iter();
 		for built in batch {
 			let frame = built.map(|(scene, sky, timing)| (scene, sky, timing, found.next().unwrap_or_default()));
 			if sender.send(frame).is_err() {
@@ -2734,7 +2738,7 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 		});
 		scope.spawn(move || {
 			let _clip = crate::par::ClipThread::enter();
-			find_guis(renderer, view_ref, cameras_ref, batch_receiver, found_sender)
+			find_guis(renderer, view_ref, cameras_ref, times_ref, batch_receiver, found_sender)
 		});
 		scope.spawn(move || {
 			let _clip = crate::par::ClipThread::enter();

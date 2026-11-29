@@ -1756,11 +1756,17 @@ pub struct Resolved<'a> {
 	/// Each emitter's viewer-masked timeline (with precomputed [`ScaleCurve`]s) over the grid
 	/// ([`Resolved::watched_timeline`]), worked out once per grid.
 	views: parking_lot::Mutex<std::collections::HashMap<(Ref, u64, u64), std::sync::Arc<Timeline>>>,
+	/// What Roblox's own GUI is read from over the recording, with the local character's Humanoid and the stats it was read
+	/// for ([`Resolved::chrome_track`]).
+	chrome: parking_lot::Mutex<Option<(ChromePlaces, std::sync::Arc<super::chrome::Track>)>>,
 	#[cfg(test)]
 	trail_full_scans: std::sync::atomic::AtomicUsize,
 	#[cfg(test)]
 	trail_frames_scanned: std::sync::atomic::AtomicUsize,
 }
+
+/// The local character's Humanoid and the local player's stats.
+type ChromePlaces = (Option<Ref>, Vec<Ref>);
 
 struct Movers {
 	list: Vec<Mover>,
@@ -2678,6 +2684,7 @@ impl Playback {
 			trails: Default::default(),
 			beams: Default::default(),
 			views: Default::default(),
+			chrome: Default::default(),
 			#[cfg(test)]
 			trail_full_scans: Default::default(),
 			#[cfg(test)]
@@ -3094,6 +3101,24 @@ impl Resolved<'_> {
 			}
 		}
 		steps
+	}
+
+	/// The playback's frames, to ten seconds past its last event.
+	pub(super) fn frames_to_come(&self) -> &[f32] {
+		&self.grid
+	}
+
+	/// What Roblox's own GUI is read from over the recording, made once for a Humanoid and stats.
+	pub(super) fn chrome_track(&self, places: ChromePlaces, make: impl FnOnce() -> super::chrome::Track) -> std::sync::Arc<super::chrome::Track> {
+		let mut kept = self.chrome.lock();
+		match kept.as_ref() {
+			Some((of, track)) if *of == places => track.clone(),
+			_ => {
+				let track = std::sync::Arc::new(make());
+				*kept = Some((places, track.clone()));
+				track
+			}
+		}
 	}
 
 	/// The value a property the playback changes holds in the file (or its class's default, when the file has none).

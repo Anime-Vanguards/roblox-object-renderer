@@ -663,14 +663,7 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 	if atlas.glyph_scale.is_some() && !std::fs::read(out.join("scene.json")).is_ok_and(|scene| laid_out_at_glyph_scale(&scene)) {
 		report.warnings.push(format!("rur at {} {OLD_RUR_GLYPHS}", rur.display()));
 	}
-	for (key, label) in [("missingImages", "missing image"), ("missingFonts", "missing font"), ("renderErrors", "render error")] {
-		for entry in summary[key].as_array().into_iter().flatten() {
-			report.warnings.push(format!("rur: {label}: {}", entry.as_str().map(str::to_string).unwrap_or_else(|| entry.to_string())));
-		}
-	}
-	if summary["scriptErrors"].as_u64().unwrap_or(0) > 0 {
-		report.warnings.push(format!("rur: {} script errors", summary["scriptErrors"]));
-	}
+	report_problems(&summary, &mut report, "");
 	// the service's pixels as they came (rur 261164e on), else its render.png
 	let (atlas_width, atlas_height, pixels) = match pixels {
 		Some(pixels) => pixels,
@@ -717,6 +710,25 @@ pub const OLD_RUR_CHROME: &str = "draws no Roblox GUI in play mode (rur v0.14.0 
 /// The rur builds found drawing no Roblox GUI in play mode (their [`revision`]): not asked again in this process.
 static WITHOUT_CHROME: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// The rur builds found drawing it ([`render_chrome_run`]).
+static WITH_CHROME: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn old_rur_chrome(rur: &Path) -> String {
+	format!("rur at {} {OLD_RUR_CHROME}", rur.display())
+}
+
+/// What a call's summary says went wrong, as a report's warnings (`of`: in what, after script errors).
+fn report_problems(summary: &serde_json::Value, report: &mut Report, of: &str) {
+	for (key, label) in [("missingImages", "missing image"), ("missingFonts", "missing font"), ("renderErrors", "render error")] {
+		for entry in summary[key].as_array().into_iter().flatten() {
+			report.warnings.push(format!("rur: {label}: {}", entry.as_str().map(str::to_string).unwrap_or_else(|| entry.to_string())));
+		}
+	}
+	if summary["scriptErrors"].as_u64().unwrap_or(0) > 0 {
+		report.warnings.push(format!("rur: {} script errors{of}", summary["scriptErrors"]));
+	}
+}
+
 /// Whether the scene rur wrote for a play-mode run (its `scene.json`) holds Roblox's own GUI: a rur that draws it
 /// exports its ScreenGuis' layers with `roblox: true`; an older one has none.
 fn draws_roblox_gui(scene: &[u8]) -> bool {
@@ -739,10 +751,9 @@ fn draws_roblox_gui(scene: &[u8]) -> bool {
 pub fn render_chrome(rur: &Path, chrome: &Chrome, base: &Path, offline: bool) -> Result<(Option<Image>, Report)> {
 	let started = Instant::now();
 	let mut report = Report::default();
-	let old = || format!("rur at {} {OLD_RUR_CHROME}", rur.display());
 	let build = revision(rur);
 	if build != "unbuilt" && WITHOUT_CHROME.lock().contains(&build) {
-		report.warnings.push(old());
+		report.warnings.push(old_rur_chrome(rur));
 		return Ok((None, report));
 	}
 	let slot = Slot::take();
@@ -766,7 +777,7 @@ pub fn render_chrome(rur: &Path, chrome: &Chrome, base: &Path, offline: bool) ->
 		empty: &empty,
 		out: &out,
 		offline,
-		play: Some(Play { device: chrome.device }),
+		play: Some(Play { device: chrome.device, sequence: None }),
 	};
 	let call = Instant::now();
 	let (summary, pixels, how) = match direct::render(rur, &run) {
@@ -785,17 +796,10 @@ pub fn render_chrome(rur: &Path, chrome: &Chrome, base: &Path, offline: bool) ->
 		if build != "unbuilt" {
 			WITHOUT_CHROME.lock().push(build);
 		}
-		report.warnings.push(old());
+		report.warnings.push(old_rur_chrome(rur));
 		return Ok((None, report));
 	}
-	for (key, label) in [("missingImages", "missing image"), ("missingFonts", "missing font"), ("renderErrors", "render error")] {
-		for entry in summary[key].as_array().into_iter().flatten() {
-			report.warnings.push(format!("rur: {label}: {}", entry.as_str().map(str::to_string).unwrap_or_else(|| entry.to_string())));
-		}
-	}
-	if summary["scriptErrors"].as_u64().unwrap_or(0) > 0 {
-		report.warnings.push(format!("rur: {} script errors in Roblox's own GUI", summary["scriptErrors"]));
-	}
+	report_problems(&summary, &mut report, " in Roblox's own GUI");
 	let (drawn_width, drawn_height, rgba) = match pixels {
 		Some(pixels) => pixels,
 		None => crate::output::decode_png(&out.join("render.png")).context("rur's render.png")?,
@@ -805,6 +809,113 @@ pub fn render_chrome(rur: &Path, chrome: &Chrome, base: &Path, offline: bool) ->
 	}
 	report.milliseconds = started.elapsed().as_secs_f64() * 1000.0;
 	Ok((Some(Image { width, height, rgba, stable: true }), report))
+}
+
+/// Several states of Roblox's own GUI for rur to draw in one run ([`render_chrome_run`]): the fixture that goes through them
+/// (scene::chrome::Run), the view in GUI pixels, the device pixels per GUI pixel, the client's device, the frames the run
+/// draws, and those of them wanted.
+pub(crate) struct ChromeRun<'a> {
+	pub fixture: &'a [u8],
+	pub canvas: [f32; 2],
+	pub scale: f32,
+	pub device: &'a str,
+	pub frames: u32,
+	pub wanted: &'a [u32],
+}
+
+/// Whether rur draws a view of this size frame by frame ([`render_chrome_run`]): its frames have an even width and height.
+pub(crate) fn draws_runs(canvas: [f32; 2], scale: f32) -> bool {
+	let (width, height) = image_size(canvas, scale, [0, 0]);
+	width % 2 == 0 && height % 2 == 0
+}
+
+/// Roblox's own GUI in several states, drawn by one `rur sequence` of a run that goes through them: the wanted frames'
+/// images, each as [`render_chrome`] of its state draws it (rur's frames are its renders of their moments). `None` with a
+/// rur that draws none in play mode, as [`render_chrome`].
+pub(crate) fn render_chrome_run(rur: &Path, chrome: &ChromeRun, base: &Path, offline: bool) -> Result<(Option<Vec<Image>>, Report)> {
+	let started = Instant::now();
+	let mut report = Report::default();
+	let build = revision(rur);
+	if build != "unbuilt" && WITHOUT_CHROME.lock().contains(&build) {
+		report.warnings.push(old_rur_chrome(rur));
+		return Ok((None, report));
+	}
+	let slot = Slot::take();
+	let work = plain(&slot.directory(base));
+	std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
+	let fixture = work.join("chrome-run.luau");
+	std::fs::write(&fixture, chrome.fixture)?;
+	let out = work.join("chrome-run");
+	let _ = std::fs::remove_dir_all(&out);
+	let empty = plain(&crate::output::state_dir().join("guis").join("project"));
+	std::fs::create_dir_all(&empty)?;
+	let (width, height) = image_size(chrome.canvas, chrome.scale, [0, 0]);
+	let scale = chrome.scale as f64;
+	let run = Atlas {
+		model: &fixture,
+		viewport: format!("{}x{}", width as f64 / scale, height as f64 / scale),
+		scale: format!("{}", chrome.scale),
+		glyph_scale: None,
+		empty: &empty,
+		out: &out,
+		offline,
+		// (the first run of a build says whether it draws Roblox's own GUI)
+		play: Some(Play { device: chrome.device, sequence: Some(Sequence { frames: chrome.frames, scenes: build == "unbuilt" || !WITH_CHROME.lock().contains(&build) }) }),
+	};
+	let call = Instant::now();
+	let (summary, how) = match direct::sequence(rur, &run) {
+		Some(summary) => (summary, "service"),
+		None => {
+			let summary = through_node(rur, &run)?;
+			direct::found_after_node(rur);
+			(summary, "node")
+		}
+	};
+	let profile = std::env::var_os("ROR_PROFILE").is_some();
+	if profile {
+		eprintln!("profile: rur chrome run of {} frames, {} wanted, {width}x{height} {:.1} ms ({how}) seconds {}", chrome.frames, chrome.wanted.len(), call.elapsed().as_secs_f64() * 1000.0, summary["seconds"]);
+	}
+	if run.play.and_then(|play| play.sequence).is_some_and(|sequence| sequence.scenes) {
+		let build = revision(rur);
+		let scene = std::fs::read(out.join("scenes").join("00000.json")).context("rur's first scene")?;
+		if !draws_roblox_gui(&scene) {
+			if build != "unbuilt" {
+				WITHOUT_CHROME.lock().push(build);
+			}
+			report.warnings.push(old_rur_chrome(rur));
+			return Ok((None, report));
+		}
+		if !String::from_utf8_lossy(&scene).contains("\"background\":null") {
+			bail!("rur at {} has no transparent backgrounds (update it)", rur.display());
+		}
+		if build != "unbuilt" {
+			WITH_CHROME.lock().push(build);
+		}
+	}
+	if summary["size"] != serde_json::json!([width, height]) {
+		bail!("rur drew Roblox's own GUI at {}, expected {width}x{height}", summary["size"]);
+	}
+	report_problems(&summary, &mut report, " in Roblox's own GUI");
+	let decode = Instant::now();
+	use rayon::prelude::*;
+	let images: Vec<Result<Image>> = chrome
+		.wanted
+		.par_iter()
+		.map(|frame| {
+			let file = out.join("frames").join(format!("{frame:05}.png"));
+			let (drawn_width, drawn_height, rgba) = crate::output::decode_png(&file).with_context(|| format!("rur's {}", file.display()))?;
+			if (drawn_width, drawn_height) != (width, height) {
+				bail!("rur drew Roblox's own GUI at {drawn_width}x{drawn_height}, expected {width}x{height}");
+			}
+			Ok(Image { width, height, rgba, stable: true })
+		})
+		.collect();
+	let _ = std::fs::remove_dir_all(&out);
+	if profile {
+		eprintln!("profile: rur chrome run's {} frames decoded in {:.1} ms", chrome.wanted.len(), decode.elapsed().as_secs_f64() * 1000.0);
+	}
+	report.milliseconds = started.elapsed().as_secs_f64() * 1000.0;
+	Ok((Some(images.into_iter().collect::<Result<Vec<_>>>()?), report))
 }
 
 /// Keeps the rur services this process drew GUIs with from going idle while it runs (the render
@@ -829,10 +940,19 @@ struct Atlas<'a> {
 	play: Option<Play<'a>>,
 }
 
-/// A play-mode run (Roblox's own GUI over a recording of play): the client's device.
+/// A play-mode run (Roblox's own GUI over a recording of play): the client's device, and whether it draws its frames
+/// ([`render_chrome_run`]) rather than one.
 #[derive(Clone, Copy)]
 struct Play<'a> {
 	device: &'a str,
+	sequence: Option<Sequence>,
+}
+
+/// The frames a run draws from [`CHROME_TIME`] on, 60 a second, and whether it writes their scenes too.
+#[derive(Clone, Copy)]
+struct Sequence {
+	frames: u32,
+	scenes: bool,
 }
 
 /// The fixture's frame a play-mode run draws ([`render_chrome`]): `--time 1`, 60 frames after its mount
@@ -848,12 +968,21 @@ impl Atlas<'_> {
 		if let Some(glyph_scale) = &self.glyph_scale {
 			args.extend(["--glyph-scale".to_string(), glyph_scale.clone()]);
 		}
-		let time = if self.play.is_some() { CHROME_TIME } else { "0" };
-		args.extend(["--time", time, "--background", "transparent"].map(str::to_string));
+		match self.play {
+			None => args.extend(["--time", "0"].map(str::to_string)),
+			Some(play) if play.sequence.is_none() => args.extend(["--time", CHROME_TIME].map(str::to_string)),
+			Some(_) => {}
+		}
+		args.extend(["--background", "transparent"].map(str::to_string));
 		if let Some(play) = self.play {
 			args.extend(["--mode", "play", "--device", play.device].map(str::to_string));
 		}
 		args
+	}
+
+	/// The frames it draws, when it draws more than one.
+	fn sequence(&self) -> Option<Sequence> {
+		self.play.and_then(|play| play.sequence)
 	}
 
 	/// How rur takes its source: a model, or a play-mode run's fixture.
@@ -862,15 +991,27 @@ impl Atlas<'_> {
 	}
 }
 
-/// `rur render --model` through Node (which starts or replaces rur's render service as needed); the
-/// summary it prints, after checking that it drew a transparent background.
+/// [`through_node`], after checking that it drew a transparent background.
 fn render_through_node(rur: &Path, atlas: &Atlas) -> Result<serde_json::Value> {
+	let summary = through_node(rur, atlas)?;
+	// a rur without transparent backgrounds paints its default colour behind everything (the scene
+	// is written compact, keys sorted)
+	let scene = std::fs::read_to_string(atlas.out.join("scene.json")).context("rur's scene.json")?;
+	if !scene.contains("\"background\":null") {
+		bail!("rur at {} has no transparent backgrounds (update it)", rur.display());
+	}
+	Ok(summary)
+}
+
+/// `rur render --model` (or a run's `rur sequence`) through Node (which starts or replaces rur's render service as
+/// needed); the summary it prints.
+fn through_node(rur: &Path, atlas: &Atlas) -> Result<serde_json::Value> {
 	let mut command = Command::new(node());
 	// rur finds its credentials itself, through the env files' paths it inherits: never the API key's value
 	ror_assets::hide_api_key(&mut command);
 	command
 		.arg(rur.join("cli").join("rur.mjs"))
-		.arg("render")
+		.arg(if atlas.sequence().is_some() { "sequence" } else { "render" })
 		.arg(atlas.source_flag())
 		.arg(atlas.model)
 		.args(atlas.draw_args())
@@ -884,6 +1025,12 @@ fn render_through_node(rur: &Path, atlas: &Atlas) -> Result<serde_json::Value> {
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped());
+	if let Some(sequence) = atlas.sequence() {
+		command.args(["--from", CHROME_TIME, "--fps", "60", "--no-video", "--frames"]).arg(sequence.frames.to_string());
+		if sequence.scenes {
+			command.arg("--scenes");
+		}
+	}
 	if atlas.offline {
 		command.arg("--offline");
 	}
@@ -940,17 +1087,11 @@ fn render_through_node(rur: &Path, atlas: &Atlas) -> Result<serde_json::Value> {
 	let stderr = errors.join().unwrap_or_default();
 	let tail = |text: &str| text.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
 	if !status.success() {
-		bail!("rur render failed ({status}): {}", tail(&stderr));
+		bail!("rur failed ({status}): {}", tail(&stderr));
 	}
 	let Some(summary) = stdout.lines().rev().find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()) else {
 		bail!("rur printed no summary: {} {}", tail(&stdout), tail(&stderr));
 	};
-	// a rur without transparent backgrounds paints its default colour behind everything (the scene
-	// is written compact, keys sorted)
-	let scene = std::fs::read_to_string(atlas.out.join("scene.json")).context("rur's scene.json")?;
-	if !scene.contains("\"background\":null") {
-		bail!("rur at {} has no transparent backgrounds (update it)", rur.display());
-	}
 	Ok(summary)
 }
 
@@ -1090,28 +1231,9 @@ mod direct {
 	/// cannot be used for it (not found yet, a newer engine build, an error): the caller goes through
 	/// Node, which also renders without a service.
 	pub(super) fn render(rur: &Path, atlas: &Atlas) -> Option<(serde_json::Value, Option<(u32, u32, Vec<u8>)>)> {
-		if disabled() {
-			return None;
-		}
-		let found = FOUND.lock().as_ref().and_then(|known| known.get(rur).cloned())?;
-		// the engine was rebuilt since: Node replaces the service
-		if current_build(rur).is_none_or(|(_, build)| build != found.build) {
-			forget(rur);
-			return None;
-		}
-		let argv = engine_argv(rur, atlas);
-		let env: serde_json::Map<String, serde_json::Value> = ENGINE_ENV.iter().filter_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()).map(|value| (name.to_string(), value.into()))).collect();
-		let body = serde_json::json!({"argv": argv, "out": atlas.out.to_string_lossy(), "png": true, "pixels": "rgba", "offline": atlas.offline, "env": env});
+		let body = serde_json::json!({"argv": engine_argv(rur, atlas), "out": atlas.out.to_string_lossy(), "png": true, "pixels": "rgba", "offline": atlas.offline, "env": engine_env()});
 		let started = Instant::now();
-		let answer = http::request_typed(found.port, "POST", "/render", "X-RUR: 1", body.to_string().as_bytes(), Duration::from_secs(600));
-		let (status, content_type, mut reply) = match answer {
-			Ok(answer) => answer,
-			Err(_) => {
-				// gone (idle for 15 minutes): Node starts it again
-				forget(rur);
-				return None;
-			}
-		};
+		let (status, content_type, mut reply) = post(rur, "/render", &body)?;
 		// the JSON line, then the rows
 		let pixels = content_type.as_deref() == Some(PIXELS);
 		let rows = if pixels {
@@ -1147,6 +1269,64 @@ mod direct {
 			"phases": result["phases"],
 		});
 		Some((summary, Some((width, height, rows))))
+	}
+
+	/// The engine's environment as Node sends it.
+	fn engine_env() -> serde_json::Map<String, serde_json::Value> {
+		ENGINE_ENV.iter().filter_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()).map(|value| (name.to_string(), value.into()))).collect()
+	}
+
+	/// The service's answer (status, content type, body) to a request; `None` when it cannot be used for it.
+	fn post(rur: &Path, target: &str, body: &serde_json::Value) -> Option<(u16, Option<String>, Vec<u8>)> {
+		if disabled() {
+			return None;
+		}
+		let found = FOUND.lock().as_ref().and_then(|known| known.get(rur).cloned())?;
+		// the engine was rebuilt since: Node replaces the service
+		if current_build(rur).is_none_or(|(_, build)| build != found.build) {
+			forget(rur);
+			return None;
+		}
+		match http::request_typed(found.port, "POST", target, "X-RUR: 1", body.to_string().as_bytes(), Duration::from_secs(600)) {
+			Ok(answer) => Some(answer),
+			Err(_) => {
+				// gone (idle for 15 minutes): Node starts it again
+				forget(rur);
+				None
+			}
+		}
+	}
+
+	/// A run's frames drawn by the service (`POST /sequence`, as cli/client.mjs sends a `rur sequence`) into its output
+	/// directory, with what its summary would say of them; `None` as [`render`].
+	pub(super) fn sequence(rur: &Path, atlas: &Atlas) -> Option<serde_json::Value> {
+		let sequence = atlas.sequence()?;
+		let frames = serde_json::json!({"from": CHROME_TIME, "fps": "60", "frames": sequence.frames.to_string(), "video": false, "scenes": sequence.scenes});
+		let body = serde_json::json!({"argv": engine_argv(rur, atlas), "out": atlas.out.to_string_lossy(), "offline": atlas.offline, "sequence": frames, "env": engine_env()});
+		let started = Instant::now();
+		let (status, _, reply) = post(rur, "/sequence", &body)?;
+		let json: serde_json::Value = serde_json::from_slice(&reply).ok()?;
+		if status != 200 || !owns(&json, rur) {
+			forget(rur);
+			return None;
+		}
+		let result = &json["result"];
+		let mut missing: Vec<serde_json::Value> = Vec::new();
+		for entry in ["missingImages", "assetErrors"].into_iter().flat_map(|key| result[key].as_array().cloned().unwrap_or_default()) {
+			if !missing.contains(&entry) {
+				missing.push(entry);
+			}
+		}
+		let diagnostics = &result["diagnostics"];
+		let script_errors = diagnostics["output"].as_array().into_iter().flatten().filter(|entry| entry["kind"] == "error").count();
+		Some(serde_json::json!({
+			"status": result["status"],
+			"size": result["size"],
+			"missingImages": missing,
+			"missingFonts": diagnostics["missingFontAssets"].as_array().cloned().unwrap_or_default(),
+			"scriptErrors": script_errors,
+			"seconds": (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+		}))
 	}
 
 	/// The engine arguments cli/rur.mjs builds for `rur render --model` of `atlas`.
@@ -1297,7 +1477,7 @@ mod tests {
 	#[test]
 	fn a_play_run_asks_rur_for_its_fixture_in_play_mode() {
 		let (fixture, empty, out) = (Path::new("chrome.luau"), Path::new("project"), Path::new("out"));
-		let run = Atlas { model: fixture, viewport: "1280x720".into(), scale: "1".into(), glyph_scale: None, empty, out, offline: false, play: Some(Play { device: "gamepad" }) };
+		let run = Atlas { model: fixture, viewport: "1280x720".into(), scale: "1".into(), glyph_scale: None, empty, out, offline: false, play: Some(Play { device: "gamepad", sequence: None }) };
 		let pairs = |args: &[String]| args.windows(2).map(|pair| (pair[0].clone(), pair[1].clone())).collect::<Vec<_>>();
 		for args in [run.draw_args(), direct::engine_argv(Path::new("rur"), &run)] {
 			let pairs = pairs(&args);
@@ -1306,6 +1486,11 @@ mod tests {
 			}
 		}
 		assert_eq!(&direct::engine_argv(Path::new("rur"), &run)[5..7], ["--fixture", "chrome.luau"]);
+		// a run of frames says its first one apart from the engine's arguments
+		let frames = Atlas { play: Some(Play { device: "gamepad", sequence: Some(Sequence { frames: 40, scenes: false }) }), ..run };
+		for args in [frames.draw_args(), direct::engine_argv(Path::new("rur"), &frames)] {
+			assert!(!args.iter().any(|arg| arg == "--time") && args.iter().any(|arg| arg == "--mode"), "{args:?}");
+		}
 	}
 
 	/// rur that draws Roblox's own GUI exports its layers marked `roblox`; an older one has none.

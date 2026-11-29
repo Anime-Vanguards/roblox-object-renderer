@@ -26,6 +26,7 @@ use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
 use super::camera::Camera;
+use super::chrome::{ChromeJob, ClipGuis, ahead, jobs, states};
 use super::ids::{Readback, copy_out};
 use super::pipelines::{DEPTH_FORMAT, HDR_FORMAT, LIGHTS, Maker, OUTPUT_FORMAT, SAMPLE_COUNTS, SHADOW, VOXEL_READ};
 use super::gui_files::{GUI_CHUNK, GuiImage};
@@ -152,12 +153,17 @@ pub struct GuiKey {
 }
 
 impl GuiKey {
+	/// The same view's key of other content.
+	pub(super) fn with_content(self, content: u64) -> Self {
+		Self { content, ..self }
+	}
+
 	fn new(content: u64, canvas: [f32; 2], scale: f32, clips: bool) -> Self {
 		Self::within(content, canvas, scale, clips, MAX_TEXTURE)
 	}
 
 	/// [`GuiKey::new`] with a texture side of at most `largest` device pixels.
-	fn within(content: u64, canvas: [f32; 2], scale: f32, clips: bool, largest: f32) -> Self {
+	pub(super) fn within(content: u64, canvas: [f32; 2], scale: f32, clips: bool, largest: f32) -> Self {
 		// a canvas bigger than a texture can hold is drawn at a smaller scale (the margins: a quarter of
 		// the canvas and 8 GUI pixels on each side, up to a device pixel more each when rounded up)
 		let side = canvas[0].max(canvas[1]);
@@ -200,7 +206,7 @@ impl GuiKey {
 		Self { inner: if whole { [0; 4] } else { inner }, ..self }
 	}
 
-	fn canvas(&self) -> [f32; 2] {
+	pub(super) fn canvas(&self) -> [f32; 2] {
 		[self.width as f32 / 1024.0, self.height as f32 / 1024.0]
 	}
 
@@ -218,7 +224,7 @@ impl GuiKey {
 		(self.inner != [0; 4]).then(|| self.inner.map(|value| value as f32 / 1024.0))
 	}
 
-	fn scale(&self) -> f32 {
+	pub(super) fn scale(&self) -> f32 {
 		self.scale as f32 / 1024.0
 	}
 
@@ -1020,12 +1026,12 @@ pub(super) struct Worlds {
 }
 
 /// Live local-file snapshots carried with a GUI request.
-type GuiSnaps = Arc<[(PathBuf, Option<ror_assets::FileSnapshot>)]>;
+pub(super) type GuiSnaps = Arc<[(PathBuf, Option<ror_assets::FileSnapshot>)]>;
 
 /// GUI images a lookup or a rur call is about: each one's key, its GUI, the content drawn (the GUI's
 /// own, or what draws over one of its framed ViewportFrames), and the local-file snapshots captured
 /// when `key` was built.
-type Members<'a> = Vec<(GuiKey, &'a Gui, &'a Arc<Vec<u8>>, &'a GuiSnaps)>;
+pub(super) type Members<'a> = Vec<(GuiKey, &'a Gui, &'a Arc<Vec<u8>>, &'a GuiSnaps)>;
 
 /// The GUI images `draws` of `scene` need ([`GuiDraw::keys`]).
 fn wanted<'a>(scene: &'a Scene, draws: &[&'a GuiDraw]) -> Members<'a> {
@@ -1206,10 +1212,8 @@ fn frame_batches<'a>(guis: Vec<(usize, GuiKey, &'a Gui, &'a Arc<Vec<u8>>, &'a Gu
 		let (width, height) = rur::image_size(key.canvas(), key.scale(), key.margin());
 		let pixels = width as u64 * height as u64;
 		let scales = (key.scale, key.glyphs);
-		// (Roblox's own GUI is a run of its own: rur::render_chrome)
-		let alone = |gui: &Gui| matches!(gui.kind, GuiKind::Chrome(_));
 		let fits = |batch: &BatchScales, members: &Members, total: &u64| {
-			*batch == scales && !alone(gui) && !members.iter().any(|(_, other, _, _)| alone(other)) && (*total + pixels <= BATCH_PIXELS || (*total + pixels <= 2 * BATCH_PIXELS && members.iter().all(|(_, other, _, _)| std::ptr::eq(*other, gui))))
+			*batch == scales && (*total + pixels <= BATCH_PIXELS || (*total + pixels <= 2 * BATCH_PIXELS && members.iter().all(|(_, other, _, _)| std::ptr::eq(*other, gui))))
 		};
 		match batches[current.1..].iter_mut().find(|(batch, members, total)| fits(batch, members, total)) {
 			Some((_, members, total)) => {
@@ -1301,8 +1305,9 @@ impl Renderer {
 	/// BATCH_PIXELS; a GUI with the first frame that needs it), so an image comes out of the same atlas
 	/// as when every frame asked for its own: rur draws a GUI a little differently by what shares its
 	/// atlas (render::rur). The batches of all the frames are drawn RUR_WORKERS at a time, each written
-	/// to disk and mip-mapped as it arrives. Problems go into `warnings`.
-	fn resolve_guis(&self, frames: &[Members], warnings: &mut Vec<String>, skipped: &mut HashMap<GuiKey, String>) -> (GuiTextures, HashMap<GuiKey, (Arc<GuiImage>, bool)>) {
+	/// to disk and mip-mapped as it arrives. Roblox's own GUI is drawn in runs of its states, a `clip`'s frames to come with
+	/// those missed. Problems go into `warnings`.
+	fn resolve_guis(&self, frames: &[Members], mut clip: Option<&mut ClipGuis>, warnings: &mut Vec<String>, skipped: &mut HashMap<GuiKey, String>) -> (GuiTextures, HashMap<GuiKey, (Arc<GuiImage>, bool)>) {
 		let mut textures = HashMap::new();
 		let mut images: HashMap<GuiKey, (Arc<GuiImage>, bool)> = HashMap::new();
 		let mut seen = std::collections::HashSet::new();
@@ -1317,7 +1322,12 @@ impl Renderer {
 					Some(texture) => {
 						textures.insert(key, texture);
 					}
-					None => missing.push((frame, key, gui, content, snaps)),
+					None => match clip.as_ref().and_then(|clip| clip.ahead.get(&key)) {
+						Some(image) => {
+							images.insert(key, (image.clone(), true));
+						}
+						None => missing.push((frame, key, gui, content, snaps)),
+					},
 				}
 			}
 		}
@@ -1393,101 +1403,124 @@ impl Renderer {
 			return (textures, images);
 		}
 		let rur_start = Instant::now();
+		let (chromes, left): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, _, gui, ..)| matches!(gui.kind, GuiKind::Chrome(_)));
+		let missing: std::collections::HashSet<GuiKey> = chromes.iter().map(|&(_, key, ..)| key).collect();
+		// (a clip whose frames miss Roblox's own GUI has the frames to come drawn with it)
+		let ahead = clip.as_deref_mut().filter(|_| !missing.is_empty()).map(|clip| ahead(frames, clip.look())).unwrap_or_default();
+		let states = states(frames, &ahead, &missing, |key| self.gui_textures.get(key).is_some() || (revision != UNBUILT && directory.join(key.file_name()).is_file()));
+		let chromes = jobs(states);
 		let batches = frame_batches(left);
 		let offline = self.assets.offline();
-		let calls = batches.len();
+		let calls = chromes.len() + batches.len();
 		let next = std::sync::atomic::AtomicUsize::new(0);
 		let finished: Mutex<Vec<(GuiKey, GuiImage, bool)>> = Mutex::new(Vec::new());
 		let problems: Mutex<Vec<String>> = Mutex::new(Vec::new());
 		let key_errors: Mutex<Vec<(GuiKey, String)>> = Mutex::new(Vec::new());
+		let room = clip.as_deref().map(|clip| &clip.room);
+		// images as rur drew them, made ready for the GPU and written to the disk cache on every core (an image whose local
+		// inputs moved between key-stamp and read is drawn once without writing to disk, store, or the GPU cache); those of
+		// Roblox's own GUI while the clip has room for them there
+		let finish = |drawn: Vec<(GuiKey, &Gui, rur::Image)>, mut found: Vec<String>, chrome: bool| {
+			// rur may have rebuilt itself for these: its images go with its new build's (a folder that may not be there yet)
+			let revision = rur::revision(&rur);
+			let directory = guis_dir.join(images_folder(&revision));
+			if let Err(error) = std::fs::create_dir_all(&directory) {
+				found.push(format!("caching GUI textures in {}: {error}", directory.display()));
+			}
+			let done: Vec<(GuiKey, GuiImage, bool, Option<String>)> = drawn
+				.into_par_iter()
+				.filter_map(|(key, gui, piece)| {
+					let stable = piece.stable;
+					match GuiImage::from_rgba(piece.width, piece.height, piece.rgba) {
+						Ok(image) => {
+							let file = directory.join(key.file_name());
+							let bytes = image.file_bytes();
+							let room = room.filter(|_| chrome).is_none_or(|room| room.take(bytes.len() as u64));
+							let written = if !stable || !room || revision == UNBUILT { Ok(()) } else { crate::output::write_atomic(&file, &bytes).inspect(|_| publish(&images_folder(&revision), &file)) };
+							let problem = written.err().map(|error| format!("{}: caching its GUI texture: {error:#}", gui.path));
+							Some((key, image, stable, problem))
+						}
+						Err(error) => {
+							let reason = format!("texture encode failed: {error:#}");
+							problems.lock().push(format!("{}: encoding its GUI texture: {error:#}", gui.path));
+							key_errors.lock().push((key, reason));
+							None
+						}
+					}
+				})
+				.collect();
+			let mut finished = finished.lock();
+			for (key, image, stable, problem) in done {
+				found.extend(problem);
+				finished.push((key, image, stable));
+			}
+			problems.lock().extend(found);
+		};
+		let failed = |key: GuiKey, gui: &Gui, snaps: &[(PathBuf, Option<ror_assets::FileSnapshot>)], error: &anyhow::Error| {
+			let reason = format!("{error:#}");
+			problems.lock().push(format!("{}: not drawn ({reason})", gui.path));
+			key_errors.lock().push((key, format!("rur failed: {reason}")));
+			if !self.assets.is_offline_view() && snaps_still_unchanged(snaps) {
+				self.gui_failures.keys.lock().insert(key, (Instant::now(), reason));
+			}
+		};
+		let draw_chrome = |job: &ChromeJob| {
+			let device = |gui: &Gui| match &gui.kind {
+				GuiKind::Chrome(chrome) => chrome.device.name(),
+				_ => crate::scene::chrome::Device::Desktop.name(),
+			};
+			// none from a rur without Roblox's own GUI (its report says so)
+			let none = |states: &mut dyn Iterator<Item = GuiKey>, report: rur::Report| {
+				let reason = report.warnings.first().cloned().unwrap_or_default();
+				problems.lock().extend(report.warnings);
+				key_errors.lock().extend(states.map(|key| (key, reason.clone())));
+			};
+			if let Some((fixture, frames)) = &job.run {
+				let first = &job.states[0].0;
+				let wanted: Vec<u32> = job.states.iter().map(|(_, frame)| *frame).collect();
+				let run = rur::ChromeRun { fixture: fixture.as_bytes(), canvas: first.key.canvas(), scale: first.key.scale(), device: device(first.gui), frames: *frames, wanted: &wanted };
+				match rur::render_chrome_run(&rur, &run, &directory, offline) {
+					Ok((Some(pieces), report)) => return finish(job.states.iter().zip(pieces).map(|((state, _), piece)| (state.key, state.gui, piece)).collect(), report.warnings, true),
+					Ok((None, report)) => return none(&mut job.states.iter().filter(|(state, _)| state.wanted).map(|(state, _)| state.key), report),
+					// each state by its own run then, as without runs
+					Err(error) if profile => eprintln!("profile: rur chrome run failed ({error:#}): its states one by one"),
+					Err(_) => {}
+				}
+			}
+			for (state, _) in job.states.iter().filter(|(state, _)| state.wanted) {
+				let request = rur::Chrome { fixture: state.gui.content.as_slice(), canvas: state.key.canvas(), scale: state.key.scale(), device: device(state.gui) };
+				match rur::render_chrome(&rur, &request, &directory, offline) {
+					Ok((Some(image), report)) => finish(vec![(state.key, state.gui, image)], report.warnings, true),
+					Ok((None, report)) => none(&mut std::iter::once(state.key), report),
+					Err(error) => failed(state.key, state.gui, &[], &error),
+				}
+			}
+		};
+		let draw_atlas = |members: &Members| {
+			// (one batch, one scale and glyph scale: its first member's)
+			let first = members[0].0;
+			let requests: Vec<rur::Request> = members
+				.iter()
+				.map(|(key, gui, content, snaps)| rur::Request { content: laid_out(key, content), canvas: key.canvas(), margin: key.margin(), z_index_behavior: gui.z_index_behavior, local_snaps: (*snaps).clone() })
+				.collect();
+			match rur::render(&rur, &requests, first.scale(), first.glyph_scale(), &directory, offline) {
+				Ok((pieces, report)) => finish(members.iter().zip(pieces).map(|((key, gui, ..), piece)| (*key, *gui, piece)).collect(), report.warnings, false),
+				Err(error) => {
+					for (key, gui, _, snaps) in members {
+						failed(*key, gui, snaps, &error);
+					}
+				}
+			}
+		};
 		std::thread::scope(|scope| {
 			for _ in 0..RUR_WORKERS.min(calls) {
 				scope.spawn(|| {
 					loop {
 						let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-						let Some((_, members, _)) = batches.get(index) else {
-							break;
-						};
-						// (one batch, one scale and glyph scale: its first member's)
-						let first = members[0].0;
-						let drawn = match &members[0].1.kind {
-							// Roblox's own GUI, a batch of its own: none from a rur without it (its report says so)
-							GuiKind::Chrome(chrome) => {
-								let request = rur::Chrome { fixture: members[0].2.as_slice(), canvas: first.canvas(), scale: first.scale(), device: chrome.device.name() };
-								match rur::render_chrome(&rur, &request, &directory, offline) {
-									Ok((Some(image), report)) => Ok((vec![image], report)),
-									Ok((None, report)) => {
-										let reason = report.warnings.first().cloned().unwrap_or_default();
-										problems.lock().extend(report.warnings);
-										key_errors.lock().push((first, reason));
-										continue;
-									}
-									Err(error) => Err(error),
-								}
-							}
-							_ => {
-								let requests: Vec<rur::Request> = members
-									.iter()
-									.map(|(key, gui, content, snaps)| rur::Request { content: laid_out(key, content), canvas: key.canvas(), margin: key.margin(), z_index_behavior: gui.z_index_behavior, local_snaps: (*snaps).clone() })
-									.collect();
-								rur::render(&rur, &requests, first.scale(), first.glyph_scale(), &directory, offline)
-							}
-						};
-						match drawn {
-							Ok((pieces, report)) => {
-								// rur may have rebuilt itself for these: its images go with its new build's (a folder
-								// that may not be there yet)
-								let revision = rur::revision(&rur);
-								let directory = guis_dir.join(images_folder(&revision));
-								let mut found = report.warnings;
-								if let Err(error) = std::fs::create_dir_all(&directory) {
-									found.push(format!("caching GUI textures in {}: {error}", directory.display()));
-								}
-								// made ready for the GPU and written to the disk cache on every core;
-								// images whose local inputs moved between key-stamp and read are drawn
-								// once without writing to disk, store, or the GPU cache.
-								let done: Vec<(GuiKey, GuiImage, bool, Option<String>)> = members
-									.par_iter()
-									.zip(pieces.into_par_iter())
-									.filter_map(|((key, gui, _, _), piece)| {
-										let stable = piece.stable;
-										match GuiImage::from_rgba(piece.width, piece.height, piece.rgba) {
-											Ok(image) => {
-												let file = directory.join(key.file_name());
-												let written = if !stable || revision == UNBUILT { Ok(()) } else { crate::output::write_atomic(&file, &image.file_bytes()).inspect(|_| publish(&images_folder(&revision), &file)) };
-												let problem = written.err().map(|error| format!("{}: caching its GUI texture: {error:#}", gui.path));
-												Some((*key, image, stable, problem))
-											}
-											Err(error) => {
-												let reason = format!("texture encode failed: {error:#}");
-												problems.lock().push(format!("{}: encoding its GUI texture: {error:#}", gui.path));
-												key_errors.lock().push((*key, reason));
-												None
-											}
-										}
-									})
-									.collect();
-								let mut finished = finished.lock();
-								for (key, image, stable, problem) in done {
-									found.extend(problem);
-									finished.push((key, image, stable));
-								}
-								problems.lock().extend(found);
-							}
-							Err(error) => {
-								let reason = format!("{error:#}");
-								let mut failures = self.gui_failures.keys.lock();
-								let mut problems = problems.lock();
-								let mut errs = key_errors.lock();
-								let transient = self.assets.is_offline_view();
-								for (key, gui, _, snaps) in members {
-									problems.push(format!("{}: not drawn ({reason})", gui.path));
-									errs.push((*key, format!("rur failed: {reason}")));
-									if !transient && snaps_still_unchanged(snaps) {
-										failures.insert(*key, (Instant::now(), reason.clone()));
-									}
-								}
-							}
+						match (chromes.get(index), batches.get(index.wrapping_sub(chromes.len()))) {
+							(Some(job), _) => draw_chrome(job),
+							(None, Some((_, members, _))) => draw_atlas(members),
+							(None, None) => break,
 						}
 					}
 				});
@@ -1504,8 +1537,16 @@ impl Renderer {
 		}
 		let finished = finished.into_inner();
 		let drawn = finished.len();
+		let to_come: std::collections::HashSet<GuiKey> = chromes.iter().flat_map(|job| &job.states).map(|(state, _)| state.key).collect();
+		if let Some(clip) = clip.as_deref_mut().filter(|_| !to_come.is_empty()) {
+			clip.ahead.clear();
+		}
 		for (key, image, stable) in finished {
-			images.insert(key, (Arc::new(image), stable));
+			let image = Arc::new(image);
+			if let Some(clip) = clip.as_deref_mut().filter(|_| to_come.contains(&key)) {
+				clip.ahead.insert(key, image.clone());
+			}
+			images.insert(key, (image, stable));
 		}
 		prune_disk_cache(&guis_dir.join(images_folder(&rur::revision(&rur))));
 		if profile {
@@ -1632,7 +1673,7 @@ impl Renderer {
 	/// The textures `draws` need: from memory, from disk, else drawn by rur. Problems go into
 	/// `warnings`, and per-key failure reasons into `skipped`.
 	pub(super) fn gui_textures_reported(&self, scene: &Scene, draws: &[&GuiDraw], warnings: &mut Vec<String>, skipped: &mut HashMap<GuiKey, String>) -> GuiTextures {
-		let (mut textures, images) = self.resolve_guis(&[wanted(scene, draws)], warnings, skipped);
+		let (mut textures, images) = self.resolve_guis(&[wanted(scene, draws)], None, warnings, skipped);
 		// a still's stable images are kept: the render after the service's prefetch finds them in the GPU cache
 		self.upload_guis(images.into_iter().map(|(key, (image, stable))| (key, image, stable)).collect(), &mut textures, warnings, skipped);
 		textures
@@ -1655,9 +1696,15 @@ impl Renderer {
 
 	/// The GUIs of many frames, each a scene and the view drawing it, found together: one set of rur
 	/// calls for every GUI image they miss (an animated GUI is a new image every frame: 13 telegraphs
-	/// cost two rur calls a frame), before any of them takes a GPU slot. One [`FrameGuis`] per frame,
-	/// the problems in the first's.
+	/// cost two rur calls a frame), before any of them takes a GPU slot. One [`FrameGuis`] per frame, the problems
+	/// in the first's.
 	pub fn resolve_frame_guis(&self, frames: &[(&Scene, &ViewRequest)]) -> Vec<FrameGuis> {
+		self.resolve_clip_guis(frames, None)
+	}
+
+	/// [`Renderer::resolve_frame_guis`] of some of a clip's frames, Roblox's own GUI of the frames to come drawn with
+	/// theirs.
+	pub(crate) fn resolve_clip_guis(&self, frames: &[(&Scene, &ViewRequest)], clip: Option<&mut ClipGuis>) -> Vec<FrameGuis> {
 		let plans: Vec<Vec<GuiDraw>> = frames
 			.par_iter()
 			.map(|(scene, view)| {
@@ -1676,7 +1723,7 @@ impl Renderer {
 		let wanted: Vec<Members> = frames.iter().zip(&plans).map(|((scene, _), plan)| wanted(scene, &plan.iter().collect::<Vec<_>>())).collect();
 		let mut warnings = Vec::new();
 		let mut skipped = HashMap::new();
-		let (textures, images) = if wanted.iter().all(Vec::is_empty) { Default::default() } else { self.resolve_guis(&wanted, &mut warnings, &mut skipped) };
+		let (textures, images) = if wanted.iter().all(Vec::is_empty) { Default::default() } else { self.resolve_guis(&wanted, clip, &mut warnings, &mut skipped) };
 		// the GPU cache keeps an image other frames of these draw too; an animated GUI's image, a
 		// frame's own, leaves the GPU once its frame has drawn
 		let mut frames_drawing: HashMap<GuiKey, usize> = HashMap::new();

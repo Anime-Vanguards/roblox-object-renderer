@@ -12,7 +12,10 @@
 //!
 //! What moves (the Unibar after chat turns, the player list sliding in, the flash of a hit) depends on the frames before
 //! the one drawn, so the fixture starts from the state [`WINDOW`] frames before the moment and replays each frame's
-//! changes since: the run's last frame is the moment.
+//! changes since: the run's last frame is the moment. A clip's states are drawn as frames of one run where it shows each as
+//! its own fixture does ([`runs`]).
+
+use std::sync::Arc;
 
 use rbx_dom_weak::{
 	Instance,
@@ -33,6 +36,9 @@ const HEARTBEATS: u32 = WINDOW;
 /// [`TURN_SETTLED`]).
 const FLASH_SETTLED: u32 = 39;
 const TURN_SETTLED: u32 = 24;
+
+/// The frames of a hit in which its flash still comes up, from where an earlier one left it ([`flash`]).
+const FLASH_RISE: u32 = 6;
 
 /// rur's frame: the fixture's changes are a frame apart, as a client's at 60 frames a second.
 const FRAME: f32 = 1.0 / 60.0;
@@ -174,6 +180,8 @@ pub struct Chrome {
 	pub turns: Vec<(u32, Switch, bool)>,
 	/// The local character's Humanoid, when it has a character with one.
 	pub humanoid: Option<Humanoid>,
+	/// Where in its recording it was read.
+	origin: Origin,
 }
 
 impl Chrome {
@@ -198,8 +206,53 @@ impl Chrome {
 	/// moment at its mount (frame 0: drawn as settled), then given each frame's changes in the frame a client made them,
 	/// so that the frame rur draws at `--time 1` is the moment. The device heads it as a comment, so that the content says
 	/// all rur is given. The DisplayName is written by the fixture: rur's engine environment (`RUR_PLAYER_DISPLAY`) is its
-	/// service's for life, and a run with another is drawn by a process of its own, a second each.
+	/// service's for life, and a run with another is drawn by a process of its own, half a second each.
 	pub fn fixture(&self) -> String {
+		self.luau(&self.writes(), false)
+	}
+
+	/// What the fixture's run writes, by the Heartbeat it is written in (each counts a frame, the mount's first; rur draws
+	/// `--time 1` after the 60th, and a change made in the n-th is (61 - n) frames old in it: the flash of a hit at the
+	/// 60th 0.833 transparent, the Unibar's edge 138).
+	fn writes(&self) -> Writes {
+		let mut writes = Writes::new();
+		let mut push = |frame: u32, write: Write| writes.entry(frame).or_default().push(write);
+		if let Some(humanoid) = &self.humanoid {
+			for change in &humanoid.changes {
+				let frame = HEARTBEATS - change.before;
+				let (health, max) = (change.health, change.max);
+				match change.kind {
+					ChangeKind::Plain | ChangeKind::FirstHit => push(frame, Write::Health { health, max }),
+					ChangeKind::Quiet => push(frame, Write::Quiet { health, max }),
+					ChangeKind::Hit => {
+						// the bar at once, the hit a frame later: the drop made again in one write
+						push(frame, Write::Quiet { health, max });
+						if frame < HEARTBEATS {
+							push(frame + 1, Write::Hit { from: change.from, health, max });
+						}
+					}
+				}
+			}
+			for seen in &humanoid.seen {
+				// (the script that turned Health on finds the drop a frame after the one it was turned on in: frame
+				// 61 - before of the call, then the drop itself)
+				if let Some(frame) = (HEARTBEATS + 2).checked_sub(seen.before).filter(|frame| *frame <= HEARTBEATS) {
+					push(frame, Write::Hit { from: seen.from, health: seen.health, max: seen.max });
+				}
+			}
+		}
+		for &(before, switch, on) in &self.turns {
+			if let Some(frame) = switch_frame(switch, on, before) {
+				push(frame, Write::Turn(switch, on));
+			}
+		}
+		writes
+	}
+
+	/// The fixture of a run that starts in this state and makes `writes`. A run drawn frame by frame (`frames`) writes a
+	/// property in each, so that rur draws each: it keeps the picture of a frame that wrote none (a health bar a switch
+	/// turned off stayed in it until the next write).
+	fn luau(&self, writes: &Writes, frames: bool) -> String {
 		let mut lines = vec![
 			"-- Roblox's own GUI at a moment of a recording of play, drawn by rur for ror (render::rur::render_chrome)".to_string(),
 			format!("-- device {}", self.device.name()),
@@ -218,16 +271,10 @@ impl Chrome {
 			lines.push("\tlocal Stats = Instance.new(\"Folder\")".into());
 			lines.push("\tStats.Name = \"leaderstats\"".into());
 			for stat in &self.stats {
-				let value = match &stat.value {
-					StatValue::Number(number) => luau_number(*number),
-					StatValue::Text(text) => luau_string(text),
-					StatValue::Flag(flag) => flag.to_string(),
-				};
-				lines.push(format!("\tdo local Stat = Instance.new(\"{}\") Stat.Name = {} Stat.Value = {value} Stat.Parent = Stats end", stat.class, luau_string(&stat.name)));
+				lines.push(format!("\tdo local Stat = Instance.new(\"{}\") Stat.Name = {} Stat.Value = {} Stat.Parent = Stats end", stat.class, luau_string(&stat.name), stat.value.luau()));
 			}
 			lines.push("\tStats.Parent = Player".into());
 		}
-		let mut changes: std::collections::BTreeMap<u32, Vec<String>> = std::collections::BTreeMap::new();
 		if let Some(humanoid) = &self.humanoid {
 			lines.push("\tlocal Character = Instance.new(\"Model\")".into());
 			lines.push("\tCharacter.Name = Player.Name".into());
@@ -238,45 +285,22 @@ impl Chrome {
 			let (health, max) = humanoid.start;
 			lines.push(format!("\tHumanoid.MaxHealth = {}", luau_number(max)));
 			lines.push(format!("\tHumanoid.Health = {}", luau_number(health)));
-			for change in &humanoid.changes {
-				let frame = HEARTBEATS - change.before;
-				let plain = format!("Humanoid.MaxHealth = {} Humanoid.Health = {}", luau_number(change.max), luau_number(change.health));
-				match change.kind {
-					ChangeKind::Plain | ChangeKind::FirstHit => changes.entry(frame).or_default().push(plain),
-					ChangeKind::Quiet => changes.entry(frame).or_default().push(quiet_writes(change.health, change.max)),
-					ChangeKind::Hit => {
-						// the bar at once, the hit a frame later: the drop made again in one write
-						changes.entry(frame).or_default().push(quiet_writes(change.health, change.max));
-						if frame < HEARTBEATS {
-							changes.entry(frame + 1).or_default().push(hit_writes(change.from, change.health, change.max));
-						}
-					}
-				}
-			}
-			for seen in &humanoid.seen {
-				// (the script that turned Health on finds the drop a frame after the one it was turned on in: frame
-				// 61 - before of the call, then the drop itself)
-				if let Some(frame) = (HEARTBEATS + 2).checked_sub(seen.before).filter(|frame| *frame <= HEARTBEATS) {
-					changes.entry(frame).or_default().push(hit_writes(seen.from, seen.health, seen.max));
-				}
-			}
 		}
-		for &(before, switch, on) in &self.turns {
-			if let Some(frame) = switch_frame(switch, on, before) {
-				changes.entry(frame).or_default().push(switch.call(on));
+		if !writes.is_empty() || frames {
+			if frames {
+				lines.push("\tlocal Drawn = Instance.new(\"IntValue\")".into());
 			}
-		}
-		if !changes.is_empty() {
-			// (each Heartbeat counts a frame, the mount's first; rur draws `--time 1` after the 60th, and a change made in
-			// the n-th is (61 - n) frames old in it: the flash of a hit at the 60th 0.833 transparent, the Unibar's edge 138)
 			lines.push("\tlocal Changes = {".into());
-			for (frame, calls) in &changes {
-				lines.push(format!("\t\t[{frame}] = function() {} end,", calls.join(" ")));
+			for (frame, writes) in writes {
+				lines.push(format!("\t\t[{frame}] = function() {} end,", writes.iter().map(Write::luau).collect::<Vec<_>>().join(" ")));
 			}
 			lines.push("\t}".into());
 			lines.push("\tlocal Frame = 0".into());
 			lines.push("\tlocal Connection = game:GetService(\"RunService\").Heartbeat:Connect(function()".into());
 			lines.push("\t\tFrame += 1".into());
+			if frames {
+				lines.push("\t\tDrawn.Value = Frame".into());
+			}
 			lines.push("\t\tlocal Change = Changes[Frame]".into());
 			lines.push("\t\tif Change then Change() end".into());
 			lines.push("\tend)".into());
@@ -286,6 +310,272 @@ impl Chrome {
 		}
 		lines.push("end".into());
 		lines.join("\n") + "\n"
+	}
+
+	/// The number of the recorded frame it shows, 60 a second (`None`: between two of them, or not read from a recording).
+	pub fn frame(&self) -> Option<i64> {
+		let frames = self.origin.0.as_ref()?.0 as f64 * 60.0;
+		((frames - frames.round()).abs() < 0.05).then(|| frames.round() as i64)
+	}
+
+	/// What it is at a later moment of its recording, should the local player's name, which stats it has and its character
+	/// stay as they are here (for drawing a clip's frames ahead of them: one of another is drawn when its frame comes).
+	pub fn later(&self, time: f32) -> Option<Chrome> {
+		let (_, track) = self.origin.0.as_ref()?;
+		let time = frame_at(&track.frames, time);
+		let mut stats = self.stats.clone();
+		for (stat, changes) in stats.iter_mut().zip(&track.stats) {
+			if let Some((_, value)) = changes[..changes.partition_point(|(at, _)| *at <= time + 1e-6)].last() {
+				stat.value = value.clone();
+			}
+		}
+		Some(Chrome { device: self.device, name: self.name.clone(), stats, ..at(time, self.humanoid.is_some(), track) })
+	}
+}
+
+/// A write of the fixture's run, in a frame of it.
+#[derive(Clone, Debug, PartialEq)]
+enum Write {
+	/// The Humanoid's Health: a rise, a small drop, or the recording's first hit.
+	Health { health: f64, max: f64 },
+	/// A drop that flashes nothing.
+	Quiet { health: f64, max: f64 },
+	/// A hit: Health back up to `from`, then down.
+	Hit { from: f64, health: f64, max: f64 },
+	Turn(Switch, bool),
+	/// A stat's value (its place in [`Chrome::stats`]).
+	Stat(usize, StatValue),
+}
+
+type Writes = std::collections::BTreeMap<u32, Vec<Write>>;
+
+impl Write {
+	fn luau(&self) -> String {
+		match self {
+			Write::Health { health, max } => format!("Humanoid.MaxHealth = {} Humanoid.Health = {}", luau_number(*max), luau_number(*health)),
+			Write::Quiet { health, max } => quiet_writes(*health, *max),
+			Write::Hit { from, health, max } => hit_writes(*from, *health, *max),
+			Write::Turn(switch, on) => switch.call(*on),
+			Write::Stat(index, value) => format!("Stats:GetChildren()[{}].Value = {}", index + 1, value.luau()),
+		}
+	}
+}
+
+impl StatValue {
+	fn luau(&self) -> String {
+		match self {
+			StatValue::Number(number) => luau_number(*number),
+			StatValue::Text(text) => luau_string(text),
+			StatValue::Flag(flag) => flag.to_string(),
+		}
+	}
+}
+
+/// What rur draws of a run in a frame follows from this alone (native/src/engine/chrome.rs `update`: pure in the switches
+/// and how long ago they turned, the Humanoid's health, its last hit and how long ago it was, and the stats): two runs
+/// alike in it draw the same picture.
+#[derive(Clone, Debug, PartialEq)]
+struct Shown {
+	/// Each switch, and the frames since it turned while anything moves for it ([`TURN_SETTLED`]).
+	switches: [(bool, Option<u32>); 4],
+	humanoid: Option<(f64, f64)>,
+	/// The frames since the last hit while its flash shows, and the transparency it started from while that counts.
+	flash: Option<(u32, Option<u64>)>,
+	stats: Vec<StatValue>,
+}
+
+/// What a run that starts as `start` and makes `writes` shows after its Heartbeat `heartbeat`.
+fn shown(start: &Chrome, writes: &Writes, heartbeat: u32) -> Shown {
+	let mut switches = start.switches.map(|on| (on, None));
+	let mut stats: Vec<StatValue> = start.stats.iter().map(|stat| stat.value.clone()).collect();
+	let mut body = start.humanoid.as_ref().map(|humanoid| Body { health: 100.0, max: humanoid.start.1, followed: None, hit: None });
+	if let (Some(body), Some(humanoid)) = (&mut body, &start.humanoid) {
+		body.write(0, humanoid.start.0);
+	}
+	for (&frame, writes) in writes.range(..=heartbeat) {
+		for write in writes {
+			match (write, &mut body) {
+				(Write::Turn(switch, on), _) => {
+					let at = &mut switches[Switch::ALL.iter().position(|each| each == switch).unwrap_or(0)];
+					if at.0 != *on {
+						*at = (*on, Some(frame));
+					}
+				}
+				(Write::Stat(index, value), _) => {
+					if let Some(stat) = stats.get_mut(*index) {
+						*stat = value.clone();
+					}
+				}
+				(Write::Health { health, max }, Some(body)) => {
+					body.max = *max;
+					body.write(frame, *health);
+				}
+				(Write::Quiet { health, max }, Some(body)) => {
+					// (as [`quiet_writes`] steps)
+					body.max = *max;
+					let step = 0.04 * max.max(1.0);
+					let mut value = body.health;
+					let mut steps = 0;
+					while value >= *health && steps < 1000 {
+						body.write(frame, value);
+						value -= step;
+						steps += 1;
+					}
+					body.write(frame, *health);
+				}
+				(Write::Hit { from, health, max }, Some(body)) => {
+					body.max = *max;
+					body.write(frame, *from);
+					body.write(frame, *health);
+				}
+				(_, None) => {}
+			}
+		}
+	}
+	// (a write of Heartbeat n is (heartbeat + 1 - n) frames old in the frame drawn)
+	let age = |frame: u32| heartbeat + 1 - frame;
+	Shown {
+		switches: switches.map(|(on, turned)| (on, turned.map(age).filter(|age| *age < TURN_SETTLED))),
+		humanoid: body.as_ref().map(|body| (body.health, body.max)),
+		flash: body.and_then(|body| body.hit).filter(|(frame, _)| age(*frame) < FLASH_SETTLED).map(|(frame, from)| (age(frame), (age(frame) <= FLASH_RISE).then_some(from.to_bits()))),
+		stats,
+	}
+}
+
+/// A Humanoid as rur follows its health: its Health and MaxHealth, the Health it saw last, the frame of its last hit and
+/// the transparency the flash started from.
+struct Body {
+	health: f64,
+	max: f64,
+	followed: Option<f64>,
+	hit: Option<(u32, f64)>,
+}
+
+impl Body {
+	fn write(&mut self, frame: u32, health: f64) {
+		if health == self.health {
+			return;
+		}
+		self.health = health;
+		let before = self.followed.replace(health).unwrap_or(self.max);
+		if before - health >= HURT_DROP * self.max - 1e-9 && before > health {
+			let from = self.hit.map_or(1.0, |(hit, from)| flash(frame - hit, from));
+			self.hit = Some((frame, from));
+		}
+	}
+}
+
+/// The flash's transparency `frames` frames into a hit that started from `from` (rur's chrome.rs `hurt_transparency`).
+fn flash(frames: u32, from: f64) -> f64 {
+	let time = frames as f64 / 60.0;
+	if time < 0.1 {
+		from * (1.0 - time / 0.1)
+	} else if time < 2.0 / 15.0 {
+		0.0
+	} else {
+		((time - 2.0 / 15.0) / 0.5).min(1.0)
+	}
+}
+
+/// Frames of a recording that show the same state, the first and last of them.
+#[derive(Clone, Copy, Debug)]
+pub struct Stretch<'a> {
+	pub first: i64,
+	pub last: i64,
+	pub chrome: &'a Chrome,
+}
+
+/// Several states drawn by one run of one fixture.
+#[derive(Debug)]
+pub struct Run {
+	pub fixture: String,
+	/// The stretches it draws, by their place in the list, and the frame that shows each, from the first drawn (which is
+	/// the run's after [`WINDOW`] Heartbeats) on.
+	pub drawn: Vec<(usize, u32)>,
+	/// The frames it draws.
+	pub frames: u32,
+}
+
+/// Frames a run draws for nothing (those between two states asked for) before a run of its own costs less: a run starts
+/// with 60 frames not drawn and a VM (20-30 ms), a frame drawn for nothing takes 2-4 ms.
+const GAP: i64 = 10;
+
+/// The fewest runs that draw `stretches` (in order, each state once), at most `most` frames each. A run starts in its first
+/// state and makes what the states after it show change in the frames they do; a state it would not show exactly as that
+/// state's own fixture does ([`Shown`]) starts a run of its own.
+pub fn runs(stretches: &[Stretch], most: u32) -> Vec<Run> {
+	let mut runs: Vec<Drawing> = Vec::new();
+	for (index, stretch) in stretches.iter().enumerate() {
+		if runs.last_mut().is_some_and(|run| run.take(index, stretch, most)) {
+			continue;
+		}
+		// (a state that stays, drawn in the frame nearest the next state's)
+		let near = stretches.get(index + 1).is_some_and(|next| next.first > stretch.last && next.first - stretch.last <= GAP);
+		runs.push(Drawing::new(index, stretch.chrome, if near { stretch.last } else { stretch.first }));
+	}
+	runs.into_iter().map(Drawing::finish).collect()
+}
+
+/// A run being put together.
+struct Drawing<'a> {
+	start: &'a Chrome,
+	/// The recorded frame its Heartbeat [`HEARTBEATS`] is.
+	origin: i64,
+	/// The last recorded frame it draws.
+	last: i64,
+	writes: Writes,
+	stats: Vec<StatValue>,
+	drawn: Vec<(usize, u32)>,
+}
+
+impl<'a> Drawing<'a> {
+	fn new(index: usize, start: &'a Chrome, origin: i64) -> Self {
+		Drawing { start, origin, last: origin, writes: start.writes(), stats: start.stats.iter().map(|stat| stat.value.clone()).collect(), drawn: vec![(index, 0)] }
+	}
+
+	/// Draws `stretch` too, in its first frame, when the run shows there what its own fixture does.
+	fn take(&mut self, index: usize, stretch: &Stretch, most: u32) -> bool {
+		let (frame, chrome) = (stretch.first, stretch.chrome);
+		let start = self.start;
+		let same_stats = start.stats.len() == chrome.stats.len() && start.stats.iter().zip(&chrome.stats).all(|(a, b)| a.class == b.class && a.name == b.name);
+		if frame <= self.last || frame - self.last > GAP || frame - self.origin >= most as i64 || start.device != chrome.device || start.name != chrome.name || !same_stats || start.humanoid.is_some() != chrome.humanoid.is_some() {
+			return false;
+		}
+		let later = (frame - self.origin) as u32;
+		let drawn = HEARTBEATS + (self.last - self.origin) as u32;
+		let own = chrome.writes();
+		let mut writes = self.writes.clone();
+		for (&at, own) in &own {
+			let at = at + later;
+			if at > drawn {
+				writes.insert(at, own.clone());
+			} else {
+				// (a frame the run has drawn: it made these there, and may have made others, which this state starts after)
+				let mut made = writes.get(&at).into_iter().flatten();
+				if !own.iter().all(|write| made.any(|made| made == write)) {
+					return false;
+				}
+			}
+		}
+		let at = HEARTBEATS + later;
+		let stats: Vec<StatValue> = chrome.stats.iter().map(|stat| stat.value.clone()).collect();
+		for (place, (was, now)) in self.stats.iter().zip(&stats).enumerate() {
+			if was != now {
+				writes.entry(at).or_default().push(Write::Stat(place, now.clone()));
+			}
+		}
+		if shown(start, &writes, at) != shown(chrome, &own, HEARTBEATS) {
+			return false;
+		}
+		self.writes = writes;
+		self.stats = stats;
+		self.last = frame;
+		self.drawn.push((index, later));
+		true
+	}
+
+	fn finish(self) -> Run {
+		Run { fixture: self.start.luau(&self.writes, true), drawn: self.drawn, frames: (self.last - self.origin) as u32 + 1 }
 	}
 }
 
@@ -383,6 +673,61 @@ fn stat(instance: &Instance) -> Option<Stat> {
 	Some(Stat { class, name: instance.name.to_string(), value })
 }
 
+/// What of a recording a moment's GUI is read from over time: a switch (1 on, 0 off), the local character's Humanoid's
+/// Health and MaxHealth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Source {
+	Switch(Switch),
+	Health,
+	MaxHealth,
+}
+
+impl Source {
+	const ALL: [Source; 6] = [Source::Switch(Switch::Chat), Source::Switch(Switch::PlayerList), Source::Switch(Switch::Health), Source::Switch(Switch::TopbarEnabled), Source::Health, Source::MaxHealth];
+}
+
+/// A recording's frames and every change of what its GUI is read from ([`Source`]), at the frames they happen in: each
+/// moment's GUI is read from it, and the moments' after it ([`Chrome::later`]).
+#[derive(Debug)]
+pub struct Track {
+	frames: Vec<f32>,
+	/// Each source's value in the file, and its changes by their times ([`Source::ALL`]'s order).
+	values: [(f64, Vec<(f32, f64)>); 6],
+	/// Each stat's values by their times ([`Chrome::stats`]' order).
+	stats: Vec<Vec<(f32, StatValue)>>,
+	/// When the recording's first hit is.
+	first_hit: Option<f32>,
+}
+
+impl Track {
+	fn value(&self, source: Source, time: f32) -> f64 {
+		let (file, changes) = &self.values[Source::ALL.iter().position(|&each| each == source).unwrap_or(0)];
+		match changes.partition_point(|(at, _)| *at <= time + 1e-6) {
+			0 => *file,
+			count => changes[count - 1].1,
+		}
+	}
+}
+
+/// Where in a recording a chrome was read: its frame's time, and the recording's [`Track`]. Any two are equal: what a
+/// chrome shows is in its other fields (a clip's frame that shows the same draws the same).
+#[derive(Clone, Debug, Default)]
+struct Origin(Option<(f32, Arc<Track>)>);
+
+impl PartialEq for Origin {
+	fn eq(&self, _: &Self) -> bool {
+		true
+	}
+}
+
+/// The frame a moment shows: the last of `frames` at or before it.
+fn frame_at(frames: &[f32], time: f32) -> f32 {
+	match frames.partition_point(|&frame| frame <= time + 1e-6) {
+		0 => time,
+		count => frames[count - 1],
+	}
+}
+
 /// Roblox's own GUI at the moment `resolved` stands at, from `document` at that moment (after `apply_state`): `None`
 /// unless the document is a recording of play (a client's view; never a still of a place or model, which is Studio's
 /// edit viewport and shows none).
@@ -393,28 +738,84 @@ pub fn read(document: &Document, resolved: &Resolved, device: Device) -> Option<
 	let dom = &document.dom;
 	// the frame the world shows at the moment ([`Resolved::frame_time`]): its GUI is that frame's too
 	let time = resolved.frame_time();
-	// the samples' times: WINDOW frames before that frame, ..., that frame
-	let sample = |before: u32| time - before as f32 * FRAME + SLACK;
 	let player = root_child(document, "Players").and_then(|players| dom.get_by_ref(players)?.children().iter().copied().find(|&child| dom.get_by_ref(child).is_some_and(|instance| instance.class == "Player")));
 	let player_instance = player.and_then(|player| dom.get_by_ref(player));
 	let name = player_instance.map_or_else(|| "Player".to_string(), |player| props::string(player, "DisplayName").filter(|name| !name.is_empty()).unwrap_or_else(|| player.name.to_string()));
-	let stats = player_instance
+	let (stat_places, stats): (Vec<Ref>, Vec<Stat>) = player_instance
 		.and_then(|player| player.children().iter().filter_map(|&child| dom.get_by_ref(child)).find(|child| child.name == "leaderstats"))
-		.map(|folder| folder.children().iter().filter_map(|&child| dom.get_by_ref(child)).filter_map(stat).collect())
+		.map(|folder| folder.children().iter().filter_map(|&child| Some((child, stat(dom.get_by_ref(child)?)?))).unzip())
 		.unwrap_or_default();
-	// the switches as they were at each sample (an older recording has no ~StarterGui: all on)
+	// the switches (an older recording has no ~StarterGui: all on)
 	let starter = root_child(document, "StarterGui");
 	let starter_instance = starter.and_then(|starter| dom.get_by_ref(starter));
-	let switch_at = |switch: Switch, before: u32| -> bool {
-		let (Some(starter), Some(instance)) = (starter, starter_instance) else {
-			return true;
-		};
-		match resolved.changed_value(starter, switch.property(), sample(before)).or_else(|| resolved.file_value(starter, switch.property())) {
-			Some(value) => value.as_bool().unwrap_or(true),
-			None => props::bool(instance, switch.property(), true),
-		}
+	// the local character's Humanoid: its Health (a Humanoid's Health_XML is the live Health only in a recording that
+	// keeps ~StarterGui; an older one wrote the engine's default, and is drawn at full health)
+	let humanoid = player_instance
+		.and_then(|player| props::reference(player, "Character"))
+		.filter(|&character| super::beams::drawn(document, character))
+		.and_then(|character| dom.get_by_ref(character)?.children().iter().copied().find(|&child| dom.get_by_ref(child).is_some_and(|instance| instance.class == "Humanoid")));
+	let humanoid_instance = humanoid.and_then(|humanoid| dom.get_by_ref(humanoid));
+	// each source's instance and property, and its value before anything changes it
+	let place = |source: Source| match source {
+		Source::Switch(switch) => (starter, switch.property()),
+		Source::Health => (humanoid, "Health"),
+		Source::MaxHealth => (humanoid, "MaxHealth"),
 	};
-	let switches = Switch::ALL.map(|switch| switch_at(switch, WINDOW));
+	let read = |source: Source, value: &serde_json::Value| match source {
+		Source::Switch(_) => Some(value.as_bool().unwrap_or(true) as u8 as f64),
+		Source::Health | Source::MaxHealth => number(value),
+	};
+	let file_max = humanoid.zip(humanoid_instance).map_or(100.0, |(humanoid, instance)| resolved.file_value(humanoid, "MaxHealth").as_ref().and_then(number).unwrap_or_else(|| props::f32(instance, "MaxHealth", 100.0) as f64));
+	let file_health = humanoid_instance.filter(|_| keeps_live_health(document)).map_or(file_max, |instance| props::f32(instance, "Health_XML", file_max as f32) as f64);
+	let file = |source: Source| match source {
+		Source::Switch(switch) => match starter.and_then(|starter| resolved.file_value(starter, switch.property())) {
+			Some(value) => value.as_bool().unwrap_or(true) as u8 as f64,
+			None => starter_instance.is_none_or(|instance| props::bool(instance, switch.property(), true)) as u8 as f64,
+		},
+		Source::Health => file_health,
+		Source::MaxHealth => file_max,
+	};
+	let track = resolved.chrome_track((humanoid, stat_places.clone()), || {
+		let values = Source::ALL.map(|source| {
+			let (instance, property) = place(source);
+			let changes = instance.map(|instance| resolved.steps(instance, property)).unwrap_or_default();
+			// (a value ror cannot read is the file's)
+			(file(source), changes.iter().map(|(at, value)| (*at, read(source, value).unwrap_or_else(|| file(source)))).collect::<Vec<_>>())
+		});
+		// the recording's first hit (the health it dropped from the file's before the first change)
+		let mut health = file_health;
+		let mut first_hit = None;
+		for &(at, now) in &values[Source::ALL.iter().position(|&source| source == Source::Health).unwrap_or(0)].1 {
+			if health - now >= HURT_DROP * file_max - 1e-9 {
+				first_hit = Some(at);
+				break;
+			}
+			health = now;
+		}
+		let stats = stat_places
+			.iter()
+			.zip(&stats)
+			.map(|(&place, stat)| {
+				let read = |value: &serde_json::Value| match &stat.value {
+					StatValue::Number(_) => value.as_f64().map(StatValue::Number),
+					StatValue::Text(_) => value.as_str().map(|text| StatValue::Text(text.to_string())),
+					StatValue::Flag(_) => value.as_bool().map(StatValue::Flag),
+				};
+				resolved.steps(place, "Value").iter().filter_map(|(at, value)| Some((*at, read(value)?))).collect()
+			})
+			.collect();
+		Track { frames: resolved.frames_to_come().to_vec(), values, stats, first_hit }
+	});
+	Some(Chrome { device, name, stats, ..at(time, humanoid.is_some(), &track) })
+}
+
+/// The switches and the Humanoid of a chrome at a frame's time, from the recording over the [`WINDOW`] frames before it
+/// (its device, name and stats left for the caller).
+fn at(time: f32, has_humanoid: bool, track: &Arc<Track>) -> Chrome {
+	// the samples' times: WINDOW frames before that frame, ..., that frame
+	let sample = |before: u32| time - before as f32 * FRAME + SLACK;
+	let switch_at = |switch: Switch, before: u32| track.value(Source::Switch(switch), sample(before)) != 0.0;
+	let mut switches = Switch::ALL.map(|switch| switch_at(switch, WINDOW));
 	let mut turns = Vec::new();
 	for switch in Switch::ALL {
 		let mut was = switch_at(switch, WINDOW);
@@ -428,93 +829,65 @@ pub fn read(document: &Document, resolved: &Resolved, device: Device) -> Option<
 	}
 	turns.sort_by_key(|&(before, ..)| std::cmp::Reverse(before));
 	// (what no longer moves is where the fixture starts: a frame's GUI then depends on few frames before it)
-	let mut switches = switches;
 	turns.retain(|&(before, switch, on)| {
 		if before >= TURN_SETTLED {
 			switches[Switch::ALL.iter().position(|&each| each == switch).unwrap_or(0)] = on;
 		}
 		before < TURN_SETTLED
 	});
-	// the local character's Humanoid: its Health at each sample (a Humanoid's Health_XML is the live Health only in a
-	// recording that keeps ~StarterGui; an older one wrote the engine's default, and is drawn at full health)
-	let humanoid = player_instance
-		.and_then(|player| props::reference(player, "Character"))
-		.filter(|&character| super::beams::drawn(document, character))
-		.and_then(|character| dom.get_by_ref(character)?.children().iter().copied().find(|&child| dom.get_by_ref(child).is_some_and(|instance| instance.class == "Humanoid")))
-		.and_then(|humanoid| {
-			let instance = dom.get_by_ref(humanoid)?;
-			let file_max = resolved.file_value(humanoid, "MaxHealth").as_ref().and_then(number).unwrap_or_else(|| props::f32(instance, "MaxHealth", 100.0) as f64);
-			let file_health = if keeps_live_health(document) { props::f32(instance, "Health_XML", file_max as f32) as f64 } else { file_max };
-			// (at the frames they change in, a property that changes every frame among them: each frame's own value)
-			let steps = |property: &str| resolved.steps(humanoid, property).into_iter().filter_map(|(at, value)| Some((at, number(&value)?))).collect::<Vec<_>>();
-			let (healths, maxes) = (steps("Health"), steps("MaxHealth"));
-			let value = |steps: &[(f32, f64)], file: f64, time: f32| steps[..steps.partition_point(|(at, _)| *at <= time + 1e-6)].last().map_or(file, |step| step.1);
-			let at = |before: u32| (value(&healths, file_health, sample(before)), value(&maxes, file_max, sample(before)));
-			// the recording's first hit (its times are the playback's, the sets' own; the health it dropped from the file's
-			// before them)
-			let first_hit = {
-				let mut health = file_health;
-				let mut first = None;
-				for &(at, now) in &healths {
-					if health - now >= HURT_DROP * file_max - 1e-9 {
-						first = Some(at);
-						break;
-					}
-					health = now;
-				}
-				first
-			};
-			let mut start = at(WINDOW);
-			let mut changes = Vec::new();
-			let mut seen = Vec::new();
-			// what a client's health script followed last (it follows Health while it is on, and looks again when it is
-			// turned on)
-			let mut followed = start.0;
-			let mut was = start;
-			let mut was_on = switch_at(Switch::Health, WINDOW);
-			for before in (0..WINDOW).rev() {
-				let now = at(before);
-				let on = switch_at(Switch::Health, before);
-				if on && !was_on && followed - now.0 >= HURT_DROP * now.1 - 1e-9 {
-					seen.push(Seen { before, from: followed, health: now.0, max: now.1 });
-				}
-				if now != was {
-					let hit = was.0 - now.0 >= HURT_DROP * now.1 - 1e-9;
-					let kind = if !on {
-						ChangeKind::Quiet
-					} else if hit && first_hit.is_some_and(|first| (time - before as f32 * FRAME - first).abs() < 0.5 * FRAME) {
-						ChangeKind::FirstHit
-					} else if hit {
-						ChangeKind::Hit
-					} else {
-						ChangeKind::Plain
-					};
-					changes.push(Change { before, from: was.0, health: now.0, max: now.1, kind });
-					was = now;
-				}
-				if on {
-					followed = now.0;
-				}
-				was_on = on;
+	let humanoid = has_humanoid.then(|| {
+		let at = |before: u32| (track.value(Source::Health, sample(before)), track.value(Source::MaxHealth, sample(before)));
+		let mut start = at(WINDOW);
+		let mut changes = Vec::new();
+		let mut seen = Vec::new();
+		// what a client's health script followed last (it follows Health while it is on, and looks again when it is
+		// turned on)
+		let mut followed = start.0;
+		let mut was = start;
+		let mut was_on = switch_at(Switch::Health, WINDOW);
+		for before in (0..WINDOW).rev() {
+			let now = at(before);
+			let on = switch_at(Switch::Health, before);
+			if on && !was_on && followed - now.0 >= HURT_DROP * now.1 - 1e-9 {
+				seen.push(Seen { before, from: followed, health: now.0, max: now.1 });
 			}
-			changes.retain(|change| {
-				if change.before >= FLASH_SETTLED {
-					start = (change.health, change.max);
-				}
-				change.before < FLASH_SETTLED
-			});
-			seen.retain(|seen| seen.before < FLASH_SETTLED);
-			Some(Humanoid { start, changes, seen })
+			if now != was {
+				let hit = was.0 - now.0 >= HURT_DROP * now.1 - 1e-9;
+				let kind = if !on {
+					ChangeKind::Quiet
+				} else if hit && track.first_hit.is_some_and(|first| (time - before as f32 * FRAME - first).abs() < 0.5 * FRAME) {
+					ChangeKind::FirstHit
+				} else if hit {
+					ChangeKind::Hit
+				} else {
+					ChangeKind::Plain
+				};
+				changes.push(Change { before, from: was.0, health: now.0, max: now.1, kind });
+				was = now;
+			}
+			if on {
+				followed = now.0;
+			}
+			was_on = on;
+		}
+		changes.retain(|change| {
+			if change.before >= FLASH_SETTLED {
+				start = (change.health, change.max);
+			}
+			change.before < FLASH_SETTLED
 		});
-	Some(Chrome { device, name, stats, switches, turns, humanoid })
+		seen.retain(|seen| seen.before < FLASH_SETTLED);
+		Humanoid { start, changes, seen }
+	});
+	Chrome { device: Device::Desktop, name: String::new(), stats: Vec::new(), switches, turns, humanoid, origin: Origin(Some((time, track.clone()))) }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 
 	fn chrome() -> Chrome {
-		Chrome { device: Device::Desktop, name: "Player".into(), stats: Vec::new(), switches: [true; 4], turns: Vec::new(), humanoid: None }
+		Chrome { device: Device::Desktop, name: "Player".into(), stats: Vec::new(), switches: [true; 4], turns: Vec::new(), humanoid: None, origin: Origin::default() }
 	}
 
 	#[test]
@@ -553,7 +926,7 @@ mod tests {
 
 	/// A client's recording: the local player (DisplayName by a playback's set) with stats, a character whose Humanoid
 	/// holds `health`, the switches all on; what `actions` then change.
-	fn recording(health: f32, actions: serde_json::Value) -> (Document, super::super::playback::Playback) {
+	pub(crate) fn recording(health: f32, actions: serde_json::Value) -> (Document, super::super::playback::Playback) {
 		use crate::scene::build::ModelBuilder;
 		use crate::scene::build::PartSpec;
 		use rbx_dom_weak::InstanceBuilder;
@@ -655,6 +1028,50 @@ mod tests {
 		assert!(fixture.contains("StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Health, false)"), "{fixture}");
 	}
 
+	/// The recording's chrome at each of its first frames.
+	pub(crate) fn frames(document: &mut Document, playback: &super::super::playback::Playback, count: u32) -> Vec<Chrome> {
+		(0..count).map(|frame| at(document, playback, frame as f32 / 60.0)).collect()
+	}
+
+	/// The frames' states as a clip asks for them: each once, in the frames that show it.
+	fn stretches(frames: &[Chrome]) -> Vec<Stretch<'_>> {
+		let mut stretches: Vec<(String, Stretch)> = Vec::new();
+		for chrome in frames {
+			let frame = chrome.frame().expect("a frame of a recording");
+			let fixture = chrome.fixture();
+			match stretches.iter().position(|(drawn, _)| *drawn == fixture) {
+				Some(index) if index + 1 == stretches.len() => stretches[index].1.last = frame,
+				Some(_) => {}
+				None => stretches.push((fixture, Stretch { first: frame, last: frame, chrome })),
+			}
+		}
+		stretches.into_iter().map(|(_, stretch)| stretch).collect()
+	}
+
+	#[test]
+	fn a_moments_chrome_tells_the_frames_after_it() {
+		let (mut document, playback) = recording(
+			100.0,
+			serde_json::json!([
+				{"at": 0, "set": {"DisplayName": "The Player"}, "target": "~Players.Player"},
+				{"at": 0.2, "set": {"Health": 60}, "target": "Scene.Me.Humanoid"},
+				{"at": 0.5, "set": {"Chat": false}, "target": "~StarterGui"},
+				{"at": 0.6, "set": {"Health": 40}, "target": "Scene.Me.Humanoid"},
+				{"at": 0.7, "set": {"Health": 41}, "target": "Scene.Me.Humanoid"},
+				{"at": 0.9, "set": {"Value": 135}, "target": "~Players.Player.leaderstats.Coins"}
+			]),
+		);
+		let frames = frames(&mut document, &playback, 80);
+		for (frame, chrome) in frames.iter().enumerate() {
+			let later = frames[0].later(frame as f32 / 60.0).expect("the recording says");
+			assert_eq!(later, *chrome, "frame {frame}");
+			assert_eq!(later.frame(), Some(frame as i64));
+			assert_eq!(later.fixture(), chrome.fixture(), "frame {frame}");
+		}
+		// a moment between two frames shows the first of them
+		assert_eq!(frames[0].later(0.21), Some(frames[12].clone()));
+	}
+
 	/// ree writes a property that changes every frame as a tween's keys (their times to five decimals, those on a line left
 	/// out): a frame's health is the one at that frame, not a part of the way to the next one's.
 	#[test]
@@ -674,6 +1091,83 @@ mod tests {
 		// it rises 2 a frame between them
 		for (index, &(before, health, kind)) in changes[2..8].iter().enumerate() {
 			assert!(before == 6 - index as u32 && (health - (60.0 + 2.0 * index as f64)).abs() < 0.01 && kind == ChangeKind::Plain, "{changes:?}");
+		}
+		assert_eq!(at(&mut document, &playback, 0.0).later(52.0 / 60.0), Some(late));
+	}
+
+	#[test]
+	fn a_hits_frames_are_one_run() {
+		let (mut document, playback) = recording(
+			100.0,
+			serde_json::json!([
+				{"at": 0.5, "set": {"Health": 60}, "target": "Scene.Me.Humanoid"},
+				{"at": 0.6, "set": {"Value": 135}, "target": "~Players.Player.leaderstats.Coins"},
+				{"at": 2.0, "set": {"Health": 40}, "target": "Scene.Me.Humanoid"}
+			]),
+		);
+		let frames = frames(&mut document, &playback, 200);
+		let stretches = stretches(&frames);
+		// full health, the first hit's 39 frames, then settled; the second's 39, then settled
+		assert_eq!(stretches.len(), 1 + 39 + 1 + 39 + 1);
+		let runs = runs(&stretches, 120);
+		assert_eq!(runs.iter().map(|run| (run.drawn.len(), run.frames)).collect::<Vec<_>>(), [(41, 41), (40, 40)]);
+		// full health in the frame before the hit, and every state a frame after the one before it
+		assert_eq!(runs[0].drawn, (0..41).map(|index| (index as usize, index)).collect::<Vec<_>>());
+		let fixture = &runs[0].fixture;
+		assert!(fixture.contains("[61] = function() Humanoid.MaxHealth = 100.0 Humanoid.Health = 60.0 end,"), "{fixture}");
+		// the stat's new value in the frame that shows it (36 is 0.6 s; the run's frame 60 is the recording's 29)
+		assert!(fixture.contains("[67] = function() Stats:GetChildren()[1].Value = 135.0 end,"), "{fixture}");
+		// a run draws so many frames at most
+		assert_eq!(super::runs(&stretches, 16).iter().map(|run| run.frames).collect::<Vec<_>>(), [16, 16, 9, 16, 16, 8]);
+	}
+
+	/// Whatever a recording does, every state is drawn once, by a run that shows in that frame what the state's own fixture
+	/// does, and few runs do it.
+	#[test]
+	fn runs_show_what_each_states_own_fixture_does() {
+		let mut seed = 7u64;
+		let mut random = move |below: u64| {
+			seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+			(seed >> 33) % below
+		};
+		for case in 0..12 {
+			let mut actions = vec![serde_json::json!({"at": 0, "set": {"DisplayName": "The Player"}, "target": "~Players.Player"})];
+			let mut health = 100.0f64;
+			let mut frame = 0;
+			while frame < 220 {
+				frame += 1 + random(if case % 2 == 0 { 4 } else { 30 });
+				let at = frame as f64 / 60.0;
+				let action = match random(6) {
+					0 | 1 => {
+						health = (health - 1.0 - random(30) as f64).max(0.0);
+						serde_json::json!({"at": at, "set": {"Health": health}, "target": "Scene.Me.Humanoid"})
+					}
+					2 => {
+						health = (health + random(40) as f64).min(100.0);
+						serde_json::json!({"at": at, "set": {"Health": health}, "target": "Scene.Me.Humanoid"})
+					}
+					3 => serde_json::json!({"at": at, "set": {"Value": random(900)}, "target": "~Players.Player.leaderstats.Coins"}),
+					4 => serde_json::json!({"at": at, "set": {"Value": format!("Rank {}", random(9))}, "target": "~Players.Player.leaderstats.Rank"}),
+					_ => {
+						let switch = Switch::ALL[random(4) as usize].property();
+						serde_json::json!({"at": at, "set": {switch: random(2) == 0}, "target": "~StarterGui"})
+					}
+				};
+				actions.push(action);
+			}
+			let (mut document, playback) = recording(100.0, serde_json::json!(actions));
+			let frames = frames(&mut document, &playback, 240);
+			let stretches = stretches(&frames);
+			let runs = super::runs(&stretches, 120);
+			let mut drawn = vec![0; stretches.len()];
+			for run in &runs {
+				assert!(run.frames <= 120 && run.drawn.iter().all(|(_, frame)| *frame < run.frames));
+				for (index, _) in &run.drawn {
+					drawn[*index] += 1;
+				}
+			}
+			assert!(drawn.iter().all(|&times| times == 1), "case {case}");
+			assert!(runs.len() <= stretches.len() / 8 + 4, "case {case}: {} runs for {} states", runs.len(), stretches.len());
 		}
 	}
 

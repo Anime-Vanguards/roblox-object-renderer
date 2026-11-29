@@ -31,6 +31,7 @@ impl Default for ClipKept {
 pub mod beams;
 mod bloom;
 pub mod camera;
+pub(crate) mod chrome;
 pub mod clouds;
 pub mod composite;
 mod culling;
