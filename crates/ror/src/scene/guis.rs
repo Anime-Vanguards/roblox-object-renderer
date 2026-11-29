@@ -1038,8 +1038,60 @@ fn is_gui(instance: &Instance) -> bool {
 /// would otherwise make a new image (a new rur call) every frame. Fails as rbx_binary does on a
 /// property holding a value of another type than its class gives it.
 fn content(document: &Document, referent: Ref) -> Result<(Vec<u8>, Vec<PathBuf>), rbx_binary::EncodeError> {
-	let (dom, clone) = subtree(document, referent);
-	encode(dom, clone)
+	let (dom, clone) = subtree_gui_only(document, referent);
+	let local_files = collect_local_files(&dom, clone);
+	let mut bytes = Vec::new();
+	rbx_binary::to_writer(&mut bytes, &dom, &[clone])?;
+	Ok((bytes, local_files))
+}
+
+/// Copies a GUI subtree directly without ViewportFrame worlds and with ViewportFrames rewritten to
+/// plain Frames (omitting [`VIEWPORT_ONLY`] properties), matching [`subtree`] + [`encode`] without
+/// cloning and immediately destroying potentially large 3D worlds on every frame.
+fn subtree_gui_only(document: &Document, referent: Ref) -> (WeakDom, Ref) {
+	let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+	let mut map: std::collections::HashMap<Ref, Ref, foldhash::fast::RandomState> = Default::default();
+	fn copy(
+		src: &WeakDom,
+		dst: &mut WeakDom,
+		id: Ref,
+		parent: Ref,
+		map: &mut std::collections::HashMap<Ref, Ref, foldhash::fast::RandomState>,
+	) -> Option<Ref> {
+		let inst = src.get_by_ref(id)?;
+		let viewport = inst.class == "ViewportFrame";
+		let mut builder = InstanceBuilder::new(if viewport { "Frame" } else { inst.class.as_str() }).with_name(inst.name.as_str());
+		for (&k, v) in &inst.properties {
+			if viewport && VIEWPORT_ONLY.contains(&k.as_str()) {
+				continue;
+			}
+			builder = builder.with_property(k, v.clone());
+		}
+		let cloned = dst.insert(parent, builder);
+		map.insert(id, cloned);
+		for &child in inst.children() {
+			if viewport && src.get_by_ref(child).is_some_and(|c| !is_gui(c)) {
+				continue;
+			}
+			copy(src, dst, child, cloned, map);
+		}
+		Some(cloned)
+	}
+	let root = dom.root_ref();
+	let clone = copy(&document.dom, &mut dom, referent, root, &mut map).expect("GUI referent exists in document");
+	let mut stack = vec![clone];
+	while let Some(id) = stack.pop() {
+		let Some(inst) = dom.get_by_ref_mut(id) else {
+			continue;
+		};
+		for value in inst.properties.values_mut() {
+			if let Variant::Ref(target) = value {
+				*target = map.get(target).copied().unwrap_or_else(Ref::none);
+			}
+		}
+		stack.extend_from_slice(inst.children());
+	}
+	(dom, clone)
 }
 
 /// A copy of the GUI's subtree in a model of its own, and the copy's referent.

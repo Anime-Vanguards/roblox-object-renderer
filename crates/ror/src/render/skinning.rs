@@ -24,12 +24,64 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Result, anyhow};
 use glam::{Affine3A, Mat3A, Vec3, Vec3A};
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
 use super::Renderer;
 use super::geometry::{self, Vertex};
-use super::resources::{Cache, GpuMesh, LoadError, LoadOutcome, StampProof, Weighed};
+use super::resources::{Cache, GpuMesh, LoadError, LoadOutcome, PooledVertexBuffer, StampProof, Weighed};
 use crate::scene::{Geometry, Part, Skeleton};
+
+/// Pool of reusable `VERTEX | COPY_DST` buffers for single-use posed skinned meshes (avoids
+/// per-frame `create_buffer_init` allocations during clip rendering; `queue.write_buffer` is
+/// ordered after already-submitted draws and before the next submit).
+pub(super) struct VertexBufferPool {
+	buffers: Mutex<Vec<wgpu::Buffer>>,
+	bytes: AtomicU64,
+	max_bytes: u64,
+}
+
+impl VertexBufferPool {
+	fn new(max_bytes: u64) -> Self {
+		Self { buffers: Mutex::default(), bytes: AtomicU64::new(0), max_bytes }
+	}
+
+	fn take(&self, device: &wgpu::Device, min_bytes: u64) -> wgpu::Buffer {
+		let size = min_bytes.max(4096).next_power_of_two();
+		let mut buffers = self.buffers.lock();
+		if let Some(index) = buffers.iter().position(|buffer| buffer.size() == size) {
+			let buffer = buffers.swap_remove(index);
+			self.bytes.fetch_sub(size, Ordering::Relaxed);
+			return buffer;
+		}
+		drop(buffers);
+		device.create_buffer(&wgpu::BufferDescriptor {
+			label: Some("skinned mesh pool"),
+			size,
+			usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+			mapped_at_creation: false,
+		})
+	}
+
+	pub(super) fn give_back(&self, buffer: wgpu::Buffer) {
+		let size = buffer.size();
+		if size > self.max_bytes {
+			return;
+		}
+		let mut buffers = self.buffers.lock();
+		let current = self.bytes.load(Ordering::Relaxed);
+		if current + size <= self.max_bytes {
+			buffers.push(buffer);
+			self.bytes.store(current + size, Ordering::Relaxed);
+		}
+	}
+
+	fn clear(&self) -> u64 {
+		let mut buffers = self.buffers.lock();
+		buffers.clear();
+		self.bytes.swap(0, Ordering::Relaxed)
+	}
+}
 
 /// A pose closer than this to the bind pose (matrix entries; studs for the translation) draws the
 /// bind mesh: saved Bones sit within 1e-4 studs of it.
@@ -51,6 +103,8 @@ pub struct SkinSource {
 	bones: Vec<SkinBone>,
 	/// The vertices LOD0 draws (the only ones skinned).
 	used: Vec<u32>,
+	/// Bitmask over `vertices` when `used.len() < vertices.len()` (empty when every vertex is used).
+	used_bits: Vec<u64>,
 	/// Whether any of them has no weight (it lands on the world origin, even in the bind pose).
 	unweighted: bool,
 	bytes: u64,
@@ -87,6 +141,8 @@ pub struct Skins {
 	seen: Mutex<std::collections::HashSet<String>>,
 	/// By mesh and part index.
 	live: Mutex<HashMap<(String, usize), LivePart>>,
+	/// Reusable vertex buffers for single-use posed copies.
+	scratch: Arc<VertexBufferPool>,
 	/// Since the start: meshes skinned, their CPU skinning and vertex upload (ns), the bytes uploaded
 	/// (RenderStats takes each render's share).
 	pub(super) totals: [AtomicU64; 4],
@@ -94,7 +150,14 @@ pub struct Skins {
 
 impl Default for Skins {
 	fn default() -> Self {
-		Self { sources: Cache::new(512 << 20), posed: Cache::new(1 << 30), seen: Mutex::default(), live: Mutex::default(), totals: Default::default() }
+		Self {
+			sources: Cache::new(512 << 20),
+			posed: Cache::new(1 << 30),
+			seen: Mutex::default(),
+			live: Mutex::default(),
+			scratch: Arc::new(VertexBufferPool::new(64 << 20)),
+			totals: Default::default(),
+		}
 	}
 }
 
@@ -107,7 +170,7 @@ impl Skins {
 	/// Lets go of every posed copy; returns their bytes.
 	pub(super) fn release_posed(&self) -> u64 {
 		self.seen.lock().clear();
-		self.posed.shrink_to(0)
+		self.posed.shrink_to(0) + self.scratch.clear()
 	}
 
 	pub fn stats(&self) -> serde_json::Value {
@@ -253,20 +316,29 @@ impl Renderer {
 			return Ok((Some(self.live_mesh(&stamped, index, hash, &source, &matrices, mesh_scale, origin, bind, proof)), stable));
 		}
 		let key = format!("{stamped}#{hash:016x}");
-		let pose = || {
+		let pose = |pooled: bool| {
 			let start = std::time::Instant::now();
 			let vertices = skin(&source, &matrices, mesh_scale, origin);
 			let skinned = start.elapsed();
-			let vertex_buffer = self.gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-				label: Some("skinned mesh"),
-				contents: bytemuck::cast_slice(&vertices),
-				usage: wgpu::BufferUsages::VERTEX,
-			});
+			let bytes: &[u8] = bytemuck::cast_slice(&vertices);
+			let (vertex_buffer, guard) = if pooled {
+				let buffer = self.skins.scratch.take(&self.gpu.device, bytes.len() as u64);
+				self.gpu.queue.write_buffer(&buffer, 0, bytes);
+				let guard = PooledVertexBuffer::new(self.skins.scratch.clone(), buffer.clone());
+				(buffer, Some(guard))
+			} else {
+				let buffer = self.gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+					label: Some("skinned mesh"),
+					contents: bytes,
+					usage: wgpu::BufferUsages::VERTEX,
+				});
+				(buffer, None)
+			};
 			let totals = &self.skins.totals;
 			totals[0].fetch_add(1, Ordering::Relaxed);
 			totals[1].fetch_add(skinned.as_nanos() as u64, Ordering::Relaxed);
 			totals[2].fetch_add((start.elapsed() - skinned).as_nanos() as u64, Ordering::Relaxed);
-			totals[3].fetch_add(std::mem::size_of_val(vertices.as_slice()) as u64, Ordering::Relaxed);
+			totals[3].fetch_add(bytes.len() as u64, Ordering::Relaxed);
 			Ok(GpuMesh {
 				vertex_buffer,
 				index_buffer: bind.index_buffer.clone(),
@@ -278,13 +350,14 @@ impl Renderer {
 				bind: Some(bind.vertex_buffer.clone()),
 				decal_faces: None,
 				vertex_alpha: bind.vertex_alpha,
-				bytes: std::mem::size_of_val(vertices.as_slice()) as u64,
+				bytes: bytes.len() as u64,
 				proof: proof.clone(),
+				_pooled: guard,
 			})
 		};
 		if !stable {
 			self.skins.posed.misses.fetch_add(1, Ordering::Relaxed);
-			return Ok((Some(Arc::new(pose()?)), false));
+			return Ok((Some(Arc::new(pose(true)?)), false));
 		}
 		if let Some(mesh) = self.skins.posed.get(&key) {
 			return Ok((Some(mesh), true));
@@ -298,9 +371,9 @@ impl Renderer {
 		};
 		let mesh = if first {
 			self.skins.posed.misses.fetch_add(1, Ordering::Relaxed);
-			Arc::new(pose()?)
+			Arc::new(pose(true)?)
 		} else {
-			self.skins.posed.get_or_load(&key, pose)?
+			self.skins.posed.get_or_load(&key, || pose(false))?
 		};
 		Ok((Some(mesh), true))
 	}
@@ -343,6 +416,7 @@ impl Renderer {
 			vertex_alpha: bind.vertex_alpha,
 			bytes: bytes.len() as u64,
 			proof,
+			_pooled: None,
 		});
 		if stable {
 			if live.len() >= LIVE_KEPT && !live.contains_key(&slot) {
@@ -384,7 +458,7 @@ impl Renderer {
 		};
 		let Some(skinning) = mesh.skinning.as_ref().filter(|skinning| !skinning.bones.is_empty() && skinning.joints.len() == mesh.vertex_count()) else {
 			return Ok(LoadOutcome {
-				value: SkinSource { vertices: Vec::new(), joints: Vec::new(), weights: Vec::new(), bones: Vec::new(), used: Vec::new(), unweighted: false, bytes: 64, proof },
+				value: SkinSource { vertices: Vec::new(), joints: Vec::new(), weights: Vec::new(), bones: Vec::new(), used: Vec::new(), used_bits: Vec::new(), unweighted: false, bytes: 64, proof },
 				keep,
 				offline_fallback: false,
 			});
@@ -394,13 +468,23 @@ impl Renderer {
 		let mut used: Vec<u32> = cpu.indices[lod0.start as usize..lod0.end as usize].to_vec();
 		used.sort_unstable();
 		used.dedup();
+		let used_bits = if used.len() == cpu.vertices.len() {
+			Vec::new()
+		} else {
+			let mut bits = vec![0u64; cpu.vertices.len().div_ceil(64)];
+			for &index in &used {
+				let idx = index as usize;
+				bits[idx >> 6] |= 1u64 << (idx & 63);
+			}
+			bits
+		};
 		let count = skinning.bones.len();
 		let bones: Vec<SkinBone> =
 			skinning.bones.iter().map(|bone| SkinBone { name: bone.name.clone(), bind: bind_cframe(bone), parent: bone.parent.map(usize::from).filter(|&parent| parent < count) }).collect();
-		let bytes = (std::mem::size_of_val(cpu.vertices.as_slice()) + skinning.joints.len() * 24 + used.len() * 4) as u64;
+		let bytes = (std::mem::size_of_val(cpu.vertices.as_slice()) + skinning.joints.len() * 24 + used.len() * 4 + used_bits.len() * 8) as u64;
 		let unweighted = used.iter().any(|&index| skinning.weights.get(index as usize).is_some_and(|weights| weights.iter().sum::<f32>() <= 0.0));
 		Ok(LoadOutcome {
-			value: SkinSource { vertices: cpu.vertices, joints: skinning.joints.clone(), weights: skinning.weights.clone(), bones, used, unweighted, bytes, proof },
+			value: SkinSource { vertices: cpu.vertices, joints: skinning.joints.clone(), weights: skinning.weights.clone(), bones, used, used_bits, unweighted, bytes, proof },
 			keep,
 			offline_fallback: false,
 		})
@@ -417,6 +501,34 @@ fn drawn_bounds(source: &SkinSource, vertices: &[Vertex]) -> Option<(Vec3, Vec3)
 	(low.x <= high.x).then_some((low, high))
 }
 
+#[inline(always)]
+fn skin_vertex(vertex: &mut Vertex, weights: [f32; 4], joints: [u16; 4], matrices: &[Affine3A], scale: Vec3A, centre: Vec3A, origin: Vec3A) {
+	let mut linear = Mat3A::ZERO;
+	let mut translation = Vec3A::ZERO;
+	let mut total = 0.0;
+	for slot in 0..4 {
+		let weight = weights[slot];
+		if weight > 0.0 {
+			let matrix = &matrices[joints[slot] as usize];
+			linear += matrix.matrix3 * weight;
+			translation += matrix.translation * weight;
+			total += weight;
+		}
+	}
+	// unweighted: a client blends in world space, so nothing moves the vertex off the world origin
+	if total <= 0.0 {
+		vertex.position = (origin / scale + centre).to_array();
+		return;
+	}
+	let position = linear * (scale * (Vec3A::from(vertex.position) - centre)) + translation;
+	vertex.position = (position / scale + centre).to_array();
+	// normals transform with the inverse scale, tangents with the scale
+	vertex.normal = (scale * (linear * (Vec3A::from(vertex.normal) / scale))).normalize_or_zero().to_array();
+	let tangent = Vec3A::new(vertex.tangent[0], vertex.tangent[1], vertex.tangent[2]);
+	let tangent = ((linear * (tangent * scale)) / scale).normalize_or_zero();
+	vertex.tangent = [tangent.x, tangent.y, tangent.z, vertex.tangent[3]];
+}
+
 /// Linear blend skinning in the part's space of the vertices LOD0 draws (the rest keep their bind
 /// pose), stored back in mesh space: positions through the inverse of the mesh scale, normals and
 /// tangents so that the shader's transforms of the part's matrix give the skinned directions. A vertex
@@ -424,35 +536,22 @@ fn drawn_bounds(source: &SkinSource, vertices: &[Vertex]) -> Option<(Vec3, Vec3)
 fn skin(source: &SkinSource, matrices: &[Affine3A], mesh_scale: MeshScale, origin: Vec3A) -> Vec<Vertex> {
 	let MeshScale { scale, centre } = mesh_scale;
 	let mut vertices = source.vertices.clone();
-	for &index in &source.used {
-		let index = index as usize;
-		let weights = source.weights[index];
-		let joints = source.joints[index];
-		let mut linear = Mat3A::ZERO;
-		let mut translation = Vec3A::ZERO;
-		let mut total = 0.0;
-		for slot in 0..4 {
-			let weight = weights[slot];
-			if weight > 0.0 {
-				let matrix = &matrices[joints[slot] as usize];
-				linear += matrix.matrix3 * weight;
-				translation += matrix.translation * weight;
-				total += weight;
+	if source.used.len() >= 4096 {
+		let all_used = source.used_bits.is_empty();
+		vertices.par_chunks_mut(1024).enumerate().for_each(|(chunk, slice)| {
+			let base = chunk * 1024;
+			for (offset, vertex) in slice.iter_mut().enumerate() {
+				let index = base + offset;
+				if all_used || ((source.used_bits[index >> 6] >> (index & 63)) & 1) != 0 {
+					skin_vertex(vertex, source.weights[index], source.joints[index], matrices, scale, centre, origin);
+				}
 			}
+		});
+	} else {
+		for &index in &source.used {
+			let index = index as usize;
+			skin_vertex(&mut vertices[index], source.weights[index], source.joints[index], matrices, scale, centre, origin);
 		}
-		// unweighted: a client blends in world space, so nothing moves the vertex off the world origin
-		if total <= 0.0 {
-			vertices[index].position = (origin / scale + centre).to_array();
-			continue;
-		}
-		let vertex = &mut vertices[index];
-		let position = linear * (scale * (Vec3A::from(vertex.position) - centre)) + translation;
-		vertex.position = (position / scale + centre).to_array();
-		// normals transform with the inverse scale, tangents with the scale
-		vertex.normal = (scale * (linear * (Vec3A::from(vertex.normal) / scale))).normalize_or_zero().to_array();
-		let tangent = Vec3A::new(vertex.tangent[0], vertex.tangent[1], vertex.tangent[2]);
-		let tangent = ((linear * (tangent * scale)) / scale).normalize_or_zero();
-		vertex.tangent = [tangent.x, tangent.y, tangent.z, vertex.tangent[3]];
 	}
 	vertices
 }
@@ -483,6 +582,7 @@ mod tests {
 				SkinBone { name: "Tip".into(), bind: Affine3A::from_translation(Vec3::Y), parent: Some(0) },
 			],
 			used,
+			used_bits: Vec::new(),
 			unweighted: false,
 			bytes: 0,
 			proof: super::StampProof::Remote,

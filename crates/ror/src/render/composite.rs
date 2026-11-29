@@ -385,8 +385,8 @@ pub fn canvas(assets: &ror_assets::Assets, composite: &Composite) -> Result<Canv
 impl Renderer {
 	/// Whether a composited texture is available (built now if needed); a failure (a template that
 	/// does not load) is reported in `missing` for the part.
-	pub(super) fn composite_loads(&self, key: &str, path: &str, missing: &mut Vec<String>) -> bool {
-		match self.load_texture(key, TextureUse::Color) {
+	pub(super) fn composite_loads(&self, key: &str, path: &str, missing: &mut Vec<String>, stand_ins: Option<&super::ClipStandIns>) -> bool {
+		match self.load_texture_in(key, TextureUse::Color, stand_ins) {
 			Ok(_) => true,
 			Err(error) => {
 				missing.push(format!("{path}: clothing: {error:#}"));

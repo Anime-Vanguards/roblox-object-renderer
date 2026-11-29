@@ -100,6 +100,30 @@ enum Unit {
 /// the same changes inside a stretch read the same instances there.
 type Signature = Vec<(Ref, rbx_dom_weak::Ustr, Option<rbx_dom_weak::types::Variant>)>;
 
+type FastMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
+type FastSet<K> = std::collections::HashSet<K, foldhash::fast::RandomState>;
+
+/// Compact cached extraction for a single self-contained leaf `BasePart` (no child parts, GUIs,
+/// effects, bones or Highlights) inside a dirty subtree.
+#[derive(Clone)]
+struct LeafPiece {
+	part: Option<Arc<Part>>,
+	invisible_glass: Option<Part>,
+	lights: Vec<Light>,
+	warnings: Vec<String>,
+}
+
+struct FrameChanges {
+	units: FastMap<usize, Signature>,
+	leaves: FastMap<Ref, Signature>,
+	/// Containers whose Name or Parent changed this frame (invalidates cached ancestor paths).
+	dirty_ancestors: FastSet<Ref>,
+	/// Parents that gained or lost a Humanoid this frame.
+	extra_humanoid_parents: FastSet<Ref>,
+	/// Leaf parts that had a child reparented into them this frame (must walk children normally).
+	non_leaf: FastSet<Ref>,
+}
+
 /// A clip's document's walk cut into stretches, the entries of those that read only their own
 /// instances as last walked, and what the moment's state had changed in them then
 /// ([`extract_reusing`]).
@@ -107,7 +131,13 @@ pub struct RootReuse {
 	units: Vec<Unit>,
 	pieces: Vec<Option<(Signature, Piece)>>,
 	/// The kept stretch each instance is in
-	unit_of: std::collections::HashMap<Ref, usize>,
+	unit_of: FastMap<Ref, usize>,
+	/// Eligible self-contained leaf `BasePart`s inside dirty subtrees, cached by `(parent, sig)`.
+	leaf_parts: FastMap<Ref, Option<(Ref, Signature, LeafPiece)>>,
+	/// Maps each leaf `BasePart` and its descendants to that leaf `BasePart`'s referent.
+	leaf_of: FastMap<Ref, Ref>,
+	/// Parents that hold a `Humanoid` child in the base document (parts under them are limbs).
+	humanoid_parents: FastSet<Ref>,
 }
 
 impl RootReuse {
@@ -123,10 +153,9 @@ impl RootReuse {
 	/// instances (and the document's names and services, which a clip's playback changes alike for
 	/// every root, or reads per frame).
 	pub fn new(document: &Document, touched: &[Ref]) -> Self {
-		use std::collections::{HashMap, HashSet};
-		let touched_set: HashSet<Ref> = touched.iter().copied().collect();
+		let touched_set: FastSet<Ref> = touched.iter().copied().collect();
 		// every touched instance and its ancestors: what a moment changes something at or under
-		let mut dirty: HashSet<Ref> = HashSet::new();
+		let mut dirty: FastSet<Ref> = Default::default();
 		for &referent in touched {
 			let mut current = referent;
 			while document.dom.get_by_ref(current).is_some() && dirty.insert(current) {
@@ -134,8 +163,9 @@ impl RootReuse {
 			}
 		}
 		// what names each instance (only needed inside a touched root)
-		let mut named_by: HashMap<Ref, Vec<Ref>> = HashMap::new();
-		if document.roots.iter().any(|root| dirty.contains(root)) {
+		let mut named_by: FastMap<Ref, Vec<Ref>> = Default::default();
+		let any_dirty_root = document.roots.iter().any(|root| dirty.contains(root));
+		if any_dirty_root {
 			for instance in document.dom.descendants() {
 				for value in instance.properties.values() {
 					if let rbx_dom_weak::types::Variant::Ref(target) = value
@@ -147,6 +177,7 @@ impl RootReuse {
 			}
 		}
 		let mut units = Vec::new();
+		let mut any_above = false;
 		for &root in &document.roots {
 			// a touched instance above the root (a Workspace's property): walked every time
 			let mut above = false;
@@ -155,46 +186,118 @@ impl RootReuse {
 				above |= touched_set.contains(&current);
 				current = instance.parent();
 			}
+			any_above |= above;
 			if dirty.contains(&root) {
 				expand(document, root, &dirty, &named_by, above, &mut units);
 			} else {
 				units.push(Unit::Tree { root, kept: !above && self_contained(document, root, None) });
 			}
 		}
-		let mut unit_of = HashMap::new();
+		let mut unit_of: FastMap<Ref, usize> = Default::default();
 		for (index, unit) in units.iter().enumerate() {
 			if let Unit::Tree { root, kept: true } = *unit {
 				unit_of.extend(walk_all(document, root).into_iter().map(|referent| (referent, index)));
 			}
 		}
-		Self { pieces: vec![None; units.len()], units, unit_of }
+		let mut leaf_parts: FastMap<Ref, Option<(Ref, Signature, LeafPiece)>> = Default::default();
+		let mut leaf_of: FastMap<Ref, Ref> = Default::default();
+		let mut humanoid_parents: FastSet<Ref> = Default::default();
+		let has_uncached_tree = units.iter().any(|unit| matches!(unit, Unit::Tree { kept: false, .. }));
+		if any_dirty_root && !any_above && has_uncached_tree {
+			for instance in document.dom.descendants() {
+				if instance.class == "Humanoid" {
+					humanoid_parents.insert(instance.parent());
+				}
+			}
+			for instance in document.dom.descendants() {
+				let referent = instance.referent();
+				if unit_of.contains_key(&referent) {
+					continue;
+				}
+				let class = instance.class.as_str();
+				if !props::class_is_a(class, "BasePart") || class == "Terrain" || props::bool(instance, "HasSkinnedMesh", false) {
+					continue;
+				}
+				if let Some(inside) = leaf_part_members(document, referent, &named_by) {
+					leaf_parts.insert(referent, None);
+					for member in inside {
+						leaf_of.insert(member, referent);
+					}
+				}
+			}
+		}
+		Self { pieces: vec![None; units.len()], units, unit_of, leaf_parts, leaf_of, humanoid_parents }
 	}
 
-	/// What `undo`'s moment changed in each kept stretch ([`Signature`]; a stretch it changed nothing
-	/// in is not listed). A changed parent counts in the stretches of the instance, of its old parent
-	/// and of its new one.
-	fn signatures(&self, document: &Document, undo: &super::playback::Undo) -> std::collections::HashMap<usize, Signature> {
-		let mut signatures: std::collections::HashMap<usize, Signature> = std::collections::HashMap::new();
+	/// What `undo`'s moment changed in each kept stretch and leaf part. A changed parent counts in
+	/// the stretches of the instance, of its old parent and of its new one.
+	fn changes(&self, document: &Document, undo: &super::playback::Undo) -> FrameChanges {
+		let mut out = FrameChanges {
+			units: Default::default(),
+			leaves: Default::default(),
+			dirty_ancestors: Default::default(),
+			extra_humanoid_parents: Default::default(),
+			non_leaf: Default::default(),
+		};
 		for change in undo.changes() {
 			match change {
 				super::playback::Change::Property(referent, name) => {
 					if let Some(&unit) = self.unit_of.get(&referent) {
 						let value = document.dom.get_by_ref(referent).and_then(|instance| instance.properties.get(&name).cloned());
-						signatures.entry(unit).or_default().push((referent, name, value));
+						out.units.entry(unit).or_default().push((referent, name, value));
+					}
+					if let Some(&leaf) = self.leaf_of.get(&referent)
+						&& document.dom.get_by_ref(leaf).is_some_and(|instance| instance.parent().is_some())
+					{
+						let value = document.dom.get_by_ref(referent).and_then(|instance| instance.properties.get(&name).cloned());
+						out.leaves.entry(leaf).or_default().push((referent, name, value));
+					}
+					if name == "Name" && !self.leaf_parts.contains_key(&referent) {
+						out.dirty_ancestors.insert(referent);
 					}
 				}
 				super::playback::Change::Parent(referent, old) => {
 					let new = document.dom.get_by_ref(referent).map(|instance| instance.parent()).unwrap_or_else(Ref::none);
-					let entry = (referent, rbx_dom_weak::ustr("\0Parent"), Some(rbx_dom_weak::types::Variant::Ref(new)));
-					let mut units: Vec<usize> = [referent, old, new].iter().filter_map(|at| self.unit_of.get(at).copied()).collect();
-					units.dedup();
-					for unit in units {
-						signatures.entry(unit).or_default().push(entry.clone());
+					if self.unit_of.contains_key(&referent) || self.unit_of.contains_key(&old) || self.unit_of.contains_key(&new) {
+						let entry = (referent, rbx_dom_weak::ustr("\0Parent"), Some(rbx_dom_weak::types::Variant::Ref(new)));
+						let mut units: [Option<usize>; 3] = [self.unit_of.get(&referent).copied(), self.unit_of.get(&old).copied(), self.unit_of.get(&new).copied()];
+						if units[1] == units[0] {
+							units[1] = None;
+						}
+						if units[2] == units[0] || units[2] == units[1] {
+							units[2] = None;
+						}
+						for unit in units.into_iter().flatten() {
+							out.units.entry(unit).or_default().push(entry.clone());
+						}
+					}
+					let is_leaf_root = self.leaf_parts.contains_key(&referent);
+					if !is_leaf_root {
+						out.dirty_ancestors.insert(referent);
+						if document.dom.get_by_ref(referent).is_some_and(|instance| instance.class == "Humanoid") {
+							out.extra_humanoid_parents.insert(old);
+							out.extra_humanoid_parents.insert(new);
+						}
+					}
+					// Any child reparented out of or into a leaf part invalidates that leaf; a new
+					// child arriving inside a leaf also forces walking its children on this frame.
+					if let Some(&leaf) = self.leaf_of.get(&old)
+						&& leaf != referent
+					{
+						let entry = (referent, rbx_dom_weak::ustr("\0Parent"), Some(rbx_dom_weak::types::Variant::Ref(new)));
+						out.leaves.entry(leaf).or_default().push(entry);
+					}
+					if let Some(&leaf) = self.leaf_of.get(&new)
+						&& leaf != referent
+					{
+						out.non_leaf.insert(leaf);
+						let entry = (referent, rbx_dom_weak::ustr("\0Parent"), Some(rbx_dom_weak::types::Variant::Ref(new)));
+						out.leaves.entry(leaf).or_default().push(entry);
 					}
 				}
 			}
 		}
-		signatures
+		out
 	}
 
 	/// How many stretches of the walk are kept.
@@ -203,18 +306,74 @@ impl RootReuse {
 	}
 }
 
+/// Returns all referents at and under `root` if `root` is a self-contained leaf `BasePart` whose
+/// descendants trigger nothing in [`walk_one`] (only part-local visuals/lights/attachments), else None.
+fn leaf_part_members(document: &Document, root: Ref, named_by: &FastMap<Ref, Vec<Ref>>) -> Option<Vec<Ref>> {
+	let mut members = Vec::new();
+	let mut stack = vec![root];
+	while let Some(current) = stack.pop() {
+		let instance = document.dom.get_by_ref(current)?;
+		if current != root {
+			let class = instance.class.as_str();
+			if props::class_is_a(class, "BasePart")
+				|| props::class_is_a(class, "LayerCollector")
+				|| matches!(class, "Humanoid" | "Bone" | "Highlight" | "Beam" | "Trail" | "ParticleEmitter" | "Fire" | "Smoke" | "Sparkles" | "Explosion" | "ForceField" | "MaterialVariant")
+				|| (class == "Attachment" && instance.parent() != root)
+			{
+				return None;
+			}
+		}
+		members.push(current);
+		stack.extend_from_slice(instance.children());
+	}
+	let inside: FastSet<Ref> = members.iter().copied().collect();
+	let outward = members.iter().filter_map(|&referent| document.dom.get_by_ref(referent)).any(|instance| {
+		instance.properties.values().any(|value| matches!(value, rbx_dom_weak::types::Variant::Ref(target) if target.is_some() && !inside.contains(target)))
+	});
+	if outward {
+		return None;
+	}
+	let inward = members.iter().any(|referent| named_by.get(referent).is_some_and(|sources| sources.iter().any(|source| !inside.contains(source))));
+	if inward {
+		return None;
+	}
+	Some(members)
+}
+
+/// Whether `referent` has any `BasePart` descendant below it (e.g. a ground part holding a Folder of
+/// thousands of grass parts).
+fn has_child_parts(document: &Document, referent: Ref) -> bool {
+	let Some(root) = document.dom.get_by_ref(referent) else {
+		return false;
+	};
+	let mut stack: Vec<Ref> = root.children().to_vec();
+	while let Some(current) = stack.pop() {
+		let Some(instance) = document.dom.get_by_ref(current) else {
+			continue;
+		};
+		if props::class_is_a(instance.class.as_str(), "BasePart") {
+			return true;
+		}
+		stack.extend_from_slice(instance.children());
+	}
+	false
+}
+
 /// The stretches of the walk at and under `referent`, inside a touched root ([`RootReuse::new`]).
-fn expand(document: &Document, referent: Ref, dirty: &std::collections::HashSet<Ref>, named_by: &std::collections::HashMap<Ref, Vec<Ref>>, above: bool, units: &mut Vec<Unit>) {
+fn expand(document: &Document, referent: Ref, dirty: &FastSet<Ref>, named_by: &FastMap<Ref, Vec<Ref>>, above: bool, units: &mut Vec<Unit>) {
 	let Some(instance) = document.dom.get_by_ref(referent) else {
 		return;
 	};
 	let class = instance.class.as_str();
 	// a part that is no character's limb (its look reads its model's Humanoid, clothing and body
-	// colours: scene::character): kept, touched or not (a part's children draw with it)
+	// colours: scene::character): kept, touched or not (a part's children draw with it); except a
+	// dirty container BasePart holding other BaseParts (e.g. a ground part holding thousands of
+	// animated grass parts), whose leaf children are cached individually instead.
 	let part = props::class_is_a(class, "BasePart");
 	let limb = || document.dom.get_by_ref(instance.parent()).is_some_and(|parent| parent.children().iter().any(|&child| document.dom.get_by_ref(child).is_some_and(|child| child.class == "Humanoid")));
 	if part {
-		units.push(Unit::Tree { root: referent, kept: !above && !limb() && self_contained(document, referent, Some(named_by)) });
+		let container_dirty = dirty.contains(&referent) && has_child_parts(document, referent);
+		units.push(Unit::Tree { root: referent, kept: !above && !container_dirty && !limb() && self_contained(document, referent, Some(named_by)) });
 		return;
 	}
 	if !dirty.contains(&referent) {
@@ -239,8 +398,8 @@ fn expand(document: &Document, referent: Ref, dirty: &std::collections::HashSet<
 
 /// Whether nothing at or under `root` names an instance outside it, nor (with `named_by`) does
 /// anything outside it name one inside.
-fn self_contained(document: &Document, root: Ref, named_by: Option<&std::collections::HashMap<Ref, Vec<Ref>>>) -> bool {
-	let inside: std::collections::HashSet<Ref> = walk_all(document, root).into_iter().collect();
+fn self_contained(document: &Document, root: Ref, named_by: Option<&FastMap<Ref, Vec<Ref>>>) -> bool {
+	let inside: FastSet<Ref> = walk_all(document, root).into_iter().collect();
 	let outward = inside.iter().filter_map(|&referent| document.dom.get_by_ref(referent)).any(|instance| {
 		instance.properties.values().any(|value| matches!(value, rbx_dom_weak::types::Variant::Ref(target) if target.is_some() && !inside.contains(target)))
 	});
@@ -267,8 +426,8 @@ fn walk_all(document: &Document, root: Ref) -> Vec<Ref> {
 /// ([`walk_order`]), and what the walk keeps across instances (skeletons and characters, each found
 /// by its own model, the parts' indices, the Highlights) is carried as the whole walk carries it.
 pub fn extract_reusing(document: &Document, reuse: &mut RootReuse, undo: &super::playback::Undo) -> Scene {
-	let signatures = reuse.signatures(document, undo);
-	noted(document, extract_with(document, &document.roots, Some((reuse, signatures))))
+	let changes = reuse.changes(document, undo);
+	noted(document, extract_with(document, &document.roots, Some((reuse, changes))))
 }
 
 /// The scene of what is at or under `roots` (a ViewportFrame's world: scene::guis), lit by the
@@ -277,13 +436,30 @@ pub fn extract_roots(document: &Document, roots: &[Ref]) -> Scene {
 	extract_with(document, roots, None)
 }
 
-fn extract_with(document: &Document, roots: &[Ref], reuse: Option<(&mut RootReuse, std::collections::HashMap<usize, Signature>)>) -> Scene {
-	let (mut reuse, signatures) = match reuse {
-		Some((reuse, signatures)) => (Some(reuse), signatures),
-		None => (None, std::collections::HashMap::new()),
+fn walk_order_skipping_leaves(document: &Document, root: Ref, leaf_parts: &FastMap<Ref, Option<(Ref, Signature, LeafPiece)>>, non_leaf: &FastSet<Ref>, out: &mut Vec<Ref>) {
+	let mut stack = vec![root];
+	while let Some(referent) = stack.pop() {
+		let Some(instance) = document.dom.get_by_ref(referent) else {
+			continue;
+		};
+		out.push(referent);
+		if props::class_is_a(instance.class.as_str(), "LayerCollector") {
+			continue;
+		}
+		if leaf_parts.contains_key(&referent) && !non_leaf.contains(&referent) {
+			continue;
+		}
+		stack.extend(instance.children().iter().rev().copied());
+	}
+}
+
+fn extract_with(document: &Document, roots: &[Ref], reuse: Option<(&mut RootReuse, FrameChanges)>) -> Scene {
+	let (mut reuse, changes) = match reuse {
+		Some((reuse, changes)) => (Some(reuse), Some(changes)),
+		None => (None, None),
 	};
 	let unchanged: Signature = Vec::new();
-	let signature_of = |index: usize| signatures.get(&index).unwrap_or(&unchanged);
+	let signature_of = |index: usize| changes.as_ref().and_then(|c| c.units.get(&index)).unwrap_or(&unchanged);
 	let mut scene = Scene { environment: environment(document).unwrap_or_default(), setting: document.setting.as_deref().map(super::load::path_segment), play: document.play, ..Default::default() };
 	scene.materials = match document.material_service.and_then(|service| document.dom.get_by_ref(service)) {
 		Some(service) => read_material_service(document, service),
@@ -293,7 +469,7 @@ fn extract_with(document: &Document, roots: &[Ref], reuse: Option<(&mut RootReus
 	let mut characters = Characters::default();
 	// each drawn part's index by its referent, and the Highlights met on the way (the enabled ones,
 	// and all of them)
-	let mut part_indices = std::collections::HashMap::new();
+	let mut part_indices: FastMap<Ref, usize> = Default::default();
 	let mut highlights = Vec::new();
 	let mut any_highlights = Vec::new();
 	// invisible Glass parts: a Highlight still covers them (vfx-highlights: an effect's black disc is a
@@ -302,18 +478,27 @@ fn extract_with(document: &Document, roots: &[Ref], reuse: Option<(&mut RootReus
 	// adorn only invisible Glass parts), and any Highlight, a disabled one too, draws them as Glass
 	// (glass-quirks: balls at Transparency 1, 1.5 and 3 with disabled Highlights; none without one in
 	// glass-transparent; an effect's rings are eight such spheres)
-	let mut invisible_glass: std::collections::HashMap<Ref, Part> = std::collections::HashMap::new();
-	// the roots walked now (all of them, or those `reuse` has no entries of), each with the place its
-	// reused entries go: walked roots one after another are the whole walk (walk_order)
-	let units: Vec<Unit> = match reuse.as_ref() {
-		Some(reuse) => reuse.units.clone(),
-		None => roots.iter().map(|&root| Unit::Tree { root, kept: false }).collect(),
+	let mut invisible_glass: FastMap<Ref, Part> = Default::default();
+	let fallback_units: Vec<Unit>;
+	let unit_count = match reuse.as_ref() {
+		Some(reuse) => {
+			fallback_units = Vec::new();
+			reuse.units.len()
+		}
+		None => {
+			fallback_units = roots.iter().map(|&root| Unit::Tree { root, kept: false }).collect();
+			fallback_units.len()
+		}
 	};
 	// (each unit, and whether its kept piece stands: read in place below, not copied first)
-	let mut plan: Vec<(usize, bool)> = Vec::new();
+	let mut plan: Vec<(usize, bool)> = Vec::with_capacity(unit_count);
 	let mut order = Vec::new();
 	let mut spans: Vec<(usize, usize, std::ops::Range<usize>)> = Vec::new();
-	for (index, unit) in units.iter().enumerate() {
+	for index in 0..unit_count {
+		let unit = match reuse.as_ref() {
+			Some(reuse) => reuse.units[index],
+			None => fallback_units[index],
+		};
 		// a kept stretch's entries as its last walk left them, while the moment changes in it what that
 		// walk's did
 		let kept = reuse
@@ -323,8 +508,13 @@ fn extract_with(document: &Document, roots: &[Ref], reuse: Option<(&mut RootReus
 			.is_some_and(|(signature, _)| signature == signature_of(index));
 		if !kept {
 			let start = order.len();
-			match *unit {
+			match unit {
 				Unit::One(referent) => order.push(referent),
+				Unit::Tree { root, kept: false } if reuse.as_ref().is_some_and(|r| !r.leaf_parts.is_empty()) => {
+					let r = reuse.as_ref().unwrap();
+					let non_leaf = &changes.as_ref().unwrap().non_leaf;
+					walk_order_skipping_leaves(document, root, &r.leaf_parts, non_leaf, &mut order);
+				}
 				Unit::Tree { root, .. } => order.extend(walk_order(document, std::slice::from_ref(&root))),
 			}
 			spans.push((index, plan.len(), start..order.len()));
@@ -337,13 +527,15 @@ fn extract_with(document: &Document, roots: &[Ref], reuse: Option<(&mut RootReus
 		let mut warnings = Vec::new();
 		Some((referent, (super::particles::read(document, referent, instance, &mut warnings), warnings)))
 	};
-	let mut emitters: std::collections::HashMap<Ref, (Option<super::particles::ParticleEmitter>, Vec<String>)> =
+	let mut emitters: FastMap<Ref, (Option<super::particles::ParticleEmitter>, Vec<String>)> =
 		if crate::par::spread(order.len(), 4096) { order.par_iter().filter_map(read).collect() } else { order.iter().filter_map(read).collect() };
 	scene.particles.reserve_exact(emitters.len());
 	let mut spans = spans.into_iter().peekable();
 	// the kept pieces' parts' indices, wanted only by Highlights (finish_walk): a map's thousands of
 	// them put in a map every frame took a millisecond
 	let mut kept_indices: Vec<(Ref, usize)> = Vec::new();
+	// Cache ancestor cleanliness per parent container so thousands of sibling grass parts check once.
+	let mut clean_parents: FastMap<Ref, bool> = Default::default();
 	for (step, (index, kept)) in plan.into_iter().enumerate() {
 		// a root's entries as its first walk left them (each piece's lists copied straight in: the
 		// parts are shared, `Arc`s)
@@ -368,12 +560,75 @@ fn extract_with(document: &Document, roots: &[Ref], reuse: Option<(&mut RootReus
 			continue;
 		};
 		// what a kept stretch's walk adds, with what the moment changed in it
-		let keep = matches!(units.get(index), Some(Unit::Tree { kept: true, .. }));
+		let unit = match reuse.as_ref() {
+			Some(reuse) => reuse.units[index],
+			None => fallback_units[index],
+		};
+		let keep = matches!(unit, Unit::Tree { kept: true, .. });
 		let before = (scene.parts.len(), scene.lights.len(), scene.beams.len(), scene.particles.len(), scene.trails.len(), scene.guis.len(), scene.skipped_guis.len(), scene.materials.variants.len(), scene.warnings.len(), highlights.len(), any_highlights.len());
 		let mut met: Vec<Ref> = Vec::new();
+		let use_leaves = !keep && reuse.as_ref().is_some_and(|r| !r.leaf_parts.is_empty());
 		for &referent in &order[range] {
 			if keep {
 				met.push(referent);
+			}
+			if use_leaves
+				&& let Some(changes) = changes.as_ref()
+				&& !changes.non_leaf.contains(&referent)
+				&& let Some(reuse) = reuse.as_deref_mut()
+				&& reuse.leaf_parts.contains_key(&referent)
+			{
+				let parent = document.dom.get_by_ref(referent).map(|instance| instance.parent()).unwrap_or_else(Ref::none);
+				let parent_clean = *clean_parents.entry(parent).or_insert_with(|| {
+					if reuse.humanoid_parents.contains(&parent) || changes.extra_humanoid_parents.contains(&parent) {
+						return false;
+					}
+					let mut current = parent;
+					while let Some(inst) = document.dom.get_by_ref(current) {
+						if current == document.dom.root_ref() {
+							break;
+						}
+						if changes.dirty_ancestors.contains(&current) {
+							return false;
+						}
+						current = inst.parent();
+					}
+					true
+				});
+				if parent_clean {
+					let sig = changes.leaves.get(&referent).unwrap_or(&unchanged);
+					if let Some(Some((cached_parent, cached_sig, leaf))) = reuse.leaf_parts.get(&referent)
+						&& *cached_parent == parent
+						&& cached_sig == sig
+					{
+						if let Some(part) = &leaf.part {
+							kept_indices.push((referent, scene.parts.len()));
+							scene.parts.push(part.clone());
+						}
+						if let Some(glass) = &leaf.invisible_glass {
+							invisible_glass.insert(referent, glass.clone());
+						}
+						if !leaf.lights.is_empty() {
+							scene.lights.extend_from_slice(&leaf.lights);
+						}
+						if !leaf.warnings.is_empty() {
+							scene.warnings.extend_from_slice(&leaf.warnings);
+						}
+						continue;
+					}
+					let before_part = scene.parts.len();
+					let before_lights = scene.lights.len();
+					let before_warnings = scene.warnings.len();
+					walk_one(document, referent, &mut scene, &mut skeletons, &mut characters, &mut part_indices, &mut highlights, &mut any_highlights, &mut invisible_glass, &mut emitters);
+					let leaf = LeafPiece {
+						part: (scene.parts.len() > before_part).then(|| scene.parts[before_part].clone()),
+						invisible_glass: invisible_glass.get(&referent).cloned(),
+						lights: scene.lights[before_lights..].to_vec(),
+						warnings: scene.warnings[before_warnings..].to_vec(),
+					};
+					reuse.leaf_parts.insert(referent, Some((parent, sig.clone(), leaf)));
+					continue;
+				}
 			}
 			walk_one(document, referent, &mut scene, &mut skeletons, &mut characters, &mut part_indices, &mut highlights, &mut any_highlights, &mut invisible_glass, &mut emitters);
 		}
@@ -411,11 +666,11 @@ fn walk_one(
 	scene: &mut Scene,
 	skeletons: &mut Skeletons,
 	characters: &mut Characters,
-	part_indices: &mut std::collections::HashMap<Ref, usize>,
+	part_indices: &mut FastMap<Ref, usize>,
 	highlights: &mut Vec<Ref>,
 	any_highlights: &mut Vec<Ref>,
-	invisible_glass: &mut std::collections::HashMap<Ref, Part>,
-	emitters: &mut std::collections::HashMap<Ref, (Option<super::particles::ParticleEmitter>, Vec<String>)>,
+	invisible_glass: &mut FastMap<Ref, Part>,
+	emitters: &mut FastMap<Ref, (Option<super::particles::ParticleEmitter>, Vec<String>)>,
 ) {
 	{
 		let Some(instance) = document.dom.get_by_ref(referent) else {
@@ -493,7 +748,7 @@ fn walk_one(
 }
 
 /// After the walk: invisible Glass a Highlight covers, the Highlights, the effects' lineage.
-fn finish_walk(document: &Document, scene: &mut Scene, mut part_indices: std::collections::HashMap<Ref, usize>, highlights: Vec<Ref>, any_highlights: Vec<Ref>, mut invisible_glass: std::collections::HashMap<Ref, Part>) {
+fn finish_walk(document: &Document, scene: &mut Scene, mut part_indices: FastMap<Ref, usize>, highlights: Vec<Ref>, any_highlights: Vec<Ref>, mut invisible_glass: FastMap<Ref, Part>) {
 	if !invisible_glass.is_empty() {
 		for &referent in &any_highlights {
 			for adorned in adorned_parts(document, referent) {
@@ -568,7 +823,7 @@ fn adorned_parts(document: &Document, referent: Ref) -> Vec<Ref> {
 /// [`super::OPAQUE_TRANSPARENCY`] takes none (vfx-highlight-transparent: gray cubes at 0.015 to 0.99,
 /// AlwaysOnTop and Occluded, show neither fill nor outline, Glass ones at any Transparency both; a
 /// Model's cube at 0.5 is left out of its outline; vfx-parity's half-transparent parts showed none).
-fn read_highlight(document: &Document, referent: Ref, part_indices: &std::collections::HashMap<Ref, usize>, scene_parts: &[Arc<Part>]) -> Option<Highlight> {
+fn read_highlight(document: &Document, referent: Ref, part_indices: &FastMap<Ref, usize>, scene_parts: &[Arc<Part>]) -> Option<Highlight> {
 	let instance = document.dom.get_by_ref(referent)?;
 	let mut parts: Vec<usize> = adorned_parts(document, referent)
 		.into_iter()

@@ -30,6 +30,26 @@ pub enum StampProof {
 	Moved,
 }
 
+/// Returns a transient skinned vertex buffer to [`super::skinning::VertexBufferPool`] on drop.
+pub(super) struct PooledVertexBuffer {
+	pool: Arc<super::skinning::VertexBufferPool>,
+	buffer: Option<wgpu::Buffer>,
+}
+
+impl PooledVertexBuffer {
+	pub(super) fn new(pool: Arc<super::skinning::VertexBufferPool>, buffer: wgpu::Buffer) -> Self {
+		Self { pool, buffer: Some(buffer) }
+	}
+}
+
+impl Drop for PooledVertexBuffer {
+	fn drop(&mut self) {
+		if let Some(buffer) = self.buffer.take() {
+			self.pool.give_back(buffer);
+		}
+	}
+}
+
 pub struct GpuMesh {
 	pub vertex_buffer: wgpu::Buffer,
 	pub index_buffer: wgpu::Buffer,
@@ -52,6 +72,8 @@ pub struct GpuMesh {
 	pub bytes: u64,
 	/// Local-file stamp provenance for this mesh.
 	pub proof: StampProof,
+	/// Pool return guard for single-use skinned vertex buffers.
+	pub(super) _pooled: Option<PooledVertexBuffer>,
 }
 
 /// The triangles of a mesh's finest level (`lods[0]`) a decal may draw on, per box face (NormalId
@@ -183,6 +205,7 @@ impl GpuMesh {
 			vertex_alpha: mesh.vertices.iter().any(|vertex| vertex.color[3] < 255),
 			bytes,
 			proof: StampProof::Remote,
+			_pooled: None,
 		}
 	}
 }

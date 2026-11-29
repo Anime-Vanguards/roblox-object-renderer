@@ -61,8 +61,10 @@ pub(crate) struct DiskCache {
 	/// The content store's `assets` folder ([`crate::store`]): looked in on a miss before the other
 	/// state dirs, and given every download made here or taken from another state dir.
 	store: Option<PathBuf>,
-	/// Other state dirs' `assets` folders, looked in on a miss ([`DiskCache::read`]).
-	shared: Vec<PathBuf>,
+	/// Other state dirs' `assets` folders, looked in on a miss ([`DiskCache::read`]), each with an
+	/// optional 256-bit mask of existing `<2 hex>` buckets (for store-registered legacy dirs whose
+	/// new downloads always publish to `store` first; explicit `AssetConfig::shared` dirs stay `None`).
+	shared: Vec<(PathBuf, Option<[u64; 4]>)>,
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -73,6 +75,30 @@ fn files(dir: &Path, hash: &str) -> (PathBuf, PathBuf) {
 	(dir.join(format!("{hash}.bin")), dir.join(format!("{hash}.json")))
 }
 
+/// 256-bit presence mask of `<2 hex>` bucket subdirectories currently in `assets_dir`.
+fn hex_buckets(assets_dir: &Path) -> [u64; 4] {
+	let mut mask = [0u64; 4];
+	let Ok(entries) = std::fs::read_dir(assets_dir) else {
+		return mask;
+	};
+	for entry in entries.flatten() {
+		let name = entry.file_name();
+		let Some(text) = name.to_str() else { continue };
+		if text.len() == 2
+			&& let Ok(byte) = u8::from_str_radix(text, 16)
+		{
+			mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+		}
+	}
+	mask
+}
+
+fn has_bucket(mask: Option<&[u64; 4]>, hash: &str) -> bool {
+	let Some(mask) = mask else { return true };
+	let Ok(byte) = u8::from_str_radix(&hash[..2], 16) else { return true };
+	(mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
 impl DiskCache {
 	/// The cache of `state_dir`, sharing `shared`'s downloads and the content store's (`store`: those of
 	/// every state dir that used it too).
@@ -80,19 +106,25 @@ impl DiskCache {
 		let dir = state_dir.join("assets");
 		// this state dir named among the shared ones would link a file onto itself
 		let same = |other: &Path| matches!((std::fs::canonicalize(other), std::fs::canonicalize(&dir)), (Ok(a), Ok(b)) if a == b);
-		let mut others: Vec<PathBuf> = shared.to_vec();
+		let mut entries: Vec<(PathBuf, Option<[u64; 4]>)> = Vec::new();
+		for other in shared.iter().map(|other| other.join("assets")) {
+			if other != dir && !entries.iter().any(|(path, _)| *path == other) && !same(&other) {
+				entries.push((other, None));
+			}
+		}
 		if let Some(store) = store {
 			crate::store::register(store, state_dir);
-			others.extend(crate::store::state_dirs(store, state_dir));
-		}
-		let mut shared: Vec<PathBuf> = Vec::new();
-		for other in others.iter().map(|other| other.join("assets")) {
-			if other != dir && !shared.contains(&other) && !same(&other) {
-				shared.push(other);
+			for other in crate::store::state_dirs(store, state_dir).into_iter().map(|other| other.join("assets")) {
+				if other != dir && !entries.iter().any(|(path, _)| *path == other) && !same(&other) && other.is_dir() {
+					let buckets = hex_buckets(&other);
+					if buckets != [0; 4] {
+						entries.push((other, Some(buckets)));
+					}
+				}
 			}
 		}
 		let store = store.map(|store| store.join("assets")).filter(|store| *store != dir && !same(store));
-		DiskCache { dir, store, shared }
+		DiskCache { dir, store, shared: entries }
 	}
 
 	/// (content, metadata) paths for a canonical URI.
@@ -103,7 +135,9 @@ impl DiskCache {
 	/// Whether `key` has bytes on disk (without reading them), here or in a shared state dir.
 	pub(crate) fn contains(&self, key: &str) -> bool {
 		let hash = hash_key(key);
-		files(&self.dir, &hash).0.is_file() || self.store.iter().chain(&self.shared).any(|dir| files(dir, &hash).0.is_file())
+		files(&self.dir, &hash).0.is_file()
+			|| self.store.iter().any(|dir| files(dir, &hash).0.is_file())
+			|| self.shared.iter().any(|(dir, mask)| has_bucket(mask.as_ref(), &hash) && files(dir, &hash).0.is_file())
 	}
 
 	/// The bytes cached under `key`. A miss here that a shared state dir has cached takes its file:
@@ -147,7 +181,10 @@ impl DiskCache {
 				}
 			}
 		}
-		for dir in &self.shared {
+		for (dir, mask) in &self.shared {
+			if !has_bucket(mask.as_ref(), &hash) {
+				continue;
+			}
 			let (shared_bin, shared_json) = files(dir, &hash);
 			let Ok(bytes) = std::fs::read(&shared_bin) else {
 				continue;

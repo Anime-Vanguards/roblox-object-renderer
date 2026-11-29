@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use glam::{Affine3A, Vec3};
@@ -25,9 +26,13 @@ use crate::scene::{Geometry, MaterialVariant, Materials, Part, Scene, SurfaceApp
 const KEPT_FOR: Duration = Duration::from_secs(30);
 const KEPT_SCENES: usize = 8;
 
+static NEXT_PART_ID: AtomicU64 = AtomicU64::new(1);
+
 /// One part's draws and instances, indexed from its own first instance and draw (a scene's
 /// preparation lays them after the parts before it).
 pub(super) struct PreparedPart {
+	/// Monotonic identifier unique to this prepared part instance (for clip-local deduplication).
+	pub id: u64,
 	pub instances: Vec<InstanceData>,
 	pub draws: Vec<DrawItem>,
 	/// Its main draw (instance, index into `draws`), for its Highlights
@@ -36,11 +41,17 @@ pub(super) struct PreparedPart {
 	pub drawn: Option<(Vec3, Vec3)>,
 	/// Its material tiles with the Organic noise
 	pub organic: bool,
+	/// What its material resolution could not load (replayed on clip-local reuse)
+	pub material_missing: Vec<String>,
 	/// What its draws could not load (its material's own are reported before them)
 	pub missing: Vec<String>,
 }
 
 impl PreparedPart {
+	pub(super) fn next_id() -> u64 {
+		NEXT_PART_ID.fetch_add(1, Ordering::Relaxed)
+	}
+
 	fn bytes(&self) -> u64 {
 		(std::mem::size_of::<Self>() + std::mem::size_of_val(self.instances.as_slice()) + std::mem::size_of_val(self.draws.as_slice())) as u64
 	}
@@ -749,9 +760,13 @@ pub(super) struct LastFrame {
 	pub key: Arc<SceneKey>,
 	pub context: Vec<u8>,
 	pub flags: Vec<u8>,
-	/// Each part's preparation may stand for a part with its key and flags: all its assets loaded and
-	/// no skeleton, as the kept parts' table takes them
+	/// Each part's preparation may stand for a part with its key and flags within this clip
 	pub reusable: Vec<bool>,
+	/// Each part whose preparation depended on a failed or offline-fallback load (must check `retry`
+	/// before clip-local reuse so expired or dropped failures are retried)
+	pub had_failures: Vec<bool>,
+	/// Until when failed parts in this clip-local frame stand for fresh preparations
+	pub retry: Option<Retry>,
 	pub geometry: Arc<PreparedGeometry>,
 	/// The instances `geometry`'s buffer holds
 	pub instances: Vec<InstanceData>,
@@ -767,15 +782,16 @@ pub(super) struct FramePieces {
 	pub context: Vec<u8>,
 	pub flags: Vec<u8>,
 	pub reusable: Vec<bool>,
+	pub had_failures: Vec<bool>,
 	pub instances: Vec<InstanceData>,
 	pub drawn: Vec<Option<(Vec3, Vec3)>>,
 	pub offsets: Vec<(u32, u32)>,
 }
 
 impl FramePieces {
-	pub fn finish(self, key: Arc<SceneKey>, geometry: Arc<PreparedGeometry>, moving: bool) -> LastFrame {
-		let FramePieces { context, flags, reusable, instances, drawn, offsets } = self;
-		LastFrame { key, context, flags, reusable, geometry, instances, drawn, offsets, moving }
+	pub fn finish(self, key: Arc<SceneKey>, geometry: Arc<PreparedGeometry>, moving: bool, retry: Option<Retry>) -> LastFrame {
+		let FramePieces { context, flags, reusable, had_failures, instances, drawn, offsets } = self;
+		LastFrame { key, context, flags, reusable, had_failures, retry, geometry, instances, drawn, offsets, moving }
 	}
 }
 
@@ -884,10 +900,31 @@ impl LastFrame {
 
 	/// Whether part `position` of `key` (with `flags`, under the same material configuration) is this
 	/// frame's part there.
-	pub fn same_part(&self, position: usize, key: &SceneKey, flags: &[u8]) -> bool {
+	pub fn same_part(&self, position: usize, key: &SceneKey, flags: &[u8], failures_hold: bool) -> bool {
 		self.reusable.get(position).copied().unwrap_or(false)
+			&& (failures_hold || !self.had_failures.get(position).copied().unwrap_or(false))
 			&& self.flags.get(position) == flags.get(position)
 			&& self.key.parts.get(position).is_some_and(|bytes| Arc::ptr_eq(bytes, &key.parts[position]) || bytes[..] == key.parts[position][..])
+	}
+
+	/// Looks up unchanged parts from this clip-local frame by `(part key bytes, flags)` when the part
+	/// count changed between frames (e.g. parts spawning or despawning mid-clip), so unchanged parts
+	/// are not re-prepared from scratch.
+	pub fn lookup_by_key(&self, key: &SceneKey, flags: &[u8], failures_hold: bool) -> Vec<Option<Arc<PreparedPart>>> {
+		let mut index: HashMap<(&[u8], u8), usize, foldhash::fast::RandomState> = HashMap::with_capacity_and_hasher(self.key.parts.len(), foldhash::fast::RandomState::default());
+		for position in 0..self.key.parts.len() {
+			if self.reusable.get(position).copied().unwrap_or(false)
+				&& (failures_hold || !self.had_failures.get(position).copied().unwrap_or(false))
+				&& let Some(&flag) = self.flags.get(position)
+			{
+				index.entry((&self.key.parts[position][..], flag)).or_insert(position);
+			}
+		}
+		key.parts
+			.iter()
+			.zip(flags)
+			.map(|(part_key, &flag)| index.get(&(&part_key[..], flag)).map(|&position| self.geometry.parts[position].clone()))
+			.collect()
 	}
 }
 

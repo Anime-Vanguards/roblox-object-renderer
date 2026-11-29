@@ -114,16 +114,44 @@ fn publish_to(path: &Path, store_root: Option<&Path>) {
 	}
 }
 
+/// Other state dirs that currently have a `textures/<CODE>` folder, cached briefly per `(store, own)`
+/// so hundreds of offline texture misses do not re-read `state-dirs.txt` and stat every registered
+/// state dir on every lookup.
+fn other_texture_dirs(store_root: &Path, state_dir: &Path) -> Vec<PathBuf> {
+	type Key = (PathBuf, PathBuf);
+	type Entry = (Instant, Vec<PathBuf>);
+	static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<Key, Entry>>> = std::sync::OnceLock::new();
+	const TTL: Duration = Duration::from_secs(10);
+	let key = (store_root.to_path_buf(), state_dir.to_path_buf());
+	let cache = CACHE.get_or_init(Default::default);
+	if let Some((at, dirs)) = cache.lock().get(&key)
+		&& at.elapsed() < TTL
+	{
+		return dirs.clone();
+	}
+	let dirs: Vec<PathBuf> = ror_assets::store::state_dirs(store_root, state_dir)
+		.into_iter()
+		.map(|dir| dir.join("textures").join(CODE))
+		.filter(|dir| dir.is_dir())
+		.collect();
+	let mut guard = cache.lock();
+	if guard.len() > 32 {
+		guard.retain(|_, (at, _)| at.elapsed() < TTL);
+	}
+	guard.insert(key, (Instant::now(), dirs.clone()));
+	dirs
+}
+
 /// The texture kept as `name` elsewhere, the content store first, then another state dir that used
 /// it: a whole file (its header checked against its length) is made this state dir's too, at `own`
 /// (hard-linked), and the store's.
 fn take_kept_for(state_dir: &Path, store_root: Option<&Path>, name: &str, own: &Path, label: &str) -> Option<GpuTexture> {
 	let store = store_directory_for(store_root).map(|store| (store.join(name), true));
 	let others: Vec<(PathBuf, bool)> = store_root
-		.map(|root| ror_assets::store::state_dirs(root, state_dir))
+		.map(|root| other_texture_dirs(root, state_dir))
 		.unwrap_or_default()
 		.into_iter()
-		.map(|dir| (dir.join("textures").join(CODE).join(name), false))
+		.map(|dir| (dir.join(name), false))
 		.collect();
 	take_from(store.into_iter().chain(others), own, label, store_root)
 }

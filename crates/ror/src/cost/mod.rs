@@ -41,9 +41,9 @@ use cull::{Culler, world_box};
 use meshes::{MeshStats, Meshes};
 
 /// `Enum.Material.ForceField`
-const FORCEFIELD: u32 = 1584;
+pub(crate) const FORCEFIELD: u32 = 1584;
 /// `Enum.AlphaMode.Transparency`
-const ALPHA_TRANSPARENCY: u32 = 1;
+pub(crate) const ALPHA_TRANSPARENCY: u32 = 1;
 /// Roblox's own weighting of a draw call against triangles (its Studio assistant's scene-analysis
 /// skill: "each draw call costs roughly the equivalent of 20,000 triangles"): how opportunities rank.
 pub const TRIANGLES_PER_DRAW: f64 = 20_000.0;
@@ -365,7 +365,7 @@ pub const OCCLUDER_POSITIONS_PER_PIXEL: f32 = 0.67;
 /// Occluders smaller than this many pixels of a 256-pixel-wide view on their longer side are not
 /// rasterized (b2: 1,000 cubes 1.3 pixels wide cost what transparent ones do, 2.5 pixels wide five
 /// times more).
-const OCCLUDER_MIN_PIXELS: f32 = 2.0;
+pub(crate) const OCCLUDER_MIN_PIXELS: f32 = 2.0;
 /// Occluders a view rasterizes at most, those covering most of it first: every one it can (b2: 4,000
 /// occluder cubes cost four times 1,000; 472 views of ten maps matched Studio's draws best with no
 /// limit once the occluder rules were right: -0.3 %, the 64 largest +3.9 %; notes/occlusion.md).

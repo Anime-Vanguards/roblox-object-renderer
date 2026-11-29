@@ -1031,9 +1031,21 @@ struct Channel<'a> {
 }
 
 enum ChannelState<'a> {
-	Value(Option<serde_json::Value>),
+	Value {
+		json: Option<serde_json::Value>,
+		/// Lazily converted primary property Variant (base document state is invariant across frames)
+		primary: std::sync::OnceLock<Variant>,
+		/// Lazily converted alias property Variant (`Some(None)` when instance lacks the alias property)
+		alias: std::sync::OnceLock<Option<Variant>>,
+	},
 	/// A TweenService tween's iteration: its value `t - start` into it from `from` ([`tweened`]).
 	Tween { start: f32, from: serde_json::Value, tween: &'a Tween },
+}
+
+impl<'a> ChannelState<'a> {
+	fn value(json: Option<serde_json::Value>) -> Self {
+		Self::Value { json, primary: std::sync::OnceLock::new(), alias: std::sync::OnceLock::new() }
+	}
 }
 
 enum Event<'a> {
@@ -1157,10 +1169,10 @@ impl<'a> Channel<'a> {
 					}
 				}
 			}
-			let state = piece.unwrap_or_else(|| ChannelState::Value(value.clone()));
+			let state = piece.unwrap_or_else(|| ChannelState::value(value.clone()));
 			// the same piece goes on: one state per change
 			let same = match (states.last().map(|(_, state)| state), &state) {
-				(Some(ChannelState::Value(a)), ChannelState::Value(b)) => a == b,
+				(Some(ChannelState::Value { json: a, .. }), ChannelState::Value { json: b, .. }) => a == b,
 				(Some(ChannelState::Tween { start: a, tween: ta, .. }), ChannelState::Tween { start: b, tween: tb, .. }) => a.to_bits() == b.to_bits() && std::ptr::eq(*ta, *tb),
 				_ => false,
 			};
@@ -1193,7 +1205,7 @@ impl<'a> Channel<'a> {
 			return None;
 		}
 		match &self.states[index - 1].1 {
-			ChannelState::Value(value) => value.clone(),
+			ChannelState::Value { json, .. } => json.clone(),
 			ChannelState::Tween { start, from, tween } => Some(tweened(tween, from, t - start, self.initial.as_ref())),
 		}
 	}
@@ -1210,8 +1222,8 @@ impl<'a> Channel<'a> {
 			if index == 0 {
 				return None;
 			}
-			if let ChannelState::Value(value) = &self.states[index - 1].1 {
-				return value.as_ref().and_then(to_vec3);
+			if let ChannelState::Value { json, .. } = &self.states[index - 1].1 {
+				return json.as_ref().and_then(to_vec3);
 			}
 		}
 		self.at(t).as_ref().and_then(to_vec3)
@@ -1224,8 +1236,8 @@ impl<'a> Channel<'a> {
 			if index == 0 {
 				return None;
 			}
-			if let ChannelState::Value(value) = &self.states[index - 1].1 {
-				return value.as_ref().and_then(|v| v.as_f64()).map(|v| v as f32);
+			if let ChannelState::Value { json, .. } = &self.states[index - 1].1 {
+				return json.as_ref().and_then(|v| v.as_f64()).map(|v| v as f32);
 			}
 		}
 		self.at(t).and_then(|v| v.as_f64()).map(|v| v as f32)
@@ -1616,14 +1628,24 @@ fn masked(scales: &[(f32, f32)], view: &[(f32, f32)]) -> Vec<(f32, f32)> {
 /// What [`Resolved::apply_state`] changed in a document, to put back with [`Undo::restore`]: the
 /// document then draws another moment without being read again (a video's frames).
 #[derive(Default)]
-pub struct Undo(Vec<Was>);
+pub struct Undo {
+	changes: Vec<Was>,
+	/// Each parent whose child list lost an instance, mapped once to its original child order before
+	/// any reparenting in this frame (avoids O(N^2) order clones and O(N^3) restores when thousands
+	/// of instances leave one container).
+	parent_orders: std::collections::HashMap<Ref, Vec<Ref>>,
+	/// First parent each reparented referent had before this frame, in first-seen order so restoring
+	/// single-move batches preserves original child order on the first pass.
+	reparented: Vec<(Ref, Ref)>,
+	reparented_seen: std::collections::HashSet<Ref>,
+}
 
 /// One change [`Undo`] puts back.
 enum Was {
 	/// A property and what it held (None: unset).
 	Property(Ref, rbx_dom_weak::Ustr, Option<Variant>),
-	/// An instance's parent, and that parent's children in their order.
-	Parent(Ref, Ref, Vec<Ref>),
+	/// An instance's parent before this reparent.
+	Parent(Ref, Ref),
 }
 
 /// One change a moment's state made to the file's ([`Undo::changes`]).
@@ -1637,38 +1659,65 @@ pub enum Change {
 impl Undo {
 	/// What the state changed, in the order it changed it.
 	pub fn changes(&self) -> impl Iterator<Item = Change> + '_ {
-		self.0.iter().map(|was| match was {
+		self.changes.iter().map(|was| match was {
 			Was::Property(referent, name, _) => Change::Property(*referent, *name),
-			Was::Parent(referent, parent, _) => Change::Parent(*referent, *parent),
+			Was::Parent(referent, parent) => Change::Parent(*referent, *parent),
 		})
 	}
 
-	/// Puts every change back as it was, the last first.
+	/// Puts every change back as it was.
 	pub fn restore(self, document: &mut Document) {
-		for was in self.0.into_iter().rev() {
-			match was {
-				Was::Property(referent, name, old) => {
-					if let Some(instance) = document.dom.get_by_ref_mut(referent) {
-						match old {
-							Some(value) => {
-								instance.properties.insert(name, value);
-							}
-							None => {
-								instance.properties.remove(&name);
-							}
-						}
+		for was in self.changes.into_iter().rev() {
+			if let Was::Property(referent, name, old) = was
+				&& let Some(instance) = document.dom.get_by_ref_mut(referent)
+			{
+				match old {
+					Some(value) => {
+						instance.properties.insert(name, value);
+					}
+					None => {
+						instance.properties.remove(&name);
 					}
 				}
-				Was::Parent(referent, parent, order) => {
-					document.dom.transfer_within(referent, parent);
-					// the parent's children in their order again, each moved to the end in turn
-					if parent.is_some() {
-						for child in order {
-							if document.dom.get_by_ref(child).is_some_and(|instance| instance.parent() == parent) {
-								document.dom.transfer_within(child, parent);
-							}
-						}
+			}
+		}
+		// Restore reparented children in their original parent's saved child order first so bulk
+		// restores append directly in original order (O(N)) even when detaches ran in reverse order.
+		let mut original_parent: std::collections::HashMap<Ref, Ref, foldhash::fast::RandomState> =
+			self.reparented.iter().copied().collect();
+		for (parent, order) in &self.parent_orders {
+			if !parent.is_some() {
+				continue;
+			}
+			for &child in order {
+				if original_parent.get(&child) == Some(parent) {
+					document.dom.transfer_within(child, *parent);
+					original_parent.remove(&child);
+				}
+			}
+		}
+		for (referent, parent) in self.reparented {
+			if original_parent.remove(&referent).is_some() {
+				document.dom.transfer_within(referent, parent);
+			}
+		}
+		for (parent, order) in self.parent_orders {
+			if !parent.is_some() {
+				continue;
+			}
+			let prefix = match document.dom.get_by_ref(parent) {
+				Some(instance) => {
+					let current = instance.children();
+					if current == order.as_slice() {
+						continue;
 					}
+					current.iter().zip(&order).take_while(|(a, b)| a == b).count()
+				}
+				None => continue,
+			};
+			for child in &order[prefix..] {
+				if document.dom.get_by_ref(*child).is_some_and(|instance| instance.parent() == parent) {
+					document.dom.transfer_within(*child, parent);
 				}
 			}
 		}
@@ -1682,8 +1731,11 @@ impl Undo {
 		}
 		if let Some(instance) = document.dom.get_by_ref_mut(referent) {
 			let name = rbx_dom_weak::ustr(name);
+			if instance.properties.get(&name) == Some(&value) {
+				return;
+			}
 			let old = instance.properties.insert(name, value);
-			self.0.push(Was::Property(referent, name, old));
+			self.changes.push(Was::Property(referent, name, old));
 		}
 	}
 
@@ -1695,9 +1747,16 @@ impl Undo {
 		if old == parent || (parent.is_some() && document.dom.get_by_ref(parent).is_none()) {
 			return;
 		}
-		let order = document.dom.get_by_ref(old).map(|instance| instance.children().to_vec()).unwrap_or_default();
+		if old.is_some() {
+			self.parent_orders.entry(old).or_insert_with(|| {
+				document.dom.get_by_ref(old).map(|instance| instance.children().to_vec()).unwrap_or_default()
+			});
+		}
+		if self.reparented_seen.insert(referent) {
+			self.reparented.push((referent, old));
+		}
 		document.dom.transfer_within(referent, parent);
-		self.0.push(Was::Parent(referent, old, order));
+		self.changes.push(Was::Parent(referent, old));
 	}
 }
 
@@ -2992,6 +3051,49 @@ impl Resolved<'_> {
 		}
 		// every property as its sets, switches and tweens leave it by then
 		for channel in &self.channels {
+			if channel.keyframes.is_none() {
+				let index = channel.states.partition_point(|(at, _)| *at <= time + 1e-6);
+				if index == 0 {
+					continue;
+				}
+				if let ChannelState::Value { json, primary, alias } = &channel.states[index - 1].1 {
+					let Some(value) = json.as_ref() else {
+						continue;
+					};
+					let converted = match primary.get() {
+						Some(cached) => cached.clone(),
+						None => {
+							let existing = document.dom.get_by_ref(channel.referent).and_then(|instance| props::get(instance, channel.property).cloned());
+							let converted = variant(value, existing.as_ref()).with_context(|| format!("playback: {}.{}", path_of(document, channel.referent), channel.property))?;
+							// (a relative local path set is read where the document's are)
+							let converted = document.local_content(converted);
+							let _ = primary.set(converted.clone());
+							converted
+						}
+					};
+					undo.set(document, channel.referent, channel.property, converted);
+					if let Some(alias_name) = channel.alias {
+						let converted = match alias.get() {
+							Some(cached) => cached.clone(),
+							None => {
+								let computed = match document.dom.get_by_ref(channel.referent).and_then(|instance| instance.properties.get(&rbx_dom_weak::ustr(alias_name)).cloned()) {
+									Some(old) => {
+										let converted = variant(value, Some(&old)).with_context(|| format!("playback: {}.{alias_name}", path_of(document, channel.referent)))?;
+										Some(document.local_content(converted))
+									}
+									None => None,
+								};
+								let _ = alias.set(computed.clone());
+								computed
+							}
+						};
+						if let Some(converted) = converted {
+							undo.set(document, channel.referent, alias_name, converted);
+						}
+					}
+					continue;
+				}
+			}
 			let Some(value) = channel.at(time) else {
 				continue;
 			};
@@ -3009,12 +3111,24 @@ impl Resolved<'_> {
 				undo.set(document, channel.referent, alias, converted);
 			}
 		}
-		// and every instance under the parent it has by then (a post effect in the Lighting)
+		// and every instance under the parent it has by then (a post effect in the Lighting).
+		// Apply non-null reparents in forward order (preserving arrival order under new parents)
+		// and detaches (parent = none) in reverse order so bulk removal from a large container
+		// pops from the back in O(N) rather than shifting its child Vec in O(N^2).
+		let mut detaches: Vec<Ref> = Vec::new();
 		for (referent, events) in &self.parents {
 			let pos = events.partition_point(|(at, _)| *at <= time + 1e-6);
 			if pos > 0 {
-				undo.reparent(document, *referent, events[pos - 1].1);
+				let target = events[pos - 1].1;
+				if target.is_some() {
+					undo.reparent(document, *referent, target);
+				} else {
+					detaches.push(*referent);
+				}
 			}
+		}
+		for referent in detaches.into_iter().rev() {
+			undo.reparent(document, referent, Ref::none());
 		}
 		// every instance reference as its sets leave it (a beam's attachments)
 		for (referent, property, events) in &self.refs {
@@ -3067,7 +3181,7 @@ impl Resolved<'_> {
 		states
 			.iter()
 			.filter_map(|(time, state)| match state {
-				ChannelState::Value(Some(value)) => Some((*time, value.clone())),
+				ChannelState::Value { json: Some(value), .. } => Some((*time, value.clone())),
 				_ => None,
 			})
 			.collect()
@@ -6058,5 +6172,49 @@ mod tests {
 		};
 		let (across, up) = (spread(|p| p.x).max(spread(|p| p.z)), spread(|p| p.y));
 		assert!(across > 2.0 * up, "stars spread {across} across the up axis and {up} along it");
+	}
+
+	/// Bulk reverse-order detaching and forward-order restoration in `Undo::reparent` / `Undo::restore`
+	/// must preserve exact original parents and sibling order across mixed detaches and reparents.
+	#[test]
+	fn undo_reparent_restores_exact_child_order() {
+		use crate::scene::build::ModelBuilder;
+		use rbx_dom_weak::InstanceBuilder;
+
+		let model = ModelBuilder::new("UndoOrder");
+		let mut doc = model.into_document();
+		let root = doc.dom.root_ref();
+		let parent_a = doc.dom.insert(root, InstanceBuilder::new("Folder").with_name("A"));
+		let parent_b = doc.dom.insert(root, InstanceBuilder::new("Folder").with_name("B"));
+		let children_a: Vec<Ref> = (0..16).map(|i| doc.dom.insert(parent_a, InstanceBuilder::new("Part").with_name(format!("A{i}")))).collect();
+		let children_b: Vec<Ref> = (0..6).map(|i| doc.dom.insert(parent_b, InstanceBuilder::new("Part").with_name(format!("B{i}")))).collect();
+		let initial_root_children = doc.dom.root().children().to_vec();
+
+		let mut undo = Undo::default();
+		// Detach every even child of A in reverse order, move odd children to B, and detach some of B.
+		for &child in children_a.iter().rev() {
+			let name = doc.dom.get_by_ref(child).unwrap().name.clone();
+			let index: usize = name[1..].parse().unwrap();
+			if index % 2 == 0 {
+				undo.reparent(&mut doc, child, Ref::none());
+			}
+		}
+		for (i, &child) in children_a.iter().enumerate() {
+			if i % 2 == 1 {
+				undo.reparent(&mut doc, child, parent_b);
+			}
+		}
+		for child in [children_b[4], children_b[1], children_b[0]] {
+			undo.reparent(&mut doc, child, Ref::none());
+		}
+		// Move an already-moved child a second time to verify first-seen parent order is preserved.
+		undo.reparent(&mut doc, children_a[3], parent_a);
+		undo.reparent(&mut doc, children_a[3], Ref::none());
+
+		undo.restore(&mut doc);
+
+		assert_eq!(doc.dom.get_by_ref(parent_a).unwrap().children(), children_a.as_slice(), "parent A children order must match exactly");
+		assert_eq!(doc.dom.get_by_ref(parent_b).unwrap().children(), children_b.as_slice(), "parent B children order must match exactly");
+		assert_eq!(doc.dom.root().children(), initial_root_children.as_slice(), "root must have no leftover staging folder");
 	}
 }

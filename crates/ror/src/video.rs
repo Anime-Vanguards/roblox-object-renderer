@@ -675,11 +675,11 @@ impl Census {
 
 /// Instances by path: the most of one path a frame held (copies, same-named siblings).
 #[derive(Default)]
-struct Copies(HashMap<String, usize>);
+struct Copies(HashMap<String, usize, foldhash::fast::RandomState>);
 
 impl Copies {
 	fn add<'a>(&mut self, paths: impl Iterator<Item = &'a str>) {
-		let mut frame: HashMap<&str, usize> = HashMap::new();
+		let mut frame: HashMap<&str, usize, foldhash::fast::RandomState> = Default::default();
 		for path in paths {
 			*frame.entry(path).or_default() += 1;
 		}
@@ -1254,6 +1254,11 @@ impl<'a> Builder<'a> {
 			(None, None) => self.document()?.0,
 		};
 		let resolved = resolved_for(&document, earlier)?;
+		// Initialize RootReuse on the unmutated base document before apply_state so every thread
+		// builds the exact same stretch and leaf-part index regardless of which frame it starts on.
+		if self.lit.is_none() && kept.is_some() && reuse != SceneReuse::Off && roots.is_none() {
+			roots = Some(scene::extract::RootReuse::new(&document, &resolved.touched()));
+		}
 		// a document whose state failed half-way is dropped, not reused
 		let undo = resolved.apply_state(&mut document)?;
 		let mut scene = match &self.lit {
@@ -1582,7 +1587,7 @@ const SCENES_AHEAD: usize = 4;
 /// Only with more than [`EARLY_HELPERS_FREE`] of memory free and no other clip making scenes in this
 /// process: their documents sooner cost a map sim ~200 MB more at its peak.
 const EARLY_HELPERS_FROM_MS: f64 = 8.0;
-const EARLY_HELPERS: usize = 4;
+const EARLY_HELPERS: usize = 6;
 const EARLY_HELPERS_FREE: u64 = 16 << 30;
 /// Minimum frames still left after frame 2 before spawning early helper threads (avoids re-parsing
 /// and re-resolving large playbacks on short sparse `--times` sheets).
@@ -2677,8 +2682,10 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 		output::write_png(&sheet, sheet_width, sheet_height, &rgba, true)?;
 		output::write_atomic(&pending, serde_json::json!({ "pid": std::process::id() }).to_string().as_bytes())?;
 		let mut early_warnings = warnings.clone();
+		let mut early_warnings_seen: std::collections::HashSet<String, foldhash::fast::RandomState> = early_warnings.iter().cloned().collect();
 		for warning in &first.warnings {
-			if !early_warnings.contains(warning) {
+			if !early_warnings_seen.contains(warning) {
+				early_warnings_seen.insert(warning.clone());
 				early_warnings.push(warning.clone());
 			}
 		}
@@ -2727,8 +2734,8 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 	let (EncodedVideo { name: encoded, profile: encoder_profile, thumbnails: kept, brightness, readback_ms: encoder_readbacks, copies }, (motion, census, effects)) = std::thread::scope(|scope| -> Result<_> {
 		let (batch_sender, batch_receiver) = sync_channel::<Result<(Scene, PreparedSky, FrameTiming)>>(if builder.guis { GUI_FRAMES } else { SCENES_AHEAD });
 		let (found_sender, found_receiver) = sync_channel::<Result<(Scene, PreparedSky, FrameTiming, FrameGuis)>>(FOUND_FRAMES);
-		let (scene_sender, scene_receiver) = sync_channel::<Result<(ReadyFrame, f64)>>(2);
-		let (frame_sender, frame_receiver) = sync_channel::<OutputFrame<'_>>(2);
+		let (scene_sender, scene_receiver) = sync_channel::<Result<(ReadyFrame, f64)>>(4);
+		let (frame_sender, frame_receiver) = sync_channel::<OutputFrame<'_>>(4);
 		let (builder, held) = (&builder, &held);
 		let times_ref = &times;
 		let (view_ref, cameras_ref) = (&view, &cameras);
@@ -2752,7 +2759,7 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 		});
 		// the authoring lints and effects' counts, and dropping each frame's scene, off the drawing
 		// thread: in frame order, as they were taken (a map clip's 3,710 part paths hashed per frame)
-		let (lint_sender, lint_receiver) = sync_channel::<Scene>(2);
+		let (lint_sender, lint_receiver) = sync_channel::<Scene>(8);
 		let linting = scope.spawn(move || {
 			let (mut motion, mut census, mut effects) = (crate::lint::Motion::default(), Census::default(), crate::lint::Effects::default());
 			let mut last: Option<Scene> = None;
@@ -2775,6 +2782,8 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 			// the frame before's scene while the next may repeat it (to the lints once it is compared), and
 			// whether the encoder kept its pixels
 			let mut last: Option<(Scene, bool)> = None;
+			let mut missing_seen: std::collections::HashSet<String, foldhash::fast::RandomState> = Default::default();
+			let mut warnings_seen: std::collections::HashSet<String, foldhash::fast::RandomState> = warnings.iter().cloned().collect();
 			for (index, built) in scene_receiver.iter().enumerate() {
 				profile.scene_wait_ms += scene_start.elapsed().as_secs_f64() * 1000.0;
 				let ((scene, sky, mut timing, guis, gui_skipped, gui_warnings), upload_ms) = built?;
@@ -2782,7 +2791,8 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 				let mut request = view.clone();
 				request.camera = cameras[index].clone();
 				for warning in gui_warnings {
-					if !warnings.contains(&warning) {
+					if !warnings_seen.contains(&warning) {
+						warnings_seen.insert(warning.clone());
 						warnings.push(warning);
 					}
 				}
@@ -2805,7 +2815,8 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 					timing.repeated = true;
 					frame_timings.push(timing);
 					for warning in &scene.warnings {
-						if !warnings.contains(warning) {
+						if !warnings_seen.contains(warning) {
+							warnings_seen.insert(warning.clone());
 							warnings.push(warning.clone());
 						}
 					}
@@ -2843,14 +2854,16 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 					stats.particles_max = frame_stats.particles;
 					stats.particles_max_at = times[index];
 				}
-				let complete = frame_stats.missing.is_empty();
+				let complete = frame_stats.missing.is_empty() && !frame_stats.any_missing;
 				for missing in frame_stats.missing {
-					if !stats.missing.contains(&missing) {
+					if !missing_seen.contains(&missing) {
+						missing_seen.insert(missing.clone());
 						stats.missing.push(missing);
 					}
 				}
 				for warning in frame_stats.warnings.iter().chain(scene.warnings.iter()) {
-					if !warnings.contains(warning) {
+					if !warnings_seen.contains(warning) {
+						warnings_seen.insert(warning.clone());
 						warnings.push(warning.clone());
 					}
 				}

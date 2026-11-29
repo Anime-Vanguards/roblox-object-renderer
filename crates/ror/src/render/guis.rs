@@ -37,6 +37,7 @@ use crate::scene::guis::{GRADIENT_KEYS, Gui, GuiKind, ScreenArea, ViewportKind};
 
 const COMMON: &str = include_str!("../../shaders/common.wgsl");
 const GUI: &str = include_str!("../../shaders/gui.wgsl");
+const GUI_COMPOSITE: &str = include_str!("../../shaders/gui_composite.wgsl");
 
 /// Device pixels per canvas pixel of Studio's SurfaceGui images: its edit viewport snaps a SurfaceGui's rects to 1/1.5
 /// canvas pixel and rasterises its glyphs at 1.5 x TextSize (gui-surface-basics: magnified, one-pixel frames come out
@@ -309,7 +310,7 @@ struct Recycled {
 
 #[derive(Default)]
 struct StagingPair {
-	buffers: [Option<(wgpu::Buffer, super::gpu::Submitted)>; 2],
+	buffers: [Option<(wgpu::Buffer, super::gpu::Submitted)>; 4],
 	turn: usize,
 	used: Option<Instant>,
 }
@@ -401,6 +402,8 @@ pub struct GuiPipelines {
 	pipeline_layout: wgpu::PipelineLayout,
 	scene: [std::sync::OnceLock<wgpu::RenderPipeline>; SAMPLE_COUNTS.len()],
 	overlay: std::sync::OnceLock<wgpu::RenderPipeline>,
+	composite_layout: wgpu::BindGroupLayout,
+	composite: std::sync::OnceLock<wgpu::RenderPipeline>,
 }
 
 impl GuiPipelines {
@@ -488,7 +491,24 @@ impl GuiPipelines {
 		});
 		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gui"), source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{SHADOW}\n{LIGHTS}\n{GUI}\n{VOXEL_READ}").into()) });
 		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gui"), bind_group_layouts: &[frame_layout, &layout, &window_layout], push_constant_ranges: &[] });
-		Self { layout, sampler, window_layout, window_sampler, no_window, no_texture, blank, module, pipeline_layout, scene: Default::default(), overlay: std::sync::OnceLock::new(), maker }
+		let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+			label: Some("gui composite"),
+			entries: &[
+				wgpu::BindGroupLayoutEntry {
+					binding: 0,
+					visibility: wgpu::ShaderStages::FRAGMENT,
+					ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+					count: None,
+				},
+				wgpu::BindGroupLayoutEntry {
+					binding: 1,
+					visibility: wgpu::ShaderStages::FRAGMENT,
+					ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+					count: None,
+				},
+			],
+		});
+		Self { layout, sampler, window_layout, window_sampler, no_window, no_texture, blank, module, pipeline_layout, scene: Default::default(), overlay: std::sync::OnceLock::new(), composite_layout, composite: std::sync::OnceLock::new(), maker }
 	}
 
 	fn pipeline(&self, label: &str, entry: &str, samples: u32, format: wgpu::TextureFormat, depth: Option<wgpu::DepthStencilState>) -> wgpu::RenderPipeline {
@@ -533,6 +553,36 @@ impl GuiPipelines {
 
 	fn overlay(&self) -> &wgpu::RenderPipeline {
 		self.maker.once(&self.overlay, &"gui overlay", || self.pipeline("gui overlay", "fs_gui_overlay", 1, OUTPUT_FORMAT, None))
+	}
+
+	fn composite(&self) -> &wgpu::RenderPipeline {
+		self.maker.once(&self.composite, &"gui composite", || {
+			let module = self.maker.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+				label: Some("gui composite"),
+				source: wgpu::ShaderSource::Wgsl(GUI_COMPOSITE.into()),
+			});
+			let layout = self.maker.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+				label: Some("gui composite"),
+				bind_group_layouts: &[&self.composite_layout],
+				push_constant_ranges: &[],
+			});
+			self.maker.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+				label: Some("gui composite"),
+				layout: Some(&layout),
+				vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
+				primitive: wgpu::PrimitiveState::default(),
+				depth_stencil: None,
+				multisample: wgpu::MultisampleState::default(),
+				fragment: Some(wgpu::FragmentState {
+					module: &module,
+					entry_point: Some("fs_main"),
+					targets: &[Some(wgpu::ColorTargetState { format: OUTPUT_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+					compilation_options: Default::default(),
+				}),
+				multiview: None,
+				cache: self.maker.cache.as_ref(),
+			})
+		})
 	}
 }
 
@@ -1611,10 +1661,12 @@ impl Renderer {
 		// done (made larger when this frame's images need more); another upload using them meanwhile
 		// (two clips with GUIs) takes a buffer of its own
 		let mut pair = self.gui_uploads.staging.try_lock();
+		let mut slot_used = None;
 		let staging = match pair.as_deref_mut() {
 			Some(pair) => {
-				let slot = pair.turn % 2;
-				pair.turn += 1;
+				let slot = pair.turn % pair.buffers.len();
+				pair.turn = pair.turn.wrapping_add(1);
+				slot_used = Some(slot);
 				pair.used = Some(Instant::now());
 				match pair.buffers[slot].take().filter(|(buffer, _)| buffer.size() >= total.max(4)) {
 					Some((buffer, copied)) => {
@@ -1653,7 +1705,11 @@ impl Renderer {
 					places.push((index, piece, place));
 				}
 			}
-			let failed: Vec<(usize, anyhow::Error)> = places.into_par_iter().filter_map(|(index, piece, place)| GuiImage::unpack(piece, place).err().map(|error| (index, error))).collect();
+			let failed: Vec<(usize, anyhow::Error)> = if crate::par::spread(places.len(), 4) {
+				places.into_par_iter().filter_map(|(index, piece, place)| GuiImage::unpack(piece, place).err().map(|error| (index, error))).collect()
+			} else {
+				places.into_iter().filter_map(|(index, piece, place)| GuiImage::unpack(piece, place).err().map(|error| (index, error))).collect()
+			};
 			let mut results: Vec<Result<()>> = (0..wanted.len()).map(|_| Ok(())).collect();
 			for (index, error) in failed {
 				results[index] = Err(error);
@@ -1676,8 +1732,7 @@ impl Renderer {
 		}
 		let copied = self.gpu.submit([encoder.finish()]);
 		// the staging buffer back in its place, mapped again once these copies are done
-		if let Some(pair) = pair.as_deref_mut() {
-			let slot = (pair.turn + 1) % 2;
+		if let (Some(pair), Some(slot)) = (pair.as_deref_mut(), slot_used) {
 			pair.buffers[slot] = Some((staging, copied));
 		}
 		drop(pair);
@@ -1800,8 +1855,11 @@ impl Renderer {
 	/// The worlds a view's GUIs show (scene::guis::Viewport), by the draw's index: a window's drawn by
 	/// this view's camera, at the view's size, transparent where it draws nothing; each framed
 	/// ViewportFrame's by its own camera, at the size the view shows it. Problems go into `warnings`.
-	pub(super) fn render_worlds(&self, scene: &Scene, draws: &[GuiDraw], request: &ViewRequest, bounds: Option<(Vec3, Vec3)>, warnings: &mut Vec<String>) -> HashMap<usize, Worlds> {
+	pub(super) fn render_worlds(&self, scene: &Scene, draws: &[GuiDraw], request: &ViewRequest, bounds: Option<(Vec3, Vec3)>, clip: Option<&super::ClipKept>, warnings: &mut Vec<String>) -> HashMap<usize, Worlds> {
 		let mut worlds: HashMap<usize, Worlds> = HashMap::new();
+		let world_clip = |key: String| -> Option<Arc<super::ClipKept>> {
+			clip.map(|clip| clip.worlds.lock().entry(key).or_insert_with(|| Arc::new(super::ClipKept::new())).clone())
+		};
 		for (index, draw) in draws.iter().enumerate() {
 			let Some(gui) = scene.guis.get(draw.gui) else {
 				continue;
@@ -1832,7 +1890,8 @@ impl Renderer {
 					lod: None,
 					quality: None,
 				};
-				match self.render(&viewport.scene, std::slice::from_ref(&picture)) {
+				let sub_clip = world_clip(format!("{}#f{at}", gui.path));
+				match self.render_viewport(&viewport.scene, &picture, sub_clip.as_deref()) {
 					Ok((mut images, stats)) => {
 						warnings.extend(stats.warnings);
 						if let Some(texture) = images.pop().and_then(|image| image.texture) {
@@ -1885,7 +1944,8 @@ impl Renderer {
 					let _ = crate::output::write_png(&std::path::Path::new(&directory).join(format!("{name}.png")), image.width, image.height, &image.rgba, true);
 				}
 			}
-			match self.render(&viewport.scene, std::slice::from_ref(&window)) {
+			let sub_clip = world_clip(format!("{}#w", gui.path));
+			match self.render_viewport(&viewport.scene, &window, sub_clip.as_deref()) {
 				Ok((mut images, stats)) => {
 					warnings.extend(stats.warnings);
 					if let Some(image) = images.pop()
@@ -1995,29 +2055,27 @@ impl Renderer {
 		}
 	}
 
-	/// Encodes the AlwaysOnTop GUIs and ScreenGuis of `view` into a layer of their own (premultiplied,
-	/// the image's size, [`overlay_order`]) and its copy into a readback buffer: [`composite_overlays`]
-	/// lays it over the finished image after the Highlights. `None` without such GUIs.
+	/// Draws the AlwaysOnTop GUIs and ScreenGuis of `view` into a pooled premultiplied RGBA8 overlay
+	/// texture (`None` without such GUIs).
 	#[allow(clippy::too_many_arguments)]
-	pub(super) fn encode_gui_overlays(&self, encoder: &mut wgpu::CommandEncoder, prepared: &Prepared, view: &ViewGuis, camera: &Camera, width: u32, height: u32, profile: &super::profile::Profile) -> Option<Readback> {
+	fn encode_gui_overlay_texture(&self, encoder: &mut wgpu::CommandEncoder, lease: &super::reuse::Lease, prepared: &Prepared, view: &ViewGuis, camera: &Camera, width: u32, height: u32, profile: &super::profile::Profile) -> Option<wgpu::Texture> {
 		let buffer = view.buffer.as_ref()?;
 		let mut overlays: Vec<&ViewGui> = view.draws.iter().filter(|draw| draw.overlay).collect();
 		if overlays.is_empty() {
 			return None;
 		}
 		overlays.sort_by(|a, b| overlay_order((a.screen, camera.depth(a.center)), (b.screen, camera.depth(b.center))));
-		let device = &self.gpu.device;
 		let frame = self.frame_uniform(Some(camera), width, height, 0);
-		let frame_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gui overlay frame"), contents: bytemuck::bytes_of(&frame), usage: wgpu::BufferUsages::UNIFORM });
+		let frame_buffer = lease.buffer("gui overlay frame", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&frame));
 		let frame_group = self.frame_bind_group(prepared, &frame_buffer, &self.no_light_bindings(prepared), &self.defaults.empty_moments, &self.defaults.empty_shadow, &self.defaults.white.view, &self.defaults.black.view);
-		let texture = device.create_texture(&wgpu::TextureDescriptor {
+		let texture = lease.scratch(&wgpu::TextureDescriptor {
 			label: Some("gui overlay"),
 			size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
 			mip_level_count: 1,
 			sample_count: 1,
 			dimension: wgpu::TextureDimension::D2,
 			format: OUTPUT_FORMAT,
-			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
 			view_formats: &[],
 		});
 		{
@@ -2045,9 +2103,18 @@ impl Renderer {
 				self.draw_layers(&mut pass, draw);
 			}
 		}
+		Some(texture)
+	}
+
+	/// Encodes the AlwaysOnTop GUIs and ScreenGuis of `view` into a layer of their own (premultiplied,
+	/// the image's size, [`overlay_order`]) and its copy into a readback buffer: [`composite_overlays`]
+	/// lays it over the finished image after the Highlights. `None` without such GUIs.
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn encode_gui_overlays(&self, encoder: &mut wgpu::CommandEncoder, lease: &super::reuse::Lease, prepared: &Prepared, view: &ViewGuis, camera: &Camera, width: u32, height: u32, profile: &super::profile::Profile) -> Option<Readback> {
+		let texture = self.encode_gui_overlay_texture(encoder, lease, prepared, view, camera, width, height, profile)?;
 		let bytes_per_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 		let readback = Readback {
-			buffer: device.create_buffer(&wgpu::BufferDescriptor {
+			buffer: self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
 				label: Some("gui overlay"),
 				size: bytes_per_row as u64 * height as u64,
 				usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
@@ -2057,6 +2124,64 @@ impl Renderer {
 		};
 		copy_out(encoder, &texture, &readback, width, height);
 		Some(readback)
+	}
+
+	/// Composites the AlwaysOnTop GUIs and ScreenGuis of `view` directly onto `base_view` on the GPU
+	/// into a pooled `OUTPUT_FORMAT` texture (matching [`composite_overlays`] bit for bit), used when
+	/// no CPU Highlight composite runs between the scene and the overlay layer. Returns `None` when
+	/// `view` has no overlays.
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn composite_gui_overlays_gpu(
+		&self,
+		encoder: &mut wgpu::CommandEncoder,
+		lease: &super::reuse::Lease,
+		prepared: &Prepared,
+		view: &ViewGuis,
+		camera: &Camera,
+		base_view: &wgpu::TextureView,
+		width: u32,
+		height: u32,
+		profile: &super::profile::Profile,
+	) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+		let overlay = self.encode_gui_overlay_texture(encoder, lease, prepared, view, camera, width, height, profile)?;
+		let overlay_view = overlay.create_view(&Default::default());
+		let out = lease.scratch(&wgpu::TextureDescriptor {
+			label: Some("output with gui overlay"),
+			size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+			mip_level_count: 1,
+			sample_count: 1,
+			dimension: wgpu::TextureDimension::D2,
+			format: OUTPUT_FORMAT,
+			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+			view_formats: &[],
+		});
+		let out_view = out.create_view(&Default::default());
+		let group = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+			label: Some("gui composite"),
+			layout: &self.guis.composite_layout,
+			entries: &[
+				wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(base_view) },
+				wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&overlay_view) },
+			],
+		});
+		{
+			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+				label: Some("gui composite"),
+				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+					view: &out_view,
+					depth_slice: None,
+					resolve_target: None,
+					ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+				})],
+				depth_stencil_attachment: None,
+				timestamp_writes: profile.pass("gui composite"),
+				occlusion_query_set: None,
+			});
+			pass.set_pipeline(self.guis.composite());
+			pass.set_bind_group(0, &group, &[]);
+			pass.draw(0..3, 0..1);
+		}
+		Some((out, out_view))
 	}
 }
 
@@ -2084,17 +2209,18 @@ pub(super) fn composite_overlays(rgba: &mut [u8], layer: &[u8]) {
 
 fn composite_overlay_piece(rgba: &mut [u8], layer: &[u8]) {
 	for (pixel, over) in rgba.chunks_exact_mut(4).zip(layer.chunks_exact(4)) {
-		if over[3] == 0 {
+		let oa = over[3] as u32;
+		if oa == 0 {
 			continue;
 		}
-		let coverage = over[3] as f32 / 255.0;
-		let below = pixel[3] as f32 / 255.0 * (1.0 - coverage);
-		let alpha = coverage + below;
+		let below = pixel[3] as u32 * (255 - oa);
+		let den = oa * 255 + below;
+		let half = den >> 1;
 		for channel in 0..3 {
-			let premultiplied = over[channel] as f32 / 255.0 + pixel[channel] as f32 / 255.0 * below;
-			pixel[channel] = (premultiplied / alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+			let num = over[channel] as u32 * 65025 + pixel[channel] as u32 * below;
+			pixel[channel] = ((num + half) / den).min(255) as u8;
 		}
-		pixel[3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+		pixel[3] = ((den + 127) / 255).min(255) as u8;
 	}
 }
 
@@ -3252,6 +3378,149 @@ mod tests {
 			assert!(dark.is_empty(), "{distance} studs off at 75 degrees: the face shows through the GUI's near side ({dark:?})");
 		}
 
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// GPU `gui_composite.wgsl` must produce byte-exact RGBA matching CPU `composite_overlays`
+	/// across zero overlay alpha, opaque overlay, semi-transparent blending, zero base alpha,
+	/// and rounding boundaries.
+	#[test]
+	fn gpu_gui_composite_matches_cpu_composite_byte_for_byte() {
+		let state = std::env::temp_dir().join(format!("ror-gui-composite-test-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&state);
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let device = &renderer.gpu.device;
+		let queue = &renderer.gpu.queue;
+		let (width, height) = (64u32, 64u32);
+		let count = (width * height) as usize;
+		let mut base = vec![0u8; count * 4];
+		let mut overlay = vec![0u8; count * 4];
+		for i in 0..count {
+			let x = (i as u32) % width;
+			let y = (i as u32) / width;
+			let ba = match y % 4 {
+				0 => 0u8,
+				1 => 255u8,
+				2 => ((x * 4) & 0xff) as u8,
+				_ => ((x * 7 + y * 3) & 0xff) as u8,
+			};
+			let br = ((x * 13 + y * 5) & 0xff) as u8;
+			let bg = ((x * 3 + y * 17) & 0xff) as u8;
+			let bb = ((x * 19 + y * 11) & 0xff) as u8;
+			base[i * 4..i * 4 + 4].copy_from_slice(&[br, bg, bb, ba]);
+
+			let oa = match x % 5 {
+				0 => 0u8,
+				1 => 1u8,
+				2 => 255u8,
+				3 => 128u8,
+				_ => ((y * 9 + x * 5) & 0xff) as u8,
+			};
+			// Premultiplied RGB <= alpha, as rendered into the overlay target
+			let premul = |raw: u8| ((raw as u32 * oa as u32 + 127) / 255) as u8;
+			let or = premul(((x * 23 + y * 7) & 0xff) as u8);
+			let og = premul(((x * 11 + y * 29) & 0xff) as u8);
+			let ob = premul(((x * 31 + y * 13) & 0xff) as u8);
+			overlay[i * 4..i * 4 + 4].copy_from_slice(&[or, og, ob, oa]);
+		}
+
+		let make_tex = |label: &str, data: &[u8]| {
+			let tex = device.create_texture(&wgpu::TextureDescriptor {
+				label: Some(label),
+				size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: wgpu::TextureDimension::D2,
+				format: OUTPUT_FORMAT,
+				usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+				view_formats: &[],
+			});
+			queue.write_texture(
+				wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+				data,
+				wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+				wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+			);
+			tex
+		};
+		let base_tex = make_tex("test base", &base);
+		let overlay_tex = make_tex("test overlay", &overlay);
+		let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+			label: Some("test out"),
+			size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+			mip_level_count: 1,
+			sample_count: 1,
+			dimension: wgpu::TextureDimension::D2,
+			format: OUTPUT_FORMAT,
+			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+			view_formats: &[],
+		});
+		let base_view = base_tex.create_view(&Default::default());
+		let overlay_view = overlay_tex.create_view(&Default::default());
+		let out_view = out_tex.create_view(&Default::default());
+		let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+			label: Some("test gui composite"),
+			layout: &renderer.guis.composite_layout,
+			entries: &[
+				wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&base_view) },
+				wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&overlay_view) },
+			],
+		});
+		let bytes_per_row = width * 4;
+		let readback = device.create_buffer(&wgpu::BufferDescriptor {
+			label: Some("test readback"),
+			size: (bytes_per_row * height) as u64,
+			usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+			mapped_at_creation: false,
+		});
+		let mut encoder = device.create_command_encoder(&Default::default());
+		{
+			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+				label: Some("test gui composite pass"),
+				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+					view: &out_view,
+					depth_slice: None,
+					resolve_target: None,
+					ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+				})],
+				..Default::default()
+			});
+			pass.set_pipeline(renderer.guis.composite());
+			pass.set_bind_group(0, &group, &[]);
+			pass.draw(0..3, 0..1);
+		}
+		encoder.copy_texture_to_buffer(
+			wgpu::TexelCopyTextureInfo { texture: &out_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+			wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(height) } },
+			wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+		);
+		let submission = queue.submit([encoder.finish()]);
+		let slice = readback.slice(..);
+		let (tx, rx) = std::sync::mpsc::channel();
+		slice.map_async(wgpu::MapMode::Read, move |res| {
+			let _ = tx.send(res);
+		});
+		let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None });
+		rx.recv().unwrap().unwrap();
+		let gpu_rgba = slice.get_mapped_range().to_vec();
+		readback.unmap();
+
+		let mut cpu_rgba = base;
+		composite_overlays(&mut cpu_rgba, &overlay);
+		let mut max_diff = 0u8;
+		let mut diffs = 0usize;
+		for (a, b) in gpu_rgba.iter().zip(cpu_rgba.iter()) {
+			let d = a.abs_diff(*b);
+			if d > 0 {
+				diffs += 1;
+				max_diff = max_diff.max(d);
+			}
+		}
+		assert_eq!(diffs, 0, "GPU gui_composite differed from CPU composite_overlays on {diffs} channels (max_diff={max_diff})");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}

@@ -163,7 +163,7 @@ impl Meshes {
 	}
 }
 
-fn stats_of(mesh: &ror_mesh::Mesh, file_bytes: u64) -> MeshStats {
+pub(crate) fn stats_of(mesh: &ror_mesh::Mesh, file_bytes: u64) -> MeshStats {
 	let lods: Vec<u32> = mesh.lods.iter().map(|range| (range.end - range.start) / 3).filter(|&count| count > 0).collect();
 	let lods = if lods.is_empty() { vec![(mesh.indices.len() / 3) as u32] } else { lods };
 	let indices = mesh.lod0();

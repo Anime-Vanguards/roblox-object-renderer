@@ -649,20 +649,15 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 	}
 	let call = Instant::now();
 	let atlas = Atlas { model: &model_path, viewport: format!("{logical_width}x{logical_height}"), scale: format!("{scale}"), glyph_scale: glyph_scale.map(|glyph_scale| format!("{glyph_scale}")), empty: &empty, out: &out, offline, play: None };
-	let (summary, pixels, how) = match direct::render(rur, &atlas) {
-		Some((summary, pixels)) => (summary, pixels, "service"),
-		None => {
-			let summary = render_through_node(rur, &atlas)?;
-			direct::found_after_node(rur);
-			(summary, None, "node")
-		}
-	};
+	let (summary, pixels, how) = direct::render_or_node(rur, &atlas)?;
 	if profile {
 		eprintln!("profile: rur call {:.1} ms ({how}) seconds {} phases {}", call.elapsed().as_secs_f64() * 1000.0, summary["seconds"], summary["phases"]);
 	}
 	let mut report = Report::default();
 	// a rur without --glyph-scale skips it (its service and its CLI alike) and draws as without it
-	if atlas.glyph_scale.is_some() && !std::fs::read(out.join("scene.json")).is_ok_and(|scene| laid_out_at_glyph_scale(&scene)) {
+	let has_glyph_scale = summary.get("glyphScale").is_some_and(|v| v.as_f64().is_some())
+		|| std::fs::read(out.join("scene.json")).is_ok_and(|scene| laid_out_at_glyph_scale(&scene));
+	if atlas.glyph_scale.is_some() && !has_glyph_scale {
 		report.warnings.push(format!("rur at {} {OLD_RUR_GLYPHS}", rur.display()));
 	}
 	report_problems(&summary, &mut report, "");
@@ -859,14 +854,7 @@ pub fn render_chrome(rur: &Path, chrome: &Chrome, base: &Path, offline: bool) ->
 		play: Some(Play { device: chrome.device, sequence: None }),
 	};
 	let call = Instant::now();
-	let (summary, pixels, how) = match direct::render(rur, &run) {
-		Some((summary, pixels)) => (summary, pixels, "service"),
-		None => {
-			let summary = render_through_node(rur, &run)?;
-			direct::found_after_node(rur);
-			(summary, None, "node")
-		}
-	};
+	let (summary, pixels, how) = direct::render_or_node(rur, &run)?;
 	if std::env::var_os("ROR_PROFILE").is_some() {
 		eprintln!("profile: rur chrome {width}x{height} {:.1} ms ({how}) seconds {}", call.elapsed().as_secs_f64() * 1000.0, summary["seconds"]);
 	}
@@ -1185,6 +1173,45 @@ mod direct {
 	}
 
 	static FOUND: Mutex<Option<HashMap<PathBuf, Found>>> = Mutex::new(None);
+	/// Serializes initial service discovery / cold Node startup so concurrent GUI workers never
+	/// spawn multiple Node processes simultaneously when a fresh ror process first talks to rur.
+	static STARTUP: Mutex<()> = Mutex::new(());
+
+	fn lookup_or_discover(rur: &Path) -> Option<Found> {
+		if let Some(found) = FOUND.lock().as_ref().and_then(|known| known.get(rur).cloned()) {
+			return Some(found);
+		}
+		let _guard = STARTUP.lock();
+		if let Some(found) = FOUND.lock().as_ref().and_then(|known| known.get(rur).cloned()) {
+			return Some(found);
+		}
+		let found = find(rur)?;
+		FOUND.lock().get_or_insert_with(HashMap::new).insert(rur.to_path_buf(), found.clone());
+		Some(found)
+	}
+
+	/// Renders via rur's running service (discovering an already-running one on first call without
+	/// spawning Node), falling back to a single serialized Node invocation to start or replace it.
+	pub(super) fn render_or_node(rur: &Path, atlas: &Atlas) -> Result<(serde_json::Value, Option<(u32, u32, Vec<u8>)>, &'static str)> {
+		if let Some((summary, pixels)) = render(rur, atlas) {
+			return Ok((summary, pixels, "service"));
+		}
+		if disabled() {
+			let summary = render_through_node(rur, atlas)?;
+			return Ok((summary, None, "node"));
+		}
+		let _guard = STARTUP.lock();
+		// Another worker may have started the service while we waited.
+		let known = FOUND.lock().as_ref().and_then(|map| map.get(rur).cloned());
+		if let Some(found) = known
+			&& let Some((summary, pixels)) = render_with_found(rur, atlas, found)
+		{
+			return Ok((summary, pixels, "service"));
+		}
+		let summary = render_through_node(rur, atlas)?;
+		found_after_node(rur);
+		Ok((summary, None, "node"))
+	}
 
 	fn disabled() -> bool {
 		std::env::var("ROR_RUR_DIRECT").is_ok_and(|value| value == "0") || ["RUR_ISOLATED", "RUR_NO_SERVICE"].iter().any(|name| std::env::var(name).is_ok_and(|value| !value.is_empty() && value != "0"))
@@ -1220,22 +1247,30 @@ mod direct {
 	}
 
 	/// Looks for this checkout's service on its ports: one answering as this checkout's and running
-	/// the native app the manifest names.
+	/// the native app the manifest names. Probes candidate ports in parallel so closed loopback
+	/// ports do not stack connect timeouts sequentially when no service is running yet.
 	fn find(rur: &Path) -> Option<Found> {
 		let (executable, build) = current_build(rur)?;
-		for port in ports(rur) {
-			let Ok((200, body)) = http::request_as(port, "GET", "/health", "X-RUR: 1", b"", Duration::from_millis(1500)) else {
-				continue;
+		let candidates = ports(rur);
+		let probe = |port: u16| -> Option<Found> {
+			let (200, body) = http::request_as(port, "GET", "/health", "X-RUR: 1", b"", Duration::from_millis(1500)).ok()? else {
+				return None;
 			};
-			let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
-				continue;
-			};
+			let json = serde_json::from_slice::<serde_json::Value>(&body).ok()?;
 			let runs = json["executable"].as_str().and_then(|path| Path::new(path).file_name().map(|name| name.to_string_lossy().to_string()));
 			if json["service"] == "rur-serve" && owns(&json, rur) && runs.is_some_and(|name| name.eq_ignore_ascii_case(&executable)) {
-				return Some(Found { port, build });
+				Some(Found { port, build: build.clone() })
+			} else {
+				None
 			}
+		};
+		if candidates.len() <= 1 {
+			return candidates.first().copied().and_then(probe);
 		}
-		None
+		std::thread::scope(|scope| {
+			let handles: Vec<_> = candidates.into_iter().map(|port| scope.spawn(move || probe(port))).collect();
+			handles.into_iter().filter_map(|handle| handle.join().ok().flatten()).next()
+		})
 	}
 
 	/// After a call through Node (which starts or replaces the service): finds the service for the
@@ -1278,9 +1313,17 @@ mod direct {
 	/// cannot be used for it (not found yet, a newer engine build, an error): the caller goes through
 	/// Node, which also renders without a service.
 	pub(super) fn render(rur: &Path, atlas: &Atlas) -> Option<(serde_json::Value, Option<(u32, u32, Vec<u8>)>)> {
-		let body = serde_json::json!({"argv": engine_argv(rur, atlas), "out": atlas.out.to_string_lossy(), "png": true, "pixels": "rgba", "offline": atlas.offline, "env": engine_env()});
+		if disabled() {
+			return None;
+		}
+		let found = lookup_or_discover(rur)?;
+		render_with_found(rur, atlas, found)
+	}
+
+	fn render_with_found(rur: &Path, atlas: &Atlas, found: Found) -> Option<(serde_json::Value, Option<(u32, u32, Vec<u8>)>)> {
+		let body = serde_json::json!({"argv": engine_argv(rur, atlas), "out": atlas.out.to_string_lossy(), "png": true, "pixels": "rgba", "files": atlas.play.is_some(), "offline": atlas.offline, "env": engine_env()});
 		let started = Instant::now();
-		let (status, content_type, mut reply) = post(rur, "/render", &body)?;
+		let (status, content_type, mut reply) = post_with(rur, "/render", &body, found)?;
 		// the JSON line, then the rows
 		let pixels = content_type.as_deref() == Some(PIXELS);
 		let rows = if pixels {
@@ -1312,6 +1355,8 @@ mod direct {
 			"missingFonts": drawn["missingFonts"].as_array().cloned().unwrap_or_default(),
 			"scriptErrors": drawn["scriptErrors"],
 			"renderErrors": result["renderErrors"].as_array().cloned().unwrap_or_default(),
+			"glyphScale": drawn["glyphScale"],
+			"roblox": drawn["roblox"],
 			"seconds": (seconds * 1000.0).round() / 1000.0,
 			"phases": result["phases"],
 		});
@@ -1328,7 +1373,11 @@ mod direct {
 		if disabled() {
 			return None;
 		}
-		let found = FOUND.lock().as_ref().and_then(|known| known.get(rur).cloned())?;
+		let found = lookup_or_discover(rur)?;
+		post_with(rur, target, body, found)
+	}
+
+	fn post_with(rur: &Path, target: &str, body: &serde_json::Value, found: Found) -> Option<(u16, Option<String>, Vec<u8>)> {
 		// the engine was rebuilt since: Node replaces the service
 		if current_build(rur).is_none_or(|(_, build)| build != found.build) {
 			forget(rur);

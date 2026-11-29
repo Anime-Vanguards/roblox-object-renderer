@@ -232,27 +232,27 @@ impl Renderer {
 	/// 79.5 % of pixels with them, 77.5 % with the part material's metalness and roughness instead).
 	/// None for the built-in materials' kind of pack (usage 3, [`Renderer::material_layers`]), whose
 	/// third layer differs.
-	pub(super) fn pack_layers(&self, pack: &str) -> Option<MaterialKey> {
+	pub(super) fn pack_layers(&self, pack: &str, stand_ins: Option<&super::ClipStandIns>) -> Option<MaterialKey> {
 		if self.texture_pack(pack).is_ok_and(|xml| xml.usage != 0) {
 			return None;
 		}
 		let color = layer_key(Transcode::PackColor, pack);
 		let normal = layer_key(Transcode::PackNormal, pack);
 		let mr = layer_key(Transcode::PackMetalnessRoughness, pack);
-		let loaded = [(&color, TextureUse::Color), (&normal, TextureUse::Normal), (&mr, TextureUse::Scalar)].into_iter().all(|(key, usage)| self.load_texture(key, usage).is_ok());
+		let loaded = [(&color, TextureUse::Color), (&normal, TextureUse::Normal), (&mr, TextureUse::Scalar)].into_iter().all(|(key, usage)| self.load_texture_in(key, usage, stand_ins).is_ok());
 		loaded.then(|| MaterialKey { color: Some(color), normal: Some(normal), metalness: Some(mr.clone()), roughness: Some(mr), emissive: None, clamped: false })
 	}
 
 	/// Why a SurfaceAppearance TexturePack's layers did not load ([`Renderer::pack_layers`] none: still
 	/// being made, not cached offline, refused), as a render reports it; its maps are drawn instead.
 	/// None for the built-in materials' kind of pack, and when they load.
-	pub(super) fn pack_layers_missing(&self, pack: &str) -> Option<String> {
+	pub(super) fn pack_layers_missing(&self, pack: &str, stand_ins: Option<&super::ClipStandIns>) -> Option<String> {
 		if self.texture_pack(pack).is_ok_and(|xml| xml.usage != 0) {
 			return None;
 		}
 		let error = [(Transcode::PackColor, TextureUse::Color), (Transcode::PackNormal, TextureUse::Normal), (Transcode::PackMetalnessRoughness, TextureUse::Scalar)]
 			.into_iter()
-			.find_map(|(layer, usage)| self.load_texture(&layer_key(layer, pack), usage).err())?;
+			.find_map(|(layer, usage)| self.load_texture_in(&layer_key(layer, pack), usage, stand_ins).err())?;
 		Some(format!("{pack}: its TexturePack's layers did not load ({error:#}); drew its maps instead"))
 	}
 
@@ -263,7 +263,7 @@ impl Renderer {
 	/// texels; the alpha is a height map parts do not show). Only the maps the pack lists: a pack
 	/// without a colour map has a white 4 x 4 colour layer, one without a roughness map a green of 127,
 	/// where the material's own values apply as with the PNGs. None unless every layer loads.
-	pub(super) fn material_layers(&self, pack: &str) -> Option<MaterialKey> {
+	pub(super) fn material_layers(&self, pack: &str, stand_ins: Option<&super::ClipStandIns>) -> Option<MaterialKey> {
 		let xml = self.texture_pack(pack).ok()?;
 		let third = layer_key(Transcode::PackMetalnessRoughness, pack);
 		let listed = |map: &Option<String>| map.as_ref().map(|_| third.clone());
@@ -275,7 +275,7 @@ impl Renderer {
 			emissive: listed(&xml.emissive),
 			clamped: false,
 		};
-		let loaded = key.textures().all(|(uri, usage)| self.load_texture(uri, usage).is_ok());
+		let loaded = key.textures().all(|(uri, usage)| self.load_texture_in(uri, usage, stand_ins).is_ok());
 		loaded.then_some(key)
 	}
 }
