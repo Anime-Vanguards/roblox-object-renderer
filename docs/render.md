@@ -21,6 +21,16 @@ ror render Build.luau --views iso                                     # Execute 
 - **Live Studio (`--studio <name>`):** A dotted instance path exported read-only via `SerializationService` along with the place's `MaterialVariant`s. Requires a local Studio MCP bridge ([parity.md](parity.md)).
 - **Luau scripts (`.luau`):** Executed in `ree`; `ror` renders what the script parents into `Workspace` ([scripts.md](scripts.md)).
 
+### Generated rig previews
+
+When rebuilding a rig as posed MeshParts, copy each part's `InitialSize` along with its `MeshId` and `Size`. `ror` uses `Size / InitialSize` to scale the mesh around its origin. An omitted `InitialSize` in a model that loads it as zero uses unit dimensions as the reference.
+
+Use Lune 0.10.5 or later to extract the reference sizes from a Studio-exported rig with unique MeshPart names. The tool prints a JSON object keyed by part name, with each value holding the X, Y and Z dimensions.
+
+```sh
+lune run tools/mesh-initial-sizes.luau rig.rbxm > mesh-initial-sizes.json
+```
+
 ## Cameras and views
 
 | Option | Description |
