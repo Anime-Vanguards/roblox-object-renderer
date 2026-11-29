@@ -90,6 +90,12 @@ struct VertexOutput {
 	@location(8) vertex_glint: vec3<f32>,
 }
 
+// What a white surface facing the sun reaches at Brightness 1: read in a Roblox client's scene target (0.747; white,
+// grey 188 and grey 128 SmoothPlastic and Plastic plates facing the sun, a black one's light taken off, seen 30, 60
+// and 75 degrees off: 1.0029-1.0031 of the albedo, no angle's difference over 0.0001). Not a beam's light (beam-color
+// lit-sun-back: 0.38 of 255 off without, 0.55 with it).
+const SURFACE_SUN: f32 = 1.003;
+
 // The sun's direct specular on a dielectric at one point, without the split-sum table's multiple scattering (the
 // vertex stage reads no textures): `direct_light`'s GGX lobe, visibility and Schlick rise
 fn sun_glint(n: vec3<f32>, v: vec3<f32>, roughness: f32, f0: f32, fresnel: f32) -> vec3<f32> {
@@ -1029,17 +1035,17 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	let sky_open = light_grid_visibility(input.world_position, geometric_normal);
 	// past the sun's shadow maps the sun reaches as far as the grid lets it through
 	let shadow = sun_shade(input.world_position, geometric_normal) * cloud_sun(input.world_position);
-	let sun = direct_light(surface, n, v, frame.sun_direction.xyz, frame.sun_color.rgb * shadow, 0.0, bare);
+	let sun = direct_light(surface, n, v, frame.sun_direction.xyz, frame.sun_color.rgb * (shadow * SURFACE_SUN), 0.0, bare);
 	var color = sun.light;
 	if (lowest && shading_term(32u)) {
 		// the lowest shading: diffuse light, and its glint lit by vertex, shaded here
-		color = surface.diffuse_weight * surface.albedo / PI * max(dot(n, frame.sun_direction.xyz), 0.0) * frame.sun_color.rgb * shadow;
+		color = surface.diffuse_weight * surface.albedo / PI * max(dot(n, frame.sun_direction.xyz), 0.0) * frame.sun_color.rgb * (shadow * SURFACE_SUN);
 		color += input.vertex_glint * shadow;
 	}
 	// faces turned from the sun, past the near sun's radius of the focus
 	let back = back_sun(input.world_position, geometric_normal, n, instance);
 	if (back > 0.0) {
-		color += surface.diffuse_weight * surface.albedo / PI * back * frame.sun_color.rgb;
+		color += surface.diffuse_weight * surface.albedo / PI * back * frame.sun_color.rgb * SURFACE_SUN;
 	}
 	let local = local_lights(surface, input.world_position, n, v, geometric_normal, input.clip.xy, bare);
 	color += local.light;
@@ -1145,7 +1151,7 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 			// rest (1 - Reflectance) of the cube without; white's the sky's own light, black's 0.5 of it)
 			image = mirror * glass_tint;
 		} else {
-			let sun_light = frame.sun_color.rgb * shadow * max(dot(n, frame.sun_direction.xyz), 0.0) / PI;
+			let sun_light = frame.sun_color.rgb * (shadow * SURFACE_SUN) * max(dot(n, frame.sun_direction.xyz), 0.0) / PI;
 			image = mirror * 0.5 * (flat_ambient + sky_irradiance * frame.environment.x + sun_light);
 		}
 		color = mix(color - direct_spec, image, reflectance) + direct_spec;

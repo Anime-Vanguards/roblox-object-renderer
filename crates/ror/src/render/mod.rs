@@ -2185,6 +2185,9 @@ fn light_grid_texture(gpu: &Gpu, make: impl FnOnce(&wgpu::TextureDescriptor) -> 
 /// A local light at full strength gives x = 1.98 · Brightness · Color^2.2 · albedo · n·l (notes/render.md
 /// "Local lights": light-falloff, light-range); `direct_light` divides the albedo by π.
 const LIGHT_SCALE: f32 = 1.98;
+/// What a white surface reaches under a white Ambient: read in a Roblox client's scene target (0.747; white, grey 188
+/// and grey 128 SmoothPlastic and Plastic plates under Ambient 1: 1.9808-1.9817; under the sun mesh.wgsl `SURFACE_SUN`).
+const AMBIENT_SCALE: f32 = 1.9815;
 
 /// How far a light's voxels reach (studs; common.wgsl `voxel_light`): its fade ends at 1.007 · Range,
 /// and a voxel's neighbours and the trilinear read take it two voxels further along each axis.
@@ -5975,11 +5978,11 @@ impl Renderer {
 		if environment.viewport.is_none() {
 			frame.cloud_sun = [clouds::sun_cover(&self.assets, camera.eye, sun, environment.clouds.as_ref()), camera.eye.x, camera.eye.z, 0.0];
 		}
-		// Flat ambient: 1.98 · colour², Ambient and OutdoorAmbient combined by a per-channel maximum in
+		// Flat ambient: AMBIENT_SCALE · colour², Ambient and OutdoorAmbient combined by a per-channel maximum in
 		// the open (notes/render.md "Ambient"); a ViewportFrame's own Ambient instead
-		let ambient = environment.viewport.as_ref().map_or(linear(environment.ambient) * 1.98, environment::viewport_ambient);
+		let ambient = environment.viewport.as_ref().map_or(linear(environment.ambient) * AMBIENT_SCALE, environment::viewport_ambient);
 		frame.ambient = Vec4::from((ambient, 0.0)).into();
-		frame.outdoor_ambient = Vec4::from((linear(environment.outdoor_ambient) * 1.98, 0.0)).into();
+		frame.outdoor_ambient = Vec4::from((linear(environment.outdoor_ambient) * AMBIENT_SCALE, 0.0)).into();
 		for (index, coefficient) in prepared.environment.sh.iter().enumerate() {
 			frame.sky_sh[index] = [coefficient.x, coefficient.y, coefficient.z, 0.0];
 		}
