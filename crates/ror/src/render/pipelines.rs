@@ -37,10 +37,8 @@ pub const OPAQUE_SHARE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unor
 pub const AO_SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 pub const AO_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
-/// The compute blur's result before `fs_ao_blurred` writes it to the 8-bit occlusion (ao.wgsl `cs_ao_blur`)
-pub const AO_BLURRED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
-/// The occlusion pass's view depths, for the blur (ao.wgsl `fs_ao_blur`)
-pub const AO_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+/// The half-resolution depth and results of the occlusion (render::ao): half floats, as a client's are
+pub const AO_HALF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 /// The ambient occlusion's multisampled prepass (render::ao, `samples` in ROR_TUNE_AO)
 pub const AO_SAMPLES: u32 = 4;
 
@@ -62,12 +60,13 @@ pub enum Key {
 	SunMoments,
 	SunBlur,
 	/// The ambient occlusion after its prepass (render::ao): the multisampled prepass resolved to one
-	/// sample per pixel, the occlusion, its blur, and the compute blur's result written to the occlusion
-	/// as the blur would
+	/// sample per pixel, the half-resolution depth and normals, the disk over them, the blur of its results
+	/// and each pixel's of those
 	AoResolve,
+	AoHalf,
 	Ao,
 	AoBlur,
-	AoBlurred,
+	AoUp,
 	BloomExtract,
 	BloomDown,
 	BloomBlur,
@@ -112,7 +111,7 @@ pub enum Key {
 
 impl Key {
 	/// How many there are ([`Key::index`]).
-	const COUNT: usize = 58;
+	const COUNT: usize = 59;
 
 	/// With a sample count the pipelines are made for: one [`SAMPLE_COUNTS`] lacks draws with the
 	/// first's.
@@ -143,7 +142,7 @@ impl Key {
 			Key::AoResolve => 6,
 			Key::Ao => 7,
 			Key::AoBlur => 8,
-			Key::AoBlurred => 9,
+			Key::AoUp => 9,
 			Key::BloomExtract => 10,
 			Key::BloomDown => 11,
 			Key::BloomBlur => 12,
@@ -165,6 +164,7 @@ impl Key {
 			Key::Coverage(samples, double_sided) => 48 + sample(samples) * 2 + double_sided as usize,
 			Key::Decal(samples, bind_pose) => 52 + sample(samples) * 2 + bind_pose as usize,
 			Key::Sky(samples) => 56 + sample(samples),
+			Key::AoHalf => 58,
 		}
 	}
 
@@ -179,9 +179,10 @@ impl Key {
 			Key::SunMoments,
 			Key::SunBlur,
 			Key::AoResolve,
+			Key::AoHalf,
 			Key::Ao,
 			Key::AoBlur,
-			Key::AoBlurred,
+			Key::AoUp,
 			Key::BloomExtract,
 			Key::BloomDown,
 			Key::BloomBlur,
@@ -216,8 +217,6 @@ enum Module {
 #[derive(Default)]
 pub struct Wanted {
 	pub keys: Vec<Key>,
-	/// The ambient occlusion's blur as a compute pass ([`Pipelines::ao_blur_tile`])
-	pub ao_blur_tile: bool,
 }
 
 /// What the effects make their pipelines with (render::post, beams, particles, guis): each the first
@@ -311,10 +310,8 @@ pub struct Pipelines {
 	/// (render::ao)
 	pub ao_layout: wgpu::BindGroupLayout,
 	pub ao_resolve_layout: wgpu::BindGroupLayout,
-	/// The blur as a compute pass over 16 x 16 tiles kept in workgroup memory, into an
-	/// [`AO_BLURRED_FORMAT`] target `Key::AoBlurred` writes to the occlusion as `Key::AoBlur` would
-	/// (render::ao)
-	pub ao_blur_tile_layout: wgpu::BindGroupLayout,
+	/// How the disk reads the half-resolution depth: between its texels
+	pub ao_sampler: wgpu::Sampler,
 	pub sun_moments_layout: wgpu::BindGroupLayout,
 	pub sun_blur_layout: wgpu::BindGroupLayout,
 	/// Texture residency's feedback (render::residency): a material's sampler and maps' sizes and
@@ -335,10 +332,8 @@ pub struct Pipelines {
 	bloom_pair_pipeline_layout: wgpu::PipelineLayout,
 	ao_resolve_pipeline_layout: wgpu::PipelineLayout,
 	ao_pipeline_layout: wgpu::PipelineLayout,
-	ao_blur_tile_pipeline_layout: wgpu::PipelineLayout,
 	modules: [OnceLock<wgpu::ShaderModule>; 7],
 	pipelines: [OnceLock<wgpu::RenderPipeline>; Key::COUNT],
-	ao_blur_tile: OnceLock<wgpu::ComputePipeline>,
 	/// A clip's occlusion kept between frames (render::ao::AoHistory), made the first time one is kept
 	ao_history: OnceLock<AoHistoryPipelines>,
 	/// `Key::LightShadow` and `Key::Shadow` for a SurfaceLight's six faces, leaving out what is behind
@@ -494,19 +489,11 @@ impl Pipelines {
 				texture_entry(1, wgpu::TextureViewDimension::D2, unfiltered),
 				buffer_entry(2, wgpu::BufferBindingType::Uniform),
 				texture_entry(3, wgpu::TextureViewDimension::D2, unfiltered),
-				texture_entry(7, wgpu::TextureViewDimension::D2, unfiltered),
+				sampler_entry(4, wgpu::SamplerBindingType::Filtering),
+				texture_entry(7, wgpu::TextureViewDimension::D2, wgpu::TextureSampleType::Float { filterable: true }),
 			],
 		});
-		let computed = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
-		let ao_blur_tile_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-			label: Some("ao blur tile"),
-			entries: &[
-				computed(2, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
-				computed(3, wgpu::BindingType::Texture { sample_type: unfiltered, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
-				computed(7, wgpu::BindingType::Texture { sample_type: unfiltered, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
-				computed(8, wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: AO_BLURRED_FORMAT, view_dimension: wgpu::TextureViewDimension::D2 }),
-			],
-		});
+		let ao_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ao"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
 		let multisampled = |binding: u32, sample_type: wgpu::TextureSampleType| wgpu::BindGroupLayoutEntry {
 			binding,
 			visibility: wgpu::ShaderStages::FRAGMENT,
@@ -588,7 +575,6 @@ impl Pipelines {
 		});
 		let ao_resolve_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ao resolve"), bind_group_layouts: &[&ao_resolve_layout], push_constant_ranges: &[] });
 		let ao_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ao"), bind_group_layouts: &[&ao_layout], push_constant_ranges: &[] });
-		let ao_blur_tile_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ao blur tile"), bind_group_layouts: &[&ao_blur_tile_layout], push_constant_ranges: &[] });
 		Self {
 			device: device.clone(),
 			cache: cache.cloned(),
@@ -601,7 +587,7 @@ impl Pipelines {
 			bloom_pair_layout,
 			ao_layout,
 			ao_resolve_layout,
-			ao_blur_tile_layout,
+			ao_sampler,
 			sun_moments_layout,
 			sun_blur_layout,
 			residency_material_layout,
@@ -616,10 +602,8 @@ impl Pipelines {
 			bloom_pair_pipeline_layout,
 			ao_resolve_pipeline_layout,
 			ao_pipeline_layout,
-			ao_blur_tile_pipeline_layout,
 			modules: Default::default(),
 			pipelines: std::array::from_fn(|_| OnceLock::new()),
-			ao_blur_tile: OnceLock::new(),
 			ao_history: OnceLock::new(),
 			light_shadow_clip: OnceLock::new(),
 			shadow_cutout: OnceLock::new(),
@@ -661,7 +645,7 @@ impl Pipelines {
 
 	/// Whether everything `wanted` names is made: [`Pipelines::ensure`] would make nothing.
 	pub fn all_made(&self, wanted: &Wanted) -> bool {
-		wanted.keys.iter().all(|key| self.is_made(*key)) && (!wanted.ao_blur_tile || self.ao_blur_tile.get().is_some())
+		wanted.keys.iter().all(|key| self.is_made(*key))
 	}
 
 	/// The keys something drew with already.
@@ -675,28 +659,17 @@ impl Pipelines {
 	/// once for all of them instead of once for each, one after the other, as it comes to them. The
 	/// driver keeps its cache thread-safe.
 	pub fn ensure(&self, wanted: &Wanted) {
-		// (None: the occlusion's compute blur)
-		let mut missing: Vec<Option<Key>> = Vec::new();
+		let mut missing: Vec<Key> = Vec::new();
 		for key in wanted.keys.iter().map(|key| key.listed()) {
-			if self.pipelines[key.index()].get().is_none() && !missing.contains(&Some(key)) {
-				missing.push(Some(key));
+			if self.pipelines[key.index()].get().is_none() && !missing.contains(&key) {
+				missing.push(key);
 			}
-		}
-		if wanted.ao_blur_tile && self.ao_blur_tile.get().is_none() {
-			missing.push(None);
 		}
 		let threads = crate::worker_threads().min(4).min(missing.len());
 		let next = AtomicUsize::new(0);
 		let work = || {
 			while let Some(key) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
-				match key {
-					Some(key) => {
-						self.get(*key);
-					}
-					None => {
-						self.ao_blur_tile();
-					}
-				}
+				self.get(*key);
 			}
 		};
 		if threads < 2 {
@@ -731,9 +704,10 @@ impl Pipelines {
 			Key::SunMoments => self.sun_pass("sun moments", &self.sun_moments_layout, "fs_sun_moments"),
 			Key::SunBlur => self.sun_pass("sun blur", &self.sun_blur_layout, "fs_sun_blur"),
 			Key::AoResolve => self.ao_resolve_pipeline(),
-			Key::Ao => self.ao_pipeline("fs_ao", &[ao_target(AO_FORMAT), ao_target(AO_DEPTH_FORMAT)]),
-			Key::AoBlur => self.ao_pipeline("fs_ao_blur", &[ao_target(AO_FORMAT)]),
-			Key::AoBlurred => self.ao_pipeline("fs_ao_blurred", &[ao_target(AO_FORMAT)]),
+			Key::AoHalf => self.ao_pipeline("fs_ao_half", &[ao_target(AO_HALF_FORMAT), ao_target(AO_NORMAL_FORMAT)]),
+			Key::Ao => self.ao_pipeline("fs_ao", &[ao_target(AO_HALF_FORMAT)]),
+			Key::AoBlur => self.ao_pipeline("fs_ao_blur", &[ao_target(AO_HALF_FORMAT)]),
+			Key::AoUp => self.ao_pipeline("fs_ao_up", &[ao_target(AO_FORMAT)]),
 			Key::BloomExtract => self.bloom_pipeline("fs_extract", &self.bloom_pipeline_layout),
 			Key::BloomDown => self.bloom_pipeline("fs_down", &self.bloom_pipeline_layout),
 			Key::BloomBlur => self.bloom_pipeline("fs_blur", &self.bloom_pipeline_layout),
@@ -1061,27 +1035,6 @@ impl Pipelines {
 		})
 	}
 
-	/// The ambient occlusion's blur as a compute pass ([`Pipelines::ao_blur_tile_layout`]).
-	pub fn ao_blur_tile(&self) -> &wgpu::ComputePipeline {
-		self.ao_blur_tile.get_or_init(|| {
-			let _making = making(&self.made, &"cs_ao_blur");
-			self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-				label: Some("cs_ao_blur"),
-				layout: Some(&self.ao_blur_tile_pipeline_layout),
-				module: self.module(Module::Ao),
-				entry_point: Some("cs_ao_blur"),
-				compilation_options: Default::default(),
-				cache: self.cache.as_ref(),
-			})
-		})
-	}
-
-	/// Whether a view blurred its occlusion in the compute pass already.
-	#[cfg(test)]
-	pub fn ao_blur_tile_made(&self) -> bool {
-		self.ao_blur_tile.get().is_some()
-	}
-
 	/// A window's world's opaque share: its depth's layout and its pipeline, for a single-sampled depth
 	/// or a multisampled one.
 	pub fn opaque_share(&self, multisampled: bool) -> (&wgpu::BindGroupLayout, &wgpu::RenderPipeline) {
@@ -1266,16 +1219,15 @@ pub struct AoHistoryPipelines {
 	/// This frame's depths and normals kept for the next (`cs_ao_keep`)
 	pub keep_layout: wgpu::BindGroupLayout,
 	pub keep: wgpu::ComputePipeline,
-	/// The lists of tiles the disk and the blur run on, and their indirect arguments (`cs_ao_tiles`)
+	/// The lists of tiles the passes run on, and their indirect arguments (`cs_ao_tiles`)
 	pub tiles_layout: wgpu::BindGroupLayout,
 	pub tiles: wgpu::ComputePipeline,
-	/// `fs_ao` and `fs_ao_blurred` over the listed tiles (`vs_ao_tile`), the blur over its list
-	/// (`cs_ao_blur_list`)
+	/// `fs_ao` and `fs_ao_blur` over the listed tiles (`vs_ao_tile_half`), `fs_ao_up` over its own
+	/// (`vs_ao_tile`)
 	pub tile_layout: wgpu::BindGroupLayout,
 	pub disk: wgpu::RenderPipeline,
-	pub blurred: wgpu::RenderPipeline,
-	pub blur_list_layout: wgpu::BindGroupLayout,
-	pub blur_list: wgpu::ComputePipeline,
+	pub blur: wgpu::RenderPipeline,
+	pub up: wgpu::RenderPipeline,
 }
 
 impl AoHistoryPipelines {
@@ -1293,10 +1245,17 @@ impl AoHistoryPipelines {
 		let keep_layout = layout("ao keep", &[texture(0, compute), texture(1, compute), uniform(12, compute), written(13, AO_SURFACE_FORMAT), written(14, AO_NORMAL_FORMAT), storage(15, true)]);
 		let tiles_layout = layout("ao tiles", &[uniform(12, compute), storage(15, true), storage(16, false)]);
 		// ao_layout's, the history's sizes for the tiles' quads besides
-		let tile_layout = layout("ao tile", &[texture(0, fragment), texture(1, fragment), uniform(2, wgpu::ShaderStages::VERTEX | fragment), texture(3, fragment), texture(7, fragment), uniform(12, wgpu::ShaderStages::VERTEX)]);
-		let blur_list_layout = layout(
-			"ao blur list",
-			&[uniform(2, compute), texture(3, compute), texture(7, compute), written(8, AO_BLURRED_FORMAT), storage(17, true)],
+		let tile_layout = layout(
+			"ao tile",
+			&[
+				texture(0, fragment),
+				texture(1, fragment),
+				uniform(2, wgpu::ShaderStages::VERTEX | fragment),
+				texture(3, fragment),
+				entry(4, fragment, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+				entry(7, fragment, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
+				uniform(12, wgpu::ShaderStages::VERTEX),
+			],
 		);
 		let compute_pipeline = |label: &str, layout: &wgpu::BindGroupLayout| {
 			let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[layout], push_constant_ranges: &[] });
@@ -1306,11 +1265,11 @@ impl AoHistoryPipelines {
 		// one u32 a tile, an instance each
 		let tile_buffer = wgpu::VertexBufferLayout { array_stride: 4, step_mode: wgpu::VertexStepMode::Instance, attributes: &[wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 0, shader_location: 0 }] };
 		let target = |format: wgpu::TextureFormat| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
-		let tile_pipeline = |entry: &str, targets: &[Option<wgpu::ColorTargetState>]| {
+		let tile_pipeline = |vertex: &str, entry: &str, targets: &[Option<wgpu::ColorTargetState>]| {
 			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 				label: Some(entry),
 				layout: Some(&tile_pipeline_layout),
-				vertex: wgpu::VertexState { module, entry_point: Some("vs_ao_tile"), buffers: std::slice::from_ref(&tile_buffer), compilation_options: Default::default() },
+				vertex: wgpu::VertexState { module, entry_point: Some(vertex), buffers: std::slice::from_ref(&tile_buffer), compilation_options: Default::default() },
 				primitive: Default::default(),
 				depth_stencil: None,
 				multisample: Default::default(),
@@ -1323,14 +1282,13 @@ impl AoHistoryPipelines {
 			changed: compute_pipeline("cs_ao_changed", &changed_layout),
 			keep: compute_pipeline("cs_ao_keep", &keep_layout),
 			tiles: compute_pipeline("cs_ao_tiles", &tiles_layout),
-			blur_list: compute_pipeline("cs_ao_blur_list", &blur_list_layout),
-			disk: tile_pipeline("fs_ao", &[target(AO_FORMAT), target(AO_DEPTH_FORMAT)]),
-			blurred: tile_pipeline("fs_ao_blurred", &[target(AO_FORMAT)]),
+			disk: tile_pipeline("vs_ao_tile_half", "fs_ao", &[target(AO_HALF_FORMAT)]),
+			blur: tile_pipeline("vs_ao_tile_half", "fs_ao_blur", &[target(AO_HALF_FORMAT)]),
+			up: tile_pipeline("vs_ao_tile", "fs_ao_up", &[target(AO_FORMAT)]),
 			changed_layout,
 			keep_layout,
 			tiles_layout,
 			tile_layout,
-			blur_list_layout,
 		}
 	}
 }

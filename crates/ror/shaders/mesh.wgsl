@@ -1035,7 +1035,10 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	var occlusion = 1.0;
 	var sky_occlusion = 1.0;
 	if (occluded && shading != SHADING_GLASS) {
+		// its square: the client's surfaces show the square of its occlusion (flat light at 8 to 145 studs,
+		// 0.2 % off where it darkens by a third)
 		occlusion = textureSampleLevel(ambient_occlusion, linear_sampler, input.clip.xy * frame.viewport.zw, 0.0).r;
+		occlusion *= occlusion;
 		sky_occlusion = occlusion;
 		// LightingStyle Soft (frame.counts.w bit 2) darkens by less: SOFT_OCCLUSION of Realistic's darkening of the flat
 		// ambient, SOFT_SKY_OCCLUSION of the sky's light

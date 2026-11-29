@@ -41,6 +41,8 @@ mod glass_tests;
 #[cfg(test)]
 mod sun_shadow_tests;
 #[cfg(test)]
+mod surface_rule_tests;
+#[cfg(test)]
 mod texture_alpha_tests;
 #[cfg(test)]
 mod post_tests;
@@ -1639,9 +1641,9 @@ pub struct RendererInner {
 	gui_uploads: Arc<guis::GuiUploads>,
 	/// The targets and buffers of finished renders, for the renders after them (reuse.rs)
 	reuse: reuse::Reuse,
-	/// Whether the ambient occlusion's blur runs as its compute pass: on an adapter that draws on a GPU
-	/// ([`ao::compute_blur`]; a test sets it to draw either way)
-	pub(crate) ao_compute: std::sync::atomic::AtomicBool,
+	/// Whether clips keep their ambient occlusion between frames: on an adapter that draws on a GPU
+	/// ([`ao::keeps`]; a test sets it to draw either way)
+	pub(crate) ao_keeps: std::sync::atomic::AtomicBool,
 	preparations: prepared::Preparations,
 	shadows: shadow_reuse::Shadows,
 	nv12: std::sync::OnceLock<nv12::Conversion>,
@@ -2582,7 +2584,7 @@ impl Renderer {
 			primitives.insert(kind, Arc::new(GpuMesh::upload(&gpu, &format!("{kind:?}"), &mesh)));
 		}
 		let reuse = reuse::Reuse::for_adapter(gpu.adapter_info.device_type);
-		let ao_compute = ao::compute_blur(gpu.adapter_info.device_type).into();
+		let ao_keeps = ao::keeps(gpu.adapter_info.device_type).into();
 		Ok(Self {
 			gpu,
 			assets,
@@ -2613,7 +2615,7 @@ impl Renderer {
 				gui_uploads: Default::default(),
 				effect_bindings: Default::default(),
 				reuse,
-				ao_compute,
+				ao_keeps,
 				preparations: prepared::Preparations::new(cache_budget("PREPARED", 256)),
 				// a view's sun atlas is 84 MB (4096 x 1280 moments of four floats): under 128 MB a still
 				// camera's frames draw the sun's shadows once (at 64 MB none was ever kept)
@@ -5778,7 +5780,7 @@ impl Renderer {
 				view_formats: &[],
 			})
 		});
-		let ao_targets = ao_on.then(|| ao::AoTargets::new(lease, render_width, render_height, ao_history, self.ao_compute.load(std::sync::atomic::Ordering::Relaxed)));
+		let ao_targets = ao_on.then(|| ao::AoTargets::new(lease, render_width, render_height, ao_history, self.ao_keeps.load(std::sync::atomic::Ordering::Relaxed)));
 		let occlusion = ao_targets.as_ref().map(|targets| &targets.occlusion).unwrap_or(&self.defaults.white.view);
 		// Glass shows the opaque scene through it, bent (mesh.wgsl `fs_glass`): a copy of it, taken before
 		// the transparent parts

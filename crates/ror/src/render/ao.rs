@@ -1,91 +1,57 @@
-//! Studio's screen-space ambient occlusion (notes/render.md "Ambient occlusion"; experiments
-//! ao-distance, ao-gap, ao-scale, ao-corner, ao-fade, ao-depth, ao-dolly, ao-size, ao-layers,
-//! ao-relief, ao-thin, ao-sees): the opaque parts' depths and face normals at the resolution
-//! of a 1116 px tall view, taken with 4 samples a pixel and resolved to the farthest covered one, the
-//! occlusion of each pixel by what its 16 disk samples see in front of it, held a depth tolerance below
-//! the pixel's plane and faded with the view depth, then a blur among neighbours near its view depth;
-//! the forward pass multiplies the flat ambient and the sky's diffuse light by it.
+//! Roblox's screen-space ambient occlusion (notes/render.md "Ambient occlusion"): the opaque parts' depths
+//! and face normals taken with 4 samples a pixel and resolved to the farthest, halved, the occlusion of
+//! each half-resolution pixel by a disk of 28 samples as a client's frames turn and move it and accumulate
+//! it in a still view, blurred at half resolution, then each pixel's of the four results round it by their
+//! distance and depth; the forward pass multiplies the flat ambient and the sky's diffuse light by its
+//! square. Measured in a Roblox client (0.747, quality 21) from what its passes write, and checked on the
+//! ao-* experiments and the parity close-ups (tools/analysis/ao_fit.py).
 
 use bytemuck::{Pod, Zeroable};
 use parking_lot::Mutex;
 use wgpu::util::DeviceExt;
 
 use super::camera::Camera;
-use super::pipelines::{AO_BLURRED_FORMAT, AO_DEPTH_FORMAT, AO_FORMAT, AO_NORMAL_FORMAT, AO_SURFACE_FORMAT, AO_SAMPLES, DEPTH_FORMAT, Key, Pipelines, Wanted};
+use super::pipelines::{AO_FORMAT, AO_HALF_FORMAT, AO_NORMAL_FORMAT, AO_SURFACE_FORMAT, AO_SAMPLES, DEPTH_FORMAT, Key, Pipelines, Wanted};
 use super::reuse::Lease;
 
-/// The disk's radius in pixels of the render, whatever its size: the same in pixels at every distance and
-/// field of view (ao-distance from 12.5 to 100 studs, ao-depth through 88 to 3.3 degrees, ao-relief's
-/// strips from 15 to 80 studs, all at 1116 px tall) and at every render size (the light-grid fixture's
-/// crease in the engine, 0.747, at 450, 900 and 1800 px tall: the darkening beside the crease spans 0.0135,
-/// 0.0066 and 0.0034 of the picture's height, where a disk scaled with the height spanned 0.0055 at each).
-const RADIUS: f32 = 34.3;
+/// The disk's rings lie this many half-resolution pixels apart, 7 of them from the middle: 18.3 half-resolution
+/// (36.7 render) pixels at every distance and at every render size (read off the disk's 8-bit result over
+/// one-pixel occluders at 1280 x 720, 1644 x 1116 and 2560 x 1440).
+const STEP: f32 = 2.62;
 /// The AO runs at about this many pixels tall (an integer fraction of the render), whatever the
-/// render's size: every pixel of the capture's view (ao-thin: Studio's lines along slots a fifth of
-/// a pixel wide are continuous where a half-resolution prepass drew them in dashes on its own grid);
-/// the disk and the blur keep their size in the render's pixels.
+/// render's size: every pixel of the capture's view; the disk keeps its size in the render's pixels.
 const WORKING_HEIGHT: f32 = 1116.0;
-/// A = max(0, 1 - SIGMA mean(max(0, v^.n - BIAS) (1 - |P - C|^2 / RANGE^2)^2))^CONTRAST, v = P - n t - C
-/// in studs, t the depth tolerance (fitted by rendering the ao-* experiments and two models,
-/// tools/analysis/ao_fit.py: AO factor rms over 58 runs 0.0537 with the half-resolution model, 0.0440
-/// with this one).
-const SIGMA: f32 = 1.75;
-const CONTRAST: f32 = 1.02;
-const BIAS: f32 = 0.018;
-const RANGE: f32 = 5.95;
-/// The depth tolerance: a sample counts as t = TOLERANCE 50^(2 - POWER) depth^POWER studs lower than
-/// it is over the pixel's plane (depth: the pixel's view depth; 0.19 studs at 50, 0.46 at 80, 0.69 at
-/// 100), so a crease's occlusion depends on depth / tan(fov / 2): Studio's crease is as dark at
-/// 0.75-12 studs through 40 degrees as at 3 studs through 88 (ao-size, ao-depth), lighter at 50 studs
-/// through 40 (ao-dolly) and gone at 50 studs through 6.7 (ao-depth), where the disk spans 0.2 studs; a
-/// bar 1 stud off a wall stays dark at 100 studs through 40 (ao-distance) and not through 3.3
-/// (ao-depth); grooves and strips half a stud deep leave no occlusion at 80 studs (ao-relief).
-const TOLERANCE: f32 = 7.55e-5;
-const POWER: f32 = 1.88;
-/// The fade with the view depth (ao-fade, ao-far: the same picture from further away through a
-/// narrower field of view): 1 / (1 + e^((depth - FADE_DEPTH) / FADE_WIDTH)).
-const FADE_DEPTH: f32 = 127.5;
-const FADE_WIDTH: f32 = 4.1;
-const SAMPLES: f32 = 16.0;
-/// The blur: a (2 BLUR + 1)^2 box (in the render's pixels) among the neighbours whose view depth is within BLUR_TOLERANCE
-/// (depth / 50)^BLUR_POWER studs of the pixel's (ao-relief: Studio's occlusion runs 6-9 px onto a strip
-/// standing 1-2 studs out at 80 studs, 1-4 px at 40 and none at 15; ao-thin: a slot's darkness spreads
-/// 6-10 px onto the plate around it at 80 studs).
-const BLUR: f32 = 4.0;
-const BLUR_TOLERANCE: f32 = 3.38;
-const BLUR_POWER: f32 = 2.0;
-/// The widest blur the compute pass takes (ao.wgsl `BLUR_BORDER`); a wider one (`ROR_TUNE_AO` blur) or
-/// the plane's measure (blur_depth=0) runs `fs_ao_blur`, as does an adapter that draws on the CPU
-/// ([`compute_blur`]).
-const TILE_BLUR_MAX: f32 = 4.0;
-/// The compute blur's workgroup size (ao.wgsl `BLUR_TILE`)
-const BLUR_TILE: u32 = 16;
+/// A = max(0, 1 - STRENGTH mean(sine max(0, 1 - distance^2 / RANGE^2))) over a frame's 28 samples whose sine
+/// over the pixel's plane passes SINE (below it a sample counts nothing), the pixel's own point BIAS of
+/// device depth nearer the camera (z^2 / 10,000 studs: 0.04 at 20, 1 at 100).
+const STRENGTH: f32 = 1.22;
+const SINE: f32 = 0.18;
+const RANGE: f32 = 4.0;
+const BIAS: f32 = 1e-5;
+/// The half-resolution results are blurred with those within REACH of their device depth (0.8 studs at 20, 5
+/// at 50). A pixel takes the four round it by their distance over OWN + d, d the studs between its depth and
+/// theirs (1e-6 of the 500 its depth is stored over), and of each 1 / (1 + MISMATCH d).
+const REACH: f32 = 2.2e-4;
+const OWN: f32 = 5e-4;
+const MISMATCH: f32 = 2.2;
+/// How far the last pass and the blur reach: a result round the pixel's, two more round that.
+const GATHER: f32 = 3.0;
 /// The tiles a clip's kept occlusion is compared and made again in (ao.wgsl `HISTORY_TILE`)
 const HISTORY_TILE: u32 = 16;
-/// Where the disk's list of tiles starts in a kept occlusion's lists (ao.wgsl `DISK_LIST`, words)
+/// Where the disk's and the blur's list of tiles starts in a kept occlusion's lists (ao.wgsl `DISK_LIST`, words)
 const DISK_LIST: u64 = 64;
 
-/// The model's parameters: `ROR_TUNE_AO="radius=34,depth=6e-5,..."` (keys radius, sigma, contrast,
-/// bias, range, depth, power, fade, fade_width, blur, blur_plane, blur_power, blur_depth, samples)
-/// overrides them; tools/analysis/ao_fit.py fits through it.
+/// The model's parameters: `ROR_TUNE_AO="step=2.62,strength=1.22,..."` (keys step, strength, sine, range,
+/// bias, reach, mismatch, samples) overrides them; tools/analysis/ao_fit.py fits through it.
 #[derive(Clone, Copy)]
 struct Tune {
-	radius: f32,
-	sigma: f32,
-	contrast: f32,
-	bias: f32,
+	step: f32,
+	strength: f32,
+	sine: f32,
 	range: f32,
-	tolerance: f32,
-	fade_depth: f32,
-	fade_width: f32,
-	/// the depth tolerance's power of the view depth (its value at 50 studs kept)
-	power: f32,
-	/// the blur's half size in AO pixels and its tolerance (studs at 50 studs), growing as this power
-	/// of the view depth, measured along the view depth (1) or off the pixel's plane (0)
-	blur: f32,
-	blur_plane: f32,
-	blur_power: f32,
-	blur_depth: f32,
+	bias: f32,
+	reach: f32,
+	mismatch: f32,
 	/// the prepass's samples per pixel: AO_SAMPLES resolved to the farthest, or 1
 	samples: f32,
 }
@@ -93,22 +59,7 @@ struct Tune {
 fn tune() -> Tune {
 	static TUNE: std::sync::OnceLock<Tune> = std::sync::OnceLock::new();
 	*TUNE.get_or_init(|| {
-		let mut tune = Tune {
-			radius: RADIUS,
-			sigma: SIGMA,
-			contrast: CONTRAST,
-			bias: BIAS,
-			range: RANGE,
-			tolerance: TOLERANCE,
-			fade_depth: FADE_DEPTH,
-			fade_width: FADE_WIDTH,
-			power: POWER,
-			blur: BLUR,
-			blur_plane: BLUR_TOLERANCE,
-			blur_power: BLUR_POWER,
-			blur_depth: 1.0,
-			samples: AO_SAMPLES as f32,
-		};
+		let mut tune = Tune { step: STEP, strength: STRENGTH, sine: SINE, range: RANGE, bias: BIAS, reach: REACH, mismatch: MISMATCH, samples: AO_SAMPLES as f32 };
 		for pair in std::env::var("ROR_TUNE_AO").unwrap_or_default().split(',') {
 			let Some((key, value)) = pair.split_once('=') else {
 				continue;
@@ -117,19 +68,13 @@ fn tune() -> Tune {
 				continue;
 			};
 			match key.trim() {
-				"radius" => tune.radius = value,
-				"sigma" => tune.sigma = value,
-				"contrast" => tune.contrast = value,
-				"bias" => tune.bias = value,
+				"step" => tune.step = value,
+				"strength" => tune.strength = value,
+				"sine" => tune.sine = value,
 				"range" => tune.range = value,
-				"depth" => tune.tolerance = value,
-				"fade" => tune.fade_depth = value,
-				"fade_width" => tune.fade_width = value,
-				"power" => tune.power = value,
-				"blur" => tune.blur = value,
-				"blur_plane" => tune.blur_plane = value,
-				"blur_power" => tune.blur_power = value,
-				"blur_depth" => tune.blur_depth = value,
+				"bias" => tune.bias = value,
+				"reach" => tune.reach = value,
+				"mismatch" => tune.mismatch = value,
 				"samples" => tune.samples = value,
 				_ => {}
 			}
@@ -141,31 +86,30 @@ fn tune() -> Tune {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct AoUniform {
-	/// xyz the camera's position, w the depth tolerance's factor
-	eye: [f32; 4],
-	/// xyz the camera's forward direction, w the depth tolerance's power
+	/// xyz the camera's forward, w its near plane
 	forward: [f32; 4],
+	/// xyz what a unit of ndc x adds to a ray one stud deep, w the rings' spacing (half-resolution pixels)
+	right: [f32; 4],
+	/// xyz what a unit of ndc y adds, w the strength
+	up: [f32; 4],
+	/// x the bias, y the least sine, z the range
 	params: [f32; 4],
+	/// x the blur's reach in device depth, y the mismatch's factor, z the difference in depth that counts as none
 	extra: [f32; 4],
-	/// x the fade's depth, y its width, z the blur tolerance's power, w its measure
-	fade: [f32; 4],
-	/// the view's rotation and projection inverted (the surfaces' positions from their depths)
-	unprojection: [[f32; 4]; 4],
 }
 
 /// A clip's occlusion kept from one frame to the next while its camera holds still (video.rs), so that
 /// a frame makes again only what changed: the last kept frame's surface depths and normals, its final
 /// occlusion and the AO's parameters it was made with (the camera's among them).
 ///
-/// A pixel's occlusion is a function of those parameters, of the surface depths within the disk's
-/// reach (its 16 samples, at most `radius` AO pixels off) and its own normal, then of the occlusion and
-/// view depths within the blur's: where none of those changed, the kept occlusion is this frame's. A
+/// A pixel's occlusion is a function of those parameters, of the half-resolution results round it and
+/// their depths, and they of the surface depths within the disk's reach (28 samples, at most 7 rings off)
+/// and their own normal: where none of those changed, the kept occlusion is this frame's. A
 /// frame made with the same parameters compares its depths and normals with the kept ones bit for bit,
-/// in tiles of 16 x 16 AO pixels (ao.wgsl `cs_ao_changed`), and runs the disk on the tiles within the
-/// disk's and the blur's reach of a changed one and the blur on those within the blur's, each listed on
-/// the GPU (`cs_ao_tiles`) and drawn indirectly by the same shaders as the whole frame's (`fs_ao` on
-/// tile quads, the blur's workgroups taking their tile from the list): the same arithmetic on the same
-/// values, the rest of the occlusion as the last frame left it. A still camera's clip whose unit moves
+/// in tiles of 16 x 16 AO pixels (ao.wgsl `cs_ao_changed`), and runs the last pass on the tiles within the
+/// disk's and the blur's reach of a changed one, the disk and the blur on those and the ones next to them, each listed on
+/// the GPU (`cs_ao_tiles`) and drawn indirectly by the same shaders as the whole frame's, on tile quads:
+/// the same arithmetic on the same values, the rest of the occlusion as the last frame left it. A still camera's clip whose unit moves
 /// makes the disk and the blur again round the unit alone.
 ///
 /// Held in memory while a clip runs: the kept depths (R32Float), normals (Rgba16Float) and occlusion
@@ -188,9 +132,9 @@ struct Kept {
 	occlusion: wgpu::Texture,
 	/// A word a tile: whether its inputs changed
 	changed: wgpu::Buffer,
-	/// The indirect arguments, then the disk's tiles, then (from `blur_start`, a word) the blur's
+	/// The indirect arguments, then the disk's and the blur's tiles, then (from `up_start`, a word) the last pass's
 	lists: wgpu::Buffer,
-	blur_start: u32,
+	up_start: u32,
 	/// ao.wgsl `History`: keeping the changed tiles' inputs, and every tile's
 	params: wgpu::Buffer,
 	params_all: wgpu::Buffer,
@@ -222,24 +166,23 @@ pub struct AoTargets<'a> {
 	normals: wgpu::TextureView,
 	/// The single-sampled prepass's depth (without `samples`)
 	depth: Option<wgpu::TextureView>,
-	raw: wgpu::TextureView,
-	/// Each pixel's view depth, the occlusion pass's for its blur
-	view_depths: wgpu::TextureView,
-	/// The blurred occlusion the forward pass reads.
+	/// The half-resolution depth (as a client's depth buffer holds it) and normals the disk reads, and its
+	/// results
+	half_depths: wgpu::TextureView,
+	half_normals: wgpu::TextureView,
+	settled: wgpu::TextureView,
+	/// Those blurred
+	blurred: wgpu::TextureView,
+	/// The occlusion the forward pass reads (and squares).
 	pub occlusion: wgpu::TextureView,
-	/// The compute blur's 32-bit result, when it runs (`cs_ao_blur`)
-	blurred: Option<wgpu::TextureView>,
 	/// The multisampled prepass (normals, depth), resolved into `surfaces` and `normals`
 	samples: Option<(wgpu::TextureView, wgpu::TextureView)>,
 	/// That depth's texture ([`AoTargets::depth`])
 	samples_depth: Option<wgpu::Texture>,
 	/// Every texture but the occlusion's: no pass after [`AoTargets::encode`] reads them
 	textures: Vec<wgpu::Texture>,
-	/// The targets' size
-	size: (u32, u32),
-	/// The disk's radius and the blur's half size in AO pixels, the view's aspect
-	radius: f32,
-	blur: f32,
+	/// The rings' spacing in half-resolution pixels, the view's aspect
+	step: f32,
 	aspect: f32,
 	/// The clip's kept occlusion, `occlusion` its texture
 	history: Option<HistoryUse<'a>>,
@@ -299,38 +242,23 @@ fn fullscreen(encoder: &mut wgpu::CommandEncoder, profile: &super::profile::Prof
 	pass.draw(0..3, 0..1);
 }
 
-/// The disk's radius and the blur's half size in AO pixels for an AO `factor` times smaller than the render: their
-/// size in the render's pixels kept (the blur's in whole AO pixels, at least one)
-fn reach(tune: &Tune, factor: f32) -> (f32, f32) {
-	let blur = if factor <= 1.0 { tune.blur } else { (tune.blur / factor).round().max(1.0) };
-	(tune.radius / factor, blur)
+/// How far a pixel's occlusion reaches in AO pixels: the disk's rings (a sample's four texels past the last)
+/// in half-resolution pixels and the 2 x 2 pixels those stand for, then the results round the pixel.
+fn reach(step: f32) -> (f32, f32) {
+	((step * 7.0 + 2.0).ceil() * 2.0 + 2.0, (GATHER + 1.0) * 2.0)
 }
 
-/// Whether the blur runs as the compute pass (`cs_ao_blur`): where the renderer's adapter takes it
-/// (`compute`: [`compute_blur`]) and the blur is one it does.
-fn tile_blur(tune: &Tune, compute: bool) -> bool {
-	compute && tune.blur_depth > 0.5 && tune.blur.trunc() <= TILE_BLUR_MAX
+/// Whether a clip drawn on an adapter of `kind` keeps its occlusion between frames ([`AoHistory`]): on one
+/// that draws on a GPU. The passes that compare a frame's tiles and list them are compute passes, whose
+/// compiling on an adapter that draws on the CPU (Windows' WARP, llvmpipe) takes longer than they save
+/// there: its clips make each frame's whole, the same bytes.
+pub fn keeps(kind: wgpu::DeviceType) -> bool {
+	kind != wgpu::DeviceType::Cpu
 }
 
-/// Whether an adapter of `kind` blurs its occlusion in the compute pass: one that draws on a GPU. The
-/// pass is there for the GPU time it saves a frame (0.37 ms of a 1440p frame's 2.0) and gives
-/// `fs_ao_blur`'s bytes. An adapter that draws on the CPU (Windows' WARP, llvmpipe) has none to save,
-/// and compiling the pass for it (DX12's shader compiler on the workgroup's array, then the adapter's
-/// own of the result) held up the first still of every process: 26-36 s for two 1024 px views of
-/// fixtures/shapes.rbxmx on four CPUs, 11-19 s with `fs_ao_blur`; a 30-frame clip 51-64 s against
-/// 38-47 s. Its clips then keep no occlusion between frames ([`AoHistory`], whose passes are compute
-/// passes too): each frame's is made whole, the same bytes. `ROR_AO_BLUR=fragment` and `=compute`
-/// choose either on any adapter.
-pub fn compute_blur(kind: wgpu::DeviceType) -> bool {
-	compute_blur_of(kind, std::env::var("ROR_AO_BLUR").ok().as_deref())
-}
-
-fn compute_blur_of(kind: wgpu::DeviceType, setting: Option<&str>) -> bool {
-	match setting {
-		Some("fragment") => false,
-		Some("compute") => true,
-		_ => kind != wgpu::DeviceType::Cpu,
-	}
+/// Half a size, as a client halves it
+fn half((width, height): (u32, u32)) -> (u32, u32) {
+	((width / 2).max(1), (height / 2).max(1))
 }
 
 impl<'a> AoTargets<'a> {
@@ -344,8 +272,8 @@ impl<'a> AoTargets<'a> {
 		((width, height), if tune().samples > 1.0 { AO_SAMPLES } else { 1 })
 	}
 
-	/// `compute`: whether the renderer's adapter blurs in the compute pass ([`compute_blur`]).
-	pub fn new(lease: &Lease, render_width: u32, render_height: u32, history: Option<HistoryUse<'a>>, compute: bool) -> Self {
+	/// `keeps`: whether the renderer's adapter keeps a clip's occlusion ([`keeps`]).
+	pub fn new(lease: &Lease, render_width: u32, render_height: u32, history: Option<HistoryUse<'a>>, keeps: bool) -> Self {
 		let working = std::env::var("ROR_AO_HEIGHT").ok().and_then(|value| value.parse::<f32>().ok()).unwrap_or(WORKING_HEIGHT);
 		let factor = (render_height as f32 / working).round().max(1.0);
 		let ((width, height), _) = Self::size(render_width, render_height);
@@ -356,33 +284,19 @@ impl<'a> AoTargets<'a> {
 		let surfaces = target(lease, &mut textures, "ao surface depths", width, height, AO_SURFACE_FORMAT, 1);
 		let normals = target(lease, &mut textures, "ao normals", width, height, AO_NORMAL_FORMAT, 1);
 		let depth = samples.is_none().then(|| target(lease, &mut textures, "ao depth", width, height, DEPTH_FORMAT, 1));
-		let raw = target(lease, &mut textures, "ao raw", width, height, AO_FORMAT, 1);
-		let view_depths = target(lease, &mut textures, "ao view depths", width, height, AO_DEPTH_FORMAT, 1);
-		let stored = |textures: &mut Vec<wgpu::Texture>, label: &str, format: wgpu::TextureFormat| {
-			let texture = lease.scratch(&wgpu::TextureDescriptor {
-				label: Some(label),
-				size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-				mip_level_count: 1,
-				sample_count: 1,
-				dimension: wgpu::TextureDimension::D2,
-				format,
-				usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-				view_formats: &[],
-			});
-			let view = texture.create_view(&Default::default());
-			textures.push(texture);
-			view
-		};
-		let blurred = tile_blur(&tune, compute).then(|| stored(&mut textures, "ao blurred", AO_BLURRED_FORMAT));
-		let (radius, blur) = reach(&tune, factor);
-		// read by the main pass: not released; a clip's kept one when it keeps its occlusion (only with
-		// the compute blur, which its tiles run)
-		let history = history.filter(|_| blurred.is_some() && AoHistory::enabled());
+		let (half_width, half_height) = half((width, height));
+		let half_depths = target(lease, &mut textures, "ao half depths", half_width, half_height, AO_HALF_FORMAT, 1);
+		let half_normals = target(lease, &mut textures, "ao half normals", half_width, half_height, AO_NORMAL_FORMAT, 1);
+		let settled = target(lease, &mut textures, "ao settled", half_width, half_height, AO_HALF_FORMAT, 1);
+		let blurred = target(lease, &mut textures, "ao blurred", half_width, half_height, AO_HALF_FORMAT, 1);
+		let step = tune.step / factor;
+		// read by the main pass: not released; a clip's kept one when it keeps its occlusion
+		let history = history.filter(|_| keeps && AoHistory::enabled());
 		let occlusion = match history {
-			Some(HistoryUse { history, .. }) => history.occlusion(lease.device(), (width, height), radius, blur),
+			Some(HistoryUse { history, .. }) => history.occlusion(lease.device(), (width, height), step),
 			None => target(lease, &mut Vec::new(), "ao", width, height, AO_FORMAT, 1),
 		};
-		Self { surfaces, normals, depth, raw, view_depths, occlusion, blurred, size: (width, height), samples, samples_depth, textures, radius, blur, aspect: render_width as f32 / render_height as f32, history }
+		Self { surfaces, normals, depth, half_depths, half_normals, settled, blurred, occlusion, samples, samples_depth, textures, step, aspect: render_width as f32 / render_height as f32, history }
 	}
 
 	/// The multisampled prepass's depth once [`AoTargets::encode`] drew it: each sample's frontmost
@@ -405,7 +319,7 @@ impl<'a> AoTargets<'a> {
 
 	/// The prepass of the opaque draws `(vertex buffer, index buffer, indices, instance, double-sided)`
 	/// and of the draws by coverage (the same and their material) through `frame_group`, then the
-	/// occlusion of the view from `camera` and its blur.
+	/// occlusion of the view from `camera`.
 	#[allow(clippy::too_many_arguments)]
 	pub fn encode<'d>(
 		&self,
@@ -420,14 +334,15 @@ impl<'a> AoTargets<'a> {
 	) {
 		let device = lease.device();
 		let tune = tune();
-		let forward = -camera.world.matrix3.z_axis;
+		let matrix = camera.world.matrix3;
+		let tan = (camera.fov.to_radians() * 0.5).tan();
+		let axis = |axis: glam::Vec3A, w: f32| [axis.x, axis.y, axis.z, w];
 		let uniform = AoUniform {
-			eye: [camera.eye.x, camera.eye.y, camera.eye.z, tune.tolerance * 50f32.powf(2.0 - tune.power)],
-			forward: [forward.x, forward.y, forward.z, tune.power],
-			params: [self.radius, tune.sigma, tune.contrast, tune.bias],
-			extra: [tune.range, SAMPLES, tune.blur_plane, self.blur],
-			fade: [tune.fade_depth, tune.fade_width, tune.blur_power, tune.blur_depth],
-			unprojection: camera.ray_unprojection(self.aspect).to_cols_array_2d(),
+			forward: axis(-matrix.z_axis, camera.near),
+			right: axis(matrix.x_axis * (tan * self.aspect), self.step),
+			up: axis(matrix.y_axis * tan, tune.strength),
+			params: [tune.bias, tune.sine, tune.range, 0.0],
+			extra: [tune.reach, tune.mismatch, OWN, 0.0],
 		};
 		let buffer = lease.buffer("ao params", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&uniform));
 		{
@@ -534,51 +449,41 @@ impl<'a> AoTargets<'a> {
 			wanted.keys.push(Key::AoResolve);
 		}
 		if self.history.is_none() {
-			wanted.keys.extend([Key::Ao, if self.blurred.is_some() { Key::AoBlurred } else { Key::AoBlur }]);
-			wanted.ao_blur_tile = self.blurred.is_some();
+			wanted.keys.extend([Key::AoHalf, Key::Ao, Key::AoBlur, Key::AoUp]);
 		}
 	}
 
-	/// The occlusion and its blur of every pixel.
+	/// The bind group of the passes over the AO's textures: `normals` at the pass's resolution, `results` what
+	/// it reads as binding 3, `half_depths` the half-resolution depth (a stand-in for the pass that makes it).
+	#[allow(clippy::too_many_arguments)]
+	fn group(&self, device: &wgpu::Device, pipelines: &Pipelines, layout: &wgpu::BindGroupLayout, buffer: &wgpu::Buffer, normals: &wgpu::TextureView, results: &wgpu::TextureView, half_depths: &wgpu::TextureView, history: Option<&wgpu::Buffer>) -> wgpu::BindGroup {
+		let mut entries = vec![
+			texture(0, &self.surfaces),
+			texture(1, normals),
+			wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
+			texture(3, results),
+			wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&pipelines.ao_sampler) },
+			texture(7, half_depths),
+		];
+		entries.extend(history.map(|params| wgpu::BindGroupEntry { binding: 12, resource: params.as_entire_binding() }));
+		device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("ao"), layout, entries: &entries })
+	}
+
+	/// The half-resolution depth and normals of every pixel.
+	fn encode_half(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, pipelines: &Pipelines, buffer: &wgpu::Buffer, profile: &super::profile::Profile) {
+		// it reads the surfaces and their normals alone: the occlusion stands in for what it makes
+		let group = self.group(device, pipelines, &pipelines.ao_layout, buffer, &self.normals, &self.occlusion, &self.occlusion, None);
+		fullscreen(encoder, profile, "ao half", pipelines.get(Key::AoHalf), &group, &[Some(color(&self.half_depths)), Some(color(&self.half_normals))]);
+	}
+
+	/// The occlusion of every pixel.
 	fn encode_whole(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, pipelines: &Pipelines, buffer: &wgpu::Buffer, profile: &super::profile::Profile) {
-		let group = |occlusion: &wgpu::TextureView, depths: &wgpu::TextureView| {
-			device.create_bind_group(&wgpu::BindGroupDescriptor {
-				label: Some("ao"),
-				layout: &pipelines.ao_layout,
-				entries: &[
-					wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.surfaces) },
-					wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.normals) },
-					wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
-					wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(occlusion) },
-					wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(depths) },
-				],
-			})
-		};
-		// the occlusion pass reads neither occlusion nor view depths (it writes the view depths the blur
-		// reads): the blurred target stands in for bindings 3 and 7
-		fullscreen(encoder, profile, "ao disk", pipelines.get(Key::Ao), &group(&self.occlusion, &self.occlusion), &[white(&self.raw), white(&self.view_depths)]);
-		match &self.blurred {
-			Some(blurred) => {
-				let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-					label: Some("ao blur tile"),
-					layout: &pipelines.ao_blur_tile_layout,
-					entries: &[
-						wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
-						wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.raw) },
-						wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.view_depths) },
-						wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(blurred) },
-					],
-				});
-				{
-					let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ao blur"), timestamp_writes: profile.compute_pass("ao blur") });
-					pass.set_pipeline(pipelines.ao_blur_tile());
-					pass.set_bind_group(0, &bind_group, &[]);
-					pass.dispatch_workgroups(self.size.0.div_ceil(BLUR_TILE), self.size.1.div_ceil(BLUR_TILE), 1);
-				}
-				fullscreen(encoder, profile, "ao blur copy", pipelines.get(Key::AoBlurred), &group(blurred, &self.view_depths), &[white(&self.occlusion)]);
-			}
-			None => fullscreen(encoder, profile, "ao blur", pipelines.get(Key::AoBlur), &group(&self.raw, &self.view_depths), &[white(&self.occlusion)]),
-		}
+		self.encode_half(device, encoder, pipelines, buffer, profile);
+		let group = |normals: &wgpu::TextureView, results: &wgpu::TextureView| self.group(device, pipelines, &pipelines.ao_layout, buffer, normals, results, &self.half_depths, None);
+		// the disk reads no results (it writes them): the occlusion stands in for binding 3
+		fullscreen(encoder, profile, "ao disk", pipelines.get(Key::Ao), &group(&self.half_normals, &self.occlusion), &[white(&self.settled)]);
+		fullscreen(encoder, profile, "ao blur", pipelines.get(Key::AoBlur), &group(&self.half_normals, &self.settled), &[white(&self.blurred)]);
+		fullscreen(encoder, profile, "ao up", pipelines.get(Key::AoUp), &group(&self.half_normals, &self.blurred), &[white(&self.occlusion)]);
 	}
 
 	/// The kept occlusion made again where this frame's inputs changed ([`AoHistory`]); this frame's
@@ -626,69 +531,28 @@ impl<'a> AoTargets<'a> {
 			pass.dispatch_workgroups((kept.tiles.0 * kept.tiles.1).div_ceil(64), 1, 1);
 		}
 		let count = (kept.tiles.0 * kept.tiles.1) as u64;
-		let tile_group = |occlusion: &wgpu::TextureView, depths: &wgpu::TextureView| {
-			device.create_bind_group(&wgpu::BindGroupDescriptor {
-				label: Some("ao tile"),
-				layout: &history.tile_layout,
-				entries: &[
-					texture(0, &self.surfaces),
-					texture(1, &self.normals),
-					wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
-					texture(3, occlusion),
-					texture(7, depths),
-					wgpu::BindGroupEntry { binding: 12, resource: kept.params.as_entire_binding() },
-				],
-			})
-		};
-		// the disk on its tiles (the rest of its targets is read by no tile the blur makes again)
-		{
-			let group = tile_group(&self.occlusion, &self.occlusion);
+		self.encode_half(device, encoder, pipelines, buffer, profile);
+		// the disk and the blur on their tiles (the rest of their targets is read by no tile made again), then
+		// the last pass on its own into the kept occlusion, the rest of it as it was
+		let keeping = || Some(wgpu::RenderPassColorAttachment { view: &self.occlusion, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } });
+		let (near, up) = (DISK_LIST * 4, kept.up_start as u64 * 4);
+		for (label, pipeline, results, attachment, list, arguments) in [
+			("ao disk", &history.disk, &self.half_depths, white(&self.settled), near, 0),
+			("ao blur", &history.blur, &self.settled, white(&self.blurred), near, 0),
+			("ao up", &history.up, &self.blurred, keeping(), up, 16),
+		] {
+			let group = self.group(device, pipelines, &history.tile_layout, buffer, &self.half_normals, results, &self.half_depths, Some(&kept.params));
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-				label: Some("ao disk"),
-				color_attachments: &[white(&self.raw), white(&self.view_depths)],
+				label: Some(label),
+				color_attachments: &[attachment],
 				depth_stencil_attachment: None,
-				timestamp_writes: profile.pass("ao disk"),
+				timestamp_writes: profile.pass(label),
 				occlusion_query_set: None,
 			});
-			pass.set_pipeline(&history.disk);
+			pass.set_pipeline(pipeline);
 			pass.set_bind_group(0, &group, &[]);
-			pass.set_vertex_buffer(0, kept.lists.slice(DISK_LIST * 4..DISK_LIST * 4 + count * 4));
-			pass.draw_indirect(&kept.lists, 0);
-		}
-		let blurred = self.blurred.as_ref().expect("the compute blur (AoTargets::new)");
-		{
-			let start = kept.blur_start as u64 * 4;
-			let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-				label: Some("ao blur list"),
-				layout: &history.blur_list_layout,
-				entries: &[
-					wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
-					texture(3, &self.raw),
-					texture(7, &self.view_depths),
-					texture(8, blurred),
-					wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &kept.lists, offset: start, size: std::num::NonZeroU64::new(count * 4) }) },
-				],
-			});
-			let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ao blur"), timestamp_writes: profile.compute_pass("ao blur") });
-			pass.set_pipeline(&history.blur_list);
-			pass.set_bind_group(0, &group, &[]);
-			pass.dispatch_workgroups_indirect(&kept.lists, 32);
-		}
-		// the blurred tiles into the kept occlusion, the rest as it was
-		{
-			let group = tile_group(blurred, &self.view_depths);
-			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-				label: Some("ao blur copy"),
-				color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &self.occlusion, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
-				depth_stencil_attachment: None,
-				timestamp_writes: profile.pass("ao blur copy"),
-				occlusion_query_set: None,
-			});
-			pass.set_pipeline(&history.blurred);
-			pass.set_bind_group(0, &group, &[]);
-			let start = kept.blur_start as u64 * 4;
-			pass.set_vertex_buffer(0, kept.lists.slice(start..start + count * 4));
-			pass.draw_indirect(&kept.lists, 16);
+			pass.set_vertex_buffer(0, kept.lists.slice(list..list + count * 4));
+			pass.draw_indirect(&kept.lists, arguments);
 		}
 	}
 
@@ -733,24 +597,25 @@ impl<'a> AoTargets<'a> {
 
 impl AoHistory {
 	/// The kept occlusion's texture for AO targets of `size` (made, or made again for another size),
-	/// with the tiles' reaches for a disk of `radius` AO pixels.
-	fn occlusion(&self, device: &wgpu::Device, size: (u32, u32), radius: f32, blur: f32) -> wgpu::TextureView {
+	/// with the tiles' reaches for rings `step` half-resolution pixels apart.
+	fn occlusion(&self, device: &wgpu::Device, size: (u32, u32), step: f32) -> wgpu::TextureView {
 		let mut kept = self.kept.lock();
 		if kept.as_ref().is_none_or(|kept| kept.size != size) {
 			let (width, height) = size;
 			let tiles = (width.div_ceil(HISTORY_TILE), height.div_ceil(HISTORY_TILE));
 			let count = tiles.0 * tiles.1;
-			// a pixel's occlusion reads the depths within the disk's reach (its samples' offsets round to
-			// at most ceil(radius)) and the blur's; a tile k tiles off another is at least (k - 1) 16 + 1
-			// pixels off it
-			let reach = radius.max(0.0).ceil() as u32 + 1 + blur.max(0.0) as u32;
-			let blur_reach = (reach - 1) / HISTORY_TILE + 1;
-			// the disk's tiles: those the blur reads round its own (its reach under a tile)
-			let disk_reach = blur_reach + 1;
-			// the blur's list where a storage binding may start (256 bytes), after the disk's
-			let blur_start = (DISK_LIST as u32 + count).next_multiple_of(64);
+			// a pixel's occlusion reads the depths within the disk's reach and the results' (reach); a tile k
+			// tiles off another is at least (k - 1) 16 + 1 pixels off it
+			let (disk, gather) = reach(step.max(0.0));
+			let reach = disk as u32 + gather as u32;
+			let up_reach = (reach - 1) / HISTORY_TILE + 1;
+			// the disk's and the blur's tiles: those the last pass and the blur read round its own (their
+			// reach under a tile)
+			let disk_reach = up_reach + 1;
+			let up_start = DISK_LIST as u32 + count;
 			let params = |all: u32| {
-				let words: [u32; 12] = [all, tiles.0, disk_reach, blur_reach, (width as f32).to_bits(), (height as f32).to_bits(), 0, 0, blur_start, count, 0, 0];
+				let (half_width, half_height) = half(size);
+				let words: [u32; 12] = [all, tiles.0, disk_reach, up_reach, (width as f32).to_bits(), (height as f32).to_bits(), (half_width as f32).to_bits(), (half_height as f32).to_bits(), up_start, count, 0, 0];
 				device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("ao history"), contents: bytemuck::cast_slice(&words), usage: wgpu::BufferUsages::UNIFORM })
 			};
 			let occlusion = device.create_texture(&wgpu::TextureDescriptor {
@@ -771,8 +636,8 @@ impl AoHistory {
 				inputs: None,
 				occlusion,
 				changed: buffer("ao changed tiles", count, wgpu::BufferUsages::STORAGE),
-				lists: buffer("ao tile lists", blur_start + count, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST),
-				blur_start,
+				lists: buffer("ao tile lists", up_start + count, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST),
+				up_start,
 				params: params(0),
 				params_all: params(1),
 			});
@@ -803,20 +668,18 @@ mod tests {
 	use super::super::camera::CameraSpec;
 	use super::super::{Renderer, ViewRequest};
 
-	/// A clip's kept occlusion is its frames drawn whole, and the fragment blur's frame (an adapter that
-	/// draws on the CPU, which keeps none) is the compute blur's, byte for byte.
+	/// A clip's kept occlusion is its frames drawn whole, as those of an adapter that keeps none.
 	#[test]
 	fn a_clip_s_kept_occlusion_is_its_frames_drawn_whole() {
 		use std::sync::atomic::Ordering;
-		assert!(!super::compute_blur_of(wgpu::DeviceType::Cpu, None) && super::compute_blur_of(wgpu::DeviceType::DiscreteGpu, None) && super::compute_blur_of(wgpu::DeviceType::IntegratedGpu, None));
-		assert!(super::compute_blur_of(wgpu::DeviceType::Cpu, Some("compute")) && !super::compute_blur_of(wgpu::DeviceType::DiscreteGpu, Some("fragment")));
+		assert!(!super::keeps(wgpu::DeviceType::Cpu) && super::keeps(wgpu::DeviceType::DiscreteGpu) && super::keeps(wgpu::DeviceType::IntegratedGpu));
 		let state = std::env::temp_dir().join(format!("ror-ao-history-test-{}", std::process::id()));
 		std::fs::create_dir_all(&state).unwrap();
 		let gpu = crate::render::test_gpu();
 		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
 		let renderer = Renderer::new(gpu, assets).expect("a renderer");
-		// the compute blur, whatever the adapter the tests draw on (a runner's draws on the CPU)
-		renderer.ao_compute.store(true, Ordering::Relaxed);
+		// kept, whatever the adapter the tests draw on (a runner's draws on the CPU)
+		renderer.ao_keeps.store(true, Ordering::Relaxed);
 		// a floor and a wall, and a block moving along the crease between them, from a still camera
 		let scene_at = |x: f32| {
 			let mut model = crate::scene::build::ModelBuilder::new("Crease");
@@ -846,14 +709,11 @@ mod tests {
 			}
 		}
 		assert!(history.ao.kept.lock().as_ref().is_some_and(|kept| kept.uniform.is_some() && kept.inputs.is_some()), "frames were made from the kept occlusion");
-		assert!(renderer.pipelines.ao_blur_tile_made(), "the compute blur drew them");
-		// the fragment blur: the same frame, whole or as a clip's (which then keeps nothing)
-		renderer.ao_compute.store(false, Ordering::Relaxed);
+		// the same frame, whole or as a clip's (which then keeps nothing)
+		renderer.ao_keeps.store(false, Ordering::Relaxed);
 		let unkept = crate::render::ClipKept::new();
-		let last = last.expect("the frames above");
-		assert!(frame(4.0, None) == last, "the fragment blur's frame is the compute blur's");
-		assert!(frame(4.0, Some(&unkept)) == last, "a clip's frame under the fragment blur is the compute blur's");
-		assert!(unkept.ao.kept.lock().is_none(), "the fragment blur kept an occlusion");
+		assert!(Some(frame(4.0, Some(&unkept))) == last, "a clip's frame without keeping is the kept one's");
+		assert!(unkept.ao.kept.lock().is_none(), "an occlusion was kept");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}

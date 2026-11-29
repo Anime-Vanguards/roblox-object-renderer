@@ -4,8 +4,8 @@ occlusion").
     python tools/analysis/ao_fit.py profiles ao-distance d12.5,d25,d50,d100 0   # wall / open wall beside each bar
     python tools/analysis/ao_fit.py profiles ao-gap ambient,outdoor,sky,sun -24,-16,-8,0,8,16,24
     python tools/analysis/ao_fit.py lines ao-depth d3,d8,d20,d50,d100 [setting]  # the crease's AO along world lines
-    python tools/analysis/ao_fit.py score "depth=1.5e-4,sigma=2"                 # render and score one setting
-    python tools/analysis/ao_fit.py fit radius=33:15:80 depth=1.5e-4:1e-5:5e-4 ...  # Nelder-Mead over settings
+    python tools/analysis/ao_fit.py score "step=2.6,strength=1.2"                 # render and score one setting
+    python tools/analysis/ao_fit.py fit step=2.6:1:5 sine=0.18:0.05:0.5 ...  # Nelder-Mead over settings
 
 The profiles: the wall's radiance (green, through radiance()) beside each black bar over the wall's
 radiance halfway between bars, against the distance in pixels from the bar's dark edge, both sides
