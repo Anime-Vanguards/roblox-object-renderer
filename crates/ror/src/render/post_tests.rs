@@ -53,11 +53,10 @@ fn sum(image: &[f32], rows: std::ops::Range<usize>, columns: std::ops::Range<usi
 	rows.flat_map(|y| columns.clone().map(move |x| (y, x))).map(|(y, x)| image[y * WIDTH + x]).sum()
 }
 
-/// The client's BlurEffect blurs the radiance as x^0.525, not the shown values: at Size 24 a white line 4
-/// px wide keeps 0.58-0.60 of its shown light (ror now 0.69; its blur of the shown values kept all of
-/// it); and under Size 12 it lays a blur of about 4.5 px over the sharp image: at Size 4, 3 px past a white
-/// square's edge pixel the client shows 15 of 255 and ror now 8 (the Gaussian of 0.64 px it drew there
-/// showed 0; the client's halo near an edge is sharper than the fitted mix, open).
+/// The client blurs the root of its light at a quarter of the picture's size and shows its square: at Size 24 a
+/// white line 4 px wide keeps 0.58-0.60 of its shown light; and under Size 12 it lays the blur of Size 8 over the
+/// sharp picture. ror's pictures of such lines and squares are a client's to 0.013 of 255 at Sizes 1-56; here
+/// its 10 of 255 at Size 4, 3 px past a white square's edge pixel.
 #[test]
 fn the_blur_keeps_the_light_of_thin_lines_and_haloes_small_sizes_as_the_client_does() {
 	let post = Post::new();
@@ -77,13 +76,13 @@ fn the_blur_keeps_the_light_of_thin_lines_and_haloes_small_sizes_as_the_client_d
 	let around = |image: &[f32]| sum(image, middle - 40..middle + 40, line_x - 90..line_x + 90);
 	let (blurred, _) = draw(Some(24.0));
 	let kept = around(&blurred) / around(&sharp);
-	assert!((0.5..0.75).contains(&kept), "a 4 px line at Size 24 keeps {kept} of its shown light, the client 0.58-0.60");
+	assert!((0.57..0.61).contains(&kept), "a 4 px line at Size 24 keeps {kept} of its shown light, the client 0.58-0.60");
 	// the square's edge facing the line (the view's +X lies on its left)
 	let (square_x, _) = pixel(&placed, Vec3::new(10.0, 0.0, -0.1));
 	let edge = (square_x..WIDTH).find(|&x| sharp[middle * WIDTH + x] < 100.0).expect("the square's edge");
 	let (small, _) = draw(Some(4.0));
 	let halo = (middle - 20..middle + 20).map(|y| small[y * WIDTH + edge + 3]).sum::<f32>() / 40.0;
-	assert!((4.0..20.0).contains(&halo), "3 px past a white square's edge at Size 4: {halo}, the client 15");
+	assert!((halo - 10.0).abs() <= 0.5, "3 px past a white square's edge at Size 4: {halo}, 10 expected");
 }
 
 /// A sun 30 degrees off the view's axis gives rays of cos 30 degrees beside it, whatever the field of view

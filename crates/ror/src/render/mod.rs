@@ -6096,7 +6096,7 @@ impl Renderer {
 		// SunRays added to the radiance (over the sky only: not on flat or transparent backgrounds); a
 		// graphics quality level below 16 draws no DepthOfField and no SunRays, Blur at every level
 		let depth_of_field = post::depth_of_field(&environment.effects).filter(|_| quality.sun_rays_depth_of_field);
-		let blur = post::blur(&environment.effects, height).map(|blur| post::Blur { sigma: blur.sigma * render_height as f32 / height as f32, ..blur });
+		let blur = post::blur(&environment.effects, (width, height));
 		let sun_rays = post::sun_rays(&environment.effects).filter(|_| request.background == Background::Sky && quality.sun_rays_depth_of_field).and_then(|rays| {
 			let view_proj = camera.view_projection(width as f32 / height as f32);
 			let sun = environment::sun_direction(environment.clock_time, environment.geographic_latitude);
@@ -6513,17 +6513,6 @@ impl Renderer {
 			}
 			_ => lit_view.clone(),
 		};
-		// BlurEffect after the depth of field (both blur the radiance); the bloom reads the scene before the
-		// blur and its glow stays sharp (post-blur size8-bloom: 95.9 % within 2 of 255, 91.6 with the bloom
-		// of the blurred scene)
-		let bloom_source = scene_view.clone();
-		let scene_view = match blur {
-			Some(blur) => {
-				let index = dof_passes.blur(lease, &scene_view, (render_width, render_height), blur, &self.defaults.no_bloom, &self.defaults.empty_shadow);
-				dof_passes.view(index).clone()
-			}
-			None => scene_view,
-		};
 		let rays_view = match (&sun_rays, &scene_depth) {
 			(Some(uniform), Some(scene_depth)) => {
 				let index = dof_passes.sun_rays(lease, uniform, scene_depth, (width, height), &self.defaults.no_bloom);
@@ -6597,7 +6586,7 @@ impl Renderer {
 				bloom_views.push(bloom_target("bloom level", size, HDR_FORMAT));
 				levels.push((bloom_views.len() - 1, size));
 			}
-			bloom_steps.push((step(&bloom_source, None, uniform(false, 0.0)), self.pipelines.get(Key::BloomExtract), 0, "bloom extract"));
+			bloom_steps.push((step(&scene_view, None, uniform(false, 0.0)), self.pipelines.get(Key::BloomExtract), 0, "bloom extract"));
 			let mut previous = 0;
 			for (index, &(level, _)) in levels.iter().enumerate() {
 				bloom_steps.push((step(&bloom_views[previous], None, uniform(index == 0, 0.0)), self.pipelines.get(Key::BloomDown), level, "bloom down"));
@@ -6613,6 +6602,23 @@ impl Renderer {
 			}
 			bloom_output = upper;
 		}
+		// BlurEffect after the depth of field and the bloom: the bloom reads the scene before the blur, the blur
+		// the scene with its glow, and the sharp picture's glow lies under the blurred one's share (a Roblox
+		// client's targets: the quarter-size picture it blurs is the root of the scene's light and the glow's to
+		// 0.03 of its 1023 levels, its display so to 0.04 of 255; 0.81 with the whole glow over both)
+		let mut blur_passes = post::PostPasses::new(&self.post);
+		let scene_view = match blur {
+			Some(blur) => {
+				let exposure = frame.environment[2].max(1e-6);
+				let glow = match bloom_views.get(bloom_output) {
+					Some(level) => (level, bloom::LIGHT_CAP / bloom::LIGHT_AT_CAP / exposure),
+					None => (&self.defaults.no_bloom, 0.0),
+				};
+				let index = blur_passes.blur(lease, &scene_view, (render_width, render_height), supersample, blur, (bloom::LIGHT_CAP / exposure).sqrt(), glow, &self.defaults.no_bloom, &self.defaults.empty_shadow);
+				blur_passes.view(index).clone()
+			}
+			None => scene_view,
+		};
 		let (mut correction, tint) = color_correction(environment);
 		// calibration: the exposed radiance as it is, scaled, without the tone curve
 		let (exposure, tonemapper) = match request.linear_scale {
@@ -6632,7 +6638,8 @@ impl Renderer {
 			}],
 			correction,
 			tint,
-			bloom: [bloom::LIGHT_CAP / bloom::LIGHT_AT_CAP, 0.0, if bloom_on { 1.0 } else { 0.0 }, 0.0],
+			// (a BlurEffect lays its picture over the glow too)
+			bloom: [bloom::LIGHT_CAP / bloom::LIGHT_AT_CAP * (1.0 - blur.map_or(0.0, |blur| blur.share)), 0.0, if bloom_on { 1.0 } else { 0.0 }, 0.0],
 			rays: [if rays_view.is_some() { 1.0 } else { 0.0 }, if nan_check() { 1.0 } else { 0.0 }, 0.0, 0.0],
 		};
 		let resolve_buffer = lease.buffer("resolve params", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&resolve_uniform));
@@ -7057,6 +7064,7 @@ impl Renderer {
 			pass.set_bind_group(0, group, &[]);
 			pass.draw(0..3, 0..1);
 		}
+		blur_passes.encode(&mut encoder, &profile);
 		{
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 				label: Some("resolve"),

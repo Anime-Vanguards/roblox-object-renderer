@@ -1,8 +1,8 @@
 //! Image-space post effects (shaders/post.wgsl, sun_rays.wgsl; notes/render.md "Post effects"):
-//! DepthOfFieldEffect and BlurEffect blur the scene's radiance before the bloom, SunRaysEffect adds
-//! to it from a quarter of the resolution. Every blur runs on a level boxed down
-//! until its sigma is at most [`MAX_SIGMA`] texels and is read back bilinearly, so no pass takes many
-//! taps a pixel however large the render (long passes can reset the driver).
+//! DepthOfFieldEffect blurs the scene's radiance before the bloom, BlurEffect the scene with its glow at a
+//! quarter of the picture's size, SunRaysEffect adds to it from a quarter of the resolution. The depth of field's
+//! blurs run on a level boxed down until their sigma is at most [`MAX_SIGMA`] texels and are read back bilinearly,
+//! so no pass takes many taps a pixel however large the render (long passes can reset the driver).
 
 use bytemuck::{Pod, Zeroable};
 
@@ -16,40 +16,11 @@ const MAX_SIGMA: f32 = 4.0;
 /// Studio's capture viewport height, where the effects' sizes were measured.
 const REFERENCE_HEIGHT: f32 = 1116.0;
 
-/// BlurEffect (a Roblox client, fixtures/post-effects.luau "blur": white lines 1-8 px wide, squares
-/// 1-32 px and 6-stud squares of grays 50-255, Sizes 0-64 at 558, 1116 and 1674 px tall) blurs the
-/// scene's radiance before the bloom and the tone curve, as x^0.525 (BLUR_POWER in post.wgsl: gray
-/// squares' edges fall to 0.32 of a gray 50 square's shown value and 0.55 of a white one's halfway,
-/// where a blur of shown values gives 0.5 for both; a power of the shown value misses by 1.3-3.8 of
-/// 255, of x^0.525 by 0.3-0.7): thin lines and dots keep 0.4-0.6 of their shown light at Size 56,
-/// bright squares gain 8 %. Per Size: (Size, sigma px at 1116 px, the blurred image's share, its
-/// gain). Under Size 12 the client lays a blur of about 4.5 px over the sharp image by a share that
-/// grows with Size (a sharp core in a halo; one Gaussian misses by 0.4-0.9 of 255 more); from 12 one
-/// Gaussian; past 48 a little of its light is lost; Size 64 draws as 56. The sigmas scale with the
-/// view's height (Size 24: 11.3 / 12.3 / 11.3 px a 1116 px height at 1116 / 558 / 1674 px), but
-/// stop near BLUR_MAX_SIGMA px (Size 48 and 56 at 1674 px: 30.4 and 32.6).
-const BLUR: [(f32, f32, f32, f32); 19] = [
-	(0.0, 4.5, 0.0, 1.0),
-	(1.0, 4.5, 0.074, 1.0),
-	(2.0, 4.57, 0.145, 1.0),
-	(3.0, 4.55, 0.218, 1.0),
-	(4.0, 4.53, 0.298, 1.0),
-	(5.0, 4.41, 0.387, 1.0),
-	(6.0, 4.42, 0.482, 1.0),
-	(7.0, 4.29, 0.604, 1.0),
-	(8.0, 4.31, 0.686, 1.0),
-	(10.0, 5.24, 0.861, 1.0),
-	(12.0, 6.16, 1.0, 1.0),
-	(14.0, 7.01, 1.0, 1.0),
-	(16.0, 7.93, 1.0, 1.0),
-	(20.0, 9.72, 1.0, 1.0),
-	(24.0, 11.28, 1.0, 1.0),
-	(32.0, 15.29, 1.0, 0.997),
-	(40.0, 18.53, 1.0, 0.994),
-	(48.0, 22.73, 1.0, 0.979),
-	(56.0, 25.6, 1.0, 0.970),
-];
-const BLUR_MAX_SIGMA: f32 = 33.0;
+/// BlurEffect's kernels, [the most sigma (texels of the quarter-size picture) it serves, its radius]: read in a
+/// Roblox client's targets, its Gaussian cut there (0.94 to 2; 1.18, 1.25, 1.33, 1.41 to 4; 1.88-2.92 to 6; 3.76,
+/// 4.0, 4.7 to 10; 5.65-9.3 to 14)
+const BLUR_RADII: [(f32, u32); 4] = [(1.0, 2), (1.5, 4), (3.0, 6), (5.0, 10)];
+const BLUR_RADIUS_LARGEST: u32 = 14;
 
 /// DepthOfFieldEffect's largest blur and its middle level (sigma px at 1116 px; post-depth: the far
 /// checkers stop growing at 6.1-6.6 px).
@@ -131,8 +102,8 @@ enum Pass {
 	Dof,
 	/// A premultiplied layer (the level binding) over the source
 	Over,
-	/// BlurEffect: the scene into the blur's space, and back with the blurred level laid over it
-	BlurIn,
+	/// BlurEffect: the scene at a quarter of its size, and back with the blurred level laid over it
+	BlurDown,
 	BlurOut,
 	SunRays,
 }
@@ -208,7 +179,7 @@ impl PostPipelines {
 				Pass::Radiance => "fs_post_radiance",
 				Pass::Dof => "fs_post_dof",
 				Pass::Over => "fs_post_over",
-				Pass::BlurIn => "fs_post_blur_in",
+				Pass::BlurDown => "fs_post_blur_down",
 				Pass::BlurOut => "fs_post_blur_out",
 				Pass::SunRays => "fs_sun_rays",
 			};
@@ -303,30 +274,27 @@ pub fn sun_rays_uniform((intensity, spread): (f32, f32), sun: glam::Vec3, view_p
 	})
 }
 
-/// What a BlurEffect does to a view ([`BLUR`]): a Gaussian of `sigma` view pixels, laid over the sharp
-/// image by `share` and scaled by `gain`, in the blur's space.
+/// What a BlurEffect does to a view: the scene's √x at a quarter of the picture's size through a Gaussian of
+/// `sigma` of its texels, cut at `radius`, laid over the sharp picture by `share` in radiance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Blur {
 	pub sigma: f32,
+	pub radius: u32,
 	pub share: f32,
-	pub gain: f32,
 }
 
-/// The scene's BlurEffect for a view `height` pixels tall (the largest Size of the scene's
-/// BlurEffects: two of Size 8 blur as one, post-blur "two"), None without one.
-pub fn blur(effects: &[PostEffect], height: u32) -> Option<Blur> {
-	let size = effects.iter().filter_map(|effect| if let PostEffect::Blur { size } = effect { Some(*size) } else { None }).reduce(f32::max)?;
-	let size = size.clamp(0.0, BLUR[BLUR.len() - 1].0);
-	let (_, mut sigma, mut share, mut gain) = BLUR[BLUR.len() - 1];
-	for pair in BLUR.windows(2) {
-		let ((s0, sigma0, share0, gain0), (s1, sigma1, share1, gain1)) = (pair[0], pair[1]);
-		if size <= s1 {
-			let t = (size - s0) / (s1 - s0);
-			(sigma, share, gain) = (sigma0 + (sigma1 - sigma0) * t, share0 + (share1 - share0) * t, gain0 + (gain1 - gain0) * t);
-			break;
-		}
-	}
-	(share > 0.0).then(|| Blur { sigma: (sigma * height as f32 / REFERENCE_HEIGHT).min(BLUR_MAX_SIGMA), share, gain })
+/// The scene's BlurEffect for a picture of `width` x `height` pixels (the largest Size of the scene's
+/// BlurEffects: two of Size 8 blur as one, post-blur "two"), None without one. Read in a Roblox client (0.747,
+/// quality 21) from what its passes write (Sizes 1-56 at 1644 x 1116, 2-56 at 800 x 450 and 2560 x 1440): sigma
+/// is Size / 8 quarter-size texels, Sizes under 8 as 8, in a picture as large as 1920 x 1080 (by the root of its
+/// area; 0.1176 Size at 1644 x 1116, 0.0521 at 800 x 450, 0.1667 at 2560 x 1440, this gives 0.1176, 0.0521 and
+/// 0.1667), and the blurred picture's share Size / 12, at most 1 (0.083, 0.167, 0.250, 0.334, 0.500 and 0.666 at
+/// 1, 2, 3, 4, 6 and 8).
+pub fn blur(effects: &[PostEffect], (width, height): (u32, u32)) -> Option<Blur> {
+	let size = effects.iter().filter_map(|effect| if let PostEffect::Blur { size } = effect { Some(*size) } else { None }).reduce(f32::max)?.clamp(0.0, 56.0);
+	let sigma = size.max(8.0) / 8.0 * (width.max(1) as f32 * height.max(1) as f32).sqrt() / 1440.0;
+	let radius = BLUR_RADII.iter().find(|(most, _)| sigma <= *most).map_or(BLUR_RADIUS_LARGEST, |(_, radius)| *radius);
+	(size > 0.0).then(|| Blur { sigma, radius, share: (size / 12.0).min(1.0) })
 }
 
 /// The steps what blends takes its far blur in (render::mod: one layer each that a frame uses).
@@ -433,16 +401,25 @@ impl<'a> PostPasses<'a> {
 		(vertical, texels)
 	}
 
-	/// BlurEffect on `color` (the scene's premultiplied √x, `size` render pixels; `blur` with its sigma in
-	/// render pixels), into a new target of the same kind; returns its index.
-	pub fn blur(&mut self, lease: &Lease, color: &wgpu::TextureView, size: (u32, u32), blur: Blur, filler: &wgpu::TextureView, depth: &wgpu::TextureView) -> usize {
-		let space = self.target(lease, "blur space", size, HDR_FORMAT);
-		self.pass(lease, self.pipelines.pipeline(Pass::BlurIn), color, PostUniform::default(), filler, filler, depth, space);
-		let input = self.views[space].clone();
-		let (blurred, texels) = self.gaussian(lease, &input, size, blur.sigma, filler, depth, "blur level");
-		let level = self.views[blurred].clone();
+	/// BlurEffect on `color` (the scene's premultiplied √x, `size` render pixels, `supersample` a picture
+	/// pixel's side; `cap` the most its channels hold) with the `glow` over it (the bloom's first level and what
+	/// its light is of the scene's), into a new target of the same kind without the glow's own share; returns its
+	/// index.
+	#[allow(clippy::too_many_arguments)]
+	pub fn blur(&mut self, lease: &Lease, color: &wgpu::TextureView, size: (u32, u32), supersample: u32, blur: Blur, cap: f32, glow: (&wgpu::TextureView, f32), filler: &wgpu::TextureView, depth: &wgpu::TextureView) -> usize {
+		let quarter = ((size.0 / supersample / 4).max(1), (size.1 / supersample / 4).max(1));
+		let small = self.target(lease, "blur quarter", quarter, HDR_FORMAT);
+		self.pass(lease, self.pipelines.pipeline(Pass::BlurDown), color, PostUniform { blur: [cap, glow.1, 0.0, 0.0], texels: [supersample as f32, 0.0, 0.0, 0.0], ..Default::default() }, color, glow.0, depth, small);
+		let mut level = small;
+		for direction in [0.0, 1.0] {
+			let target = self.target(lease, "blur level", quarter, HDR_FORMAT);
+			let input = self.views[level].clone();
+			self.pass(lease, self.pipelines.pipeline(Pass::Blur), &input, PostUniform { blur: [blur.sigma, direction, blur.radius as f32, 0.0], ..Default::default() }, filler, filler, depth, target);
+			level = target;
+		}
+		let blurred = self.views[level].clone();
 		let output = self.target(lease, "blurred", size, HDR_FORMAT);
-		self.pass(lease, self.pipelines.pipeline(Pass::BlurOut), color, PostUniform { blur: [blur.share, blur.gain, 0.0, 0.0], texels: [texels, 0.0, 0.0, 0.0], ..Default::default() }, &level, filler, depth, output);
+		self.pass(lease, self.pipelines.pipeline(Pass::BlurOut), color, PostUniform { blur: [blur.share, 0.0, 0.0, 0.0], ..Default::default() }, &blurred, filler, depth, output);
 		output
 	}
 
@@ -623,5 +600,23 @@ mod tests {
 		assert!(near.abs_diff(sharp) <= 1, "a near-only field leaves it sharp before the far backdrop: {near} ramp pixels against {sharp}");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// What a client's passes show: the blur's sigma (texels of the quarter-size picture) and radius by Size and
+	/// picture, and its share; several BlurEffects blur as the largest.
+	#[test]
+	fn a_blur_goes_by_its_size_and_the_pictures() {
+		let of = |sizes: &[f32], picture: (u32, u32)| super::blur(&sizes.iter().map(|&size| PostEffect::Blur { size }).collect::<Vec<_>>(), picture);
+		let picture = (1644, 1116);
+		for (size, sigma, radius, share) in [(1.0f32, 0.94f32, 2u32, 0.083f32), (2.0, 0.94, 2, 0.167), (4.0, 0.94, 2, 0.334), (8.0, 0.94, 2, 0.666), (12.0, 1.41, 4, 1.0), (16.0, 1.88, 6, 1.0), (24.0, 2.82, 6, 1.0), (32.0, 3.76, 10, 1.0), (40.0, 4.7, 10, 1.0), (48.0, 5.65, 14, 1.0), (56.0, 6.58, 14, 1.0)] {
+			let blur = of(&[size], picture).expect("a blur");
+			assert!((blur.sigma - sigma).abs() < 0.01 && blur.radius == radius && (blur.share - share).abs() < 0.001, "Size {size}: {blur:?}");
+		}
+		assert!((of(&[24.0], (800, 450)).expect("a blur").sigma - 1.25).abs() < 0.01);
+		assert!((of(&[24.0], (2560, 1440)).expect("a blur").sigma - 4.0).abs() < 0.01);
+		assert_eq!(of(&[8.0, 24.0, 4.0], picture), of(&[24.0], picture));
+		assert_eq!(of(&[200.0], picture), of(&[56.0], picture));
+		assert_eq!(of(&[0.0], picture), None);
+		assert_eq!(of(&[], picture), None);
 	}
 }

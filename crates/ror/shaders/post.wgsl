@@ -4,7 +4,8 @@
 
 struct PostParams {
 	// x Gaussian sigma in input texels, y direction (0 horizontal, 1 vertical), z kernel radius;
-	// fs_post_blur_out: x the blurred level's share, y its gain
+	// fs_post_blur_down: x the most a channel holds, y what a glow's light is of the scene's; fs_post_blur_out:
+	// x the blurred level's share
 	blur: vec4<f32>,
 	// depth of field: x FocusDistance, y InFocusRadius, z FarIntensity, w NearIntensity
 	focus: vec4<f32>,
@@ -12,7 +13,7 @@ struct PostParams {
 	// sigma, z the middle level's sigma, w the widest level's sigma (render pixels)
 	lens: vec4<f32>,
 	// x, y, w the middle, widest and near levels' texel sizes in render pixels (x alone: the blurred
-	// level's in fs_post_over and fs_post_blur_out); z the box factor of fs_post_radiance
+	// level's in fs_post_over, the supersamples a pixel's side in fs_post_blur_down); z the box factor of fs_post_radiance
 	texels: vec4<f32>,
 }
 
@@ -56,30 +57,39 @@ fn fs_post_blur(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	return sum / total;
 }
 
-// BlurEffect's space: a Roblox client blurs the scene's radiance as x^0.525 (render::post::BLUR), which
-// is the scene target's √x to the power 1.05
-const BLUR_POWER: f32 = 1.05;
-
-fn blur_space(texel: vec4<f32>) -> vec4<f32> {
-	let straight = select(vec3<f32>(0.0), texel.rgb / texel.a, texel.a > 1e-5);
-	return vec4<f32>(pow(max(straight, vec3<f32>(0.0)), vec3<f32>(BLUR_POWER)) * texel.a, texel.a);
-}
-
-// The scene target (premultiplied √x) in the blur's space, premultiplied
+// BlurEffect as a Roblox client's passes make it (render::post `Blur`; notes/render.md "Post effects"). First
+// the scene target (premultiplied √x, what a channel can hold: post.blur.x) at a quarter of the picture's size:
+// each texel the mean of the 4 x 4 pixels round it (of their supersamples, texels.x a pixel's side), by its share
+// of the picture where the size does not divide, then with the glow there (the bloom's first level, `level_wide`,
+// times post.blur.y) over it in light
 @fragment
-fn fs_post_blur_in(input: FullscreenOutput) -> @location(0) vec4<f32> {
-	return blur_space(textureLoad(source, vec2<i32>(input.clip.xy), 0));
+fn fs_post_blur_down(input: FullscreenOutput) -> @location(0) vec4<f32> {
+	let taps = i32(post.texels.x) * 2;
+	let texel = 1.0 / vec2<f32>(textureDimensions(level_mid));
+	let size = max(floor(vec2<f32>(textureDimensions(level_mid)) / (post.texels.x * 4.0)), vec2<f32>(1.0));
+	let middle = input.clip.xy / size;
+	var sum = vec4<f32>(0.0);
+	for (var y = 0; y < taps; y++) {
+		for (var x = 0; x < taps; x++) {
+			// between four pixels: their mean
+			let at = (vec2<f32>(f32(x), f32(y)) * 2.0 - f32(taps) + 1.0) * texel;
+			let value = textureSampleLevel(level_mid, post_sampler, middle + at, 0.0);
+			sum += vec4<f32>(min(value.rgb, vec3<f32>(post.blur.x)), value.a);
+		}
+	}
+	let mean = sum / f32(taps * taps);
+	let glow = textureSampleLevel(level_wide, post_sampler, middle, 0.0).rgb * post.blur.y;
+	return vec4<f32>(min(sqrt(mean.rgb * mean.rgb + glow), vec3<f32>(post.blur.x)), mean.a);
 }
 
-// The blurred level (`level_mid`, its texels texels.x render pixels, read back bilinearly) laid over the
-// sharp scene by its share (post.blur.x) and scaled by its gain (post.blur.y), back to premultiplied √x
+// The blurred quarter (`level_mid`, read back bilinearly) over the sharp scene by its share (post.blur.x), in
+// radiance (the blur itself is of its square root), back to premultiplied √x
 @fragment
 fn fs_post_blur_out(input: FullscreenOutput) -> @location(0) vec4<f32> {
-	let sharp = blur_space(textureLoad(source, vec2<i32>(input.clip.xy), 0));
-	let level = textureSampleLevel(level_mid, post_sampler, input.clip.xy / (vec2<f32>(textureDimensions(level_mid)) * post.texels.x), 0.0);
-	let mixed = mix(sharp, vec4<f32>(level.rgb * post.blur.y, level.a), post.blur.x);
-	let straight = select(vec3<f32>(0.0), mixed.rgb / mixed.a, mixed.a > 1e-5);
-	return vec4<f32>(pow(max(straight, vec3<f32>(0.0)), vec3<f32>(1.0 / BLUR_POWER)) * mixed.a, mixed.a);
+	let sharp = textureLoad(source, vec2<i32>(input.clip.xy), 0);
+	let blurred = textureSampleLevel(level_mid, post_sampler, input.clip.xy / vec2<f32>(textureDimensions(source)), 0.0);
+	let mixed = mix(vec4<f32>(sharp.rgb * sharp.rgb, sharp.a), vec4<f32>(blurred.rgb * blurred.rgb, blurred.a), post.blur.x);
+	return vec4<f32>(sqrt(mixed.rgb), mixed.a);
 }
 
 // Depth of field (post-depth: checkers 5-160 studs away under ten settings; the blur is of the
