@@ -457,8 +457,16 @@ pub fn generate_tangents(vertices: &mut [Vertex], indices: &[u32]) {
 	}
 }
 
+/// A vertex normal as a Roblox client's vertex buffers hold it: signed bytes, 127 to 1, each component to the
+/// nearest (0.747: 1,440 quads of one mesh with normals of their own under the sun alone, its scene target's
+/// light 0.0006 of the light's cosine off these, 0.0020 off the file's).
+fn stored_normal(normal: [f32; 3]) -> [f32; 3] {
+	normal.map(|component| (component * 127.0).round().clamp(-127.0, 127.0) / 127.0)
+}
+
 /// Converts a decoded mesh asset: UVs to a top-left origin (1.x meshes store them bottom-up), zero
-/// normals replaced by the adjacent faces' normal, tangents generated when the file's are unusable.
+/// normals replaced by the adjacent faces' normal, normals as a client stores them, tangents generated when
+/// the file's are unusable.
 pub fn from_mesh(mesh: &ror_mesh::Mesh) -> CpuMesh {
 	let count = mesh.vertex_count();
 	let flip_v = mesh.uv_v_flipped();
@@ -478,9 +486,29 @@ pub fn from_mesh(mesh: &ror_mesh::Mesh) -> CpuMesh {
 	}
 	let indices: Vec<u32> = mesh.indices.iter().map(|&index| index.min(count.saturating_sub(1) as u32)).collect();
 	repair_normals(&mut vertices, &indices);
+	for vertex in &mut vertices {
+		vertex.normal = stored_normal(vertex.normal);
+	}
 	if mesh.tangents.len() != count || !ror_mesh::validate::tangents_usable(mesh) || flip_v {
 		generate_tangents(&mut vertices, &indices);
 	}
 	let lods = if mesh.lods.is_empty() { vec![0..indices.len() as u32] } else { mesh.lods.clone() };
 	CpuMesh { vertices, indices, lods, bounds: (Vec3::ZERO, Vec3::ZERO), high_quality: mesh.high_quality_lods }.finish()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A mesh's normals are drawn as a client's vertex buffers hold them: signed bytes of 127.
+	#[test]
+	fn a_mesh_s_normals_are_stored_in_signed_bytes() {
+		assert_eq!(stored_normal([0.0, 1.0, 0.0]), [0.0, 1.0, 0.0]);
+		assert_eq!(stored_normal([0.6, -0.8, 0.0]), [76.0 / 127.0, -102.0 / 127.0, 0.0]);
+		assert_eq!(stored_normal([0.0039, -0.004, -1.0]), [0.0, -1.0 / 127.0, -1.0]);
+		let mut mesh = ror_mesh::decode_mesh(&crate::render::vertex_colour_tests::quad_mesh([255; 4])).expect("a mesh");
+		mesh.normals[0] = [0.6, -0.8, 0.0];
+		let drawn = from_mesh(&mesh);
+		assert_eq!((drawn.vertices[0].normal, drawn.vertices[1].normal), ([76.0 / 127.0, -102.0 / 127.0, 0.0], [0.0, 0.0, -1.0]));
+	}
 }
