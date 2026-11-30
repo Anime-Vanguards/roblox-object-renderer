@@ -752,7 +752,8 @@ fn finish_walk(document: &Document, scene: &mut Scene, mut part_indices: FastMap
 	if !invisible_glass.is_empty() {
 		for &referent in &any_highlights {
 			for adorned in adorned_parts(document, referent) {
-				if let Some(part) = invisible_glass.remove(&adorned) {
+				// (not a character's: read_highlight)
+				if let Some(part) = invisible_glass.remove(&adorned).filter(|part| !part.in_character) {
 					part_indices.insert(adorned, scene.parts.len());
 					scene.kept_glass.push(scene.parts.len());
 					scene.parts.push(Arc::new(part));
@@ -823,12 +824,19 @@ fn adorned_parts(document: &Document, referent: Ref) -> Vec<Ref> {
 /// [`super::OPAQUE_TRANSPARENCY`] takes none (vfx-highlight-transparent: gray cubes at 0.015 to 0.99,
 /// AlwaysOnTop and Occluded, show neither fill nor outline, Glass ones at any Transparency both; a
 /// Model's cube at 0.5 is left out of its outline; vfx-parity's half-transparent parts showed none).
+/// A part of a Humanoid's model ([`Part::in_character`]) takes it at any Transparency under 1, of any
+/// Material, and none at 1, Glass too (fixtures/character-transparency.luau "hl" in a 0.747 client: Parts,
+/// MeshParts, Heads, Handles, R6 and R15, the HumanoidRootPart itself, under a Model's Highlight, their own
+/// and an AlwaysOnTop one, filled and outlined from 0.015 to 0.999, under a texture of alpha 0 too).
 fn read_highlight(document: &Document, referent: Ref, part_indices: &FastMap<Ref, usize>, scene_parts: &[Arc<Part>]) -> Option<Highlight> {
 	let instance = document.dom.get_by_ref(referent)?;
 	let mut parts: Vec<usize> = adorned_parts(document, referent)
 		.into_iter()
 		.filter_map(|adorned| part_indices.get(&adorned).copied())
-		.filter(|&index| !scene_parts[index].shadow_only && (scene_parts[index].transparency <= super::OPAQUE_TRANSPARENCY || scene_parts[index].material == GLASS))
+		.filter(|&index| {
+			let part = &scene_parts[index];
+			!part.shadow_only && if part.in_character { part.transparency < 1.0 } else { part.transparency <= super::OPAQUE_TRANSPARENCY || part.material == GLASS }
+		})
 		.collect();
 	if parts.is_empty() {
 		return None;

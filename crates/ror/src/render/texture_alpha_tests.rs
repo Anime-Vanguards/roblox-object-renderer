@@ -321,3 +321,72 @@ fn a_characters_parts_cut_their_shadow_by_their_texture_past_0() {
 	let (dark, _) = split(&none, &opaque, &draw(Some((Kind::MeshPart, Some(&zero), 0.00001, false)), Holder::Alone));
 	assert!(dark > 0.95, "a MeshPart alone at alpha 0, Transparency 0.00001: {dark} of the card's shadow dark; all of it expected");
 }
+
+/// In a ViewportFrame's world a part's own texture's alpha is its coverage at any Transparency over 0, a part alone
+/// too, where in the world it keeps the stored colour up to 0.01 (fixtures/character-transparency.luau "viewport" in
+/// a Roblox 0.747 client: a MeshPart's and a SpecialMesh's image of alpha 0 show the stored colour at 0 and the
+/// frame's background at 0.005 and 0.01). ror kept the world's rule there.
+#[test]
+fn a_viewport_frames_parts_take_their_texture_alpha_past_0() {
+	let kit = Kit::new("viewport");
+	let size = 32u32;
+	let background = [0.0, 150.0 / 255.0, 0.0];
+	let request = ViewRequest { width: size, height: size, camera: CameraSpec::LookAt { eye: [0.0, 0.0, -10.0], target: [0.0; 3], fov: 20.0 }, background: Background::Frame { color: background, alpha: 1.0 }, bloom: false, ..Default::default() };
+	let draw = |kind: Kind, texture: &str, transparency: f32| -> [f32; 3] {
+		let mut model = ModelBuilder::new("Model");
+		kit.card(&mut model, kind, Some(texture), transparency, Affine3A::IDENTITY, false);
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		scene.in_viewport_frame(crate::scene::environment::ViewportLighting { ambient: Vec3::ONE, light_color: Vec3::ZERO, light_direction: Vec3::NEG_Z, sky: None });
+		let pixels = kit.render(&scene, &request);
+		let index = ((size / 2 * size + size / 2) * 3) as usize;
+		[pixels[index], pixels[index + 1], pixels[index + 2]]
+	};
+	let same = |label: &str, got: [f32; 3], want: [f32; 3]| assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() <= 2.0), "{label}: {got:?}, expected {want:?}");
+	let frame = [0.0, 150.0, 0.0];
+	let (zero, opaque) = (kit.map(0, 0), kit.map(255, 255));
+	for kind in [Kind::MeshPart, Kind::SpecialMesh] {
+		let name = if kind == Kind::MeshPart { "MeshPart" } else { "SpecialMesh" };
+		let solid = draw(kind, &opaque, 0.0);
+		assert!((solid[0] - frame[0]).abs() > 30.0, "{name}: the opaque texture drawn {solid:?} over the frame");
+		same(&format!("{name}, alpha 0 at Transparency 0"), draw(kind, &zero, 0.0), solid);
+		for transparency in [0.005, 0.01] {
+			same(&format!("{name}, alpha 0 at Transparency {transparency}"), draw(kind, &zero, transparency), frame);
+		}
+	}
+}
+
+/// Under a SurfaceAppearance in AlphaMode Transparency a MeshPart's vertex alpha cuts its shadow at Transparency 0
+/// too, though its colour takes it only past scene::OPAQUE_TRANSPARENCY; in Overlay it casts whole there
+/// (fixtures/character-transparency.luau "vs" in a Roblox 0.747 client: the quad's cells at vertex alpha 64 and 0
+/// under an opaque map cast nothing at 0 and 0.005 in Transparency, all four in Overlay). ror cast it whole.
+#[test]
+fn a_surface_appearances_transparency_cuts_its_shadow_by_the_vertex_alpha_at_0() {
+	let kit = Kit::new("sa-vertex-alpha");
+	let opaque_map = kit.map(255, 255);
+	let draw = |card: Option<(Kind, Option<u32>)>| {
+		let (mut scene, request) = shadow_scene(&kit, card.map(|(kind, _)| (kind, None, 0.0, false)), false);
+		if let Some((_, Some(mode))) = card {
+			let card = scene.parts.iter().position(|part| part.path.ends_with("Card")).unwrap();
+			let part = Arc::make_mut(&mut scene.parts[card]);
+			part.surface_appearance = Some(crate::scene::SurfaceAppearance {
+				color_map: Some(opaque_map.clone()),
+				normal_map: None,
+				metalness_map: None,
+				roughness_map: None,
+				texture_pack: None,
+				alpha_mode: mode,
+				color: Vec3::ONE,
+				emissive_mask: None,
+				emissive_strength: 1.0,
+				emissive_tint: Vec3::ONE,
+			});
+		}
+		kit.render(&scene, &request)
+	};
+	let none = draw(None);
+	let opaque = draw(Some((Kind::MeshPart, None)));
+	let (_, lit) = split(&none, &opaque, &draw(Some((Kind::Clear, Some(1)))));
+	assert!(lit > 0.95, "vertex alpha 0 under an opaque map in AlphaMode Transparency, Transparency 0: {lit} of the card's shadow lit; all of it expected");
+	let (dark, _) = split(&none, &opaque, &draw(Some((Kind::Clear, Some(0)))));
+	assert!(dark > 0.95, "vertex alpha 0 under an opaque map in AlphaMode Overlay, Transparency 0: {dark} of the card's shadow dark; all of it expected");
+}

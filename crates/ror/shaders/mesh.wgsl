@@ -1638,7 +1638,11 @@ fn vs_shadow_cutout(input: VertexInput, @builtin(instance_index) instance_index:
 // 65 of 255 casts the full shadow and 64 none, 81 and 80 at Transparency 0.2, 92 and 91 at 0.3, 129 and
 // 128 at 0.5, 215 and 214 at 0.7: one cut at 0.252 of opacity, where Transparency alone cuts at 0.748);
 // a MeshPart's or SpecialMesh's own texture the same past scene::OPAQUE_TRANSPARENCY, and there a MeshPart's
-// vertex alpha multiplies in (TEX_VERTEX_ALPHA), its material pack's alpha never (fixtures/texture-alpha.luau)
+// vertex alpha multiplies in (TEX_VERTEX_ALPHA), its material pack's alpha never (fixtures/texture-alpha.luau).
+// Under a SurfaceAppearance in AlphaMode Transparency the vertex alpha multiplies in at any Transparency, 0
+// included, though its colour takes it only past the opaque Transparency (fixtures/character-transparency.luau
+// "vs" in a 0.747 client: the quad's cells at alpha 255 / 128 / 64 / 0 under an opaque map cast the first two
+// alone at 0 and 0.005, where they all draw opaque; in Overlay, and untextured, all four cast there)
 const SHADOW_CUT_OPACITY: f32 = 0.252;
 
 // The cut reads the colour map's alpha two levels finer than the shadow map's texels pick (as far as level
@@ -1658,7 +1662,7 @@ fn fs_shadow_cutout(input: ShadowCutoutOutput) {
 	let dy = dpdy(input.uv) * SHADOW_CUT_SHARPEN;
 	let flags = instances[input.instance].flags.y;
 	let map = select(studio_mips(color_map, material_info.sizes[0].xy, input.uv, dx, dy).a, 1.0, (flags & TEX_MATERIAL) != 0u);
-	let alpha = map * select(1.0, input.vertex_alpha, (flags & TEX_VERTEX_ALPHA) != 0u);
+	let alpha = map * select(1.0, input.vertex_alpha, (flags & (TEX_VERTEX_ALPHA | TEX_ALPHA_TRANSPARENCY)) != 0u);
 	if (alpha * instances[input.instance].texture.z <= SHADOW_CUT_OPACITY) {
 		discard;
 	}

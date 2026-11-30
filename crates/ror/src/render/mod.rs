@@ -5140,8 +5140,11 @@ impl Renderer {
 			// Transparency up to 0.01 draws opaque, in the ambient occlusion too (ao-transparency: bars at
 			// 0.005 and 0.01 show none of the black panel behind them, 182.3 of 255 as at 0, and occlude
 			// and take the occlusion; from 0.015 they blend, 180.3, and do neither); a part of a Humanoid's model
-			// only at 0 (scene::opaque_transparency)
-			let transparency = if part.transparency <= crate::scene::opaque_transparency(part) { 0.0 } else { part.transparency };
+			// only at 0 (scene::opaque_transparency), and in a ViewportFrame's world every part only at 0
+			// (fixtures/character-transparency.luau "viewport" in a 0.747 client: a MeshPart's and a SpecialMesh's
+			// own texture of alpha 0 or 128, alone, shows the frame behind it at 0.005 and 0.01, as past 0.015)
+			let opaque = if context.viewport { 0.0 } else { crate::scene::opaque_transparency(part) };
+			let transparency = if part.transparency <= opaque { 0.0 } else { part.transparency };
 			// a MeshPart's or SpecialMesh's own texture (TextureID, TextureContent, TextureId: part_material), not
 			// a SurfaceAppearance's map, a material's pack or a body part's composite
 			let part_texture = part.surface_appearance.is_none() && flags & TEX_COLOR != 0 && flags & (TEX_MATERIAL | TEX_ALPHA_OVERLAY | TEX_ALPHA_TRANSPARENCY | TEX_ALPHA_TINTMASK) == 0;

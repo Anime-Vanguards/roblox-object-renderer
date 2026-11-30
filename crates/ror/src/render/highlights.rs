@@ -365,6 +365,64 @@ mod tests {
 
 		let _ = std::fs::remove_dir_all(&state);
 	}
+
+	/// A part of a Humanoid's model takes a Highlight at any Transparency under 1 and none at 1, Glass too; a part
+	/// alone none past scene::OPAQUE_TRANSPARENCY, an invisible Glass one at 1 (fixtures/character-transparency.luau
+	/// "hl" in a Roblox 0.747 client: a character's cards filled from 0.015 to 0.999, the HumanoidRootPart itself
+	/// too; its Glass card at 1 not, where a Glass part alone is). ror filled a character's parts only up to 0.0125,
+	/// and its invisible Glass.
+	#[test]
+	fn a_characters_parts_take_a_highlight_under_transparency_1() {
+		use glam::{Affine3A, Vec3};
+
+		use crate::render::camera::CameraSpec;
+		use crate::render::{Background, Renderer, ViewRequest};
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use rbx_dom_weak::InstanceBuilder;
+
+		let state = std::env::temp_dir().join(format!("ror-character-highlight-test-{}", std::process::id()));
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		// a card 3 studs across before a green wall, alone or in a character, under a Highlight filled blue: whether the
+		// card's middle is the fill
+		let filled = |name: &str, held: bool, transparency: f32, glass: bool| {
+			let mut model = ModelBuilder::new("Highlighted");
+			let part = model.part(&PartSpec { name: name.into(), size: Vec3::new(3.0, 3.0, 0.5), color: [220, 40, 40], material: if glass { crate::scene::extract::GLASS } else { 256 }, transparency, ..Default::default() });
+			// the Highlight's Model holds the card (in its character) and not the wall
+			let lit = model.child(model.model, InstanceBuilder::new("Model").with_name("Lit"));
+			model.child(lit, InstanceBuilder::new("Highlight").with_property("FillColor", rbx_dom_weak::types::Color3::new(0.0, 0.0, 1.0)).with_property("FillTransparency", 0.0f32).with_property("OutlineTransparency", 1.0f32).with_property("DepthMode", rbx_dom_weak::types::Enum::from_u32(1)));
+			let holder = if held {
+				let character = model.child(lit, InstanceBuilder::new("Model").with_name("Avatar"));
+				model.child(character, InstanceBuilder::new("Humanoid"));
+				character
+			} else {
+				lit
+			};
+			model.dom.transfer_within(part, holder);
+			model.part(&PartSpec { name: "Wall".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, -5.0)), size: Vec3::new(20.0, 20.0, 1.0), color: [40, 150, 40], material: 272, ..Default::default() });
+			let scene = crate::scene::extract::extract(&model.into_document());
+			let size = 32u32;
+			let view = ViewRequest { width: size, height: size, msaa: 1, bloom: false, background: Background::Color([0.0; 3]), camera: CameraSpec::LookAt { eye: [0.0, 0.0, 20.0], target: [0.0; 3], fov: 20.0 }, ..Default::default() };
+			let (images, _) = renderer.render(&scene, std::slice::from_ref(&view)).expect("a render");
+			let at = ((size / 2 * size + size / 2) * 4) as usize;
+			images[0].rgba[at..at + 3] == [0, 0, 255]
+		};
+		// (name, in a character, Transparency, Glass, filled)
+		let cards = [
+			("Card", false, 0.5, false, false),
+			("Card", true, 0.5, false, true),
+			("Card", true, 0.999, false, true),
+			("HumanoidRootPart", true, 0.75, false, true),
+			("Card", true, 1.0, false, false),
+			("Card", true, 1.0, true, false),
+			("Card", false, 1.0, true, true),
+		];
+		for (name, held, transparency, glass, expected) in cards {
+			assert_eq!(filled(name, held, transparency, glass), expected, "{name} {} at Transparency {transparency}{}", if held { "in a character" } else { "alone" }, if glass { " of Glass" } else { "" });
+		}
+		let _ = std::fs::remove_dir_all(&state);
+	}
 }
 
 /// What a Highlight draws on its outline band (the silhouette's rim and the pixel past it): one layer
