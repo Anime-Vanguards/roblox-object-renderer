@@ -41,6 +41,9 @@
 --   20, 30, 45, 60, 75 and 90 degrees from the view axis (from -Z turning to +X), rows 3-4 the same in the vertical
 --   plane (turning to +Y), Speed 1 (`vp-<n>`) and 1.5e-4 (`vps-<n>`, the same places behind them, a job shows one
 --   set at a time). Measured with the group at the world's origin.
+-- "life20" (x 13000, seen from -Z at 15 studs): white squares (Size 0.5) of Lifetime 1000 (`ref` Transparency 0.5
+--   throughout; `fade` Transparency 0 -> 1 over its life), `fade20` the same over a Lifetime of 20, and `old` and
+--   `young` of Lifetime 30 a job emits 0.4 s apart: a client draws a life of 20 s at most.
 --
 -- Measured in a Roblox client (0.747, quality level 21, 1644 x 1116) against ror's render of the same
 -- place: the job returns the camera; ror's side emits the same counts (`--emit <path>=<count>@0`) and
@@ -377,6 +380,18 @@ return function(Context)
 					Orientation = Enum.ParticleOrientation.VelocityParallel,
 				})
 			end
+		end
+	end
+
+	-- life20: a particle lives 20 s at most
+	do
+		local Center = Vector3.new(13000, 0, 0)
+		local Model = Group("life20", Center, { eye = { 13000, 0, -15 }, target = { 13000, 0, 0 }, fov = 50 })
+		Block(Model, "Backdrop", CFrame.new(Center + Vector3.new(0, 0, 30)), Vector3.new(200, 120, 1), Color3.new(0, 0, 0), Enum.Material.Neon)
+		local Fade = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 1) })
+		for Index, Case in { { "ref", 1000, Constant(0.5) }, { "fade", 1000, Fade }, { "fade20", 20, Fade }, { "old", 30, Constant(0) }, { "young", 30, Constant(0) } } do
+			local At = Anchor(Model, `{Case[1]}-anchor`, CFrame.new(Center + Vector3.new((Index - 3) * 2.5, 0, 0)))
+			Emitter(At, Case[1], 1, { Size = Constant(0.5), Lifetime = NumberRange.new(Case[2], Case[2]), Transparency = Case[3] })
 		end
 	end
 

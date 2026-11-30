@@ -8,6 +8,7 @@ Implementation: `crates/ror/src/render/particles.rs`, `render/beams.rs`, `shader
 
 Without a playback timeline, a model renders as authored:
 - Enabled `ParticleEmitter`s render in steady state (a deterministically seeded snapshot of `Rate * Lifetime` particles distributed across ages).
+- A particle lives at most 20 seconds whatever its `Lifetime`, as in a Roblox client: past 20 its sequences over life, its `OneShot` flipbook and its end all run on 20 seconds, though the property keeps its value.
 - A `VelocityParallel` particle lays its image's right edge along its motion and its up across the motion and the camera's view axis: a flat quad seen in perspective, which narrows as the motion turns towards the view axis and is edge-on where the eye shares that plane. Moving straight along the view axis it lies across the camera's right.
 - `Beam`s render at rest.
 - `Trail`s draw nothing, since trails require attachment movement.

@@ -71,6 +71,14 @@ fn xorshift32(mut x: u32) -> u32 {
 /// (66.667 ms), as if it counted in coarser steps (whole milliseconds would do).
 const AGE_EDGE: f32 = 1e-4;
 
+/// The longest a particle lives, whatever its emitter's Lifetime (seconds): a Roblox client draws a particle
+/// of a longer Lifetime as one of 20 s, its sequences over life, its OneShot sheet and its end alike, though
+/// the property keeps its value (fixtures/particle-probes.luau "life20" in a 0.747 client on its exact frame
+/// clock: sheets of Lifetime 20.5, 21, 25, 30 and 1000 show Lifetime 20's frame at 3 s, 19.5 its own;
+/// Transparency 0 -> 1 over a Lifetime of 1000 half faded at 10 s, as over 20; Lifetimes 30 and 1000 drawn at
+/// 19.8 s and gone at 20.2; a Lifetime read back as the file or a script set it, 1000 or 30-40).
+const LONGEST_LIFE: f32 = 20.0;
+
 /// Seconds within which a frozen particle's spawning-clock age still counts as within its Lifetime
 /// ([`particle`]).
 const LIFE_EDGE: f32 = 1e-5;
@@ -480,7 +488,7 @@ fn flipbook(emitter: &ParticleEmitter, age: f32, lifetime: f32, index: u64, rng:
 /// the particle: sheets of 3 and 6 frames' Lifetime frozen 3 and 6 frames after their emission still
 /// draw, 2 and 5 frames old ("edges"; ror dropped the 3-frame one, its lived time a hair over 0.05 s).
 fn particle(emitter: &ParticleEmitter, frame: &glam::Affine3A, size: Vec3, inherited: Vec3, age: f32, lived: f32, index: u64, rng: &mut Rng) -> Option<Particle> {
-	let lifetime = rng.range(emitter.lifetime);
+	let lifetime = rng.range(emitter.lifetime).min(LONGEST_LIFE);
 	if lifetime <= 0.0 || age >= lifetime - AGE_EDGE || lived > lifetime + LIFE_EDGE {
 		return None;
 	}
@@ -633,7 +641,7 @@ pub fn simulate(emitter: &ParticleEmitter) -> Vec<Particle> {
 		}
 	}
 	if emitter.enabled && emitter.rate > 0.0 {
-		let longest = emitter.lifetime.0.max(emitter.lifetime.1);
+		let longest = emitter.lifetime.0.max(emitter.lifetime.1).min(LONGEST_LIFE);
 		let phase = Rng::new(emitter.seed, 0).unit();
 		let mut index = 0u64;
 		loop {
@@ -2113,5 +2121,24 @@ mod tests {
 		let (u, v) = edges(Vec3::new(-6.6, 8.5, 0.0), -view_axis);
 		assert!(u.normalize().dot(-view_axis) > 0.9999, "u along the motion: {u}");
 		assert!(v.normalize().dot(Vec3::from(camera.world.matrix3.x_axis)).abs() > 0.9999, "v along the camera's right: {v}");
+	}
+
+	/// A particle lives 20 s at most whatever its Lifetime: one of Lifetime 1000 is half through a Transparency of 0
+	/// -> 1 at 10 s, gone at 20.2 s while 19.8 s still draws, and its cross-faded 4 x 4 sheet shows frame 0.75 at 1 s
+	/// (fixtures/particle-probes.luau "life20" in a client).
+	#[test]
+	fn particles_live_twenty_seconds_at_most() {
+		let long = ParticleEmitter { lifetime: (1000.0, 1000.0), transparency: vec![(0.0, 0.0, 0.0), (1.0, 1.0, 0.0)], bursts: vec![(10.0, 1), (19.8, 1), (20.2, 1)], ..emitter() };
+		let particles = simulate(&long);
+		assert_eq!(particles.iter().map(|particle| particle.age).collect::<Vec<_>>(), vec![19.8, 10.0]);
+		assert!((particles[1].opacity - 0.5).abs() < 0.01, "half faded at 10 s: {}", particles[1].opacity);
+		let sheet = ParticleEmitter { lifetime: (1000.0, 1000.0), flipbook_layout: 2, flipbook_mode: 1, flipbook_blend_frames: true, bursts: vec![(1.0, 1)], ..emitter() };
+		let (frame, next, blend) = simulate(&sheet)[0].frames;
+		assert_eq!((frame, next), (0, 1));
+		assert!((blend - 0.75).abs() < 1e-4, "15 · 1 / 20: {blend}");
+		// a steady emitter of that Lifetime holds 20 s of its Rate
+		let steady = ParticleEmitter { lifetime: (1000.0, 1000.0), rate: 2.0, ..emitter() };
+		let count = simulate(&steady).len();
+		assert!((39..=41).contains(&count), "{count}");
 	}
 }
