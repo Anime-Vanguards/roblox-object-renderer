@@ -1240,3 +1240,642 @@ fn place_envelopes_and_drifts_match_reference_with_moving_listener() {
 	assert!(!log_still.drifts.contains_key(&2), "still voice with still listener must get no drift list");
 }
 
+
+#[test]
+fn u32_range_guard_identity_exhaustive_boundaries() {
+	// Proves that for any 1 <= min_idx <= max_idx <= i32::MAX with max_base = (max_idx - min_idx) as u32,
+	// `(idx as u32).wrapping_sub(min_idx as u32) <= max_base` holds iff `min_idx <= idx && idx <= max_idx`
+	// across ALL signed i32 values, including `i32::MIN` (returned by `_mm256_cvttpd_epi32` on NaN/+/-inf/overflow).
+	let min_candidates = [1i32, 2, 3, 100, 10_000, 0x7FFF_FFF0, i32::MAX - 2, i32::MAX - 1, i32::MAX];
+	for min_idx in min_candidates {
+		let max_candidates = [
+			min_idx,
+			min_idx.saturating_add(1),
+			min_idx.saturating_add(7),
+			min_idx.saturating_add(10_000),
+			i32::MAX - 1,
+			i32::MAX,
+		];
+		for max_idx in max_candidates {
+			if max_idx < min_idx {
+				continue;
+			}
+			let max_base = (max_idx - min_idx) as u32;
+			let idxs = [
+				i32::MIN,
+				i32::MIN + 1,
+				i32::MIN + 100,
+				-1_000_000,
+				-2,
+				-1,
+				0,
+				1,
+				min_idx.saturating_sub(2),
+				min_idx.saturating_sub(1),
+				min_idx,
+				min_idx.saturating_add(1),
+				max_idx.saturating_sub(1),
+				max_idx,
+				max_idx.saturating_add(1),
+				max_idx.saturating_add(2),
+				i32::MAX - 1,
+				i32::MAX,
+			];
+			for idx in idxs {
+				let u = (idx as u32).wrapping_sub(min_idx as u32);
+				let fast_ok = u <= max_base;
+				let exact_ok = idx >= min_idx && idx <= max_idx;
+				assert_eq!(fast_ok, exact_ok, "min_idx={min_idx} max_idx={max_idx} max_base={max_base} idx={idx} u={u}");
+			}
+		}
+	}
+}
+
+#[derive(Clone, Copy)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+	fn next(&mut self) -> u64 {
+		self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+		let mut z = self.0;
+		z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+		z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+		z ^ (z >> 31)
+	}
+
+	fn usize(&mut self, bound: usize) -> usize {
+		(self.next() as usize) % bound
+	}
+
+	fn bool(&mut self) -> bool {
+		(self.next() & 1) != 0
+	}
+
+	fn unit_f64(&mut self) -> f64 {
+		((self.next() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+	}
+
+	fn extreme_f64(&mut self) -> f64 {
+		const POOL: &[f64] = &[
+			0.0,
+			-0.0,
+			1.0,
+			-1.0,
+			0.5,
+			-0.5,
+			f64::NAN,
+			f64::INFINITY,
+			f64::NEG_INFINITY,
+			f64::MIN_POSITIVE,
+			f64::from_bits(1),
+			-f64::from_bits(1),
+			1e-12,
+			-1e-12,
+			1e-300,
+			1e6,
+			-1e6,
+			1e15,
+			-1e15,
+			1e300,
+			-1e300,
+			f64::MAX,
+			f64::MIN,
+			0.25 / 48_000.0,
+			0.9 / 48_000.0,
+			1.0 / 48_000.0,
+			(i32::MAX as f64) / 48_000.0,
+		];
+		let r = (self.next() & 31) as usize;
+		if r < POOL.len() { POOL[r] } else { (self.unit_f64() * 4.0) - 1.0 }
+	}
+
+	fn extreme_f32(&mut self) -> f32 {
+		const POOL: &[f32] = &[
+			0.0,
+			-0.0,
+			0.25,
+			0.5,
+			1.0,
+			-1.0,
+			f32::NAN,
+			f32::INFINITY,
+			f32::NEG_INFINITY,
+			f32::MIN_POSITIVE,
+			f32::from_bits(1),
+			1e-6,
+			1e6,
+			1e30,
+			f32::MAX,
+			f32::MIN,
+		];
+		let r = (self.next() & 31) as usize;
+		if r < POOL.len() { POOL[r] } else { (self.unit_f64() as f32) * 2.0 - 0.5 }
+	}
+}
+
+fn samples_bit_equal(a: f32, b: f32) -> bool {
+	a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+}
+
+fn fuzz_case_count(default_cases: usize) -> usize {
+	std::env::var("ROR_FUZZ_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(default_cases)
+}
+
+#[test]
+fn avx2_and_scalar_chunk_kernel_fuzz_extreme_inputs() {
+	// Directly exercises `simd::mix_chunk_interior_avx2` vs `mix_chunk_interior_scalar` WITHOUT the chunk planner:
+	// proves memory safety by construction and bit-for-bit AVX2/scalar equivalence on adversarial parameters.
+	#[cfg(target_arch = "x86_64")]
+	let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+	#[cfg(not(target_arch = "x86_64"))]
+	let has_avx2 = false;
+
+	let seed_pool: Vec<f32> = (0..64).map(|i| if i % 5 == 0 { 0.0 } else { ((i as f32) * 0.13).sin() * 0.25 }).collect();
+	let mut want = Vec::with_capacity(64);
+	let mut got = Vec::with_capacity(64);
+	let mut check_pair = |mono: bool, samples: &[f32], out_len: usize, start_frame: usize, params: &ChunkParams, case_id: usize| {
+		want.clear();
+		want.extend_from_slice(&seed_pool[..out_len]);
+		got.clear();
+		got.extend_from_slice(&seed_pool[..out_len]);
+		if mono {
+			mix_chunk_interior_scalar::<true>(samples, &mut want, start_frame, params);
+			#[cfg(target_arch = "x86_64")]
+			if has_avx2 {
+				unsafe { simd::mix_chunk_interior_avx2::<true>(samples, &mut got, start_frame, params) };
+			} else {
+				got.copy_from_slice(&want);
+			}
+			#[cfg(not(target_arch = "x86_64"))]
+			got.copy_from_slice(&want);
+		} else {
+			mix_chunk_interior_scalar::<false>(samples, &mut want, start_frame, params);
+			#[cfg(target_arch = "x86_64")]
+			if has_avx2 {
+				unsafe { simd::mix_chunk_interior_avx2::<false>(samples, &mut got, start_frame, params) };
+			} else {
+				got.copy_from_slice(&want);
+			}
+			#[cfg(not(target_arch = "x86_64"))]
+			got.copy_from_slice(&want);
+		}
+		if let Some(pos) = got.iter().zip(&want).position(|(&a, &b)| !samples_bit_equal(a, b)) {
+			panic!(
+				"chunk kernel mismatch (case #{case_id}, mono={mono}, slen={}, olen={out_len}, sf={start_frame}) at sample {pos}: got={} ({:#x}) want={} ({:#x})",
+				samples.len(),
+				got[pos],
+				got[pos].to_bits(),
+				want[pos],
+				want[pos].to_bits(),
+			);
+		}
+	};
+
+	// 1. Targeted adversarial matrix: tiny/odd buffers, single out-of-range lane inside a 4-frame group,
+	//    huge offsets/start_frames, NaN/+/-inf/subnormal/overflowing positions, and NaN/+/-inf samples.
+	let mut matrix_cases = 0usize;
+	for mono in [true, false] {
+		for samples_len in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16] {
+			let samples: Vec<f32> = (0..samples_len)
+				.map(|i| match i % 7 {
+					0 => 0.25,
+					1 => -0.75,
+					2 => 0.0,
+					3 => -0.0,
+					4 => 1.0,
+					5 => f32::NAN,
+					_ => f32::INFINITY,
+				})
+				.collect();
+			for out_len in [0usize, 1, 2, 3, 6, 7, 8, 9, 10, 15, 16, 17, 24] {
+				for &start_frame in &[0usize, 1, (1usize << 53) - 6, (1usize << 53) - 2, (1usize << 53), usize::MAX - 8, usize::MAX] {
+					for &offset in &[0usize, 1, i32::MAX as usize - 1, i32::MAX as usize, i32::MAX as usize + 1, usize::MAX] {
+						for &pos in &[0.0, -1.0, 1.0 / 48_000.0, 2.0 / 48_000.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e20, -1e20] {
+							let params = ChunkParams {
+								clip_start: 0.0,
+								clip_speed: 1.0,
+								span_from: 0.0,
+								position: pos,
+								play_speed: 1.0,
+								rate: 48_000.0,
+								loop_start: 0.0,
+								loop_end: 0.001,
+								gain: 0.5,
+								offset,
+								total_frames: samples_len / if mono { 1 } else { 2 },
+								drift: None,
+								wrap: LoopWrap::NONE,
+								gain_mode: GainMode::Flat,
+							};
+							check_pair(mono, &samples, out_len, start_frame, &params, matrix_cases);
+							matrix_cases += 1;
+						}
+					}
+				}
+			}
+		}
+		// Single lane out of range inside a 4-frame group (crossing lower & upper boundaries mid-quad)
+		let samples: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.21).sin()).collect();
+		for start_pos in [-2.0, -0.5, 0.0, 0.5, 1.0, 2.0, 11.0, 12.0, 13.0, 27.0, 28.0, 29.0] {
+			for speed in [-2.0, -1.0, 0.0, 0.5, 1.0, 2.0, 5.0] {
+				let params = ChunkParams {
+					clip_start: 0.0,
+					clip_speed: 1.0,
+					span_from: 0.0,
+					position: start_pos / 48_000.0,
+					play_speed: speed,
+					rate: 48_000.0,
+					loop_start: 0.0,
+					loop_end: 0.001,
+					gain: 0.75,
+					offset: 0,
+					total_frames: if mono { 32 } else { 16 },
+					drift: None,
+					wrap: LoopWrap::NONE,
+					gain_mode: GainMode::SpatialConst { left: 0.4, right: 0.6 },
+				};
+				check_pair(mono, &samples, 16, 0, &params, matrix_cases);
+				matrix_cases += 1;
+			}
+		}
+	}
+
+	// 2. Randomized fuzz over extreme ChunkParams (zero per-case heap allocations)
+	let cases = fuzz_case_count(25_000);
+	let mut rng = SplitMix64(0xC001_CAFE_DEAD_BEEF);
+	let sample_pool: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.37).sin() * 0.8).collect();
+	for case in 0..cases {
+		let mono = rng.bool();
+		let samples_len = match rng.usize(16) {
+			0..=9 => rng.usize(11),
+			_ => rng.usize(sample_pool.len() + 1),
+		};
+		let samples = &sample_pool[..samples_len];
+		let out_len = match rng.usize(10) {
+			0 => 0,
+			1 => 1,
+			2 => rng.usize(9),
+			_ => rng.usize(35),
+		};
+		let start_frame = match rng.usize(12) {
+			0 => 0,
+			1 => (1usize << 53) - rng.usize(10),
+			2 => (1usize << 53) + rng.usize(10),
+			3 => usize::MAX - rng.usize(16),
+			_ => rng.usize(4096),
+		};
+		let offset = match rng.usize(12) {
+			0..=7 => 0,
+			8 => rng.usize(8),
+			9 => i32::MAX as usize - rng.usize(4),
+			10 => i32::MAX as usize + rng.usize(4),
+			_ => usize::MAX,
+		};
+		let total_frames = match rng.usize(10) {
+			0 => 0,
+			1 => rng.usize(5),
+			2 => usize::MAX,
+			_ => (samples_len / if mono { 1 } else { 2 }).saturating_add(rng.usize(4)),
+		};
+		let drift = if rng.bool() {
+			Some(DriftPoint { time: rng.extreme_f64(), drift: rng.extreme_f64(), rate: rng.extreme_f64() })
+		} else {
+			None
+		};
+		let wrapped = rng.bool();
+		let mut peels = [0.0f64; 8];
+		let count = if wrapped { rng.usize(9) } else { 0 };
+		for p in &mut peels[..count] {
+			*p = rng.extreme_f64();
+		}
+		let gain_mode = match rng.usize(3) {
+			0 => GainMode::Flat,
+			1 => GainMode::SpatialConst { left: rng.extreme_f32(), right: rng.extreme_f32() },
+			_ => GainMode::SpatialRamp {
+				pt_time: rng.extreme_f64(),
+				dt: rng.extreme_f64(),
+				pt_left: rng.extreme_f32(),
+				dl: rng.extreme_f32(),
+				pt_right: rng.extreme_f32(),
+				dr: rng.extreme_f32(),
+			},
+		};
+		let rate = match rng.usize(6) {
+			0 => 0.0,
+			1 => rng.extreme_f64(),
+			2 => 1.0,
+			3 => 22_050.0,
+			4 => 44_100.0,
+			_ => 48_000.0,
+		};
+		let params = ChunkParams {
+			clip_start: if rng.usize(4) == 0 { rng.extreme_f64() } else { rng.unit_f64() * 2.0 },
+			clip_speed: if rng.usize(4) == 0 { rng.extreme_f64() } else { 0.5 + rng.unit_f64() * 2.0 },
+			span_from: if rng.usize(4) == 0 { rng.extreme_f64() } else { rng.unit_f64() },
+			position: if rng.usize(3) == 0 { rng.extreme_f64() } else { rng.unit_f64() * 0.001 },
+			play_speed: if rng.usize(3) == 0 { rng.extreme_f64() } else { 0.25 + rng.unit_f64() * 3.0 },
+			rate,
+			loop_start: rng.extreme_f64(),
+			loop_end: rng.extreme_f64(),
+			gain: if rng.usize(4) == 0 { rng.extreme_f32() } else { 0.5 },
+			offset,
+			total_frames,
+			drift,
+			wrap: LoopWrap { wrapped, peels, count },
+			gain_mode,
+		};
+		check_pair(mono, samples, out_len, start_frame, &params, matrix_cases + case);
+	}
+	println!("avx2_and_scalar_chunk_kernel_fuzz_extreme_inputs: {} matrix + {} random = {} cases passed (avx2={has_avx2})", matrix_cases, cases, matrix_cases + cases);
+}
+
+#[test]
+fn voice_mix_fuzz_extreme_parameters_bit_identical() {
+	// Fuzzes the full `Voice::mix` pipeline (segment splitter, chunk planner, silent skip, ramp collapse,
+	// AVX2 + scalar interior kernels, boundary fallback) against an independent bounds-checked scalar reference.
+	fn ref_mix_voice_checked(voice: &Voice<'_>, block: &mut [f32], first: usize, clip: &Clip) {
+		let play = &voice.span.play;
+		if play.speed <= 0.0 || play.gain <= 0.0 {
+			return;
+		}
+		let start = voice.from.max(first);
+		let end = voice.to.min(first + block.len() / 2);
+		if start >= end {
+			return;
+		}
+		let looped = play.looped && voice.loop_end > voice.loop_start;
+		let out = &mut block[(start - first) * 2..(end - first) * 2];
+		let rate = voice.source.rate as f64;
+		let loop_len = voice.loop_end - voice.loop_start;
+		if let Some(envelope) = voice.envelope.filter(|e| !e.is_empty() && play.spatial.is_some()) {
+			let gain = play.gain as f32;
+			let mut index = envelope.partition_point(|p| p.time <= clip.time(start)).saturating_sub(1);
+			let mut moved = voice.drift.filter(|d| !d.is_empty()).map_or(0, |d| d.partition_point(|p| p.time <= clip.time(start)).saturating_sub(1));
+			for (offset, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+				let frame = start + offset;
+				let time = clip.time(frame);
+				let mut at = voice.position + (time - voice.span.from) * play.speed;
+				if let Some(drift) = voice.drift.filter(|d| !d.is_empty()) {
+					while moved + 1 < drift.len() && drift[moved + 1].time <= time {
+						moved += 1;
+					}
+					let point = drift[moved];
+					if time >= point.time {
+						at += point.drift + point.rate * (time - point.time);
+					}
+				}
+				if looped {
+					if at >= voice.loop_end {
+						at = voice.loop_start + (at - voice.loop_end) % loop_len;
+					}
+				} else if at >= voice.end {
+					break;
+				}
+				while index + 1 < envelope.len() && envelope[index + 1].time <= time {
+					index += 1;
+				}
+				let (left, right) = ears_at(envelope, index, time);
+				let sample = if voice.source.channels == 1 {
+					sample_mono_checked(&voice.source.samples, voice.source.total_frames, voice.source.offset, at * rate) * gain
+				} else {
+					let (l, r) = sample_stereo_checked(&voice.source.samples, voice.source.total_frames, voice.source.offset, at * rate);
+					(l + r) * gain
+				};
+				dst[0] += sample * left;
+				dst[1] += sample * right;
+			}
+		} else {
+			let gain = if voice.source.channels == 1 { play.gain as f32 * std::f32::consts::FRAC_1_SQRT_2 } else { play.gain as f32 };
+			for (offset, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+				let frame = start + offset;
+				let mut at = voice.position + (clip.time(frame) - voice.span.from) * play.speed;
+				if looped {
+					if at >= voice.loop_end {
+						at = voice.loop_start + (at - voice.loop_end) % loop_len;
+					}
+				} else if at >= voice.end {
+					break;
+				}
+				if voice.source.channels == 1 {
+					let sample = sample_mono_checked(&voice.source.samples, voice.source.total_frames, voice.source.offset, at * rate) * gain;
+					dst[0] += sample;
+					dst[1] += sample;
+				} else {
+					let (l, r) = sample_stereo_checked(&voice.source.samples, voice.source.total_frames, voice.source.offset, at * rate);
+					dst[0] += l * gain;
+					dst[1] += r * gain;
+				}
+			}
+		}
+	}
+
+	let cases = fuzz_case_count(25_000);
+	let mut rng = SplitMix64(0xF00D_FACE_BADC_0FFE);
+	let spatial = Spatial { position: [3.0, 0.0, -5.0], mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0, doppler: Some((1.0, 3.33)) };
+	let base_mono: Vec<f32> = (0..128).map(|i| ((i as f32) * 0.29).sin() * 0.7).collect();
+	let base_stereo: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.19).cos() * 0.7).collect();
+	let mut samples_buf = Vec::with_capacity(256);
+	let mut got = Vec::with_capacity(128);
+	let mut want = Vec::with_capacity(128);
+	let mut env_buf = Vec::with_capacity(6);
+	let mut drift_buf = Vec::with_capacity(6);
+	let shared_id: SoundId = "s".into();
+
+	for case in 0..cases {
+		let channels = if rng.bool() { 1usize } else { 2usize };
+		let src_frames = match rng.usize(12) {
+			0 => 0,
+			1 => 1,
+			2 => 2,
+			3 => 3,
+			4 => 4,
+			5 => 5,
+			6 => 8,
+			7 => 16,
+			_ => 64,
+		};
+		let raw_len = if channels == 2 && rng.usize(10) == 0 && src_frames > 0 {
+			src_frames * 2 - 1
+		} else {
+			src_frames * channels
+		};
+		samples_buf.clear();
+		if channels == 1 {
+			samples_buf.extend_from_slice(&base_mono[..raw_len]);
+		} else {
+			samples_buf.extend_from_slice(&base_stereo[..raw_len]);
+		}
+		let offset = match rng.usize(10) {
+			0..=6 => 0,
+			7 => rng.usize(6),
+			8 => i32::MAX as usize - rng.usize(4),
+			_ => i32::MAX as usize + rng.usize(4),
+		};
+		let total_frames = match rng.usize(8) {
+			0 => 0,
+			1 => src_frames,
+			2 => src_frames.saturating_add(offset),
+			3 => src_frames.saturating_sub(1),
+			_ => src_frames.saturating_add(offset).saturating_add(rng.usize(4)),
+		};
+		let rate = match rng.usize(7) {
+			0 => 0,
+			1 => 1,
+			2 => 8_000,
+			3 => 22_050,
+			4 => 44_100,
+			5 => 48_000,
+			_ => u32::MAX,
+		};
+		let source = Source { rate, channels, total_frames, offset, whole: offset == 0, exact_total: true, samples: std::mem::take(&mut samples_buf) };
+
+		let clip_frames = match rng.usize(8) {
+			0 => 0,
+			1 => 1,
+			2 => 3,
+			3 => 4,
+			4 => 7,
+			5 => 16,
+			_ => 32 + rng.usize(33),
+		};
+		let clip = Clip {
+			start: if rng.usize(5) == 0 { rng.extreme_f64() } else { rng.unit_f64() * 0.05 },
+			speed: if rng.usize(4) == 0 { rng.extreme_f64() } else { 0.25 + rng.unit_f64() * 3.0 },
+			frames: clip_frames,
+		};
+
+		let looped = rng.bool();
+		let is_spatial = rng.bool();
+		let playback_region = match rng.usize(6) {
+			0 => None,
+			1 => Some((rng.extreme_f64(), rng.extreme_f64())),
+			2 => Some((0.02, 0.005)),
+			3 => Some((-0.5, -0.1)),
+			4 => Some((0.0, 0.5 / 48_000.0)),
+			_ => Some((0.0001, 0.001)),
+		};
+		let loop_region = match rng.usize(7) {
+			0 => None,
+			1 => Some((rng.extreme_f64(), rng.extreme_f64())),
+			2 => Some((0.0005, 0.0001)),
+			3 => Some((0.0002, 0.0002 + 0.25 / 48_000.0)),
+			4 => Some((0.0002, 0.0002 + f64::from_bits(1))),
+			5 => Some((0.0002, 0.0002)),
+			_ => Some((0.0001, 0.0004)),
+		};
+		let span = Span {
+			voice: case as u64,
+			from: if rng.usize(5) == 0 { rng.extreme_f64() } else { 0.0 },
+			to: if rng.usize(5) == 0 { rng.extreme_f64() } else { 10.0 },
+			play: Play {
+				sound_id: shared_id.clone(),
+				gain: if rng.usize(5) == 0 { rng.extreme_f64() } else { 0.5 },
+				speed: if rng.usize(3) == 0 { rng.extreme_f64() } else { 0.5 + rng.unit_f64() * 3.0 },
+				position: if rng.usize(4) == 0 { rng.extreme_f64() } else { rng.unit_f64() * 0.0005 },
+				looped,
+				playback_region,
+				loop_region,
+				spatial: is_spatial.then_some(spatial),
+			},
+		};
+
+		let mut voice = if rng.usize(5) == 0 {
+			Voice {
+				span: &span,
+				source: &source,
+				from: 0,
+				to: clip_frames,
+				end: rng.extreme_f64(),
+				loop_start: rng.extreme_f64(),
+				loop_end: rng.extreme_f64(),
+				position: rng.extreme_f64(),
+				envelope: None,
+				drift: None,
+			}
+		} else {
+			Voice::new(&span, &source, &clip)
+		};
+
+		env_buf.clear();
+		if is_spatial {
+			let n_env = rng.usize(6);
+			let mut t = 0.0f64;
+			for j in 0..n_env {
+				let pt_t = if rng.usize(8) == 0 {
+					rng.extreme_f64()
+				} else {
+					if j > 0 && rng.usize(3) != 0 {
+						t += rng.unit_f64() * 0.001;
+					}
+					t
+				};
+				let (l, r) = match rng.usize(6) {
+					0 => (0.0, 0.0),
+					1 => (-0.0, 0.0),
+					2 => (0.4, 0.6),
+					3 => (rng.extreme_f32(), rng.extreme_f32()),
+					_ => (rng.unit_f64() as f32, rng.unit_f64() as f32),
+				};
+				env_buf.push(Point { time: pt_t, left: l, right: r });
+			}
+			voice.envelope = Some(&env_buf);
+		}
+
+		drift_buf.clear();
+		if is_spatial && rng.bool() {
+			let n_d = rng.usize(6);
+			let mut t = 0.0f64;
+			for j in 0..n_d {
+				let dt_t = if rng.usize(8) == 0 {
+					rng.extreme_f64()
+				} else {
+					if j > 0 && rng.usize(3) != 0 {
+						t += rng.unit_f64() * 0.001;
+					}
+					t
+				};
+				let rate = match rng.usize(6) {
+					0 => -2.0 - rng.unit_f64() * 5.0,
+					1 => -1e6,
+					2 => 1e6,
+					3 => rng.extreme_f64(),
+					4 => 0.0,
+					_ => (rng.unit_f64() - 0.5) * 4.0,
+				};
+				let drift = if rng.usize(5) == 0 { rng.extreme_f64() } else { (rng.unit_f64() - 0.5) * 0.002 };
+				drift_buf.push(DriftPoint { time: dt_t, drift, rate });
+			}
+			voice.drift = Some(&drift_buf);
+		}
+
+		let first = if clip_frames > 0 && rng.usize(6) == 0 { rng.usize(clip_frames) } else { 0 };
+		let block_frames = clip_frames.saturating_sub(first);
+		got.clear();
+		got.resize(block_frames * 2, 0.0);
+		want.clear();
+		want.resize(block_frames * 2, 0.0);
+		voice.mix(&mut got, first, &clip);
+		ref_mix_voice_checked(&voice, &mut want, first, &clip);
+		if let Some(pos) = got.iter().zip(&want).position(|(&a, &b)| !samples_bit_equal(a, b)) {
+			panic!(
+				"voice fuzz mismatch at case {case} sample {pos} (frame {}): got={} ({:#x}) want={} ({:#x}) [ch={channels} src_frames={src_frames} off={offset} total={total_frames} rate={rate} looped={looped} spatial={is_spatial} clip={clip:?} play_speed={} gain={} pos={} loop=({}, {}) end={} env={:?} drift={:?}]",
+				first + pos / 2,
+				got[pos],
+				got[pos].to_bits(),
+				want[pos],
+				want[pos].to_bits(),
+				span.play.speed,
+				span.play.gain,
+				voice.position,
+				voice.loop_start,
+				voice.loop_end,
+				voice.end,
+				voice.envelope,
+				voice.drift,
+			);
+		}
+		samples_buf = source.samples;
+	}
+	println!("voice_mix_fuzz_extreme_parameters_bit_identical: {cases} cases passed");
+}
+

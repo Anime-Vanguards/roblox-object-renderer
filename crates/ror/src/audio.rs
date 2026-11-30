@@ -1496,6 +1496,74 @@ fn catmull_rom(t: f32, p0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
 	p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)))
 }
 
+/// Bounds-checked, overflow-safe mono Catmull-Rom sample at fractional frame `position`.
+#[inline(always)]
+fn sample_mono_checked(samples: &[f32], total_frames: usize, offset: usize, position: f64) -> f32 {
+	let whole = position.floor();
+	let t = (position - whole) as f32;
+	if total_frames == 0 || samples.is_empty() || !whole.is_finite() || whole < -2.0 || whole >= (i64::MAX - 1024) as f64 || whole > total_frames as f64 + 1.0 {
+		return catmull_rom(t, 0.0, 0.0, 0.0, 0.0);
+	}
+	let index = whole as i64;
+	let total = total_frames.min(i64::MAX as usize - 2) as i64;
+	let off = offset.min(i64::MAX as usize) as i64;
+	let stored = samples.len().min(i64::MAX as usize - 2) as i64;
+	let local = index.saturating_sub(off);
+	let (p0, p1, p2, p3) = if index >= 1 && index < total - 2 && local >= 1 && local < stored - 2 {
+		let base = (local - 1) as usize;
+		let s = &samples[base..base + 4];
+		(s[0], s[1], s[2], s[3])
+	} else {
+		let sample = |at: i64| -> f32 {
+			if at < 0 || at >= total {
+				return 0.0;
+			}
+			(at as usize).checked_sub(offset).and_then(|l| samples.get(l).copied()).unwrap_or(0.0)
+		};
+		(sample(index - 1), sample(index), sample(index + 1), sample(index + 2))
+	};
+	catmull_rom(t, p0, p1, p2, p3)
+}
+
+/// Bounds-checked, overflow-safe stereo Catmull-Rom `(left, right)` at fractional frame `position`.
+#[inline(always)]
+fn sample_stereo_checked(samples: &[f32], total_frames: usize, offset: usize, position: f64) -> (f32, f32) {
+	let whole = position.floor();
+	let t = (position - whole) as f32;
+	if total_frames == 0 || samples.len() < 2 || !whole.is_finite() || whole < -2.0 || whole >= (i64::MAX - 1024) as f64 || whole > total_frames as f64 + 1.0 {
+		let z = catmull_rom(t, 0.0, 0.0, 0.0, 0.0);
+		return (z, z);
+	}
+	let index = whole as i64;
+	let total = total_frames.min(i64::MAX as usize - 2) as i64;
+	let off = offset.min(i64::MAX as usize) as i64;
+	let stored = (samples.len() / 2).min(i64::MAX as usize - 2) as i64;
+	let local = index.saturating_sub(off);
+	let (a, b, c, d) = if index >= 1 && index < total - 2 && local >= 1 && local < stored - 2 {
+		let base = (local - 1) as usize * 2;
+		let s = &samples[base..base + 8];
+		((s[0], s[1]), (s[2], s[3]), (s[4], s[5]), (s[6], s[7]))
+	} else {
+		let frame = |at: i64| -> (f32, f32) {
+			if at < 0 || at >= total {
+				return (0.0, 0.0);
+			}
+			let Some(l) = (at as usize).checked_sub(offset) else {
+				return (0.0, 0.0);
+			};
+			let Some(base) = l.checked_mul(2) else {
+				return (0.0, 0.0);
+			};
+			match (samples.get(base), samples.get(base + 1)) {
+				(Some(&left), Some(&right)) => (left, right),
+				_ => (0.0, 0.0),
+			}
+		};
+		(frame(index - 1), frame(index), frame(index + 1), frame(index + 2))
+	};
+	(catmull_rom(t, a.0, b.0, c.0, d.0), catmull_rom(t, a.1, b.1, c.1, d.1))
+}
+
 impl Source {
 	#[cfg(test)]
 	pub fn whole_from(rate: u32, channels: usize, samples: Vec<f32>) -> Source {
@@ -1538,59 +1606,13 @@ impl Source {
 	/// Mono Catmull-Rom sample at fractional frame `position`, bit-identical to the two-channel form.
 	#[inline(always)]
 	fn at_mono(&self, position: f64) -> f32 {
-		let whole = position.floor();
-		let t = (position - whole) as f32;
-		let index = whole as i64;
-		let total = self.total_frames as i64;
-		let offset = self.offset as i64;
-		let local = index - offset;
-		let stored = self.samples.len() as i64;
-		let (p0, p1, p2, p3) = if index >= 1 && index + 2 < total && local >= 1 && local + 2 < stored {
-			let base = (local - 1) as usize;
-			let s = &self.samples[base..base + 4];
-			(s[0], s[1], s[2], s[3])
-		} else {
-			let sample = |at: i64| -> f32 {
-				if at < 0 || at >= total {
-					return 0.0;
-				}
-				let local = at - offset;
-				if local >= 0 { self.samples.get(local as usize).copied().unwrap_or(0.0) } else { 0.0 }
-			};
-			(sample(index - 1), sample(index), sample(index + 1), sample(index + 2))
-		};
-		catmull_rom(t, p0, p1, p2, p3)
+		sample_mono_checked(&self.samples, self.total_frames, self.offset, position)
 	}
 
 	/// Stereo Catmull-Rom `(left, right)` at fractional frame `position`.
 	#[inline(always)]
 	fn at_stereo(&self, position: f64) -> (f32, f32) {
-		let whole = position.floor();
-		let t = (position - whole) as f32;
-		let index = whole as i64;
-		let total = self.total_frames as i64;
-		let offset = self.offset as i64;
-		let local = index - offset;
-		let stored = (self.samples.len() / 2) as i64;
-		let (a, b, c, d) = if index >= 1 && index + 2 < total && local >= 1 && local + 2 < stored {
-			let base = (local - 1) as usize * 2;
-			let s = &self.samples[base..base + 8];
-			((s[0], s[1]), (s[2], s[3]), (s[4], s[5]), (s[6], s[7]))
-		} else {
-			let frame = |at: i64| -> (f32, f32) {
-				if at < 0 || at >= total {
-					return (0.0, 0.0);
-				}
-				let local = at - offset;
-				if local < 0 {
-					return (0.0, 0.0);
-				}
-				let base = local as usize * 2;
-				if base + 1 < self.samples.len() { (self.samples[base], self.samples[base + 1]) } else { (0.0, 0.0) }
-			};
-			(frame(index - 1), frame(index), frame(index + 1), frame(index + 2))
-		};
-		(catmull_rom(t, a.0, b.0, c.0, d.0), catmull_rom(t, a.1, b.1, c.1, d.1))
+		sample_stereo_checked(&self.samples, self.total_frames, self.offset, position)
 	}
 }
 
@@ -1716,7 +1738,8 @@ struct ChunkParams {
 	loop_start: f64,
 	loop_end: f64,
 	gain: f32,
-	offset: i32,
+	offset: usize,
+	total_frames: usize,
 	drift: Option<DriftPoint>,
 	wrap: LoopWrap,
 	gain_mode: GainMode,
@@ -1728,27 +1751,36 @@ fn first_frame_at_or_after(clip: &Clip, target: f64, lo: usize, hi: usize) -> us
 	if target == f64::INFINITY {
 		return hi;
 	}
-	if target == f64::NEG_INFINITY {
-		return lo;
-	}
-	if !target.is_finite() {
+	if target == f64::NEG_INFINITY || !target.is_finite() {
 		return lo;
 	}
 	let raw = ((target - clip.start) * RATE as f64 / clip.speed).floor();
-	let mut est = if raw <= lo as f64 {
+	let mut est = if !raw.is_finite() || raw <= lo as f64 {
 		lo
 	} else if raw >= hi as f64 {
 		hi
 	} else {
-		raw as usize
+		(raw as usize).clamp(lo, hi)
 	};
-	while est > lo && clip.time(est - 1) >= target {
-		est -= 1;
+	for _ in 0..8 {
+		if est > lo && clip.time(est - 1) >= target {
+			est -= 1;
+		} else if est < hi && clip.time(est) < target {
+			est += 1;
+		} else {
+			return est;
+		}
 	}
-	while est < hi && clip.time(est) < target {
-		est += 1;
+	let (mut a, mut b) = (lo, hi);
+	while a < b {
+		let m = a + (b - a) / 2;
+		if clip.time(m) < target {
+			a = m + 1;
+		} else {
+			b = m;
+		}
 	}
-	est
+	a
 }
 
 /// Smallest frame `f` in `lo..=hi` with `clip.time(f) > target` (exact, verified by `clip.time`).
@@ -1757,27 +1789,36 @@ fn first_frame_strictly_after(clip: &Clip, target: f64, lo: usize, hi: usize) ->
 	if target == f64::INFINITY {
 		return hi;
 	}
-	if target == f64::NEG_INFINITY {
-		return lo;
-	}
-	if !target.is_finite() {
+	if target == f64::NEG_INFINITY || !target.is_finite() {
 		return lo;
 	}
 	let raw = ((target - clip.start) * RATE as f64 / clip.speed).floor();
-	let mut est = if raw <= lo as f64 {
+	let mut est = if !raw.is_finite() || raw <= lo as f64 {
 		lo
 	} else if raw >= hi as f64 {
 		hi
 	} else {
-		raw as usize
+		(raw as usize).clamp(lo, hi)
 	};
-	while est > lo && clip.time(est - 1) > target {
-		est -= 1;
+	for _ in 0..8 {
+		if est > lo && clip.time(est - 1) > target {
+			est -= 1;
+		} else if est < hi && clip.time(est) <= target {
+			est += 1;
+		} else {
+			return est;
+		}
 	}
-	while est < hi && clip.time(est) <= target {
-		est += 1;
+	let (mut a, mut b) = (lo, hi);
+	while a < b {
+		let m = a + (b - a) / 2;
+		if clip.time(m) <= target {
+			a = m + 1;
+		} else {
+			b = m;
+		}
 	}
-	est
+	a
 }
 
 /// Proves a uniform loop-wrap mode over `[at_lo, at_hi]` using Sterbenz's Lemma so every frame in the chunk
@@ -1785,7 +1826,7 @@ fn first_frame_strictly_after(clip: &Clip, target: f64, lo: usize, hi: usize) ->
 /// Returns `None` if the chunk straddles a loop seam or exceeds 8 peeled power-of-2 bits.
 #[inline]
 fn plan_chunk_wrap(at_lo: f64, at_hi: f64, loop_start: f64, loop_end: f64, loop_len: f64) -> Option<(LoopWrap, f64, f64)> {
-	if !at_lo.is_finite() || !at_hi.is_finite() || at_lo > at_hi {
+	if !(at_lo.is_finite() && at_hi.is_finite() && at_lo <= at_hi && loop_start.is_finite() && loop_end.is_finite() && loop_len > 0.0 && loop_len.is_finite()) {
 		return None;
 	}
 	if at_hi < loop_end {
@@ -1796,6 +1837,9 @@ fn plan_chunk_wrap(at_lo: f64, at_hi: f64, loop_start: f64, loop_end: f64, loop_
 	}
 	let mut lo = at_lo - loop_end;
 	let mut hi = at_hi - loop_end;
+	if !lo.is_finite() || !hi.is_finite() {
+		return None;
+	}
 	let mut peels = [0.0f64; 8];
 	let mut count = 0usize;
 	while hi >= loop_len {
@@ -1827,13 +1871,13 @@ fn plan_chunk_wrap(at_lo: f64, at_hi: f64, loop_start: f64, loop_end: f64, loop_
 	}
 }
 
-/// Portable bit-identical interior mixer for a chunk already proven strictly inside `samples` with uniform wrap/drift/gain.
+/// Portable bit-identical, bounds-checked chunk mixer (used on non-AVX2 targets, for SIMD tails,
+/// and as the per-4-frame fallback whenever any SIMD lane indexes outside `samples`).
 #[inline]
 fn mix_chunk_interior_scalar<const MONO: bool>(samples: &[f32], out: &mut [f32], start_frame: usize, params: &ChunkParams) {
 	let rate_inv = RATE as f64;
-	let off = params.offset as i64;
 	for (i, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-		let frame = start_frame + i;
+		let frame = start_frame.wrapping_add(i);
 		let time = params.clip_start + frame as f64 * params.clip_speed / rate_inv;
 		let mut at = params.position + (time - params.span_from) * params.play_speed;
 		if let Some(dp) = params.drift {
@@ -1847,31 +1891,24 @@ fn mix_chunk_interior_scalar<const MONO: bool>(samples: &[f32], out: &mut [f32],
 			at = params.loop_start + d;
 		}
 		let pos = at * params.rate;
-		let whole = pos.floor();
-		let t = (pos - whole) as f32;
-		let base = (whole as i64 - off - 1) as usize;
 		match params.gain_mode {
 			GainMode::Flat => {
 				if MONO {
-					let s = &samples[base..base + 4];
-					let sample = catmull_rom(t, s[0], s[1], s[2], s[3]) * params.gain;
+					let sample = sample_mono_checked(samples, params.total_frames, params.offset, pos) * params.gain;
 					dst[0] += sample;
 					dst[1] += sample;
 				} else {
-					let b = base * 2;
-					let s = &samples[b..b + 8];
-					dst[0] += catmull_rom(t, s[0], s[2], s[4], s[6]) * params.gain;
-					dst[1] += catmull_rom(t, s[1], s[3], s[5], s[7]) * params.gain;
+					let (l, r) = sample_stereo_checked(samples, params.total_frames, params.offset, pos);
+					dst[0] += l * params.gain;
+					dst[1] += r * params.gain;
 				}
 			}
 			GainMode::SpatialConst { left, right } => {
 				let sample = if MONO {
-					let s = &samples[base..base + 4];
-					catmull_rom(t, s[0], s[1], s[2], s[3]) * params.gain
+					sample_mono_checked(samples, params.total_frames, params.offset, pos) * params.gain
 				} else {
-					let b = base * 2;
-					let s = &samples[b..b + 8];
-					(catmull_rom(t, s[0], s[2], s[4], s[6]) + catmull_rom(t, s[1], s[3], s[5], s[7])) * params.gain
+					let (l, r) = sample_stereo_checked(samples, params.total_frames, params.offset, pos);
+					(l + r) * params.gain
 				};
 				dst[0] += sample * left;
 				dst[1] += sample * right;
@@ -1881,12 +1918,10 @@ fn mix_chunk_interior_scalar<const MONO: bool>(samples: &[f32], out: &mut [f32],
 				let left = pt_left + dl * f;
 				let right = pt_right + dr * f;
 				let sample = if MONO {
-					let s = &samples[base..base + 4];
-					catmull_rom(t, s[0], s[1], s[2], s[3]) * params.gain
+					sample_mono_checked(samples, params.total_frames, params.offset, pos) * params.gain
 				} else {
-					let b = base * 2;
-					let s = &samples[b..b + 8];
-					(catmull_rom(t, s[0], s[2], s[4], s[6]) + catmull_rom(t, s[1], s[3], s[5], s[7])) * params.gain
+					let (l, r) = sample_stereo_checked(samples, params.total_frames, params.offset, pos);
+					(l + r) * params.gain
 				};
 				dst[0] += sample * left;
 				dst[1] += sample * right;
@@ -1896,10 +1931,17 @@ fn mix_chunk_interior_scalar<const MONO: bool>(samples: &[f32], out: &mut [f32],
 }
 
 #[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn mix_chunk_interior_scalar_cold<const MONO: bool>(samples: &[f32], out: &mut [f32], start_frame: usize, params: &ChunkParams) {
+	mix_chunk_interior_scalar::<MONO>(samples, out, start_frame, params);
+}
+
+#[cfg(target_arch = "x86_64")]
 mod simd {
 	use std::arch::x86_64::*;
 
-	use super::{ChunkParams, GainMode, RATE, mix_chunk_interior_scalar};
+	use super::{ChunkParams, GainMode, RATE, mix_chunk_interior_scalar, mix_chunk_interior_scalar_cold};
 
 	const GAIN_FLAT: u8 = 0;
 	const GAIN_SPATIAL_CONST: u8 = 1;
@@ -1937,12 +1979,8 @@ mod simd {
 	}
 
 	/// # Safety
-	/// Caller must ensure:
-	/// - CPU supports AVX2 (`is_x86_feature_detected!("avx2")`).
-	/// - For every frame `f` in `start_frame..start_frame + out.len() / 2`, the wrapped fractional source
-	///   position `pos` satisfies `1 <= floor(pos) - params.offset <= stored_frames - 3` and fits in `i32`,
-	///   so every 4-sample (mono) or 8-sample (stereo) read at `(floor(pos) - params.offset - 1) * channels`
-	///   is strictly inside `samples`.
+	/// Caller must ensure the CPU supports AVX2 (`is_x86_feature_detected!("avx2")`).
+	/// All sample loads and output stores are bounds-checked in-band before any pointer access.
 	#[target_feature(enable = "avx2")]
 	unsafe fn kernel<const MONO: bool, const GAIN_KIND: u8, const HAS_DRIFT: bool, const WRAPPED: bool>(
 		samples: &[f32],
@@ -1950,8 +1988,36 @@ mod simd {
 		start_frame: usize,
 		params: &ChunkParams,
 	) {
-		let frames = out.len() / 2;
+		let out_len = out.len();
+		let frames = out_len / 2;
 		let simd_frames = frames & !3;
+		assert!(simd_frames * 2 <= out_len);
+
+		// Compute the exact unsigned upper bound `max_base` on `base = floor(pos) - (offset + 1)`:
+		// - memory safety: `base + 4 <= samples.len()` (mono) or `base * 2 + 8 <= samples.len()` (stereo)
+		// - interior Catmull-Rom match: `floor(pos) + 2 < total_frames`, i.e., `base <= total_frames - 4 - offset`
+		// - i32 non-wrapping invariant: `1 <= min_idx <= i32::MAX` and `min_idx + max_base <= i32::MAX`, so for
+		//   every `idx: i32` (including `i32::MIN` returned by `_mm256_cvttpd_epi32` on NaN/±inf/out-of-range),
+		//   `(idx as u32).wrapping_sub(min_idx as u32) <= max_base` iff `min_idx <= idx <= min_idx + max_base`.
+		let samples_max_base = if MONO {
+			samples.len().checked_sub(4)
+		} else {
+			samples.len().checked_sub(8).map(|n| n / 2)
+		};
+		let min_idx = params.offset.checked_add(1).filter(|&v| v <= i32::MAX as usize);
+		let total_max_base = params.total_frames.checked_sub(4).and_then(|n| n.checked_sub(params.offset));
+		let Some(((samples_max_base, min_idx), total_max_base)) = samples_max_base.zip(min_idx).zip(total_max_base) else {
+			mix_chunk_interior_scalar::<MONO>(samples, out, start_frame, params);
+			return;
+		};
+		if simd_frames == 0 || start_frame.checked_add(frames).is_none_or(|e| e > (1usize << 53)) {
+			mix_chunk_interior_scalar::<MONO>(samples, out, start_frame, params);
+			return;
+		}
+		let max_base_usize = samples_max_base.min(total_max_base).min(i32::MAX as usize - min_idx);
+		let max_base_u32 = max_base_usize as u32;
+		debug_assert!(if MONO { max_base_usize + 4 <= samples.len() } else { max_base_usize * 2 + 8 <= samples.len() });
+
 		let v_clip_start = _mm256_set1_pd(params.clip_start);
 		let v_clip_speed = _mm256_set1_pd(params.clip_speed);
 		let v_rate_mix = _mm256_set1_pd(RATE as f64);
@@ -1960,7 +2026,8 @@ mod simd {
 		let v_play_speed = _mm256_set1_pd(params.play_speed);
 		let v_src_rate = _mm256_set1_pd(params.rate);
 		let v_four = _mm256_set1_pd(4.0);
-		let v_off_plus_1 = _mm_set1_epi32(params.offset + 1);
+		let v_min_idx = _mm_set1_epi32(min_idx as i32);
+		let v_max_base = _mm_set1_epi32(max_base_u32 as i32);
 		let v_gain = _mm_set1_ps(params.gain);
 
 		let (v_drift_time, v_drift_val, v_drift_rate) = if HAS_DRIFT {
@@ -2016,94 +2083,67 @@ mod simd {
 		};
 
 		let s_ptr = samples.as_ptr();
-		let o_ptr = out.as_mut_ptr();
 		let mut v_frame = _mm256_setr_pd(
 			start_frame as f64,
 			(start_frame + 1) as f64,
 			(start_frame + 2) as f64,
 			(start_frame + 3) as f64,
 		);
-		let mut i = 0usize;
-		while i < simd_frames {
-			let v_time = _mm256_add_pd(v_clip_start, _mm256_div_pd(_mm256_mul_pd(v_frame, v_clip_speed), v_rate_mix));
-			let mut v_at = _mm256_add_pd(v_position, _mm256_mul_pd(_mm256_sub_pd(v_time, v_span_from), v_play_speed));
-			if HAS_DRIFT {
-				let v_d = _mm256_add_pd(v_drift_val, _mm256_mul_pd(v_drift_rate, _mm256_sub_pd(v_time, v_drift_time)));
-				v_at = _mm256_add_pd(v_at, v_d);
-			}
-			if WRAPPED {
-				let mut v_rem = _mm256_sub_pd(v_at, v_loop_end);
-				for v_peel in &v_peels[..peel_count] {
-					v_rem = _mm256_sub_pd(v_rem, *v_peel);
+		let out_base = out.as_ptr() as usize;
+		let mut oob_quad: Option<usize> = None;
+		{
+			// Explicit slice chunking proves every 4-frame (8-f32) SIMD store stays inside `out`.
+			let (out_quads, _) = out.as_chunks_mut::<8>();
+			debug_assert_eq!(out_quads.len() * 4, simd_frames);
+			debug_assert!(out_quads.len() * 8 <= out_len);
+			for dst_quad in out_quads {
+				let v_time = _mm256_add_pd(v_clip_start, _mm256_div_pd(_mm256_mul_pd(v_frame, v_clip_speed), v_rate_mix));
+				let mut v_at = _mm256_add_pd(v_position, _mm256_mul_pd(_mm256_sub_pd(v_time, v_span_from), v_play_speed));
+				if HAS_DRIFT {
+					let v_d = _mm256_add_pd(v_drift_val, _mm256_mul_pd(v_drift_rate, _mm256_sub_pd(v_time, v_drift_time)));
+					v_at = _mm256_add_pd(v_at, v_d);
 				}
-				v_at = _mm256_add_pd(v_loop_start, v_rem);
-			}
-			let v_pos = _mm256_mul_pd(v_at, v_src_rate);
-			let v_whole = _mm256_floor_pd(v_pos);
-			let v_t = _mm256_cvtpd_ps(_mm256_sub_pd(v_pos, v_whole));
-			let v_base = _mm_sub_epi32(_mm256_cvttpd_epi32(v_whole), v_off_plus_1);
-			let b0 = _mm_cvtsi128_si32(v_base) as usize;
-			let b1 = _mm_extract_epi32::<1>(v_base) as usize;
-			let b2 = _mm_extract_epi32::<2>(v_base) as usize;
-			let b3 = _mm_extract_epi32::<3>(v_base) as usize;
+				if WRAPPED {
+					let mut v_rem = _mm256_sub_pd(v_at, v_loop_end);
+					for v_peel in &v_peels[..peel_count] {
+						v_rem = _mm256_sub_pd(v_rem, *v_peel);
+					}
+					v_at = _mm256_add_pd(v_loop_start, v_rem);
+				}
+				let v_pos = _mm256_mul_pd(v_at, v_src_rate);
+				let v_whole = _mm256_floor_pd(v_pos);
+				let v_t = _mm256_cvtpd_ps(_mm256_sub_pd(v_pos, v_whole));
+				let v_base = _mm_sub_epi32(_mm256_cvttpd_epi32(v_whole), v_min_idx);
+				// Guard all 4 lanes as unsigned u32 against `max_base_u32`:
+				// `min_u32(v_base, v_max_base) == v_base` iff every lane satisfies `0 <= b_k <= max_base_u32`
+				// (catches NaN, ±inf, out-of-i32, negative indices, and upper-bound overflows in one vector check).
+				// Break out to the cold scalar tail outside the loop so no call clobbers YMM registers on the hot path.
+				let v_oob = _mm_xor_si128(v_base, _mm_min_epu32(v_base, v_max_base));
+				if _mm_testz_si128(v_oob, v_oob) == 0 {
+					oob_quad = Some((dst_quad.as_ptr() as usize - out_base) / std::mem::size_of::<[f32; 8]>());
+					break;
+				}
+				let b0 = _mm_cvtsi128_si32(v_base) as u32 as usize;
+				let b1 = _mm_extract_epi32::<1>(v_base) as u32 as usize;
+				let b2 = _mm_extract_epi32::<2>(v_base) as u32 as usize;
+				let b3 = _mm_extract_epi32::<3>(v_base) as u32 as usize;
+				debug_assert!(if MONO { b0.max(b1).max(b2).max(b3) + 4 <= samples.len() } else { b0.max(b1).max(b2).max(b3) * 2 + 8 <= samples.len() });
 
-			let (v_lo, v_hi) = if MONO {
-				let (r0, r1, r2, r3) = unsafe {
-					(
-						_mm_loadu_ps(s_ptr.add(b0)),
-						_mm_loadu_ps(s_ptr.add(b1)),
-						_mm_loadu_ps(s_ptr.add(b2)),
-						_mm_loadu_ps(s_ptr.add(b3)),
-					)
-				};
-				let (p0, p1, p2, p3) = transpose4_ps(r0, r1, r2, r3);
-				let v_sample = _mm_mul_ps(catmull_rom_x4(v_t, p0, p1, p2, p3), v_gain);
-				if GAIN_KIND == GAIN_FLAT {
-					(_mm_unpacklo_ps(v_sample, v_sample), _mm_unpackhi_ps(v_sample, v_sample))
-				} else if GAIN_KIND == GAIN_SPATIAL_CONST {
-					let ls = _mm_mul_ps(v_sample, v_pt_left);
-					let rs = _mm_mul_ps(v_sample, v_pt_right);
-					(_mm_unpacklo_ps(ls, rs), _mm_unpackhi_ps(ls, rs))
-				} else {
-					let v_f = _mm_min_ps(_mm256_cvtpd_ps(_mm256_div_pd(_mm256_sub_pd(v_time, v_pt_time), v_dt_seg)), v_one);
-					let v_left = _mm_add_ps(v_pt_left, _mm_mul_ps(v_dl, v_f));
-					let v_right = _mm_add_ps(v_pt_right, _mm_mul_ps(v_dr, v_f));
-					let ls = _mm_mul_ps(v_sample, v_left);
-					let rs = _mm_mul_ps(v_sample, v_right);
-					(_mm_unpacklo_ps(ls, rs), _mm_unpackhi_ps(ls, rs))
-				}
-			} else {
-				let (l0, r0, l1, r1, l2, r2, l3, r3) = unsafe {
-					let a0 = _mm_loadu_ps(s_ptr.add(b0 * 2));
-					let a1 = _mm_loadu_ps(s_ptr.add(b0 * 2 + 4));
-					let c0 = _mm_loadu_ps(s_ptr.add(b1 * 2));
-					let c1 = _mm_loadu_ps(s_ptr.add(b1 * 2 + 4));
-					let d0 = _mm_loadu_ps(s_ptr.add(b2 * 2));
-					let d1 = _mm_loadu_ps(s_ptr.add(b2 * 2 + 4));
-					let e0 = _mm_loadu_ps(s_ptr.add(b3 * 2));
-					let e1 = _mm_loadu_ps(s_ptr.add(b3 * 2 + 4));
-					(
-						_mm_shuffle_ps::<0x88>(a0, a1),
-						_mm_shuffle_ps::<0xDD>(a0, a1),
-						_mm_shuffle_ps::<0x88>(c0, c1),
-						_mm_shuffle_ps::<0xDD>(c0, c1),
-						_mm_shuffle_ps::<0x88>(d0, d1),
-						_mm_shuffle_ps::<0xDD>(d0, d1),
-						_mm_shuffle_ps::<0x88>(e0, e1),
-						_mm_shuffle_ps::<0xDD>(e0, e1),
-					)
-				};
-				let (lp0, lp1, lp2, lp3) = transpose4_ps(l0, l1, l2, l3);
-				let (rp0, rp1, rp2, rp3) = transpose4_ps(r0, r1, r2, r3);
-				let v_l = catmull_rom_x4(v_t, lp0, lp1, lp2, lp3);
-				let v_r = catmull_rom_x4(v_t, rp0, rp1, rp2, rp3);
-				if GAIN_KIND == GAIN_FLAT {
-					let ls = _mm_mul_ps(v_l, v_gain);
-					let rs = _mm_mul_ps(v_r, v_gain);
-					(_mm_unpacklo_ps(ls, rs), _mm_unpackhi_ps(ls, rs))
-				} else {
-					let v_sample = _mm_mul_ps(_mm_add_ps(v_l, v_r), v_gain);
-					if GAIN_KIND == GAIN_SPATIAL_CONST {
+				let (v_lo, v_hi) = if MONO {
+					// Safety: `v_oob == 0` proved every `b_k <= max_base_usize <= samples.len() - 4`.
+					let (r0, r1, r2, r3) = unsafe {
+						(
+							_mm_loadu_ps(s_ptr.add(b0)),
+							_mm_loadu_ps(s_ptr.add(b1)),
+							_mm_loadu_ps(s_ptr.add(b2)),
+							_mm_loadu_ps(s_ptr.add(b3)),
+						)
+					};
+					let (p0, p1, p2, p3) = transpose4_ps(r0, r1, r2, r3);
+					let v_sample = _mm_mul_ps(catmull_rom_x4(v_t, p0, p1, p2, p3), v_gain);
+					if GAIN_KIND == GAIN_FLAT {
+						(_mm_unpacklo_ps(v_sample, v_sample), _mm_unpackhi_ps(v_sample, v_sample))
+					} else if GAIN_KIND == GAIN_SPATIAL_CONST {
 						let ls = _mm_mul_ps(v_sample, v_pt_left);
 						let rs = _mm_mul_ps(v_sample, v_pt_right);
 						(_mm_unpacklo_ps(ls, rs), _mm_unpackhi_ps(ls, rs))
@@ -2115,32 +2155,84 @@ mod simd {
 						let rs = _mm_mul_ps(v_sample, v_right);
 						(_mm_unpacklo_ps(ls, rs), _mm_unpackhi_ps(ls, rs))
 					}
-				}
-			};
+				} else {
+					// Safety: `v_oob == 0` proved every `b_k <= max_base_usize <= (samples.len() - 8) / 2`,
+					// so `b_k * 2 + 8 <= samples.len()`.
+					let (l0, r0, l1, r1, l2, r2, l3, r3) = unsafe {
+						let a0 = _mm_loadu_ps(s_ptr.add(b0 * 2));
+						let a1 = _mm_loadu_ps(s_ptr.add(b0 * 2 + 4));
+						let c0 = _mm_loadu_ps(s_ptr.add(b1 * 2));
+						let c1 = _mm_loadu_ps(s_ptr.add(b1 * 2 + 4));
+						let d0 = _mm_loadu_ps(s_ptr.add(b2 * 2));
+						let d1 = _mm_loadu_ps(s_ptr.add(b2 * 2 + 4));
+						let e0 = _mm_loadu_ps(s_ptr.add(b3 * 2));
+						let e1 = _mm_loadu_ps(s_ptr.add(b3 * 2 + 4));
+						(
+							_mm_shuffle_ps::<0x88>(a0, a1),
+							_mm_shuffle_ps::<0xDD>(a0, a1),
+							_mm_shuffle_ps::<0x88>(c0, c1),
+							_mm_shuffle_ps::<0xDD>(c0, c1),
+							_mm_shuffle_ps::<0x88>(d0, d1),
+							_mm_shuffle_ps::<0xDD>(d0, d1),
+							_mm_shuffle_ps::<0x88>(e0, e1),
+							_mm_shuffle_ps::<0xDD>(e0, e1),
+						)
+					};
+					let (lp0, lp1, lp2, lp3) = transpose4_ps(l0, l1, l2, l3);
+					let (rp0, rp1, rp2, rp3) = transpose4_ps(r0, r1, r2, r3);
+					let v_l = catmull_rom_x4(v_t, lp0, lp1, lp2, lp3);
+					let v_r = catmull_rom_x4(v_t, rp0, rp1, rp2, rp3);
+					if GAIN_KIND == GAIN_FLAT {
+						let ls = _mm_mul_ps(v_l, v_gain);
+						let rs = _mm_mul_ps(v_r, v_gain);
+						(_mm_unpacklo_ps(ls, rs), _mm_unpackhi_ps(ls, rs))
+					} else {
+						let v_sample = _mm_mul_ps(_mm_add_ps(v_l, v_r), v_gain);
+						if GAIN_KIND == GAIN_SPATIAL_CONST {
+							let ls = _mm_mul_ps(v_sample, v_pt_left);
+							let rs = _mm_mul_ps(v_sample, v_pt_right);
+							(_mm_unpacklo_ps(ls, rs), _mm_unpackhi_ps(ls, rs))
+						} else {
+							let v_f = _mm_min_ps(_mm256_cvtpd_ps(_mm256_div_pd(_mm256_sub_pd(v_time, v_pt_time), v_dt_seg)), v_one);
+							let v_left = _mm_add_ps(v_pt_left, _mm_mul_ps(v_dl, v_f));
+							let v_right = _mm_add_ps(v_pt_right, _mm_mul_ps(v_dr, v_f));
+							let ls = _mm_mul_ps(v_sample, v_left);
+							let rs = _mm_mul_ps(v_sample, v_right);
+							(_mm_unpacklo_ps(ls, rs), _mm_unpackhi_ps(ls, rs))
+						}
+					}
+				};
 
-			unsafe {
-				let dst0 = o_ptr.add(i * 2);
-				let dst1 = o_ptr.add(i * 2 + 4);
-				_mm_storeu_ps(dst0, _mm_add_ps(_mm_loadu_ps(dst0), v_lo));
-				_mm_storeu_ps(dst1, _mm_add_ps(_mm_loadu_ps(dst1), v_hi));
+				// Safety: `dst_quad` is `&mut [f32; 8]`, so `[0..4]` and `[4..8]` are strictly inside `out`.
+				unsafe {
+					let dst0 = dst_quad.as_mut_ptr();
+					let dst1 = dst0.add(4);
+					_mm_storeu_ps(dst0, _mm_add_ps(_mm_loadu_ps(dst0), v_lo));
+					_mm_storeu_ps(dst1, _mm_add_ps(_mm_loadu_ps(dst1), v_hi));
+				}
+				v_frame = _mm256_add_pd(v_frame, v_four);
 			}
-			v_frame = _mm256_add_pd(v_frame, v_four);
-			i += 4;
 		}
-		if simd_frames < frames {
-			mix_chunk_interior_scalar::<MONO>(samples, &mut out[simd_frames * 2..], start_frame + simd_frames, params);
+		let done_frames = oob_quad.map_or(simd_frames, |q| q * 4);
+		if done_frames * 2 < out_len {
+			mix_chunk_interior_scalar_cold::<MONO>(samples, &mut out[done_frames * 2..], start_frame + done_frames, params);
 		}
 	}
 
 	/// Dispatches to the monomorphized AVX2 kernel matching `params`.
+	///
+	/// # Safety
+	/// Caller must ensure the CPU supports AVX2 (`is_x86_feature_detected!("avx2")`).
 	#[inline]
 	pub(super) unsafe fn mix_chunk_interior_avx2<const MONO: bool>(samples: &[f32], out: &mut [f32], start_frame: usize, params: &ChunkParams) {
 		let has_drift = params.drift.is_some();
 		let wrapped = params.wrap.wrapped;
 		unsafe {
 			match (params.gain_mode, has_drift, wrapped) {
-				(GainMode::Flat, _, false) => kernel::<MONO, GAIN_FLAT, false, false>(samples, out, start_frame, params),
-				(GainMode::Flat, _, true) => kernel::<MONO, GAIN_FLAT, false, true>(samples, out, start_frame, params),
+				(GainMode::Flat, false, false) => kernel::<MONO, GAIN_FLAT, false, false>(samples, out, start_frame, params),
+				(GainMode::Flat, false, true) => kernel::<MONO, GAIN_FLAT, false, true>(samples, out, start_frame, params),
+				(GainMode::Flat, true, false) => kernel::<MONO, GAIN_FLAT, true, false>(samples, out, start_frame, params),
+				(GainMode::Flat, true, true) => kernel::<MONO, GAIN_FLAT, true, true>(samples, out, start_frame, params),
 				(GainMode::SpatialConst { .. }, false, false) => kernel::<MONO, GAIN_SPATIAL_CONST, false, false>(samples, out, start_frame, params),
 				(GainMode::SpatialConst { .. }, false, true) => kernel::<MONO, GAIN_SPATIAL_CONST, false, true>(samples, out, start_frame, params),
 				(GainMode::SpatialConst { .. }, true, false) => kernel::<MONO, GAIN_SPATIAL_CONST, true, false>(samples, out, start_frame, params),
@@ -2169,11 +2261,16 @@ impl<'a> Voice<'a> {
 	/// out-of-bounds silence and indices fit in `i32`.
 	#[inline]
 	fn interior_bounds(&self) -> Option<(f64, f64)> {
-		let total = self.source.total_frames as i64;
-		let offset = self.source.offset as i64;
-		let stored = (self.source.samples.len() / self.source.channels) as i64;
-		let min_idx = 1i64.max(offset + 1);
-		let max_idx = (total - 3).min(offset + stored - 3).min(i32::MAX as i64 - 2);
+		if self.source.channels == 0 {
+			return None;
+		}
+		let total = self.source.total_frames;
+		let offset = self.source.offset;
+		let stored = self.source.samples.len() / self.source.channels;
+		let min_idx = offset.checked_add(1)?;
+		let max_total = total.checked_sub(3)?;
+		let max_stored = offset.checked_add(stored)?.checked_sub(3)?;
+		let max_idx = max_total.min(max_stored).min(i32::MAX as usize - 2);
 		(min_idx <= max_idx).then_some((min_idx as f64, max_idx as f64))
 	}
 
@@ -2194,21 +2291,33 @@ impl<'a> Voice<'a> {
 
 			let mut fast_params: Option<ChunkParams> = None;
 			if n >= 4
+				&& rate > 0.0
+				&& rate.is_finite()
+				&& play.speed > 0.0
+				&& play.speed.is_finite()
+				&& f0.checked_add(n).is_some_and(|e| e <= (1usize << 53))
 				&& let Some((min_idx, max_idx)) = cfg.bounds
 			{
 				let t0 = clip.time(f0);
 				let t1 = clip.time(f1);
 				let mut at_lo = self.position + (t0 - self.span.from) * play.speed;
 				let mut at_hi = self.position + (t1 - self.span.from) * play.speed;
+				let mut drift_ok = true;
 				if let Some(dp) = cfg.drift {
 					let d0 = dp.drift + dp.rate * (t0 - dp.time);
 					let d1 = dp.drift + dp.rate * (t1 - dp.time);
-					at_lo += d0.min(d1);
-					at_hi += d0.max(d1);
+					if dp.time.is_finite() && dp.drift.is_finite() && dp.rate.is_finite() && d0.is_finite() && d1.is_finite() {
+						at_lo += d0.min(d1);
+						at_hi += d0.max(d1);
+					} else {
+						drift_ok = false;
+					}
 				}
-				let planned = if LOOPED {
+				let planned = if !drift_ok {
+					None
+				} else if LOOPED {
 					plan_chunk_wrap(at_lo, at_hi, self.loop_start, self.loop_end, loop_len)
-				} else if at_lo.is_finite() && at_hi.is_finite() && at_hi < self.end {
+				} else if at_lo.is_finite() && at_hi.is_finite() && at_lo <= at_hi && at_hi < self.end {
 					Some((LoopWrap::NONE, at_lo, at_hi))
 				} else {
 					None
@@ -2227,7 +2336,8 @@ impl<'a> Voice<'a> {
 							loop_start: self.loop_start,
 							loop_end: self.loop_end,
 							gain: cfg.gain,
-							offset: self.source.offset as i32,
+							offset: self.source.offset,
+							total_frames: self.source.total_frames,
 							drift: cfg.drift,
 							wrap,
 							gain_mode: cfg.gain_mode,
@@ -2239,8 +2349,8 @@ impl<'a> Voice<'a> {
 			if let Some(params) = fast_params {
 				#[cfg(target_arch = "x86_64")]
 				if cfg.use_avx2 {
-					// Safety: `bounds` + `plan_chunk_wrap` + `pos_lo/pos_hi` check proved every frame in `f0..f0+n`
-					// indexes strictly inside `self.source.samples`, and `use_avx2` verified AVX2 support.
+					// Safety: `cfg.use_avx2` verified AVX2 support; `mix_chunk_interior_avx2` bounds-checks
+					// every sample load and output store in-band.
 					unsafe { simd::mix_chunk_interior_avx2::<MONO>(&self.source.samples, chunk_out, f0, &params) };
 					done += n;
 					continue;
@@ -2314,13 +2424,16 @@ impl<'a> Voice<'a> {
 	/// client does: a voice at the listener's front within its min distance is heard at its gain × √½ in each ear,
 	/// as a flat mono one is, and a stereo one's channels summed into each ear at √½.
 	fn mix_spatial<const MONO: bool, const LOOPED: bool>(&self, out: &mut [f32], start: usize, clip: &Clip, envelope: &[Point]) {
+		if envelope.is_empty() {
+			return;
+		}
 		let play = &self.span.play;
 		let gain = play.gain as f32;
 		let total_frames = out.len() / 2;
 		let end = start + total_frames;
 		let drift = self.drift.filter(|d| !d.is_empty());
 
-		if !(clip.speed > 0.0 && clip.speed.is_finite() && clip.start.is_finite() && self.span.from.is_finite() && self.position.is_finite() && play.speed.is_finite()) {
+		if !(clip.speed > 0.0 && clip.speed.is_finite() && clip.start.is_finite() && self.span.from.is_finite() && self.position.is_finite() && play.speed > 0.0 && play.speed.is_finite()) {
 			self.mix_spatial_scalar::<MONO, LOOPED>(out, start, clip, envelope);
 			return;
 		}
@@ -2340,6 +2453,10 @@ impl<'a> Voice<'a> {
 				index += 1;
 			}
 			let point = envelope[index];
+			if point.time.is_nan() {
+				self.mix_spatial_scalar_from::<MONO, LOOPED>(&mut out[(seg_start - start) * 2..], seg_start, clip, envelope, index, moved);
+				return;
+			}
 			let (seg_end_env, gain_mode) = match envelope.get(index + 1) {
 				Some(&next) if next.time > point.time => {
 					if time <= point.time {
@@ -2352,7 +2469,10 @@ impl<'a> Voice<'a> {
 							&& point.left.is_finite()
 							&& point.right.is_finite()
 							&& !point.left.is_sign_negative()
-							&& !point.right.is_sign_negative();
+							&& !point.right.is_sign_negative()
+							&& point.time.is_finite()
+							&& next.time.is_finite()
+							&& (next.time - point.time).is_finite();
 						if same_const {
 							(seg_e, GainMode::SpatialConst { left: point.left, right: point.right })
 						} else {
@@ -2380,57 +2500,83 @@ impl<'a> Voice<'a> {
 						moved += 1;
 					}
 					let dp = d[moved];
+					if dp.time.is_nan() {
+						self.mix_spatial_scalar_from::<MONO, LOOPED>(&mut out[(seg_start - start) * 2..], seg_start, clip, envelope, index, moved);
+						return;
+					}
+					let next_end = match d.get(moved + 1) {
+						Some(next) => first_frame_at_or_after(clip, next.time, seg_start, end),
+						None => end,
+					};
 					if time < dp.time {
-						(first_frame_at_or_after(clip, dp.time, seg_start, end), None)
+						(first_frame_at_or_after(clip, dp.time, seg_start, end).min(next_end), None)
 					} else {
-						let seg_d = match d.get(moved + 1) {
-							Some(next) => first_frame_at_or_after(clip, next.time, seg_start, end),
-							None => end,
-						};
-						(seg_d, Some(dp))
+						(next_end, Some(dp))
 					}
 				}
 				None => (end, None),
 			};
 
 			let seg_end = seg_end_env.min(seg_end_drift);
-			debug_assert!(seg_end > seg_start);
+			if seg_end <= seg_start {
+				self.mix_spatial_scalar_from::<MONO, LOOPED>(&mut out[(seg_start - start) * 2..], seg_start, clip, envelope, index, moved);
+				return;
+			}
 
-			// Silent constant-gain segment: adding `sample * +0.0` leaves non-negative-zero accumulators bit-identical.
+			// Silent constant-gain segment: adding `finite_sample * +0.0` leaves non-negative-zero accumulators bit-identical.
 			if let GainMode::SpatialConst { left, right } = gain_mode
 				&& left.to_bits() == 0
 				&& right.to_bits() == 0
 				&& gain.is_finite()
+				&& gain.abs() <= 1e10
+				&& self.source.rate > 0
 			{
-				if !LOOPED {
-					let t0 = clip.time(seg_start);
-					let t1 = clip.time(seg_end - 1);
-					let mut at_lo = self.position + (t0 - self.span.from) * play.speed;
-					let mut at_hi = self.position + (t1 - self.span.from) * play.speed;
-					if let Some(dp) = drift_seg {
-						let d0 = dp.drift + dp.rate * (t0 - dp.time);
-						let d1 = dp.drift + dp.rate * (t1 - dp.time);
+				let rate = self.source.rate as f64;
+				let t0 = clip.time(seg_start);
+				let t1 = clip.time(seg_end - 1);
+				let mut at_lo = self.position + (t0 - self.span.from) * play.speed;
+				let mut at_hi = self.position + (t1 - self.span.from) * play.speed;
+				let mut finite_ok = t0.is_finite() && t1.is_finite();
+				if let Some(dp) = drift_seg {
+					let d0 = dp.drift + dp.rate * (t0 - dp.time);
+					let d1 = dp.drift + dp.rate * (t1 - dp.time);
+					if dp.time.is_finite() && dp.drift.is_finite() && dp.rate.is_finite() && d0.is_finite() && d1.is_finite() {
 						at_lo += d0.min(d1);
 						at_hi += d0.max(d1);
+					} else {
+						finite_ok = false;
 					}
-					if at_lo >= self.end {
-						return;
-					}
-					if at_hi >= self.end {
-						for frame in seg_start..seg_end {
-							let t = clip.time(frame);
-							let mut at = self.position + (t - self.span.from) * play.speed;
-							if let Some(dp) = drift_seg {
-								at += dp.drift + dp.rate * (t - dp.time);
-							}
-							if at >= self.end {
-								return;
+				}
+				let loop_len = self.loop_end - self.loop_start;
+				let loop_ok = !LOOPED
+					|| (self.loop_start.is_finite()
+						&& self.loop_end.is_finite()
+						&& loop_len > 0.0
+						&& loop_len.is_finite()
+						&& (at_hi - self.loop_end).is_finite()
+						&& (self.loop_start * rate).is_finite()
+						&& ((self.loop_start + loop_len) * rate).is_finite());
+				if finite_ok && loop_ok && at_lo.is_finite() && at_hi.is_finite() && (at_lo * rate).is_finite() && (at_hi * rate).is_finite() {
+					if !LOOPED {
+						if at_lo >= self.end {
+							return;
+						}
+						if at_hi >= self.end {
+							for frame in seg_start..seg_end {
+								let t = clip.time(frame);
+								let mut at = self.position + (t - self.span.from) * play.speed;
+								if let Some(dp) = drift_seg {
+									at += dp.drift + dp.rate * (t - dp.time);
+								}
+								if at >= self.end {
+									return;
+								}
 							}
 						}
 					}
+					seg_start = seg_end;
+					continue;
 				}
-				seg_start = seg_end;
-				continue;
 			}
 
 			let seg_out = &mut out[(seg_start - start) * 2..(seg_end - start) * 2];
@@ -2441,19 +2587,36 @@ impl<'a> Voice<'a> {
 		}
 	}
 
-	/// Scalar fallback for non-finite or non-positive clip speeds.
+	/// Scalar fallback for non-finite or non-positive clip/play speeds.
 	fn mix_spatial_scalar<const MONO: bool, const LOOPED: bool>(&self, out: &mut [f32], start: usize, clip: &Clip, envelope: &[Point]) {
+		if envelope.is_empty() {
+			return;
+		}
+		let index = envelope.partition_point(|point| point.time <= clip.time(start)).saturating_sub(1);
+		let moved = self.drift.filter(|d| !d.is_empty()).map_or(0, |drift| drift.partition_point(|point| point.time <= clip.time(start)).saturating_sub(1));
+		self.mix_spatial_scalar_from::<MONO, LOOPED>(out, start, clip, envelope, index, moved);
+	}
+
+	/// Scalar fallback continuing from explicit `(index, moved)` cursors so mid-stream fallbacks stay bit-identical.
+	fn mix_spatial_scalar_from<const MONO: bool, const LOOPED: bool>(
+		&self,
+		out: &mut [f32],
+		start: usize,
+		clip: &Clip,
+		envelope: &[Point],
+		mut index: usize,
+		mut moved: usize,
+	) {
 		let play = &self.span.play;
 		let gain = play.gain as f32;
 		let rate = self.source.rate as f64;
 		let loop_len = self.loop_end - self.loop_start;
-		let mut index = envelope.partition_point(|point| point.time <= clip.time(start)).saturating_sub(1);
-		let mut moved = self.drift.map_or(0, |drift| drift.partition_point(|point| point.time <= clip.time(start)).saturating_sub(1));
+		let drift = self.drift.filter(|d| !d.is_empty());
 		for (offset, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
 			let frame = start + offset;
 			let time = clip.time(frame);
 			let mut at = self.position + (time - self.span.from) * play.speed;
-			if let Some(drift) = self.drift {
+			if let Some(drift) = drift {
 				while moved + 1 < drift.len() && drift[moved + 1].time <= time {
 					moved += 1;
 				}
@@ -2492,7 +2655,7 @@ impl<'a> Voice<'a> {
 		let play = &self.span.play;
 		// (a mono source at the centre: √½ of its gain in each ear, as a client plays it)
 		let gain = if MONO { play.gain as f32 * std::f32::consts::FRAC_1_SQRT_2 } else { play.gain as f32 };
-		if clip.speed > 0.0 && clip.speed.is_finite() && clip.start.is_finite() && self.span.from.is_finite() && self.position.is_finite() && play.speed.is_finite() {
+		if clip.speed > 0.0 && clip.speed.is_finite() && clip.start.is_finite() && self.span.from.is_finite() && self.position.is_finite() && play.speed > 0.0 && play.speed.is_finite() {
 			#[cfg(target_arch = "x86_64")]
 			let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
 			#[cfg(not(target_arch = "x86_64"))]
