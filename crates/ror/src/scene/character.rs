@@ -247,9 +247,30 @@ fn r15_group(limb: &str) -> Option<&'static [&'static str]> {
 #[derive(Default)]
 pub struct Characters {
 	models: HashMap<Ref, Option<Arc<Character>>>,
+	/// Whether an instance is or is in a Humanoid's model ([`Characters::holds`]), by instance.
+	holders: HashMap<Ref, bool>,
 }
 
 impl Characters {
+	/// Whether a part belongs to a Humanoid's model: an ancestor Model holds a Humanoid, at any depth (the cost
+	/// model's FastCluster rule, `cost::character_of`).
+	pub fn holds(&mut self, document: &Document, instance: &Instance) -> bool {
+		self.within(document, instance.parent())
+	}
+
+	fn within(&mut self, document: &Document, referent: Ref) -> bool {
+		if let Some(&known) = self.holders.get(&referent) {
+			return known;
+		}
+		let Some(instance) = document.dom.get_by_ref(referent) else {
+			return false;
+		};
+		let holds = props::is_a(instance, "Model") && instance.children().iter().any(|&child| document.dom.get_by_ref(child).is_some_and(|child| child.class == "Humanoid"));
+		let known = holds || self.within(document, instance.parent());
+		self.holders.insert(referent, known);
+		known
+	}
+
 	/// The character a part is a body part of (a limb of its Humanoid's rig type, a child of the
 	/// Humanoid's model).
 	pub fn body_part(&mut self, document: &Document, instance: &Instance) -> Option<Arc<Character>> {

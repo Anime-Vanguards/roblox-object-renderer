@@ -215,6 +215,7 @@ pub fn view(scene: &Scene, filter: Filter) -> (Scene, Summary) {
 			surfaces: [0; 6],
 			skeleton: None,
 			body_part: None,
+			in_character: false,
 			composite: None,
 			..Part::clone(part)
 		}));

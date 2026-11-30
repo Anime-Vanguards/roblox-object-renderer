@@ -48,6 +48,16 @@ pub fn casts_shadow(transparency: f32) -> bool {
 	transparency < SHADOW_CUT_TRANSPARENCY
 }
 
+/// The Transparency up to which a part draws as an opaque one: [`OPAQUE_TRANSPARENCY`], none for a part of a
+/// Humanoid's model ([`Part::in_character`]). A Roblox 0.747 client draws a character part's own texture alpha as
+/// its coverage from Transparency 0.00001 up, its sun shadow cut by it too (fixtures/texture-alpha-avatars.luau:
+/// a Head, an Accessory's Handle, a part of the model and one a Model further down, each under a white image at
+/// alpha 0, show the wall behind them at 0.00001 and cast nothing; alone, a MeshPart shows the image's stored
+/// white up to 0.01 and casts its whole shadow).
+pub fn opaque_transparency(part: &Part) -> f32 {
+	if part.in_character { 0.0 } else { OPAQUE_TRANSPARENCY }
+}
+
 /// Whether a MeshPart's mesh is an `EditableMesh` as the engine emulator records it (a `file://` FileMesh
 /// snapshot under its state dir's `editable-meshes`, rewritten whenever the mesh changes). A Roblox client
 /// casts no shadow from such a part, the sun's or local lights', opaque or not, whatever its CastShadow
@@ -286,6 +296,9 @@ pub struct Part {
 	pub body_part: Option<u32>,
 	/// A dressed character's body part: the composited texture (body colours and clothing) it draws.
 	pub composite: Option<character::Composite>,
+	/// A part of a Humanoid's model, at any depth (its body parts, its accessories' handles, anything else in it;
+	/// [`character::Characters::holds`]): see [`opaque_transparency`].
+	pub in_character: bool,
 	/// Stands in for what Studio draws at random per part (some materials' texture offset, the
 	/// Organic noise offset; notes/materials.md "Random offsets"): [`part_seed`] of the part's position
 	/// and size as loaded. Studio draws them once per part and load (material-offsets), not again as

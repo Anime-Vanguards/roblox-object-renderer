@@ -1041,6 +1041,7 @@ mod tests {
 			surfaces: [0; 6],
 			skeleton: None,
 			body_part: None,
+			in_character: false,
 			composite: None,
 			seed: 0,
 			collision: None,

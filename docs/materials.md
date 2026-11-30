@@ -42,6 +42,10 @@ A `MeshPart`'s `TextureID` / `TextureContent` and a `SpecialMesh`'s `TextureId` 
 
 *Verification:* Measured in a Roblox 0.747 client (quality level 21) with `fixtures/texture-alpha.luau`: `(204, 153, 102)` images at alpha 0, 64, 128, 192 and 255 as files, `EditableImage`s and an uploaded image on red quads at `Transparency` 0, 0.01, 0.02 and 0.5 before a green wall, under flat light, the sun and shadowed point lights, in two sessions that agree exactly. `ror` matches within 1/255 on every colour reading and on every shadow.
 
+On a character (a part anywhere in a `Model` that holds a `Humanoid`: its `Head` and limbs, an `Accessory`'s `Handle`, any other part in it) the 0.01 allowance is gone: from any `Transparency` above 0, `0.00001` included, the part's opacity is `(1 - Transparency) * alpha` and its shadow is cut the same way. At `Transparency` 0 an R15 character's `Head`, a `MeshPart` or a `Part` with a `SpecialMesh`, shows its texture over its `Color` by the alpha, as a `SurfaceAppearance` in `AlphaMode` Overlay does, so a face image that is mostly clear shows the skin colour around the features. An R6 `Head`, an `Accessory`'s `Handle` and the model's other parts show the stored color at 0 as a part alone does; R15 limbs draw their texture over their color through the character's composite at any `Transparency`.
+
+*Verification:* Measured in a Roblox 0.747 client with `fixtures/texture-alpha-avatars.luau`: images at alpha 0 (white, black and tan under it), 16, 128 and 255 on parts alone, on R15 and R6 `Head`s (the head mesh, the quad mesh, a `SpecialMesh`, the `Head` of a full R15 rig), an R15 `UpperTorso`, parts in a character and a `Model` inside it, and `Accessory` `Handle`s on a character and outside one, at nine `Transparency` values from 0 to 0.5, in `Plastic`, `SmoothPlastic` and `Metal` and two colors, from `TextureID` and `TextureContent`, and their sun shadows, in six sessions that agree within 0.2/255; a client of version 0.748 gives the same within 0.1/255. `ror` matches within 2/255 on every reading it can render.
+
 ## Neon
 
 - Unlit by sun or ambient light, but still affected by `Lighting.ExposureCompensation`.

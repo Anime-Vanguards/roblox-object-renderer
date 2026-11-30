@@ -994,6 +994,7 @@ fn extract_part(document: &Document, referent: Ref, instance: &Instance, skeleto
 		skeleton: None,
 		body_part: character.as_ref().map(|character| character.rig_type),
 		composite: None,
+		in_character: characters.holds(document, instance),
 		seed: document.loaded_seed(referent).unwrap_or_else(|| super::part_seed(Vec3::from(cframe.translation), size)),
 		collision,
 		referent: Some(referent),

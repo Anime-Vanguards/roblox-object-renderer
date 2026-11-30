@@ -1,7 +1,8 @@
 //! A MeshPart's or SpecialMesh's own texture: its alpha is the part's coverage only past
 //! `scene::OPAQUE_TRANSPARENCY`, in its colour and its shadow alike, and a MeshPart showing an EditableMesh
 //! casts no shadow (fixtures/texture-alpha.luau in a Roblox 0.747 client; docs/materials.md "Texture alpha on
-//! MeshParts and SpecialMeshes").
+//! MeshParts and SpecialMeshes"); a part of a Humanoid's model takes it past Transparency 0, and an R15 Head shows it
+//! over its Color at 0 (fixtures/texture-alpha-avatars.luau).
 
 use super::*;
 use crate::scene::build::{ModelBuilder, PartSpec};
@@ -26,6 +27,16 @@ enum Kind {
 	SpecialMesh,
 	/// a MeshPart of a mesh whose vertices are at alpha 0
 	Clear,
+}
+
+/// Where a card's MeshPart is: alone in the model, as an R15 or R6 character's Head, or as an Accessory's Handle
+/// on an R15 character.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Holder {
+	Alone,
+	R15Head,
+	R6Head,
+	Handle,
 }
 
 impl Kit {
@@ -79,6 +90,21 @@ impl Kit {
 				model.child(part, mesh);
 			}
 		}
+	}
+
+	/// `card`'s red MeshPart quad held as `holder` says (a character: a Model with a Humanoid of the rig type).
+	fn held_card(&self, model: &mut ModelBuilder, holder: Holder, texture: Option<&str>, transparency: f32, cframe: Affine3A) {
+		self.card(model, Kind::MeshPart, texture, transparency, cframe, false);
+		if holder == Holder::Alone {
+			return;
+		}
+		let card = *model.dom.get_by_ref(model.model).unwrap().children().last().unwrap();
+		let rig = if holder == Holder::R6Head { 0 } else { 1 };
+		let character = model.child(model.model, InstanceBuilder::new("Model").with_name("Avatar"));
+		model.child(character, InstanceBuilder::new("Humanoid").with_property("RigType", Enum::from_u32(rig)));
+		let parent = if holder == Holder::Handle { model.child(character, InstanceBuilder::new("Accessory").with_name("Hat")) } else { character };
+		model.dom.transfer_within(card, parent);
+		model.dom.get_by_ref_mut(card).unwrap().name = if holder == Holder::Handle { "Handle" } else { "Head" }.into();
 	}
 
 	fn render(&self, scene: &Scene, request: &ViewRequest) -> Vec<f32> {
@@ -140,12 +166,21 @@ fn a_parts_own_texture_alpha_is_coverage_only_past_opaque_transparency() {
 /// The sun's floor under a card 6 studs up (from between the card and its shadow), or a shadowed PointLight's
 /// 4 studs over the card; the levels of a view of that floor.
 fn shadow_scene(kit: &Kit, card: Option<(Kind, Option<&str>, f32, bool)>, lamp: bool) -> (Scene, ViewRequest) {
+	held_shadow_scene(kit, card, Holder::Alone, lamp)
+}
+
+/// `shadow_scene` with the card's MeshPart held as `holder` says.
+fn held_shadow_scene(kit: &Kit, card: Option<(Kind, Option<&str>, f32, bool)>, holder: Holder, lamp: bool) -> (Scene, ViewRequest) {
 	let height = 6.0;
 	let mut model = ModelBuilder::new("Cards");
 	model.part(&PartSpec { name: "Floor".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)), size: Vec3::new(200.0, 1.0, 200.0), color: [255; 3], material: 272, ..Default::default() });
 	if let Some((kind, texture, transparency, editable)) = card {
 		let cframe = Affine3A::from_translation(Vec3::new(0.0, height, 0.0)) * Affine3A::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-		kit.card(&mut model, kind, texture, transparency, cframe, editable);
+		if holder == Holder::Alone {
+			kit.card(&mut model, kind, texture, transparency, cframe, editable);
+		} else {
+			kit.held_card(&mut model, holder, texture, transparency, cframe);
+		}
 	}
 	if lamp {
 		let carrier = model.part(&PartSpec { name: "Lamp".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, height + 4.0, 0.0)), size: Vec3::splat(0.2), transparency: 1.0, cast_shadow: false, ..Default::default() });
@@ -212,4 +247,77 @@ fn a_parts_own_texture_cuts_its_shadow_past_opaque_transparency_and_editable_mes
 		let (_, lit) = split(&none, &opaque, &draw(Some((Kind::Clear, None, 0.3, false))));
 		assert!(lit > 0.95, "{by}, vertex alpha 0 at Transparency 0.3: {lit} of the card's shadow lit; all of it expected");
 	}
+}
+
+/// A part of a Humanoid's model takes its own texture's alpha as coverage at any Transparency over 0, where one alone
+/// keeps the stored colour up to 0.01; at 0 an R15 character's Head shows its texture over its Color by the alpha, an
+/// R6 Head and an Accessory's Handle the stored colour (fixtures/texture-alpha-avatars.luau in a Roblox 0.747 client:
+/// a red Head under an image at alpha 0 reads red at Transparency 0 and the wall behind it at 0.00001, an
+/// Accessory's Handle the image's stored colour at 0 and the wall at 0.00001, a MeshPart alone the stored colour at
+/// both). ror showed the stored colour on all of them at both.
+#[test]
+fn a_characters_parts_take_their_texture_alpha_past_0_and_an_r15_head_shows_it_over_its_colour() {
+	let kit = Kit::new("characters");
+	let size = 32u32;
+	let request = ViewRequest { width: size, height: size, camera: CameraSpec::LookAt { eye: [0.0, 0.0, -10.0], target: [0.0; 3], fov: 20.0 }, background: Background::Color([0.0; 3]), bloom: false, ..Default::default() };
+	// the middle pixel of a card held as `holder` (None: the wall alone)
+	let draw = |card: Option<(Holder, Option<&str>, f32)>| -> [f32; 3] {
+		let mut model = ModelBuilder::new("Model");
+		if let Some((holder, texture, transparency)) = card {
+			kit.held_card(&mut model, holder, texture, transparency, Affine3A::IDENTITY);
+		}
+		model.part(&PartSpec { name: "Wall".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, 3.0)), size: Vec3::new(20.0, 20.0, 1.0), color: [40, 150, 40], material: 272, cast_shadow: false, ..Default::default() });
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		let environment = &mut scene.environment;
+		(environment.brightness, environment.ambient, environment.outdoor_ambient) = (0.0, Vec3::splat(0.7), Vec3::ZERO);
+		(environment.environment_diffuse_scale, environment.environment_specular_scale, environment.global_shadows) = (0.0, 0.0, false);
+		let pixels = kit.render(&scene, &request);
+		let index = ((size / 2 * size + size / 2) * 3) as usize;
+		[pixels[index], pixels[index + 1], pixels[index + 2]]
+	};
+	let same = |label: &str, got: [f32; 3], want: [f32; 3]| assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() <= 2.0), "{label}: {got:?}, expected {want:?}");
+	let (zero, half, opaque) = (kit.map(0, 0), kit.map(128, 128), kit.map(255, 255));
+	let wall = draw(None);
+	let tan = draw(Some((Holder::Alone, Some(&opaque), 0.0)));
+	let red = draw(Some((Holder::R15Head, None, 0.0)));
+	assert!((tan[0] - wall[0]).abs() > 30.0 && (red[1] - tan[1]).abs() > 30.0, "the cards: tan {tan:?}, red {red:?}, wall {wall:?}");
+	// at 0 an R15 Head shows its texture over its colour, the others the stored colour
+	same("an R15 Head at alpha 0, Transparency 0", draw(Some((Holder::R15Head, Some(&zero), 0.0))), red);
+	same("an R15 Head at alpha 255, Transparency 0", draw(Some((Holder::R15Head, Some(&opaque), 0.0))), tan);
+	let mixed = draw(Some((Holder::R15Head, Some(&half), 0.0)));
+	let between = (0..3).all(|channel| (red[channel] - tan[channel]).abs() < 10.0 || (mixed[channel] > red[channel].min(tan[channel]) + 5.0 && mixed[channel] < red[channel].max(tan[channel]) - 5.0));
+	assert!(between, "an R15 Head at alpha 128: {mixed:?}, between {red:?} and {tan:?} expected");
+	for holder in [Holder::Alone, Holder::R6Head, Holder::Handle] {
+		same(&format!("{holder:?} at alpha 0, Transparency 0"), draw(Some((holder, Some(&zero), 0.0))), tan);
+	}
+	// past 0 a character's parts take the alpha, a part alone not before scene::OPAQUE_TRANSPARENCY
+	for holder in [Holder::R15Head, Holder::R6Head, Holder::Handle] {
+		same(&format!("{holder:?} at alpha 0, Transparency 0.00001"), draw(Some((holder, Some(&zero), 0.00001))), wall);
+		same(&format!("{holder:?} at alpha 255, Transparency 0.00001"), draw(Some((holder, Some(&opaque), 0.00001))), tan);
+	}
+	same("a MeshPart alone at alpha 0, Transparency 0.00001", draw(Some((Holder::Alone, Some(&zero), 0.00001))), tan);
+}
+
+/// A part of a Humanoid's model at Transparency 0.00001 is cut out of its shadow where its texture is clear; at 0, and
+/// a part alone at 0.00001, it casts the whole shadow (fixtures/texture-alpha-avatars.luau in a Roblox 0.747 client:
+/// an Accessory's Handle and a quad Head under an image at alpha 0 cast nothing at 0.00001, a MeshPart alone the whole
+/// shadow). ror cast it whole.
+#[test]
+fn a_characters_parts_cut_their_shadow_by_their_texture_past_0() {
+	let kit = Kit::new("character-shadows");
+	let zero = kit.map(0, 0);
+	let draw = |card: Option<(Kind, Option<&str>, f32, bool)>, holder: Holder| {
+		let (scene, request) = held_shadow_scene(&kit, card, holder, false);
+		kit.render(&scene, &request)
+	};
+	let none = draw(None, Holder::Alone);
+	let opaque = draw(Some((Kind::MeshPart, None, 0.0, false)), Holder::Alone);
+	for holder in [Holder::R15Head, Holder::Handle] {
+		let (dark, _) = split(&none, &opaque, &draw(Some((Kind::MeshPart, Some(&zero), 0.0, false)), holder));
+		assert!(dark > 0.95, "{holder:?} at alpha 0, Transparency 0: {dark} of the card's shadow dark; all of it expected");
+		let (_, lit) = split(&none, &opaque, &draw(Some((Kind::MeshPart, Some(&zero), 0.00001, false)), holder));
+		assert!(lit > 0.95, "{holder:?} at alpha 0, Transparency 0.00001: {lit} of the card's shadow lit; all of it expected");
+	}
+	let (dark, _) = split(&none, &opaque, &draw(Some((Kind::MeshPart, Some(&zero), 0.00001, false)), Holder::Alone));
+	assert!(dark > 0.95, "a MeshPart alone at alpha 0, Transparency 0.00001: {dark} of the card's shadow dark; all of it expected");
 }
