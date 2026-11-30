@@ -43,15 +43,18 @@
 //! reads as its tag. So an MP3 is decoded with `-flags2 skip_manual`, given that frame's silence first and
 //! cut or padded to the client's frame count: 31 MP3s then matched the client's count frame for frame.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use parking_lot::Mutex;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::video::VideoFormat;
@@ -96,17 +99,314 @@ pub enum AudioStatus {
 	Silent,
 }
 
+/// An interned sound identifier or path (`Arc<str>`), avoiding per-row heap allocations and clones.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SoundId(Arc<str>);
+
+impl SoundId {
+	fn empty() -> SoundId {
+		static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
+		SoundId(Arc::clone(EMPTY.get_or_init(|| Arc::from(""))))
+	}
+
+	pub(crate) fn as_str(&self) -> &str {
+		&self.0
+	}
+}
+
+impl Default for SoundId {
+	fn default() -> Self {
+		Self::empty()
+	}
+}
+
+impl Deref for SoundId {
+	type Target = str;
+
+	fn deref(&self) -> &str {
+		&self.0
+	}
+}
+
+impl From<&str> for SoundId {
+	fn from(value: &str) -> Self {
+		if value.is_empty() { Self::empty() } else { SoundId(Arc::from(value)) }
+	}
+}
+
+impl From<String> for SoundId {
+	fn from(value: String) -> Self {
+		if value.is_empty() { Self::empty() } else { SoundId(Arc::from(value)) }
+	}
+}
+
+impl PartialEq<&str> for SoundId {
+	fn eq(&self, other: &&str) -> bool {
+		&*self.0 == *other
+	}
+}
+
+impl PartialEq<str> for SoundId {
+	fn eq(&self, other: &str) -> bool {
+		&*self.0 == other
+	}
+}
+
+impl<'de> Deserialize<'de> for SoundId {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+		struct SoundIdVisitor;
+		impl Visitor<'_> for SoundIdVisitor {
+			type Value = SoundId;
+
+			fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				formatter.write_str("a string")
+			}
+
+			fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<SoundId, E> {
+				Ok(SoundId::from(value))
+			}
+		}
+		deserializer.deserialize_str(SoundIdVisitor)
+	}
+}
+
+struct StringInterner {
+	set: HashSet<Arc<str>>,
+	last: Option<Arc<str>>,
+}
+
+impl StringInterner {
+	fn new() -> Self {
+		Self { set: HashSet::new(), last: None }
+	}
+
+	fn intern(&mut self, value: &str) -> SoundId {
+		if value.is_empty() {
+			return SoundId::empty();
+		}
+		if let Some(last) = &self.last
+			&& &**last == value
+		{
+			return SoundId(Arc::clone(last));
+		}
+		if let Some(existing) = self.set.get(value) {
+			self.last = Some(Arc::clone(existing));
+			return SoundId(Arc::clone(existing));
+		}
+		let arc: Arc<str> = Arc::from(value);
+		self.set.insert(Arc::clone(&arc));
+		self.last = Some(Arc::clone(&arc));
+		SoundId(arc)
+	}
+}
+
+struct InternedStrSeed<'a>(&'a mut StringInterner);
+
+impl<'de> DeserializeSeed<'de> for InternedStrSeed<'_> {
+	type Value = SoundId;
+
+	fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error> {
+		struct InternedVisitor<'a>(&'a mut StringInterner);
+		impl Visitor<'_> for InternedVisitor<'_> {
+			type Value = SoundId;
+
+			fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				formatter.write_str("a string")
+			}
+
+			fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<SoundId, E> {
+				Ok(self.0.intern(value))
+			}
+		}
+		deserializer.deserialize_str(InternedVisitor(self.0))
+	}
+}
+
+/// A row's `event`: the six known kinds without heap allocation, any unknown string preserved for warning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EventKind {
+	Play,
+	Resume,
+	Pause,
+	Stop,
+	End,
+	Set,
+	Other(Box<str>),
+}
+
+impl EventKind {
+	fn as_str(&self) -> &str {
+		match self {
+			EventKind::Play => "play",
+			EventKind::Resume => "resume",
+			EventKind::Pause => "pause",
+			EventKind::Stop => "stop",
+			EventKind::End => "end",
+			EventKind::Set => "set",
+			EventKind::Other(other) => other,
+		}
+	}
+}
+
+impl PartialEq<&str> for EventKind {
+	fn eq(&self, other: &&str) -> bool {
+		self.as_str() == *other
+	}
+}
+
+impl<'de> Deserialize<'de> for EventKind {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+		struct EventVisitor;
+		impl Visitor<'_> for EventVisitor {
+			type Value = EventKind;
+
+			fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				formatter.write_str("a sound log event name")
+			}
+
+			fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<EventKind, E> {
+				Ok(match value {
+					"play" => EventKind::Play,
+					"resume" => EventKind::Resume,
+					"pause" => EventKind::Pause,
+					"stop" => EventKind::Stop,
+					"end" => EventKind::End,
+					"set" => EventKind::Set,
+					other => EventKind::Other(other.into()),
+				})
+			}
+		}
+		deserializer.deserialize_str(EventVisitor)
+	}
+}
+
+/// A row's `rollOffMode` parsed without allocation: known [`RollOff`] or unknown (warns and falls back to Inverse).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RollOffRaw {
+	Known(RollOff),
+	Unknown,
+}
+
+impl<'de> Deserialize<'de> for RollOffRaw {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+		struct RollOffVisitor;
+		impl Visitor<'_> for RollOffVisitor {
+			type Value = RollOffRaw;
+
+			fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				formatter.write_str("a rollOffMode string")
+			}
+
+			fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<RollOffRaw, E> {
+				Ok(RollOff::of(value).map_or(RollOffRaw::Unknown, RollOffRaw::Known))
+			}
+		}
+		deserializer.deserialize_str(RollOffVisitor)
+	}
+}
+
 /// `events.json` as read for its sounds (the rest, its `output`, skipped as it is read).
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct LogFile {
-	#[serde(default)]
 	sound_version: Option<serde_json::Value>,
-	#[serde(default)]
 	sounds: Vec<Row>,
 	/// Where the recorded world heard from, from its first spatial voice on: `{time, cframe}` (12 numbers)
-	#[serde(default)]
 	listener: Vec<ListenerRow>,
+}
+
+impl<'de> Deserialize<'de> for LogFile {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+		enum Field {
+			SoundVersion,
+			Sounds,
+			Listener,
+			Ignore,
+		}
+		impl<'de> Deserialize<'de> for Field {
+			fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+				struct FieldVisitor;
+				impl Visitor<'_> for FieldVisitor {
+					type Value = Field;
+
+					fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+						formatter.write_str("a log file field")
+					}
+
+					fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Field, E> {
+						Ok(match value {
+							"soundVersion" => Field::SoundVersion,
+							"sounds" => Field::Sounds,
+							"listener" => Field::Listener,
+							_ => Field::Ignore,
+						})
+					}
+				}
+				deserializer.deserialize_identifier(FieldVisitor)
+			}
+		}
+
+		struct LogFileVisitor;
+		impl<'de> Visitor<'de> for LogFileVisitor {
+			type Value = LogFile;
+
+			fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				formatter.write_str("an events.json object")
+			}
+
+			fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<LogFile, M::Error> {
+				let mut sound_version: Option<serde_json::Value> = None;
+				let mut sounds: Vec<Row> = Vec::new();
+				let mut listener: Vec<ListenerRow> = Vec::new();
+				let mut interner = StringInterner::new();
+				while let Some(field) = map.next_key::<Field>()? {
+					match field {
+						Field::SoundVersion => sound_version = map.next_value()?,
+						Field::Sounds => {
+							let skip_sound = sound_version.as_ref().and_then(|v| v.as_u64()) == Some(2);
+							sounds = map.next_value_seed(RowsSeed { interner: &mut interner, skip_sound })?;
+						}
+						Field::Listener => listener = map.next_value()?,
+						Field::Ignore => {
+							let _ = map.next_value::<IgnoredAny>()?;
+						}
+					}
+				}
+				Ok(LogFile { sound_version, sounds, listener })
+			}
+		}
+		deserializer.deserialize_map(LogFileVisitor)
+	}
+}
+
+struct RowsSeed<'a> {
+	interner: &'a mut StringInterner,
+	skip_sound: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for RowsSeed<'_> {
+	type Value = Vec<Row>;
+
+	fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error> {
+		struct RowsVisitor<'a> {
+			interner: &'a mut StringInterner,
+			skip_sound: bool,
+		}
+		impl<'de> Visitor<'de> for RowsVisitor<'_> {
+			type Value = Vec<Row>;
+
+			fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				formatter.write_str("an array of sound log rows")
+			}
+
+			fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> std::result::Result<Vec<Row>, S::Error> {
+				let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+				while let Some(row) = seq.next_element_seed(RowSeed { interner: Some(self.interner), skip_sound: self.skip_sound })? {
+					out.push(row);
+				}
+				Ok(out)
+			}
+		}
+		deserializer.deserialize_seq(RowsVisitor { interner: self.interner, skip_sound: self.skip_sound })
+	}
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -116,67 +416,271 @@ pub(crate) struct ListenerRow {
 }
 
 /// A row's `emitter`: what the voice is heard from (`kind` and `path` say what; only its world `position` is heard).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct EmitterRow {
-	#[serde(default)]
 	position: Option<[f64; 3]>,
 }
 
+impl<'de> Deserialize<'de> for EmitterRow {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+		enum Field {
+			Position,
+			Ignore,
+		}
+		impl<'de> Deserialize<'de> for Field {
+			fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+				struct FieldVisitor;
+				impl Visitor<'_> for FieldVisitor {
+					type Value = Field;
+
+					fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+						formatter.write_str("an emitter field")
+					}
+
+					fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Field, E> {
+						Ok(if value == "position" { Field::Position } else { Field::Ignore })
+					}
+				}
+				deserializer.deserialize_identifier(FieldVisitor)
+			}
+		}
+		struct EmitterVisitor;
+		impl<'de> Visitor<'de> for EmitterVisitor {
+			type Value = EmitterRow;
+
+			fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				formatter.write_str("an emitter object")
+			}
+
+			fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<EmitterRow, M::Error> {
+				let mut position = None;
+				while let Some(field) = map.next_key::<Field>()? {
+					match field {
+						Field::Position => position = map.next_value()?,
+						Field::Ignore => {
+							let _ = map.next_value::<IgnoredAny>()?;
+						}
+					}
+				}
+				Ok(EmitterRow { position })
+			}
+		}
+		deserializer.deserialize_map(EmitterVisitor)
+	}
+}
+
 /// One row of the log: a change of what a voice plays, and everything it plays from then on.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub(crate) struct Row {
 	time: f64,
 	/// The recording's frame whose sample took the row (two rows a frame apart give a moving emitter's speed)
-	#[serde(default)]
 	frame: Option<u64>,
-	event: String,
-	#[serde(default)]
+	event: EventKind,
 	voice: Option<u64>,
-	#[serde(default, rename = "local")]
 	is_local: bool,
-	#[serde(default)]
-	sound: String,
-	#[serde(default)]
-	sound_id: String,
-	#[serde(default = "half")]
+	sound: SoundId,
+	sound_id: SoundId,
 	volume: f64,
-	#[serde(default = "one")]
 	group_volume: f64,
-	#[serde(default = "one")]
 	playback_speed: f64,
-	#[serde(default)]
 	time_position: f64,
-	#[serde(default)]
 	looped: bool,
-	#[serde(default)]
 	playback_region: Option<[f64; 2]>,
-	#[serde(default)]
 	loop_region: Option<[f64; 2]>,
 	/// Where the voice is heard from (None or null: flat) and how it rolls off
-	#[serde(default)]
 	emitter: Option<EmitterRow>,
-	#[serde(default)]
-	roll_off_mode: Option<String>,
-	#[serde(default)]
+	roll_off_mode: Option<RollOffRaw>,
 	roll_off_min_distance: Option<f64>,
-	#[serde(default)]
 	roll_off_max_distance: Option<f64>,
-	#[serde(default)]
 	roll_off_scale: Option<f64>,
 	/// SoundService's DopplerScale and DistanceFactor (Doppler only where a row has one of them: 1 and 3.33 for the other)
-	#[serde(default)]
 	doppler_scale: Option<f64>,
-	#[serde(default)]
 	distance_factor: Option<f64>,
 }
 
-fn half() -> f64 {
-	0.5
+struct RowSeed<'a> {
+	interner: Option<&'a mut StringInterner>,
+	skip_sound: bool,
 }
 
-fn one() -> f64 {
-	1.0
+impl<'de> DeserializeSeed<'de> for RowSeed<'_> {
+	type Value = Row;
+
+	fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error> {
+		enum Field {
+			Time,
+			Frame,
+			Event,
+			Voice,
+			Local,
+			Sound,
+			SoundId,
+			Volume,
+			GroupVolume,
+			PlaybackSpeed,
+			TimePosition,
+			Looped,
+			PlaybackRegion,
+			LoopRegion,
+			Emitter,
+			RollOffMode,
+			RollOffMinDistance,
+			RollOffMaxDistance,
+			RollOffScale,
+			DopplerScale,
+			DistanceFactor,
+			Ignore,
+		}
+		impl<'de> Deserialize<'de> for Field {
+			fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+				struct FieldVisitor;
+				impl Visitor<'_> for FieldVisitor {
+					type Value = Field;
+
+					fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+						formatter.write_str("a sound row field")
+					}
+
+					fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Field, E> {
+						Ok(match value {
+							"time" => Field::Time,
+							"frame" => Field::Frame,
+							"event" => Field::Event,
+							"voice" => Field::Voice,
+							"local" => Field::Local,
+							"sound" => Field::Sound,
+							"soundId" => Field::SoundId,
+							"volume" => Field::Volume,
+							"groupVolume" => Field::GroupVolume,
+							"playbackSpeed" => Field::PlaybackSpeed,
+							"timePosition" => Field::TimePosition,
+							"looped" => Field::Looped,
+							"playbackRegion" => Field::PlaybackRegion,
+							"loopRegion" => Field::LoopRegion,
+							"emitter" => Field::Emitter,
+							"rollOffMode" => Field::RollOffMode,
+							"rollOffMinDistance" => Field::RollOffMinDistance,
+							"rollOffMaxDistance" => Field::RollOffMaxDistance,
+							"rollOffScale" => Field::RollOffScale,
+							"dopplerScale" => Field::DopplerScale,
+							"distanceFactor" => Field::DistanceFactor,
+							_ => Field::Ignore,
+						})
+					}
+				}
+				deserializer.deserialize_identifier(FieldVisitor)
+			}
+		}
+
+		struct RowVisitor<'a> {
+			interner: Option<&'a mut StringInterner>,
+			skip_sound: bool,
+		}
+		impl<'de> Visitor<'de> for RowVisitor<'_> {
+			type Value = Row;
+
+			fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				formatter.write_str("a sound log row object")
+			}
+
+			fn visit_map<M: MapAccess<'de>>(mut self, mut map: M) -> std::result::Result<Row, M::Error> {
+				let mut time: Option<f64> = None;
+				let mut frame: Option<u64> = None;
+				let mut event: Option<EventKind> = None;
+				let mut voice: Option<u64> = None;
+				let mut is_local = false;
+				let mut sound: Option<SoundId> = None;
+				let mut sound_id: Option<SoundId> = None;
+				let mut volume = 0.5;
+				let mut group_volume = 1.0;
+				let mut playback_speed = 1.0;
+				let mut time_position = 0.0;
+				let mut looped = false;
+				let mut playback_region: Option<[f64; 2]> = None;
+				let mut loop_region: Option<[f64; 2]> = None;
+				let mut emitter: Option<EmitterRow> = None;
+				let mut roll_off_mode: Option<RollOffRaw> = None;
+				let mut roll_off_min_distance: Option<f64> = None;
+				let mut roll_off_max_distance: Option<f64> = None;
+				let mut roll_off_scale: Option<f64> = None;
+				let mut doppler_scale: Option<f64> = None;
+				let mut distance_factor: Option<f64> = None;
+
+				while let Some(field) = map.next_key::<Field>()? {
+					match field {
+						Field::Time => time = Some(map.next_value()?),
+						Field::Frame => frame = map.next_value()?,
+						Field::Event => event = Some(map.next_value()?),
+						Field::Voice => voice = map.next_value()?,
+						Field::Local => is_local = map.next_value()?,
+						Field::Sound => {
+							if self.skip_sound {
+								let _ = map.next_value::<IgnoredAny>()?;
+							} else if let Some(interner) = self.interner.as_deref_mut() {
+								sound = Some(map.next_value_seed(InternedStrSeed(interner))?);
+							} else {
+								sound = Some(map.next_value()?);
+							}
+						}
+						Field::SoundId => {
+							if let Some(interner) = self.interner.as_deref_mut() {
+								sound_id = Some(map.next_value_seed(InternedStrSeed(interner))?);
+							} else {
+								sound_id = Some(map.next_value()?);
+							}
+						}
+						Field::Volume => volume = map.next_value()?,
+						Field::GroupVolume => group_volume = map.next_value()?,
+						Field::PlaybackSpeed => playback_speed = map.next_value()?,
+						Field::TimePosition => time_position = map.next_value()?,
+						Field::Looped => looped = map.next_value()?,
+						Field::PlaybackRegion => playback_region = map.next_value()?,
+						Field::LoopRegion => loop_region = map.next_value()?,
+						Field::Emitter => emitter = map.next_value()?,
+						Field::RollOffMode => roll_off_mode = map.next_value()?,
+						Field::RollOffMinDistance => roll_off_min_distance = map.next_value()?,
+						Field::RollOffMaxDistance => roll_off_max_distance = map.next_value()?,
+						Field::RollOffScale => roll_off_scale = map.next_value()?,
+						Field::DopplerScale => doppler_scale = map.next_value()?,
+						Field::DistanceFactor => distance_factor = map.next_value()?,
+						Field::Ignore => {
+							let _ = map.next_value::<IgnoredAny>()?;
+						}
+					}
+				}
+				Ok(Row {
+					time: time.ok_or_else(|| de::Error::missing_field("time"))?,
+					frame,
+					event: event.ok_or_else(|| de::Error::missing_field("event"))?,
+					voice,
+					is_local,
+					sound: sound.unwrap_or_default(),
+					sound_id: sound_id.unwrap_or_default(),
+					volume,
+					group_volume,
+					playback_speed,
+					time_position,
+					looped,
+					playback_region,
+					loop_region,
+					emitter,
+					roll_off_mode,
+					roll_off_min_distance,
+					roll_off_max_distance,
+					roll_off_scale,
+					doppler_scale,
+					distance_factor,
+				})
+			}
+		}
+		deserializer.deserialize_map(RowVisitor { interner: self.interner, skip_sound: self.skip_sound })
+	}
+}
+
+impl<'de> Deserialize<'de> for Row {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+		RowSeed { interner: None, skip_sound: false }.deserialize(deserializer)
+	}
 }
 
 /// The log's version: 1 (no `soundVersion`: plays and stops by path), 2 (voices).
@@ -189,7 +693,7 @@ pub(crate) enum Version {
 /// What a voice plays from a moment on.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Play {
-	pub sound_id: String,
+	pub sound_id: SoundId,
 	/// The Sound's Volume times its group's
 	pub gain: f64,
 	/// PlaybackSpeed: seconds of the asset a second
@@ -353,8 +857,11 @@ impl Row {
 	/// Where the row puts its voice (None: flat).
 	fn spatial(&self) -> Option<Spatial> {
 		Some(Spatial {
-			position: self.emitter.as_ref()?.position?,
-			mode: self.roll_off_mode.as_deref().and_then(RollOff::of).unwrap_or(RollOff::Inverse),
+			position: self.emitter?.position?,
+			mode: match self.roll_off_mode {
+				Some(RollOffRaw::Known(mode)) => mode,
+				_ => RollOff::Inverse,
+			},
 			min: self.roll_off_min_distance.unwrap_or(10.0),
 			max: self.roll_off_max_distance.unwrap_or(10_000.0),
 			scale: self.roll_off_scale.unwrap_or(1.0),
@@ -472,8 +979,8 @@ pub(crate) fn read_log(path: &Path) -> Result<Option<Log>> {
 	if tail_has_no_sounds(path) {
 		return Ok(None);
 	}
-	let file = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
-	let log: LogFile = serde_json::from_reader(std::io::BufReader::new(file)).with_context(|| format!("reading {}", path.display()))?;
+	let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+	let log: LogFile = serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?;
 	if log.sounds.is_empty() {
 		return Ok(None);
 	}
@@ -488,6 +995,16 @@ pub(crate) fn read_log(path: &Path) -> Result<Option<Log>> {
 	Ok(Some(read))
 }
 
+fn group_by_voice<'a>(rows: &'a [Row]) -> HashMap<u64, Vec<&'a Row>> {
+	let mut by_voice: HashMap<u64, Vec<&'a Row>> = HashMap::new();
+	for row in rows {
+		if let Some(voice) = row.voice {
+			by_voice.entry(voice).or_default().push(row);
+		}
+	}
+	by_voice
+}
+
 /// The gain envelopes of `log`'s spatial voices, from their rows and the listener ([`envelopes`]); with no
 /// listener a spatial voice plays flat, and the log says so.
 pub(crate) fn place(rows: &[Row], listener: &[ListenerRow], log: &mut Log) {
@@ -495,17 +1012,21 @@ pub(crate) fn place(rows: &[Row], listener: &[ListenerRow], log: &mut Log) {
 		return;
 	}
 	if listener.is_empty() {
-		let voices = log.spans.iter().filter(|span| span.play.spatial.is_some()).map(|span| span.voice).collect::<std::collections::HashSet<_>>().len();
+		let voices = log.spans.iter().filter(|span| span.play.spatial.is_some()).map(|span| span.voice).collect::<HashSet<_>>().len();
 		log.warnings.push(format!("events.json places {voices} voices in the world but has no listener: they play flat"));
 		for span in &mut log.spans {
 			span.play.spatial = None;
 		}
 		return;
 	}
-	let mut unknown = 0;
+	let mut unknown = 0usize;
+	let mut any_doppler = false;
 	for row in rows {
-		if row.emitter.as_ref().is_some_and(|emitter| emitter.position.is_some()) && row.roll_off_mode.as_deref().is_some_and(|mode| RollOff::of(mode).is_none()) {
+		if row.emitter.is_some_and(|emitter| emitter.position.is_some()) && row.roll_off_mode == Some(RollOffRaw::Unknown) {
 			unknown += 1;
+		}
+		if row.doppler_scale.is_some() || row.distance_factor.is_some() {
+			any_doppler = true;
 		}
 	}
 	if unknown > 0 {
@@ -513,9 +1034,10 @@ pub(crate) fn place(rows: &[Row], listener: &[ListenerRow], log: &mut Log) {
 	}
 	let mut listener: Vec<Listener> = listener.iter().map(Listener::of).collect();
 	listener.sort_by(|a, b| a.time.total_cmp(&b.time));
-	log.envelopes = envelopes(rows, &listener);
-	if rows.iter().any(|row| row.doppler_scale.is_some() || row.distance_factor.is_some()) {
-		log.drifts = drifts(rows, &listener);
+	let by_voice = group_by_voice(rows);
+	log.envelopes = envelopes_by_voice(&by_voice, &listener);
+	if any_doppler {
+		log.drifts = drifts_by_voice(rows, &by_voice, &listener);
 	}
 }
 
@@ -540,6 +1062,18 @@ fn velocity_at(motions: &[Motion], time: f64) -> [f64; 3] {
 	}
 }
 
+/// Monotone-cursor equivalent of [`velocity_at`] for non-decreasing `time` queries over `motions` sorted by `motion.0`.
+#[inline(always)]
+fn velocity_at_cursor(motions: &[Motion], cursor: &mut usize, time: f64) -> [f64; 3] {
+	while *cursor < motions.len() && motions[*cursor].0 <= time {
+		*cursor += 1;
+	}
+	match cursor.checked_sub(1).map(|index| motions[index]) {
+		Some((_, to, velocity)) if time < to => velocity,
+		_ => [0.0; 3],
+	}
+}
+
 /// How far each moving placed voice has played ahead of (or behind) its rows' playhead, as a client's Doppler moves it
 /// ([`Spatial::pitch`]): its emitter's velocity from two of its rows a frame apart (a row a frame while it moves; the
 /// velocity held for one frame after the second), the listener's from two entries a frame apart (the frame's length
@@ -547,80 +1081,127 @@ fn velocity_at(motions: &[Motion], time: f64) -> [f64; 3] {
 /// voice is heard, from 0 at each start (play, resume). A place taken after the voice kept still (a teleport) gives no
 /// velocity: a client hears such a jump on about half of them, so it is not emulated. Voices whose pitch never moves
 /// from 1 get no list (and mix exactly as without Doppler).
+#[cfg(test)]
 pub(crate) fn drifts(rows: &[Row], listener: &[Listener]) -> HashMap<u64, Vec<DriftPoint>> {
-	// the recording's frame length: the median of time over frames between rows of different frames (1/60 without any)
-	let mut steps: Vec<f64> = Vec::new();
-	let mut last: Option<(u64, f64)> = None;
-	for row in rows {
-		if let Some(frame) = row.frame {
-			if let Some((was, at)) = last
-				&& frame > was
-				&& row.time > at
-			{
-				steps.push((row.time - at) / (frame - was) as f64);
-			}
-			last = Some((frame, row.time));
-		}
-	}
-	steps.sort_by(f64::total_cmp);
-	let frame_length = steps.get(steps.len() / 2).copied().unwrap_or(1.0 / 60.0);
+	let by_voice = group_by_voice(rows);
+	drifts_by_voice(rows, &by_voice, listener)
+}
+
+fn drifts_by_voice(rows: &[Row], by_voice: &HashMap<u64, Vec<&Row>>, listener: &[Listener]) -> HashMap<u64, Vec<DriftPoint>> {
 	let mut moving: Vec<Motion> = Vec::new();
-	for pair in listener.windows(2) {
-		let span = pair[1].time - pair[0].time;
-		if span > 0.0 && span <= frame_length * 1.5 {
-			let step = [pair[1].position[0] - pair[0].position[0], pair[1].position[1] - pair[0].position[1], pair[1].position[2] - pair[0].position[2]];
-			moving.push((pair[1].time, pair[1].time + span, [step[0] / span, step[1] / span, step[2] / span]));
+	if listener.len() >= 2 {
+		// the recording's frame length: the median of time over frames between rows of different frames (1/60 without any)
+		let mut steps: Vec<f64> = Vec::new();
+		let mut last: Option<(u64, f64)> = None;
+		for row in rows {
+			if let Some(frame) = row.frame {
+				if let Some((was, at)) = last
+					&& frame > was
+					&& row.time > at
+				{
+					steps.push((row.time - at) / (frame - was) as f64);
+				}
+				last = Some((frame, row.time));
+			}
 		}
-	}
-	let hearer = |time: f64| -> &Listener {
-		let index = listener.partition_point(|entry| entry.time <= time);
-		&listener[index.saturating_sub(1)]
-	};
-	let mut by_voice: BTreeMap<u64, Vec<&Row>> = BTreeMap::new();
-	for row in rows {
-		if let Some(voice) = row.voice {
-			by_voice.entry(voice).or_default().push(row);
+		let frame_length = if steps.is_empty() {
+			1.0 / 60.0
+		} else {
+			let mid = steps.len() / 2;
+			*steps.select_nth_unstable_by(mid, f64::total_cmp).1
+		};
+		for pair in listener.windows(2) {
+			let span = pair[1].time - pair[0].time;
+			if span > 0.0 && span <= frame_length * 1.5 {
+				let step = [pair[1].position[0] - pair[0].position[0], pair[1].position[1] - pair[0].position[1], pair[1].position[2] - pair[0].position[2]];
+				moving.push((pair[1].time, pair[1].time + span, [step[0] / span, step[1] / span, step[2] / span]));
+			}
 		}
 	}
 	let mut out = HashMap::new();
-	for (voice, rows) in by_voice {
-		let places: Vec<(f64, u64, Spatial)> = rows.iter().filter_map(|row| Some((row.time, row.frame?, row.spatial()?))).collect();
-		if !places.iter().any(|place| place.2.doppler.is_some()) {
+	for (&voice, rows) in by_voice {
+		// the emitter's motion: a place a frame after another (streamed without building an intermediate `places` Vec)
+		let mut emitter: Vec<Motion> = Vec::new();
+		let mut prev: Option<(f64, u64, [f64; 3])> = None;
+		let mut has_doppler = false;
+		let mut all_finite = true;
+		for row in rows {
+			if !row.playback_speed.is_finite() {
+				all_finite = false;
+			}
+			let Some(frame) = row.frame else { continue };
+			let Some(position) = row.emitter.and_then(|e| e.position) else { continue };
+			if row.doppler_scale.is_some() || row.distance_factor.is_some() {
+				has_doppler = true;
+				if row.doppler_scale.is_some_and(|v| !v.is_finite()) || row.distance_factor.is_some_and(|v| !v.is_finite()) {
+					all_finite = false;
+				}
+			}
+			if let Some((t0, f0, p0)) = prev
+				&& frame == f0 + 1
+				&& row.time > t0
+				&& p0 != position
+			{
+				let span = row.time - t0;
+				let step = [position[0] - p0[0], position[1] - p0[1], position[2] - p0[2]];
+				emitter.push((row.time, row.time + span, [step[0] / span, step[1] / span, step[2] / span]));
+			}
+			prev = Some((row.time, frame, position));
+		}
+		if !has_doppler {
 			continue;
 		}
-		// the emitter's motion: a place a frame after another
-		let mut emitter: Vec<Motion> = Vec::new();
-		for pair in places.windows(2) {
-			let ((t0, f0, a), (t1, f1, b)) = (pair[0], pair[1]);
-			if f1 == f0 + 1 && t1 > t0 && a.position != b.position {
-				let span = t1 - t0;
-				let step = [b.position[0] - a.position[0], b.position[1] - a.position[1], b.position[2] - a.position[2]];
-				emitter.push((t1, t1 + span, [step[0] / span, step[1] / span, step[2] / span]));
+		// When neither emitter nor listener ever moves, pitch is 1 everywhere so rate is 0 everywhere.
+		if emitter.is_empty() && moving.is_empty() && all_finite {
+			continue;
+		}
+		let (first, last) = (rows[0].time, rows.iter().rev().find(|row| matches!(row.event, EventKind::Stop | EventKind::End)).map_or(f64::INFINITY, |row| row.time));
+		let mut times: Vec<f64> = Vec::with_capacity(rows.len() + emitter.len() * 2);
+		for row in rows {
+			if row.time.is_finite() && row.time >= first {
+				times.push(row.time);
 			}
 		}
-		let (first, last) = (rows[0].time, rows.iter().rev().find(|row| matches!(row.event.as_str(), "stop" | "end")).map_or(f64::INFINITY, |row| row.time));
-		let mut times: Vec<f64> = rows.iter().map(|row| row.time).collect();
-		for motion in emitter.iter().chain(moving.iter().filter(|motion| motion.1 > first && motion.0 < last)) {
-			times.push(motion.0);
-			times.push(motion.1);
+		for motion in &emitter {
+			if motion.0.is_finite() && motion.0 >= first {
+				times.push(motion.0);
+			}
+			if motion.1.is_finite() && motion.1 >= first {
+				times.push(motion.1);
+			}
 		}
-		times.retain(|time| time.is_finite() && *time >= first);
+		if !moving.is_empty() {
+			let m_end = moving.partition_point(|motion| motion.0 < last);
+			for motion in &moving[..m_end] {
+				if motion.1 > first {
+					if motion.0.is_finite() && motion.0 >= first {
+						times.push(motion.0);
+					}
+					if motion.1.is_finite() && motion.1 >= first {
+						times.push(motion.1);
+					}
+				}
+			}
+		}
 		times.sort_by(f64::total_cmp);
 		times.dedup();
-		let mut points: Vec<DriftPoint> = Vec::new();
+		let emitter_sorted = emitter.windows(2).all(|w| w[0].0 <= w[1].0);
+		let mut points: Vec<DriftPoint> = Vec::with_capacity(times.len());
 		let (mut next_row, mut place, mut heard, mut speed, mut drift, mut at) = (0usize, None::<Spatial>, false, 1.0f64, 0.0f64, first);
 		let mut rate = 0.0f64;
+		let (mut l_idx, mut e_idx, mut m_idx) = (0usize, 0usize, 0usize);
+		let mut any_nonzero = false;
 		for &time in &times {
 			drift += rate * (time - at);
 			at = time;
 			while next_row < rows.len() && rows[next_row].time <= time {
 				let row = rows[next_row];
-				match row.event.as_str() {
-					"play" | "resume" => {
+				match row.event {
+					EventKind::Play | EventKind::Resume => {
 						heard = true;
 						drift = 0.0;
 					}
-					"pause" | "stop" | "end" => heard = false,
+					EventKind::Pause | EventKind::Stop | EventKind::End => heard = false,
 					_ => {}
 				}
 				place = row.spatial();
@@ -628,12 +1209,22 @@ pub(crate) fn drifts(rows: &[Row], listener: &[Listener]) -> HashMap<u64, Vec<Dr
 				next_row += 1;
 			}
 			rate = match place.filter(|_| heard) {
-				Some(spatial) => speed * (spatial.pitch(hearer(time), velocity_at(&emitter, time), velocity_at(&moving, time)) - 1.0),
+				Some(spatial) => {
+					while l_idx + 1 < listener.len() && listener[l_idx + 1].time <= time {
+						l_idx += 1;
+					}
+					let ev = if emitter_sorted { velocity_at_cursor(&emitter, &mut e_idx, time) } else { velocity_at(&emitter, time) };
+					let mv = if moving.is_empty() { [0.0; 3] } else { velocity_at_cursor(&moving, &mut m_idx, time) };
+					speed * (spatial.pitch(&listener[l_idx], ev, mv) - 1.0)
+				}
 				None => 0.0,
 			};
+			if rate != 0.0 {
+				any_nonzero = true;
+			}
 			points.push(DriftPoint { time, drift, rate });
 		}
-		if points.iter().any(|point| point.rate != 0.0) {
+		if any_nonzero {
 			out.insert(voice, points);
 		}
 	}
@@ -645,48 +1236,62 @@ pub(crate) fn drifts(rows: &[Row], listener: &[Listener]) -> HashMap<u64, Vec<Dr
 /// place (a `set`) or of the listener (each `listener` entry) its gains ramp to the new ones over one block of the
 /// client's mix ([`RAMP`]), or until the next change if that comes sooner. The listener at a moment is its last
 /// entry by then (its first before it).
+#[cfg(test)]
 pub(crate) fn envelopes(rows: &[Row], listener: &[Listener]) -> HashMap<u64, Envelope> {
+	let by_voice = group_by_voice(rows);
+	envelopes_by_voice(&by_voice, listener)
+}
+
+fn envelopes_by_voice(by_voice: &HashMap<u64, Vec<&Row>>, listener: &[Listener]) -> HashMap<u64, Envelope> {
 	enum Change {
 		Start(Option<Spatial>),
 		Set(Option<Spatial>),
 		Halt,
 		Listen,
 	}
-	let mut by_voice: BTreeMap<u64, Vec<&Row>> = BTreeMap::new();
-	for row in rows {
-		if let Some(voice) = row.voice {
-			by_voice.entry(voice).or_default().push(row);
-		}
-	}
-	let hearer = |time: f64| -> &Listener {
-		let index = listener.partition_point(|entry| entry.time <= time);
-		&listener[index.saturating_sub(1)]
-	};
 	let mut out = HashMap::new();
-	for (voice, rows) in by_voice {
-		if !rows.iter().any(|row| row.emitter.as_ref().is_some_and(|emitter| emitter.position.is_some())) {
+	for (&voice, rows) in by_voice {
+		if !rows.iter().any(|row| row.emitter.is_some_and(|emitter| emitter.position.is_some())) {
 			continue;
 		}
-		let mut changes: Vec<(f64, Change)> = Vec::with_capacity(rows.len());
-		for row in &rows {
+		let (first, last) = (rows[0].time, rows.iter().rev().find(|row| matches!(row.event, EventKind::Stop | EventKind::End)).map_or(f64::INFINITY, |row| row.time));
+		let (l_start, l_end) = if first.is_nan() || last.is_nan() {
+			(0, 0)
+		} else {
+			let s = listener.partition_point(|entry| entry.time <= first);
+			let e = listener.partition_point(|entry| entry.time < last);
+			if s < e { (s, e) } else { (0, 0) }
+		};
+		let mut changes: Vec<(f64, Change)> = Vec::with_capacity(rows.len() + (l_end - l_start));
+		let mut rows_sorted = true;
+		let mut prev_time: Option<f64> = None;
+		for row in rows {
+			if let Some(prev) = prev_time
+				&& prev.total_cmp(&row.time).is_gt()
+			{
+				rows_sorted = false;
+			}
+			prev_time = Some(row.time);
 			let spatial = row.spatial();
 			changes.push((
 				row.time,
-				match row.event.as_str() {
-					"play" | "resume" => Change::Start(spatial),
-					"set" => Change::Set(spatial),
+				match row.event {
+					EventKind::Play | EventKind::Resume => Change::Start(spatial),
+					EventKind::Set => Change::Set(spatial),
 					_ => Change::Halt,
 				},
 			));
 		}
-		let (first, last) = (rows[0].time, rows.iter().rev().find(|row| matches!(row.event.as_str(), "stop" | "end")).map_or(f64::INFINITY, |row| row.time));
-		for entry in listener.iter().filter(|entry| entry.time > first && entry.time < last) {
+		for entry in &listener[l_start..l_end] {
 			changes.push((entry.time, Change::Listen));
 		}
 		// (rows before listener entries at one moment; each kind in its own order)
-		changes.sort_by(|a, b| a.0.total_cmp(&b.0).then((matches!(a.1, Change::Listen)).cmp(&matches!(b.1, Change::Listen))));
-		let mut envelope: Envelope = Vec::new();
+		if l_start < l_end || !rows_sorted {
+			changes.sort_by(|a, b| a.0.total_cmp(&b.0).then((matches!(a.1, Change::Listen)).cmp(&matches!(b.1, Change::Listen))));
+		}
+		let mut envelope: Envelope = Vec::with_capacity(if changes.len() > 1 { changes.len() * 2 } else { 1 });
 		let (mut place, mut heard, mut gains): (Option<Spatial>, bool, Option<(f32, f32)>) = (None, false, None);
+		let mut l_idx = 0usize;
 		for (index, (time, change)) in changes.iter().enumerate() {
 			let fresh = match change {
 				Change::Start(spatial) => {
@@ -709,7 +1314,10 @@ pub(crate) fn envelopes(rows: &[Row], listener: &[Listener]) -> HashMap<u64, Env
 				gains = None;
 				continue;
 			};
-			let target = spatial.ears(hearer(*time));
+			while l_idx + 1 < listener.len() && listener[l_idx + 1].time <= *time {
+				l_idx += 1;
+			}
+			let target = spatial.ears(&listener[l_idx]);
 			match gains.filter(|_| !fresh) {
 				Some((left, right)) => {
 					let until = changes.get(index + 1).map_or(f64::INFINITY, |next| next.0).min(time + RAMP);
@@ -739,13 +1347,13 @@ pub(crate) fn spans(rows: &[Row], version: Version) -> Log {
 		/// Since when it is heard; None while it is held
 		since: Option<f64>,
 	}
-	let mut spans = Vec::new();
+	let mut spans = Vec::with_capacity(rows.len());
 	let mut unknown: BTreeMap<String, usize> = BTreeMap::new();
-	let close = |spans: &mut Vec<Span>, voice: u64, open: &Open, at: f64| {
+	let close = |spans: &mut Vec<Span>, voice: u64, open: Open, at: f64| {
 		if let Some(since) = open.since
 			&& at > since
 		{
-			spans.push(Span { voice, from: since, to: at, play: open.play.clone() });
+			spans.push(Span { voice, from: since, to: at, play: open.play });
 		}
 	};
 	let mut open: HashMap<u64, Open> = HashMap::new();
@@ -758,35 +1366,35 @@ pub(crate) fn spans(rows: &[Row], version: Version) -> Log {
 					voiceless += 1;
 					continue;
 				};
-				match row.event.as_str() {
-					"play" | "resume" => {
-						if let Some(was) = open.get(&voice) {
+				match &row.event {
+					EventKind::Play | EventKind::Resume => {
+						let next = Open { play: row.play(version), since: Some(row.time) };
+						if let Some(was) = open.insert(voice, next) {
 							close(&mut spans, voice, was, row.time);
 						}
-						open.insert(voice, Open { play: row.play(version), since: Some(row.time) });
 					}
-					"pause" => {
-						if let Some(was) = open.get(&voice) {
+					EventKind::Pause => {
+						let next = Open { play: row.play(version), since: None };
+						if let Some(was) = open.insert(voice, next) {
 							close(&mut spans, voice, was, row.time);
 						}
-						open.insert(voice, Open { play: row.play(version), since: None });
 					}
-					"stop" | "end" => {
+					EventKind::Stop | EventKind::End => {
 						if let Some(was) = open.remove(&voice) {
-							close(&mut spans, voice, &was, row.time);
+							close(&mut spans, voice, was, row.time);
 						}
 					}
-					"set" => {
-						let since = match open.get(&voice) {
-							Some(was) => {
-								close(&mut spans, voice, was, row.time);
-								was.since.map(|_| row.time)
-							}
-							None => None,
-						};
-						open.insert(voice, Open { play: row.play(version), since });
-					}
-					other => *unknown.entry(other.to_string()).or_default() += 1,
+					EventKind::Set => match open.entry(voice) {
+						std::collections::hash_map::Entry::Occupied(mut entry) => {
+							let since = entry.get().since.map(|_| row.time);
+							let was = std::mem::replace(entry.get_mut(), Open { play: row.play(version), since });
+							close(&mut spans, voice, was, row.time);
+						}
+						std::collections::hash_map::Entry::Vacant(entry) => {
+							entry.insert(Open { play: row.play(version), since: None });
+						}
+					},
+					EventKind::Other(other) => *unknown.entry(other.to_string()).or_default() += 1,
 				}
 			}
 			if voiceless > 0 {
@@ -799,25 +1407,25 @@ pub(crate) fn spans(rows: &[Row], version: Version) -> Log {
 			let mut voice = 0;
 			let mut by_path: HashMap<&str, u64> = HashMap::new();
 			for row in rows {
-				match row.event.as_str() {
-					"play" => {
+				match &row.event {
+					EventKind::Play => {
 						voice += 1;
 						if !row.is_local
 							&& let Some(last) = by_path.insert(row.sound.as_str(), voice)
 							&& let Some(was) = open.remove(&last)
 						{
-							close(&mut spans, last, &was, row.time);
+							close(&mut spans, last, was, row.time);
 						}
 						open.insert(voice, Open { play: row.play(version), since: Some(row.time) });
 					}
-					"stop" => {
+					EventKind::Stop => {
 						if let Some(last) = by_path.remove(row.sound.as_str())
 							&& let Some(was) = open.remove(&last)
 						{
-							close(&mut spans, last, &was, row.time);
+							close(&mut spans, last, was, row.time);
 						}
 					}
-					other => *unknown.entry(other.to_string()).or_default() += 1,
+					other => *unknown.entry(other.as_str().to_string()).or_default() += 1,
 				}
 			}
 		}
@@ -1067,12 +1675,774 @@ impl<'a> Voice<'a> {
 			(false, true) => self.mix_loop::<false, true>(out, start, clip),
 		}
 	}
+}
+
+/// Chunk size (frames) for interior bounds checks and SIMD mixing.
+const MIX_CHUNK: usize = 256;
+
+/// How a chunk's playhead wraps around `[loop_start, loop_end)`:
+/// - `wrapped == false`: no frame in the chunk reaches `loop_end` (unlooped or loop pass 0).
+/// - `wrapped == true`: every frame in the chunk has `at >= loop_end`, and sequentially subtracting
+///   `peels[..count]` (exact power-of-2 multiples of `loop_len` satisfying Sterbenz's Lemma `p <= d < 2*p`)
+///   leaves `0 <= d < loop_len`, bit-identical to `(at - loop_end) % loop_len`.
+#[derive(Clone, Copy)]
+struct LoopWrap {
+	wrapped: bool,
+	peels: [f64; 8],
+	count: usize,
+}
+
+impl LoopWrap {
+	const NONE: LoopWrap = LoopWrap { wrapped: false, peels: [0.0; 8], count: 0 };
+}
+
+/// How an interior chunk computes per-frame ear gains.
+#[derive(Clone, Copy)]
+enum GainMode {
+	Flat,
+	SpatialConst { left: f32, right: f32 },
+	SpatialRamp { pt_time: f64, dt: f64, pt_left: f32, dl: f32, pt_right: f32, dr: f32 },
+}
+
+/// Parameters shared by the interior SIMD and scalar chunk mixers.
+#[derive(Clone, Copy)]
+struct ChunkParams {
+	clip_start: f64,
+	clip_speed: f64,
+	span_from: f64,
+	position: f64,
+	play_speed: f64,
+	rate: f64,
+	loop_start: f64,
+	loop_end: f64,
+	gain: f32,
+	offset: i32,
+	drift: Option<DriftPoint>,
+	wrap: LoopWrap,
+	gain_mode: GainMode,
+}
+
+/// Smallest frame `f` in `lo..=hi` with `clip.time(f) >= target` (exact, verified by `clip.time`).
+#[inline]
+fn first_frame_at_or_after(clip: &Clip, target: f64, lo: usize, hi: usize) -> usize {
+	if target == f64::INFINITY {
+		return hi;
+	}
+	if target == f64::NEG_INFINITY {
+		return lo;
+	}
+	if !target.is_finite() {
+		return lo;
+	}
+	let raw = ((target - clip.start) * RATE as f64 / clip.speed).floor();
+	let mut est = if raw <= lo as f64 {
+		lo
+	} else if raw >= hi as f64 {
+		hi
+	} else {
+		raw as usize
+	};
+	while est > lo && clip.time(est - 1) >= target {
+		est -= 1;
+	}
+	while est < hi && clip.time(est) < target {
+		est += 1;
+	}
+	est
+}
+
+/// Smallest frame `f` in `lo..=hi` with `clip.time(f) > target` (exact, verified by `clip.time`).
+#[inline]
+fn first_frame_strictly_after(clip: &Clip, target: f64, lo: usize, hi: usize) -> usize {
+	if target == f64::INFINITY {
+		return hi;
+	}
+	if target == f64::NEG_INFINITY {
+		return lo;
+	}
+	if !target.is_finite() {
+		return lo;
+	}
+	let raw = ((target - clip.start) * RATE as f64 / clip.speed).floor();
+	let mut est = if raw <= lo as f64 {
+		lo
+	} else if raw >= hi as f64 {
+		hi
+	} else {
+		raw as usize
+	};
+	while est > lo && clip.time(est - 1) > target {
+		est -= 1;
+	}
+	while est < hi && clip.time(est) <= target {
+		est += 1;
+	}
+	est
+}
+
+/// Proves a uniform loop-wrap mode over `[at_lo, at_hi]` using Sterbenz's Lemma so every frame in the chunk
+/// evaluates `loop_start + (at - loop_end) % loop_len` bit-identically with pure subtractions.
+/// Returns `None` if the chunk straddles a loop seam or exceeds 8 peeled power-of-2 bits.
+#[inline]
+fn plan_chunk_wrap(at_lo: f64, at_hi: f64, loop_start: f64, loop_end: f64, loop_len: f64) -> Option<(LoopWrap, f64, f64)> {
+	if !at_lo.is_finite() || !at_hi.is_finite() || at_lo > at_hi {
+		return None;
+	}
+	if at_hi < loop_end {
+		return Some((LoopWrap::NONE, at_lo, at_hi));
+	}
+	if at_lo < loop_end {
+		return None;
+	}
+	let mut lo = at_lo - loop_end;
+	let mut hi = at_hi - loop_end;
+	let mut peels = [0.0f64; 8];
+	let mut count = 0usize;
+	while hi >= loop_len {
+		if count == peels.len() || lo < loop_len {
+			return None;
+		}
+		let mut p = loop_len;
+		loop {
+			let next = p + p;
+			if next.is_finite() && next <= lo {
+				p = next;
+			} else {
+				break;
+			}
+		}
+		let twice = p + p;
+		if !twice.is_finite() || hi >= twice {
+			return None;
+		}
+		peels[count] = p;
+		count += 1;
+		lo -= p;
+		hi -= p;
+	}
+	if lo >= 0.0 && hi < loop_len {
+		Some((LoopWrap { wrapped: true, peels, count }, loop_start + lo, loop_start + hi))
+	} else {
+		None
+	}
+}
+
+/// Portable bit-identical interior mixer for a chunk already proven strictly inside `samples` with uniform wrap/drift/gain.
+#[inline]
+fn mix_chunk_interior_scalar<const MONO: bool>(samples: &[f32], out: &mut [f32], start_frame: usize, params: &ChunkParams) {
+	let rate_inv = RATE as f64;
+	let off = params.offset as i64;
+	for (i, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+		let frame = start_frame + i;
+		let time = params.clip_start + frame as f64 * params.clip_speed / rate_inv;
+		let mut at = params.position + (time - params.span_from) * params.play_speed;
+		if let Some(dp) = params.drift {
+			at += dp.drift + dp.rate * (time - dp.time);
+		}
+		if params.wrap.wrapped {
+			let mut d = at - params.loop_end;
+			for &p in &params.wrap.peels[..params.wrap.count] {
+				d -= p;
+			}
+			at = params.loop_start + d;
+		}
+		let pos = at * params.rate;
+		let whole = pos.floor();
+		let t = (pos - whole) as f32;
+		let base = (whole as i64 - off - 1) as usize;
+		match params.gain_mode {
+			GainMode::Flat => {
+				if MONO {
+					let s = &samples[base..base + 4];
+					let sample = catmull_rom(t, s[0], s[1], s[2], s[3]) * params.gain;
+					dst[0] += sample;
+					dst[1] += sample;
+				} else {
+					let b = base * 2;
+					let s = &samples[b..b + 8];
+					dst[0] += catmull_rom(t, s[0], s[2], s[4], s[6]) * params.gain;
+					dst[1] += catmull_rom(t, s[1], s[3], s[5], s[7]) * params.gain;
+				}
+			}
+			GainMode::SpatialConst { left, right } => {
+				let sample = if MONO {
+					let s = &samples[base..base + 4];
+					catmull_rom(t, s[0], s[1], s[2], s[3]) * params.gain
+				} else {
+					let b = base * 2;
+					let s = &samples[b..b + 8];
+					(catmull_rom(t, s[0], s[2], s[4], s[6]) + catmull_rom(t, s[1], s[3], s[5], s[7])) * params.gain
+				};
+				dst[0] += sample * left;
+				dst[1] += sample * right;
+			}
+			GainMode::SpatialRamp { pt_time, dt, pt_left, dl, pt_right, dr } => {
+				let f = (((time - pt_time) / dt) as f32).min(1.0);
+				let left = pt_left + dl * f;
+				let right = pt_right + dr * f;
+				let sample = if MONO {
+					let s = &samples[base..base + 4];
+					catmull_rom(t, s[0], s[1], s[2], s[3]) * params.gain
+				} else {
+					let b = base * 2;
+					let s = &samples[b..b + 8];
+					(catmull_rom(t, s[0], s[2], s[4], s[6]) + catmull_rom(t, s[1], s[3], s[5], s[7])) * params.gain
+				};
+				dst[0] += sample * left;
+				dst[1] += sample * right;
+			}
+		}
+	}
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd {
+	use std::arch::x86_64::*;
+
+	use super::{ChunkParams, GainMode, RATE, mix_chunk_interior_scalar};
+
+	const GAIN_FLAT: u8 = 0;
+	const GAIN_SPATIAL_CONST: u8 = 1;
+	const GAIN_SPATIAL_RAMP: u8 = 2;
+
+	#[target_feature(enable = "avx2")]
+	#[inline]
+	fn transpose4_ps(r0: __m128, r1: __m128, r2: __m128, r3: __m128) -> (__m128, __m128, __m128, __m128) {
+		let t0 = _mm_unpacklo_ps(r0, r1);
+		let t1 = _mm_unpacklo_ps(r2, r3);
+		let t2 = _mm_unpackhi_ps(r0, r1);
+		let t3 = _mm_unpackhi_ps(r2, r3);
+		(_mm_movelh_ps(t0, t1), _mm_movehl_ps(t1, t0), _mm_movelh_ps(t2, t3), _mm_movehl_ps(t3, t2))
+	}
+
+	/// Bit-identical 4-wide IEEE-754 Catmull-Rom matching scalar Rust's exact evaluation order (no FMA).
+	#[target_feature(enable = "avx2")]
+	#[inline]
+	fn catmull_rom_x4(t: __m128, p0: __m128, p1: __m128, p2: __m128, p3: __m128) -> __m128 {
+		let c05 = _mm_set1_ps(0.5);
+		let c2 = _mm_set1_ps(2.0);
+		let c3 = _mm_set1_ps(3.0);
+		let c4 = _mm_set1_ps(4.0);
+		let c5 = _mm_set1_ps(5.0);
+		// 3.0 * (p1 - p2) + p3 - p0
+		let inner1 = _mm_sub_ps(_mm_add_ps(_mm_mul_ps(c3, _mm_sub_ps(p1, p2)), p3), p0);
+		// 2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * inner1
+		let a = _mm_sub_ps(_mm_mul_ps(c2, p0), _mm_mul_ps(c5, p1));
+		let b = _mm_sub_ps(_mm_add_ps(a, _mm_mul_ps(c4, p2)), p3);
+		let inner2 = _mm_add_ps(b, _mm_mul_ps(t, inner1));
+		// p2 - p0 + t * inner2
+		let inner3 = _mm_add_ps(_mm_sub_ps(p2, p0), _mm_mul_ps(t, inner2));
+		// p1 + (0.5 * t) * inner3
+		_mm_add_ps(p1, _mm_mul_ps(_mm_mul_ps(c05, t), inner3))
+	}
+
+	/// # Safety
+	/// Caller must ensure:
+	/// - CPU supports AVX2 (`is_x86_feature_detected!("avx2")`).
+	/// - For every frame `f` in `start_frame..start_frame + out.len() / 2`, the wrapped fractional source
+	///   position `pos` satisfies `1 <= floor(pos) - params.offset <= stored_frames - 3` and fits in `i32`,
+	///   so every 4-sample (mono) or 8-sample (stereo) read at `(floor(pos) - params.offset - 1) * channels`
+	///   is strictly inside `samples`.
+	#[target_feature(enable = "avx2")]
+	unsafe fn kernel<const MONO: bool, const GAIN_KIND: u8, const HAS_DRIFT: bool, const WRAPPED: bool>(
+		samples: &[f32],
+		out: &mut [f32],
+		start_frame: usize,
+		params: &ChunkParams,
+	) {
+		let frames = out.len() / 2;
+		let simd_frames = frames & !3;
+		let v_clip_start = _mm256_set1_pd(params.clip_start);
+		let v_clip_speed = _mm256_set1_pd(params.clip_speed);
+		let v_rate_mix = _mm256_set1_pd(RATE as f64);
+		let v_span_from = _mm256_set1_pd(params.span_from);
+		let v_position = _mm256_set1_pd(params.position);
+		let v_play_speed = _mm256_set1_pd(params.play_speed);
+		let v_src_rate = _mm256_set1_pd(params.rate);
+		let v_four = _mm256_set1_pd(4.0);
+		let v_off_plus_1 = _mm_set1_epi32(params.offset + 1);
+		let v_gain = _mm_set1_ps(params.gain);
+
+		let (v_drift_time, v_drift_val, v_drift_rate) = if HAS_DRIFT {
+			let dp = params.drift.unwrap();
+			(_mm256_set1_pd(dp.time), _mm256_set1_pd(dp.drift), _mm256_set1_pd(dp.rate))
+		} else {
+			(_mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd())
+		};
+
+		let (v_loop_start, v_loop_end) = if WRAPPED {
+			(_mm256_set1_pd(params.loop_start), _mm256_set1_pd(params.loop_end))
+		} else {
+			(_mm256_setzero_pd(), _mm256_setzero_pd())
+		};
+		let mut v_peels = [_mm256_setzero_pd(); 8];
+		let peel_count = if WRAPPED {
+			for (dst, &peel) in v_peels.iter_mut().zip(&params.wrap.peels[..params.wrap.count]) {
+				*dst = _mm256_set1_pd(peel);
+			}
+			params.wrap.count
+		} else {
+			0
+		};
+
+		let (v_pt_time, v_dt_seg, v_pt_left, v_dl, v_pt_right, v_dr, v_one) = match params.gain_mode {
+			GainMode::Flat => (
+				_mm256_setzero_pd(),
+				_mm256_setzero_pd(),
+				_mm_setzero_ps(),
+				_mm_setzero_ps(),
+				_mm_setzero_ps(),
+				_mm_setzero_ps(),
+				_mm_setzero_ps(),
+			),
+			GainMode::SpatialConst { left, right } => (
+				_mm256_setzero_pd(),
+				_mm256_setzero_pd(),
+				_mm_set1_ps(left),
+				_mm_setzero_ps(),
+				_mm_set1_ps(right),
+				_mm_setzero_ps(),
+				_mm_setzero_ps(),
+			),
+			GainMode::SpatialRamp { pt_time, dt, pt_left, dl, pt_right, dr } => (
+				_mm256_set1_pd(pt_time),
+				_mm256_set1_pd(dt),
+				_mm_set1_ps(pt_left),
+				_mm_set1_ps(dl),
+				_mm_set1_ps(pt_right),
+				_mm_set1_ps(dr),
+				_mm_set1_ps(1.0),
+			),
+		};
+
+		let s_ptr = samples.as_ptr();
+		let o_ptr = out.as_mut_ptr();
+		let mut v_frame = _mm256_setr_pd(
+			start_frame as f64,
+			(start_frame + 1) as f64,
+			(start_frame + 2) as f64,
+			(start_frame + 3) as f64,
+		);
+		let mut i = 0usize;
+		while i < simd_frames {
+			let v_time = _mm256_add_pd(v_clip_start, _mm256_div_pd(_mm256_mul_pd(v_frame, v_clip_speed), v_rate_mix));
+			let mut v_at = _mm256_add_pd(v_position, _mm256_mul_pd(_mm256_sub_pd(v_time, v_span_from), v_play_speed));
+			if HAS_DRIFT {
+				let v_d = _mm256_add_pd(v_drift_val, _mm256_mul_pd(v_drift_rate, _mm256_sub_pd(v_time, v_drift_time)));
+				v_at = _mm256_add_pd(v_at, v_d);
+			}
+			if WRAPPED {
+				let mut v_rem = _mm256_sub_pd(v_at, v_loop_end);
+				for v_peel in &v_peels[..peel_count] {
+					v_rem = _mm256_sub_pd(v_rem, *v_peel);
+				}
+				v_at = _mm256_add_pd(v_loop_start, v_rem);
+			}
+			let v_pos = _mm256_mul_pd(v_at, v_src_rate);
+			let v_whole = _mm256_floor_pd(v_pos);
+			let v_t = _mm256_cvtpd_ps(_mm256_sub_pd(v_pos, v_whole));
+			let v_base = _mm_sub_epi32(_mm256_cvttpd_epi32(v_whole), v_off_plus_1);
+			let b0 = _mm_cvtsi128_si32(v_base) as usize;
+			let b1 = _mm_extract_epi32::<1>(v_base) as usize;
+			let b2 = _mm_extract_epi32::<2>(v_base) as usize;
+			let b3 = _mm_extract_epi32::<3>(v_base) as usize;
+
+			let (v_lo, v_hi) = if MONO {
+				let (r0, r1, r2, r3) = unsafe {
+					(
+						_mm_loadu_ps(s_ptr.add(b0)),
+						_mm_loadu_ps(s_ptr.add(b1)),
+						_mm_loadu_ps(s_ptr.add(b2)),
+						_mm_loadu_ps(s_ptr.add(b3)),
+					)
+				};
+				let (p0, p1, p2, p3) = transpose4_ps(r0, r1, r2, r3);
+				let v_sample = _mm_mul_ps(catmull_rom_x4(v_t, p0, p1, p2, p3), v_gain);
+				if GAIN_KIND == GAIN_FLAT {
+					(_mm_unpacklo_ps(v_sample, v_sample), _mm_unpackhi_ps(v_sample, v_sample))
+				} else if GAIN_KIND == GAIN_SPATIAL_CONST {
+					let ls = _mm_mul_ps(v_sample, v_pt_left);
+					let rs = _mm_mul_ps(v_sample, v_pt_right);
+					(_mm_unpacklo_ps(ls, rs), _mm_unpackhi_ps(ls, rs))
+				} else {
+					let v_f = _mm_min_ps(_mm256_cvtpd_ps(_mm256_div_pd(_mm256_sub_pd(v_time, v_pt_time), v_dt_seg)), v_one);
+					let v_left = _mm_add_ps(v_pt_left, _mm_mul_ps(v_dl, v_f));
+					let v_right = _mm_add_ps(v_pt_right, _mm_mul_ps(v_dr, v_f));
+					let ls = _mm_mul_ps(v_sample, v_left);
+					let rs = _mm_mul_ps(v_sample, v_right);
+					(_mm_unpacklo_ps(ls, rs), _mm_unpackhi_ps(ls, rs))
+				}
+			} else {
+				let (l0, r0, l1, r1, l2, r2, l3, r3) = unsafe {
+					let a0 = _mm_loadu_ps(s_ptr.add(b0 * 2));
+					let a1 = _mm_loadu_ps(s_ptr.add(b0 * 2 + 4));
+					let c0 = _mm_loadu_ps(s_ptr.add(b1 * 2));
+					let c1 = _mm_loadu_ps(s_ptr.add(b1 * 2 + 4));
+					let d0 = _mm_loadu_ps(s_ptr.add(b2 * 2));
+					let d1 = _mm_loadu_ps(s_ptr.add(b2 * 2 + 4));
+					let e0 = _mm_loadu_ps(s_ptr.add(b3 * 2));
+					let e1 = _mm_loadu_ps(s_ptr.add(b3 * 2 + 4));
+					(
+						_mm_shuffle_ps::<0x88>(a0, a1),
+						_mm_shuffle_ps::<0xDD>(a0, a1),
+						_mm_shuffle_ps::<0x88>(c0, c1),
+						_mm_shuffle_ps::<0xDD>(c0, c1),
+						_mm_shuffle_ps::<0x88>(d0, d1),
+						_mm_shuffle_ps::<0xDD>(d0, d1),
+						_mm_shuffle_ps::<0x88>(e0, e1),
+						_mm_shuffle_ps::<0xDD>(e0, e1),
+					)
+				};
+				let (lp0, lp1, lp2, lp3) = transpose4_ps(l0, l1, l2, l3);
+				let (rp0, rp1, rp2, rp3) = transpose4_ps(r0, r1, r2, r3);
+				let v_l = catmull_rom_x4(v_t, lp0, lp1, lp2, lp3);
+				let v_r = catmull_rom_x4(v_t, rp0, rp1, rp2, rp3);
+				if GAIN_KIND == GAIN_FLAT {
+					let ls = _mm_mul_ps(v_l, v_gain);
+					let rs = _mm_mul_ps(v_r, v_gain);
+					(_mm_unpacklo_ps(ls, rs), _mm_unpackhi_ps(ls, rs))
+				} else {
+					let v_sample = _mm_mul_ps(_mm_add_ps(v_l, v_r), v_gain);
+					if GAIN_KIND == GAIN_SPATIAL_CONST {
+						let ls = _mm_mul_ps(v_sample, v_pt_left);
+						let rs = _mm_mul_ps(v_sample, v_pt_right);
+						(_mm_unpacklo_ps(ls, rs), _mm_unpackhi_ps(ls, rs))
+					} else {
+						let v_f = _mm_min_ps(_mm256_cvtpd_ps(_mm256_div_pd(_mm256_sub_pd(v_time, v_pt_time), v_dt_seg)), v_one);
+						let v_left = _mm_add_ps(v_pt_left, _mm_mul_ps(v_dl, v_f));
+						let v_right = _mm_add_ps(v_pt_right, _mm_mul_ps(v_dr, v_f));
+						let ls = _mm_mul_ps(v_sample, v_left);
+						let rs = _mm_mul_ps(v_sample, v_right);
+						(_mm_unpacklo_ps(ls, rs), _mm_unpackhi_ps(ls, rs))
+					}
+				}
+			};
+
+			unsafe {
+				let dst0 = o_ptr.add(i * 2);
+				let dst1 = o_ptr.add(i * 2 + 4);
+				_mm_storeu_ps(dst0, _mm_add_ps(_mm_loadu_ps(dst0), v_lo));
+				_mm_storeu_ps(dst1, _mm_add_ps(_mm_loadu_ps(dst1), v_hi));
+			}
+			v_frame = _mm256_add_pd(v_frame, v_four);
+			i += 4;
+		}
+		if simd_frames < frames {
+			mix_chunk_interior_scalar::<MONO>(samples, &mut out[simd_frames * 2..], start_frame + simd_frames, params);
+		}
+	}
+
+	/// Dispatches to the monomorphized AVX2 kernel matching `params`.
+	#[inline]
+	pub(super) unsafe fn mix_chunk_interior_avx2<const MONO: bool>(samples: &[f32], out: &mut [f32], start_frame: usize, params: &ChunkParams) {
+		let has_drift = params.drift.is_some();
+		let wrapped = params.wrap.wrapped;
+		unsafe {
+			match (params.gain_mode, has_drift, wrapped) {
+				(GainMode::Flat, _, false) => kernel::<MONO, GAIN_FLAT, false, false>(samples, out, start_frame, params),
+				(GainMode::Flat, _, true) => kernel::<MONO, GAIN_FLAT, false, true>(samples, out, start_frame, params),
+				(GainMode::SpatialConst { .. }, false, false) => kernel::<MONO, GAIN_SPATIAL_CONST, false, false>(samples, out, start_frame, params),
+				(GainMode::SpatialConst { .. }, false, true) => kernel::<MONO, GAIN_SPATIAL_CONST, false, true>(samples, out, start_frame, params),
+				(GainMode::SpatialConst { .. }, true, false) => kernel::<MONO, GAIN_SPATIAL_CONST, true, false>(samples, out, start_frame, params),
+				(GainMode::SpatialConst { .. }, true, true) => kernel::<MONO, GAIN_SPATIAL_CONST, true, true>(samples, out, start_frame, params),
+				(GainMode::SpatialRamp { .. }, false, false) => kernel::<MONO, GAIN_SPATIAL_RAMP, false, false>(samples, out, start_frame, params),
+				(GainMode::SpatialRamp { .. }, false, true) => kernel::<MONO, GAIN_SPATIAL_RAMP, false, true>(samples, out, start_frame, params),
+				(GainMode::SpatialRamp { .. }, true, false) => kernel::<MONO, GAIN_SPATIAL_RAMP, true, false>(samples, out, start_frame, params),
+				(GainMode::SpatialRamp { .. }, true, true) => kernel::<MONO, GAIN_SPATIAL_RAMP, true, true>(samples, out, start_frame, params),
+			}
+		}
+	}
+}
+
+/// Per-segment mixing configuration passed to [`Voice::mix_segment`].
+#[derive(Clone, Copy)]
+struct SegmentConfig {
+	gain: f32,
+	drift: Option<DriftPoint>,
+	gain_mode: GainMode,
+	use_avx2: bool,
+	bounds: Option<(f64, f64)>,
+}
+
+impl<'a> Voice<'a> {
+	/// Interior source frame index bounds `[min_idx, max_idx]` where 4-tap Catmull-Rom never touches
+	/// out-of-bounds silence and indices fit in `i32`.
+	#[inline]
+	fn interior_bounds(&self) -> Option<(f64, f64)> {
+		let total = self.source.total_frames as i64;
+		let offset = self.source.offset as i64;
+		let stored = (self.source.samples.len() / self.source.channels) as i64;
+		let min_idx = 1i64.max(offset + 1);
+		let max_idx = (total - 3).min(offset + stored - 3).min(i32::MAX as i64 - 2);
+		(min_idx <= max_idx).then_some((min_idx as f64, max_idx as f64))
+	}
+
+	/// Mixes a segment `seg_start..seg_end` with constant `cfg.drift` and `cfg.gain_mode` in `MIX_CHUNK` slices,
+	/// using the AVX2/scalar interior kernel whenever proven inside `samples` and falling back to exact
+	/// scalar only on boundary/seam chunks. Returns `true` if a non-looped voice hit `at >= self.end`.
+	fn mix_segment<const MONO: bool, const LOOPED: bool>(&self, out: &mut [f32], seg_start: usize, clip: &Clip, cfg: SegmentConfig) -> bool {
+		let play = &self.span.play;
+		let rate = self.source.rate as f64;
+		let loop_len = self.loop_end - self.loop_start;
+		let total_frames = out.len() / 2;
+		let mut done = 0usize;
+		while done < total_frames {
+			let n = MIX_CHUNK.min(total_frames - done);
+			let f0 = seg_start + done;
+			let f1 = f0 + n - 1;
+			let chunk_out = &mut out[done * 2..(done + n) * 2];
+
+			let mut fast_params: Option<ChunkParams> = None;
+			if n >= 4
+				&& let Some((min_idx, max_idx)) = cfg.bounds
+			{
+				let t0 = clip.time(f0);
+				let t1 = clip.time(f1);
+				let mut at_lo = self.position + (t0 - self.span.from) * play.speed;
+				let mut at_hi = self.position + (t1 - self.span.from) * play.speed;
+				if let Some(dp) = cfg.drift {
+					let d0 = dp.drift + dp.rate * (t0 - dp.time);
+					let d1 = dp.drift + dp.rate * (t1 - dp.time);
+					at_lo += d0.min(d1);
+					at_hi += d0.max(d1);
+				}
+				let planned = if LOOPED {
+					plan_chunk_wrap(at_lo, at_hi, self.loop_start, self.loop_end, loop_len)
+				} else if at_lo.is_finite() && at_hi.is_finite() && at_hi < self.end {
+					Some((LoopWrap::NONE, at_lo, at_hi))
+				} else {
+					None
+				};
+				if let Some((wrap, fin_lo, fin_hi)) = planned {
+					let pos_lo = fin_lo * rate;
+					let pos_hi = fin_hi * rate;
+					if pos_lo.is_finite() && pos_hi.is_finite() && pos_lo.floor() >= min_idx && pos_hi.floor() <= max_idx {
+						fast_params = Some(ChunkParams {
+							clip_start: clip.start,
+							clip_speed: clip.speed,
+							span_from: self.span.from,
+							position: self.position,
+							play_speed: play.speed,
+							rate,
+							loop_start: self.loop_start,
+							loop_end: self.loop_end,
+							gain: cfg.gain,
+							offset: self.source.offset as i32,
+							drift: cfg.drift,
+							wrap,
+							gain_mode: cfg.gain_mode,
+						});
+					}
+				}
+			}
+
+			if let Some(params) = fast_params {
+				#[cfg(target_arch = "x86_64")]
+				if cfg.use_avx2 {
+					// Safety: `bounds` + `plan_chunk_wrap` + `pos_lo/pos_hi` check proved every frame in `f0..f0+n`
+					// indexes strictly inside `self.source.samples`, and `use_avx2` verified AVX2 support.
+					unsafe { simd::mix_chunk_interior_avx2::<MONO>(&self.source.samples, chunk_out, f0, &params) };
+					done += n;
+					continue;
+				}
+				#[cfg(not(target_arch = "x86_64"))]
+				let _ = cfg.use_avx2;
+				mix_chunk_interior_scalar::<MONO>(&self.source.samples, chunk_out, f0, &params);
+				done += n;
+				continue;
+			}
+
+			// Exact scalar fallback for short tails, loop seams, asset boundaries, or natural end
+			for (i, dst) in chunk_out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+				let frame = f0 + i;
+				let time = clip.time(frame);
+				let mut at = self.position + (time - self.span.from) * play.speed;
+				if let Some(dp) = cfg.drift {
+					at += dp.drift + dp.rate * (time - dp.time);
+				}
+				if LOOPED {
+					if at >= self.loop_end {
+						at = self.loop_start + (at - self.loop_end) % loop_len;
+					}
+				} else if at >= self.end {
+					return true;
+				}
+				match cfg.gain_mode {
+					GainMode::Flat => {
+						if MONO {
+							let sample = self.source.at_mono(at * rate) * cfg.gain;
+							dst[0] += sample;
+							dst[1] += sample;
+						} else {
+							let (left, right) = self.source.at_stereo(at * rate);
+							dst[0] += left * cfg.gain;
+							dst[1] += right * cfg.gain;
+						}
+					}
+					GainMode::SpatialConst { left, right } => {
+						let sample = if MONO {
+							self.source.at_mono(at * rate) * cfg.gain
+						} else {
+							let (l, r) = self.source.at_stereo(at * rate);
+							(l + r) * cfg.gain
+						};
+						dst[0] += sample * left;
+						dst[1] += sample * right;
+					}
+					GainMode::SpatialRamp { pt_time, dt, pt_left, dl, pt_right, dr } => {
+						let f = (((time - pt_time) / dt) as f32).min(1.0);
+						let left = pt_left + dl * f;
+						let right = pt_right + dr * f;
+						let sample = if MONO {
+							self.source.at_mono(at * rate) * cfg.gain
+						} else {
+							let (l, r) = self.source.at_stereo(at * rate);
+							(l + r) * cfg.gain
+						};
+						dst[0] += sample * left;
+						dst[1] += sample * right;
+					}
+				}
+			}
+			done += n;
+		}
+		false
+	}
 
 	/// [`Voice::mix_loop`] for a spatial voice: each frame's gains from its envelope (fractions of the whole
 	/// source an ear hears), a mono source panned as it is and a stereo one as the sum of its channels, as the
 	/// client does: a voice at the listener's front within its min distance is heard at its gain × √½ in each ear,
 	/// as a flat mono one is, and a stereo one's channels summed into each ear at √½.
 	fn mix_spatial<const MONO: bool, const LOOPED: bool>(&self, out: &mut [f32], start: usize, clip: &Clip, envelope: &[Point]) {
+		let play = &self.span.play;
+		let gain = play.gain as f32;
+		let total_frames = out.len() / 2;
+		let end = start + total_frames;
+		let drift = self.drift.filter(|d| !d.is_empty());
+
+		if !(clip.speed > 0.0 && clip.speed.is_finite() && clip.start.is_finite() && self.span.from.is_finite() && self.position.is_finite() && play.speed.is_finite()) {
+			self.mix_spatial_scalar::<MONO, LOOPED>(out, start, clip, envelope);
+			return;
+		}
+
+		#[cfg(target_arch = "x86_64")]
+		let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+		#[cfg(not(target_arch = "x86_64"))]
+		let use_avx2 = false;
+		let bounds = self.interior_bounds();
+
+		let mut index = envelope.partition_point(|point| point.time <= clip.time(start)).saturating_sub(1);
+		let mut moved = drift.map_or(0, |d| d.partition_point(|point| point.time <= clip.time(start)).saturating_sub(1));
+		let mut seg_start = start;
+		while seg_start < end {
+			let time = clip.time(seg_start);
+			while index + 1 < envelope.len() && envelope[index + 1].time <= time {
+				index += 1;
+			}
+			let point = envelope[index];
+			let (seg_end_env, gain_mode) = match envelope.get(index + 1) {
+				Some(&next) if next.time > point.time => {
+					if time <= point.time {
+						(first_frame_strictly_after(clip, point.time, seg_start, end), GainMode::SpatialConst { left: point.left, right: point.right })
+					} else {
+						let seg_e = first_frame_at_or_after(clip, next.time, seg_start, end);
+						// Constant-gain ramp collapses bit-identically when endpoints match and are finite non-negative
+						let same_const = next.left.to_bits() == point.left.to_bits()
+							&& next.right.to_bits() == point.right.to_bits()
+							&& point.left.is_finite()
+							&& point.right.is_finite()
+							&& !point.left.is_sign_negative()
+							&& !point.right.is_sign_negative();
+						if same_const {
+							(seg_e, GainMode::SpatialConst { left: point.left, right: point.right })
+						} else {
+							(
+								seg_e,
+								GainMode::SpatialRamp {
+									pt_time: point.time,
+									dt: next.time - point.time,
+									pt_left: point.left,
+									dl: next.left - point.left,
+									pt_right: point.right,
+									dr: next.right - point.right,
+								},
+							)
+						}
+					}
+				}
+				Some(&next) => (first_frame_at_or_after(clip, next.time, seg_start, end), GainMode::SpatialConst { left: point.left, right: point.right }),
+				None => (end, GainMode::SpatialConst { left: point.left, right: point.right }),
+			};
+
+			let (seg_end_drift, drift_seg) = match drift {
+				Some(d) => {
+					while moved + 1 < d.len() && d[moved + 1].time <= time {
+						moved += 1;
+					}
+					let dp = d[moved];
+					if time < dp.time {
+						(first_frame_at_or_after(clip, dp.time, seg_start, end), None)
+					} else {
+						let seg_d = match d.get(moved + 1) {
+							Some(next) => first_frame_at_or_after(clip, next.time, seg_start, end),
+							None => end,
+						};
+						(seg_d, Some(dp))
+					}
+				}
+				None => (end, None),
+			};
+
+			let seg_end = seg_end_env.min(seg_end_drift);
+			debug_assert!(seg_end > seg_start);
+
+			// Silent constant-gain segment: adding `sample * +0.0` leaves non-negative-zero accumulators bit-identical.
+			if let GainMode::SpatialConst { left, right } = gain_mode
+				&& left.to_bits() == 0
+				&& right.to_bits() == 0
+				&& gain.is_finite()
+			{
+				if !LOOPED {
+					let t0 = clip.time(seg_start);
+					let t1 = clip.time(seg_end - 1);
+					let mut at_lo = self.position + (t0 - self.span.from) * play.speed;
+					let mut at_hi = self.position + (t1 - self.span.from) * play.speed;
+					if let Some(dp) = drift_seg {
+						let d0 = dp.drift + dp.rate * (t0 - dp.time);
+						let d1 = dp.drift + dp.rate * (t1 - dp.time);
+						at_lo += d0.min(d1);
+						at_hi += d0.max(d1);
+					}
+					if at_lo >= self.end {
+						return;
+					}
+					if at_hi >= self.end {
+						for frame in seg_start..seg_end {
+							let t = clip.time(frame);
+							let mut at = self.position + (t - self.span.from) * play.speed;
+							if let Some(dp) = drift_seg {
+								at += dp.drift + dp.rate * (t - dp.time);
+							}
+							if at >= self.end {
+								return;
+							}
+						}
+					}
+				}
+				seg_start = seg_end;
+				continue;
+			}
+
+			let seg_out = &mut out[(seg_start - start) * 2..(seg_end - start) * 2];
+			if self.mix_segment::<MONO, LOOPED>(seg_out, seg_start, clip, SegmentConfig { gain, drift: drift_seg, gain_mode, use_avx2, bounds }) {
+				return;
+			}
+			seg_start = seg_end;
+		}
+	}
+
+	/// Scalar fallback for non-finite or non-positive clip speeds.
+	fn mix_spatial_scalar<const MONO: bool, const LOOPED: bool>(&self, out: &mut [f32], start: usize, clip: &Clip, envelope: &[Point]) {
 		let play = &self.span.play;
 		let gain = play.gain as f32;
 		let rate = self.source.rate as f64;
@@ -1083,7 +2453,6 @@ impl<'a> Voice<'a> {
 			let frame = start + offset;
 			let time = clip.time(frame);
 			let mut at = self.position + (time - self.span.from) * play.speed;
-			// (Doppler: where the voice has drifted to since its start, held across its rows)
 			if let Some(drift) = self.drift {
 				while moved + 1 < drift.len() && drift[moved + 1].time <= time {
 					moved += 1;
@@ -1123,6 +2492,15 @@ impl<'a> Voice<'a> {
 		let play = &self.span.play;
 		// (a mono source at the centre: √½ of its gain in each ear, as a client plays it)
 		let gain = if MONO { play.gain as f32 * std::f32::consts::FRAC_1_SQRT_2 } else { play.gain as f32 };
+		if clip.speed > 0.0 && clip.speed.is_finite() && clip.start.is_finite() && self.span.from.is_finite() && self.position.is_finite() && play.speed.is_finite() {
+			#[cfg(target_arch = "x86_64")]
+			let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+			#[cfg(not(target_arch = "x86_64"))]
+			let use_avx2 = false;
+			let bounds = self.interior_bounds();
+			self.mix_segment::<MONO, LOOPED>(out, start, clip, SegmentConfig { gain, drift: None, gain_mode: GainMode::Flat, use_avx2, bounds });
+			return;
+		}
 		let rate = self.source.rate as f64;
 		let loop_len = self.loop_end - self.loop_start;
 		for (offset, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
@@ -2079,17 +3457,16 @@ fn settle_early(request: &mut Request) -> Option<Prepared> {
 		return Some(silent(0, warnings));
 	}
 	let clip = &request.clip;
-	let spans: Vec<&Span> = log.spans.iter().filter(|span| clip.frame_at(span.from) < clip.frame_at(span.to)).collect();
-	let voices_by_rows = |spans: &[&Span]| spans.iter().map(|span| span.voice).collect::<std::collections::HashSet<_>>().len();
+	let voices_by_rows = || log.spans.iter().filter(|span| clip.frame_at(span.from) < clip.frame_at(span.to)).map(|span| span.voice).collect::<HashSet<_>>().len();
 	if !matches!(request.format, VideoFormat::Mp4 | VideoFormat::Webm) {
 		warnings.push(format!("{} holds no sound", format!("{:?}", request.format).to_lowercase()));
-		return Some(silent(voices_by_rows(&spans), warnings));
+		return Some(silent(voices_by_rows(), warnings));
 	}
 	if request.ffmpeg.is_none() {
 		warnings.push("no ffmpeg (ROR_FFMPEG, PATH or winget's Gyan.FFmpeg) to decode and encode sound: no sound".into());
-		return Some(silent(voices_by_rows(&spans), warnings));
+		return Some(silent(voices_by_rows(), warnings));
 	}
-	if spans.is_empty() {
+	if !log.has_spans(clip) {
 		return Some(silent(0, warnings));
 	}
 	None
@@ -2116,7 +3493,7 @@ fn prepare(request: Request, cancel: &AtomicBool) -> Prepared {
 	let clip = &request.clip;
 	// the spans heard in the clip, as far as the rows tell (an asset's end is known once it is decoded)
 	let spans: Vec<&Span> = log.spans.iter().filter(|span| clip.frame_at(span.from) < clip.frame_at(span.to)).collect();
-	let voices_by_rows = |spans: &[&Span]| spans.iter().map(|span| span.voice).collect::<std::collections::HashSet<_>>().len();
+	let voices_by_rows = |spans: &[&Span]| spans.iter().map(|span| span.voice).collect::<HashSet<_>>().len();
 	if !matches!(request.format, VideoFormat::Mp4 | VideoFormat::Webm) {
 		warnings.push(format!("{} holds no sound", format!("{:?}", request.format).to_lowercase()));
 		return silent(voices_by_rows(&spans), warnings);
@@ -2142,11 +3519,17 @@ fn prepare(request: Request, cancel: &AtomicBool) -> Prepared {
 	}
 	// each asset fetched (many at once) and decoded (a few at once, reusing cached decodes and trimming
 	// large assets to the window the clip plays)
-	let mut ids: Vec<&str> = spans.iter().map(|span| span.play.sound_id.as_str()).filter(|id| !id.is_empty()).collect();
+	let mut by_id: HashMap<&str, Vec<&Span>> = HashMap::new();
+	for &span in &spans {
+		let id = span.play.sound_id.as_str();
+		if !id.is_empty() {
+			by_id.entry(id).or_default().push(span);
+		}
+	}
+	let mut ids: Vec<&str> = by_id.keys().copied().collect();
 	ids.sort_unstable();
-	ids.dedup();
 	let fetched = request.assets.fetch_many(&ids);
-	let spans_by_id: Vec<Vec<&Span>> = ids.iter().map(|&id| spans.iter().copied().filter(|span| span.play.sound_id == id).collect()).collect();
+	let spans_by_id: Vec<Vec<&Span>> = ids.iter().map(|&id| by_id.remove(id).unwrap_or_default()).collect();
 	let next = AtomicUsize::new(0);
 	type DecodeSlot = Mutex<Option<Result<Arc<Source>, String>>>;
 	let decoded: Vec<DecodeSlot> = ids.iter().map(|_| Mutex::new(None)).collect();
@@ -2185,8 +3568,8 @@ fn prepare(request: Request, cancel: &AtomicBool) -> Prepared {
 		}
 	}
 	// the voices heard: a span of a decoded asset heard past its natural end's frame, or one left out
-	let (mut heard, mut skipped) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-	let mut mixed: Vec<Voice> = Vec::new();
+	let (mut heard, mut skipped) = (HashSet::new(), HashSet::new());
+	let mut mixed: Vec<Voice> = Vec::with_capacity(spans.len());
 	let mut empty = 0;
 	for span in &spans {
 		match sources.get(span.play.sound_id.as_str()) {

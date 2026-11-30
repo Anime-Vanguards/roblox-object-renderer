@@ -56,7 +56,7 @@ fn ramp(frames: usize) -> Source {
 }
 
 /// The frame of its asset (fractional) each frame of the clip plays of `voice`, by mixing its spans at gain 1
-/// from ramps as long as the tones (a mono ramp is heard at √½ in each ear); None where it is silent.
+/// from ramps as long as the tones (a mono ramp is heard at Ã¢Ë†Å¡Ã‚Â½ in each ear); None where it is silent.
 fn played(log: &Log, voice: u64, clip: &Clip) -> Vec<Option<f64>> {
 	let (two, half) = (ramp(88_200), ramp(22_050));
 	let spans: Vec<Span> = log.spans.iter().filter(|span| span.voice == voice).map(|span| Span { play: Play { gain: 1.0, ..span.play.clone() }, ..span.clone() }).collect();
@@ -248,7 +248,7 @@ fn video_hash(ffmpeg: &Path, file: &Path) -> String {
 }
 
 /// What the shared log's sound must be in each ear at the recording's moment `time`, from the tones' own
-/// samples (`sin(2π 440 n / rate) / 8` at frame `n`, mono: √½ in each ear) and each voice's gain where ree's
+/// samples (`sin(2Ãâ‚¬ 440 n / rate) / 8` at frame `n`, mono: Ã¢Ë†Å¡Ã‚Â½ in each ear) and each voice's gain where ree's
 /// playhead has it.
 fn tone_at(time: f64) -> f64 {
 	let gain = |voice: u64| match voice {
@@ -274,12 +274,12 @@ fn the_tones_decode_to_the_frames_a_client_plays() {
 		eprintln!("skipped: no ffmpeg");
 		return;
 	};
-	// ree's sound_length.rs reads these lengths (a 0.747 client's TimeLength × rate); ffmpeg's own trims
+	// ree's sound_length.rs reads these lengths (a 0.747 client's TimeLength Ãƒâ€” rate); ffmpeg's own trims
 	// give the single-page half-second tone 21,922
 	for (bytes, frames) in [(TWO, 88_200), (HALF, 22_050)] {
 		let source = decode(&ffmpeg, bytes).unwrap();
 		assert_eq!((source.rate, source.channels, source.frames()), (44_100, 1, frames));
-		// its first frame the tone's first: sin(2π 440 n / 44100) / 8
+		// its first frame the tone's first: sin(2Ãâ‚¬ 440 n / 44100) / 8
 		let error = rms((0..4_000).map(|frame| source.samples[frame] as f64 - 0.125 * (std::f64::consts::TAU * 440.0 * frame as f64 / 44_100.0).sin()));
 		assert!(error < 0.004, "{error}");
 	}
@@ -492,7 +492,7 @@ fn a_clip_of_a_recording_with_sounds_carries_them() {
 	assert_eq!((tracks_in(&small, "mp4").unwrap(), tracks_in(&quiet, "mp4").unwrap()), ((1, 1), (1, 0)));
 	let heard = heard_in(&ffmpeg, &result.video);
 	let level = rms((1_440..4_320).map(|frame| heard[frame] as f64));
-	assert!((level / (0.25 * 0.125 / 2.0) - 1.0).abs() < 0.05, "voice 1 at its gain (√½ of it in each ear, mono): {level}");
+	assert!((level / (0.25 * 0.125 / 2.0) - 1.0).abs() < 0.05, "voice 1 at its gain (Ã¢Ë†Å¡Ã‚Â½ of it in each ear, mono): {level}");
 	// without the log: nothing said of sound, and the same video
 	std::fs::rename(take.join("events.json"), take.join("events.off")).unwrap();
 	let plain = crate::video::run(&renderer, &crate::job::SceneCache::default(), &job("plain", Vec::new()), None).unwrap();
@@ -766,7 +766,7 @@ fn the_spatial_log_reads_as_placed_voices() {
 	assert!(chime.iter().any(|point| point.time == 0.66667) && chime.iter().any(|point| point.time == 0.7), "{chime:?}");
 }
 
-/// A placed voice mixes by its envelope: a mono source at gain × each ear's fraction (√½ each at the front: its flat level), a
+/// A placed voice mixes by its envelope: a mono source at gain Ãƒâ€” each ear's fraction (Ã¢Ë†Å¡Ã‚Â½ each at the front: its flat level), a
 /// stereo one as the sum of its channels; a log with places but no listener plays flat and says so
 #[test]
 fn a_placed_voice_mixes_by_its_envelope() {
@@ -855,8 +855,8 @@ fn a_flat_reader_hears_no_seam_at_rows_that_only_move_a_voice() {
 	assert!(with.iter().any(|sample| sample.abs() > 0.05), "the mix is heard");
 }
 
-/// The client's Doppler law (measured through the silent tap: notes/video-sound.md): pitch × 1 + DopplerScale × the speed at which
-/// emitter and listener close / (DistanceFactor × 10,190), along the line between them; none without the fields
+/// The client's Doppler law (measured through the silent tap: notes/video-sound.md): pitch Ãƒâ€” 1 + DopplerScale Ãƒâ€” the speed at which
+/// emitter and listener close / (DistanceFactor Ãƒâ€” 10,190), along the line between them; none without the fields
 #[test]
 fn a_moving_voice_changes_pitch_as_a_client_hears_it() {
 	let at = |doppler| Spatial { position: [0.0, 0.0, -100.0], mode: RollOff::Inverse, min: 10.0, max: 1000.0, scale: 1.0, doppler };
@@ -935,7 +935,7 @@ fn a_moving_voice_plays_on_without_a_seam_at_its_doppler_pitch() {
 	place(&rows, &listener_rows, &mut log);
 	assert_eq!(log.spans.len(), 61);
 	let clip = Clip { start: 0.0, speed: 1.0, frames: 48_000 * 3 / 2 };
-	// a ramp of 1.5 s at 48 kHz: each frame of the mix tells where in the source it played (centred: √½ an ear, a = 1)
+	// a ramp of 1.5 s at 48 kHz: each frame of the mix tells where in the source it played (centred: Ã¢Ë†Å¡Ã‚Â½ an ear, a = 1)
 	let ramp = Source::whole_from(48_000, 1, (0..96_000).map(|index| (index + 1000) as f32 / 131_072.0).collect());
 	let spans: Vec<Span> = log.spans.iter().map(|span| Span { play: Play { gain: 1.0, looped: false, ..span.play.clone() }, ..span.clone() }).collect();
 	let mut voices: Vec<Voice> = spans
@@ -965,3 +965,278 @@ fn a_moving_voice_plays_on_without_a_seam_at_its_doppler_pitch() {
 	let gained = (heard[60_000] - heard[500]) - 59_500.0;
 	assert!((gained - rate * 48_000.0).abs() < 0.5, "{gained} frames gained, the law gives {}", rate * 48_000.0);
 }
+
+#[test]
+fn spatial_and_flat_mix_are_bit_identical_to_reference_scalar() {
+	fn ref_at(source: &Source, position: f64) -> (f32, f32) {
+		let whole = position.floor();
+		let t = (position - whole) as f32;
+		let index = whole as i64;
+		let total = source.total_frames as i64;
+		let offset = source.offset as i64;
+		let frame = |at: i64| -> (f32, f32) {
+			if at < 0 || at >= total {
+				return (0.0, 0.0);
+			}
+			let local = at - offset;
+			if local < 0 {
+				return (0.0, 0.0);
+			}
+			let base = local as usize * source.channels;
+			if source.channels == 1 {
+				let s = source.samples.get(base).copied().unwrap_or(0.0);
+				(s, s)
+			} else if base + 1 < source.samples.len() {
+				(source.samples[base], source.samples[base + 1])
+			} else {
+				(0.0, 0.0)
+			}
+		};
+		let (a, b, c, d) = (frame(index - 1), frame(index), frame(index + 1), frame(index + 2));
+		let cr = |p0: f32, p1: f32, p2: f32, p3: f32| p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)));
+		(cr(a.0, b.0, c.0, d.0), cr(a.1, b.1, c.1, d.1))
+	}
+
+	fn ref_mix_voice(voice: &Voice, block: &mut [f32], first: usize, clip: &Clip) {
+		let play = &voice.span.play;
+		if play.speed <= 0.0 || play.gain <= 0.0 {
+			return;
+		}
+		let start = voice.from.max(first);
+		let end = voice.to.min(first + block.len() / 2);
+		if start >= end {
+			return;
+		}
+		let looped = play.looped && voice.loop_end > voice.loop_start;
+		let out = &mut block[(start - first) * 2..(end - first) * 2];
+		let rate = voice.source.rate as f64;
+		let loop_len = voice.loop_end - voice.loop_start;
+		if let Some(envelope) = voice.envelope.filter(|e| !e.is_empty() && play.spatial.is_some()) {
+			let gain = play.gain as f32;
+			let mut index = envelope.partition_point(|p| p.time <= clip.time(start)).saturating_sub(1);
+			let mut moved = voice.drift.map_or(0, |d| d.partition_point(|p| p.time <= clip.time(start)).saturating_sub(1));
+			for (offset, dst) in out.chunks_exact_mut(2).enumerate() {
+				let frame = start + offset;
+				let time = clip.time(frame);
+				let mut at = voice.position + (time - voice.span.from) * play.speed;
+				if let Some(drift) = voice.drift {
+					while moved + 1 < drift.len() && drift[moved + 1].time <= time {
+						moved += 1;
+					}
+					let point = drift[moved];
+					if time >= point.time {
+						at += point.drift + point.rate * (time - point.time);
+					}
+				}
+				if looped {
+					if at >= voice.loop_end {
+						at = voice.loop_start + (at - voice.loop_end) % loop_len;
+					}
+				} else if at >= voice.end {
+					break;
+				}
+				while index + 1 < envelope.len() && envelope[index + 1].time <= time {
+					index += 1;
+				}
+				let (left, right) = ears_at(envelope, index, time);
+				let (l, r) = ref_at(voice.source, at * rate);
+				let sample = if voice.source.channels == 1 { l * gain } else { (l + r) * gain };
+				dst[0] += sample * left;
+				dst[1] += sample * right;
+			}
+		} else {
+			let gain = if voice.source.channels == 1 { play.gain as f32 * std::f32::consts::FRAC_1_SQRT_2 } else { play.gain as f32 };
+			for (offset, dst) in out.chunks_exact_mut(2).enumerate() {
+				let frame = start + offset;
+				let mut at = voice.position + (clip.time(frame) - voice.span.from) * play.speed;
+				if looped {
+					if at >= voice.loop_end {
+						at = voice.loop_start + (at - voice.loop_end) % loop_len;
+					}
+				} else if at >= voice.end {
+					break;
+				}
+				let (l, r) = ref_at(voice.source, at * rate);
+				if voice.source.channels == 1 {
+					let sample = l * gain;
+					dst[0] += sample;
+					dst[1] += sample;
+				} else {
+					dst[0] += l * gain;
+					dst[1] += r * gain;
+				}
+			}
+		}
+	}
+
+	let spatial = Spatial { position: [5.0, 0.0, -10.0], mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0, doppler: Some((1.0, 3.33)) };
+	let envelopes: Vec<(&str, Option<Vec<Point>>)> = vec![
+		("flat", None),
+		("const", Some(vec![Point { time: 0.0, left: 0.31, right: 0.69 }])),
+		("silent", Some(vec![Point { time: 0.0, left: 0.0, right: 0.0 }])),
+		(
+			"const_ramp_and_silent",
+			Some(vec![
+				Point { time: 0.0, left: 0.25, right: 0.5 },
+				Point { time: 0.04, left: 0.25, right: 0.5 },
+				Point { time: 0.04, left: 0.0, right: 0.0 },
+				Point { time: 0.08, left: 0.0, right: 0.0 },
+				Point { time: 0.08, left: 0.0, right: 0.0 },
+				Point { time: 0.12, left: 0.8, right: 0.2 },
+			]),
+		),
+		(
+			"dups_and_ramps",
+			Some(vec![
+				Point { time: 0.0, left: 0.1, right: 0.9 },
+				Point { time: 0.0, left: 0.2, right: 0.8 },
+				Point { time: 0.015, left: 0.7, right: 0.3 },
+				Point { time: 0.015, left: 0.7, right: 0.3 },
+				Point { time: 0.03633333333333333, left: 0.0, right: 0.0 },
+				Point { time: 0.06, left: 0.0, right: 0.0 },
+				Point { time: 0.09, left: 0.95, right: 0.05 },
+			]),
+		),
+	];
+	let drifts_list: Vec<(&str, Option<Vec<DriftPoint>>)> = vec![
+		("no_drift", None),
+		(
+			"pos_neg_prefix_dups",
+			Some(vec![
+				DriftPoint { time: 0.02, drift: 0.0, rate: 0.04 },
+				DriftPoint { time: 0.02, drift: 0.0, rate: 0.04 },
+				DriftPoint { time: 0.05, drift: 0.0012, rate: -0.06 },
+				DriftPoint { time: 0.09, drift: -0.0012, rate: 0.0 },
+				DriftPoint { time: 0.11, drift: -0.0012, rate: 0.09 },
+			]),
+		),
+	];
+
+	for channels in [1usize, 2] {
+		for rate in [22_050u32, 44_100, 48_000] {
+			let frames = 12_000usize;
+			let samples: Vec<f32> = (0..frames * channels).map(|i| ((i as f64 * 0.173).sin() * 0.65 - (i as f64 * 0.031).cos() * 0.2) as f32).collect();
+			let whole = Source::whole_from(rate, channels, samples.clone());
+			let partial = Source {
+				rate,
+				channels,
+				total_frames: frames,
+				offset: 1_500,
+				whole: false,
+				exact_total: true,
+				samples: samples[1_500 * channels..10_500 * channels].to_vec(),
+			};
+			for clip in [Clip { start: 0.0, speed: 1.0, frames: 6_400 }, Clip { start: 0.01, speed: 0.75, frames: 5_117 }] {
+				for looped in [false, true] {
+					for (env_name, env) in &envelopes {
+						for (drift_name, drift) in &drifts_list {
+							if env.is_none() && drift.is_some() {
+								continue;
+							}
+							let span = Span {
+								voice: 1,
+								from: 0.0,
+								to: 1.0,
+								play: Play {
+									sound_id: "id".into(),
+									gain: 0.43,
+									speed: if looped { 1.37 } else { 1.13 },
+									position: if looped { 0.005 } else { 0.05 },
+									looped,
+									playback_region: Some((0.004, 0.21)),
+									// Short 0.017 s loop exercises passes 0, 1, 2, 3..15+ (Sterbenz multi-peel and seam fallbacks)
+									loop_region: looped.then_some((0.01, 0.027)),
+									spatial: env.as_ref().map(|_| spatial),
+								},
+							};
+							for (src_name, src) in [("whole", &whole), ("partial", &partial)] {
+								if src_name == "partial" && looped {
+									continue;
+								}
+								let mut voice = Voice::new(&span, src, &clip);
+								voice.envelope = env.as_deref();
+								voice.drift = drift.as_deref();
+								// Seed non-zero pre-existing block samples to test accumulation + silent-segment invariance
+								let seed: Vec<f32> = (0..clip.frames * 2).map(|i| if i % 7 == 0 { 0.0 } else { ((i as f32) * 0.013).sin() * 0.1 }).collect();
+								let mut got = seed.clone();
+								let mut want = seed;
+								voice.mix(&mut got, 0, &clip);
+								ref_mix_voice(&voice, &mut want, 0, &clip);
+								if let Some(pos) = got.iter().zip(&want).position(|(a, b)| a.to_bits() != b.to_bits()) {
+									panic!(
+										"bit mismatch at sample {pos} (frame {}): got={} ({:#x}) want={} ({:#x}) [ch={channels} rate={rate} src={src_name} looped={looped} env={env_name} drift={drift_name} clip_start={} clip_speed={}]",
+										pos / 2,
+										got[pos],
+										got[pos].to_bits(),
+										want[pos],
+										want[pos].to_bits(),
+										clip.start,
+										clip.speed
+									);
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn place_envelopes_and_drifts_match_reference_with_moving_listener() {
+	// Two voices: voice 1 moves each frame with Doppler, voice 2 stays still with Doppler (must get envelope, and drift only from listener motion);
+	// listener also moves with varying frame steps (creating overlapping [t1, t1+span) intervals).
+	let mut rows_json = Vec::new();
+	let mut listener_json = Vec::new();
+	for f in 0..=40u64 {
+		let t = f as f64 / 60.0 + if f % 3 == 0 { 0.0005 } else { 0.0 };
+		let z1 = -100.0 + 3.0 * f as f64;
+		let ev = if f == 0 { "play" } else { "set" };
+		rows_json.push(format!(
+			r#"{{"time":{t},"frame":{f},"event":"{ev}","voice":1,"sound":"Workspace.P1.S1","soundId":"rbxassetid://1","volume":0.5,"playbackSpeed":1.0,"timePosition":{t},"looped":true,"emitter":{{"kind":"BasePart","path":"P1","position":[5.0,0.0,{z1}]}},"rollOffMode":"Inverse","rollOffMinDistance":10.0,"rollOffMaxDistance":500.0,"rollOffScale":1.0,"dopplerScale":1.5,"distanceFactor":3.33}}"#
+		));
+		if f == 0 {
+			rows_json.push(format!(
+				r#"{{"time":{t},"frame":{f},"event":"play","voice":2,"sound":"Workspace.P2.S2","soundId":"rbxassetid://1","volume":0.5,"playbackSpeed":1.0,"timePosition":0.0,"looped":true,"emitter":{{"kind":"BasePart","path":"P2","position":[-20.0,0.0,-40.0]}},"rollOffMode":"UnknownMode","rollOffMinDistance":10.0,"rollOffMaxDistance":500.0,"rollOffScale":1.0,"dopplerScale":1.0,"distanceFactor":3.33}}"#
+			));
+		}
+		if f <= 25 {
+			let lz = 0.0 - 1.5 * f as f64;
+			listener_json.push(format!(r#"{{"time":{t},"cframe":[0.0,0.0,{lz},1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}}"#));
+		}
+	}
+	let text = format!(r#"{{"soundVersion":2,"sounds":[{}],"listener":[{}]}}"#, rows_json.join(","), listener_json.join(","));
+	let file: LogFile = serde_json::from_str(&text).unwrap();
+	let mut log = spans(&file.sounds, Version::Two);
+	place(&file.sounds, &file.listener, &mut log);
+	assert_eq!(log.warnings.len(), 1);
+	assert!(log.warnings[0].contains("1 sound rows of a rollOffMode"), "{:?}", log.warnings);
+	assert_eq!(log.envelopes.len(), 2);
+	assert_eq!(log.drifts.len(), 2);
+	// Independently verify every DriftPoint against binary-search velocity_at and hearer
+	let mut listener: Vec<Listener> = file.listener.iter().map(Listener::of).collect();
+	listener.sort_by(|a, b| a.time.total_cmp(&b.time));
+	assert_eq!(log.envelopes, envelopes(&file.sounds, &listener));
+	assert_eq!(log.drifts, drifts(&file.sounds, &listener));
+	// Verify listener motion cursor against binary-search velocity_at on overlapping intervals
+	let mut moving: Vec<Motion> = Vec::new();
+	for pair in listener.windows(2) {
+		let span = pair[1].time - pair[0].time;
+		if span > 0.0 && span <= (1.0 / 60.0) * 1.5 {
+			let step = [pair[1].position[0] - pair[0].position[0], pair[1].position[1] - pair[0].position[1], pair[1].position[2] - pair[0].position[2]];
+			moving.push((pair[1].time, pair[1].time + span, [step[0] / span, step[1] / span, step[2] / span]));
+		}
+	}
+	let mut cursor = 0usize;
+	for pt in &log.drifts[&2] {
+		assert_eq!(velocity_at_cursor(&moving, &mut cursor, pt.time), velocity_at(&moving, pt.time), "t={}", pt.time);
+	}
+	// Also verify voice 2 has no drift when listener is still
+	let still_listener = &file.listener[..1];
+	let mut log_still = spans(&file.sounds, Version::Two);
+	place(&file.sounds, still_listener, &mut log_still);
+	assert!(log_still.drifts.contains_key(&1));
+	assert!(!log_still.drifts.contains_key(&2), "still voice with still listener must get no drift list");
+}
+
