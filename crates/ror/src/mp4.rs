@@ -42,6 +42,270 @@ pub struct Mp4Writer {
 	room: u64,
 	mdat_at: u64,
 	written: u64,
+	/// True when created via [`Mp4Writer::create_for_audio`] with a tighter `room` estimate
+	audio_reserved: bool,
+}
+
+/// An AAC track extracted from ffmpeg's temporary `.m4a` MP4, ready to be embedded directly into
+/// [`Mp4Writer`] without a stream-copy remux process.
+pub(crate) struct AudioTrack {
+	/// Track duration in 1,000 Hz movie timescale (for `mvhd`)
+	duration_ms: u32,
+	/// Patched `tkhd` box (track ID 2, duration in 1,000 Hz)
+	tkhd: Vec<u8>,
+	/// Optional `edts` box (priming edit list in 1,000 Hz)
+	edts: Vec<u8>,
+	/// Verbatim `mdia` / `minf` / `stbl` child boxes from the `.m4a`
+	mdhd: Vec<u8>,
+	hdlr: Vec<u8>,
+	smhd: Vec<u8>,
+	dinf: Vec<u8>,
+	stsd: Vec<u8>,
+	stts: Vec<u8>,
+	stsz: Vec<u8>,
+	/// Optional sample-group boxes (`sgpd`, `sbgp`, e.g. AAC `roll`)
+	extra_stbl: Vec<u8>,
+	/// Number of encoded audio samples
+	sample_count: u32,
+	/// Contiguous raw AAC sample bytes to append into `mdat`
+	samples: Vec<u8>,
+}
+
+/// Iterates ISO BMFF boxes in `buf`, yielding `(type, full_box_bytes, body_bytes)`.
+fn mp4_boxes(mut buf: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8], &[u8])> {
+	std::iter::from_fn(move || {
+		if buf.len() < 8 {
+			return None;
+		}
+		let raw_size = u32::from_be_bytes(buf[0..4].try_into().ok()?) as u64;
+		let kind: [u8; 4] = buf[4..8].try_into().ok()?;
+		let (size, header) = if raw_size == 1 {
+			if buf.len() < 16 {
+				return None;
+			}
+			(u64::from_be_bytes(buf[8..16].try_into().ok()?) as usize, 16usize)
+		} else if raw_size == 0 {
+			(buf.len(), 8usize)
+		} else {
+			(raw_size as usize, 8usize)
+		};
+		if size < header || size > buf.len() {
+			return None;
+		}
+		let full_box = &buf[..size];
+		let body = &buf[header..size];
+		buf = &buf[size..];
+		Some((kind, full_box, body))
+	})
+}
+
+fn read_be_u32(buf: &[u8], at: usize) -> Result<u32> {
+	let slice = buf.get(at..at + 4).context("mp4: truncated u32")?;
+	Ok(u32::from_be_bytes(slice.try_into()?))
+}
+
+fn read_be_u64(buf: &[u8], at: usize) -> Result<u64> {
+	let slice = buf.get(at..at + 8).context("mp4: truncated u64")?;
+	Ok(u64::from_be_bytes(slice.try_into()?))
+}
+
+fn rescale_ms(value: u64, timescale: u32) -> u64 {
+	if timescale == 1000 { value } else { value.saturating_mul(1000).div_ceil(timescale as u64) }
+}
+
+impl AudioTrack {
+	/// Reads the `soun` track and its raw sample bytes from an MP4/M4A written by ffmpeg.
+	pub(crate) fn from_mp4(path: &Path) -> Result<AudioTrack> {
+		let file = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+		let (_, _, moov) = mp4_boxes(&file).find(|(kind, _, _)| kind == b"moov").context("mp4 audio: no moov")?;
+		let (_, _, mvhd) = mp4_boxes(moov).find(|(kind, _, _)| kind == b"mvhd").context("mp4 audio: no mvhd")?;
+		let mvhd_ver = *mvhd.first().context("mp4 audio: empty mvhd")?;
+		let mvhd_timescale = match mvhd_ver {
+			0 => read_be_u32(mvhd, 12)?,
+			1 => read_be_u32(mvhd, 20)?,
+			other => bail!("mp4 audio: unsupported mvhd version {other}"),
+		};
+		if mvhd_timescale == 0 {
+			bail!("mp4 audio: zero mvhd timescale");
+		}
+		let mut found_trak = None;
+		for (kind, _, trak) in mp4_boxes(moov) {
+			if &kind != b"trak" {
+				continue;
+			}
+			let is_sound = mp4_boxes(trak)
+				.find(|(k, _, _)| k == b"mdia")
+				.and_then(|(_, _, mdia)| mp4_boxes(mdia).find(|(k, _, _)| k == b"hdlr"))
+				.is_some_and(|(_, _, hdlr)| hdlr.get(8..12) == Some(b"soun"));
+			if is_sound {
+				found_trak = Some(trak);
+				break;
+			}
+		}
+		let trak = found_trak.context("mp4 audio: no soun track")?;
+
+		// Patch tkhd track_id -> 2 and rescale duration to 1,000 Hz if needed
+		let (_, tkhd_raw, tkhd_body) = mp4_boxes(trak).find(|(k, _, _)| k == b"tkhd").context("mp4 audio: no tkhd")?;
+		let tkhd_hdr = tkhd_raw.len() - tkhd_body.len();
+		let mut tkhd = tkhd_raw.to_vec();
+		let tkhd_ver = *tkhd_body.first().context("mp4 audio: empty tkhd")?;
+		let duration_ms = match tkhd_ver {
+			0 => {
+				let dur = rescale_ms(read_be_u32(tkhd_body, 20)? as u64, mvhd_timescale);
+				tkhd[tkhd_hdr + 12..tkhd_hdr + 16].copy_from_slice(&2u32.to_be_bytes());
+				tkhd[tkhd_hdr + 20..tkhd_hdr + 24].copy_from_slice(&(dur as u32).to_be_bytes());
+				dur as u32
+			}
+			1 => {
+				let dur = rescale_ms(read_be_u64(tkhd_body, 28)?, mvhd_timescale);
+				tkhd[tkhd_hdr + 20..tkhd_hdr + 24].copy_from_slice(&2u32.to_be_bytes());
+				tkhd[tkhd_hdr + 28..tkhd_hdr + 36].copy_from_slice(&dur.to_be_bytes());
+				dur.min(u32::MAX as u64) as u32
+			}
+			other => bail!("mp4 audio: unsupported tkhd version {other}"),
+		};
+
+		// Keep edts verbatim at 1,000 Hz, or rescale elst segment durations if mvhd timescale differed
+		let edts = match mp4_boxes(trak).find(|(k, _, _)| k == b"edts") {
+			Some((_, edts_raw, edts_body)) if mvhd_timescale == 1000 => {
+				let _ = edts_body;
+				edts_raw.to_vec()
+			}
+			Some((_, _, edts_body)) => {
+				let (_, elst_raw, elst_body) = mp4_boxes(edts_body).find(|(k, _, _)| k == b"elst").context("mp4 audio: edts without elst")?;
+				let elst_hdr = elst_raw.len() - elst_body.len();
+				let mut elst = elst_raw.to_vec();
+				let ver = *elst_body.first().context("mp4 audio: empty elst")?;
+				let count = read_be_u32(elst_body, 4)? as usize;
+				for i in 0..count {
+					match ver {
+						0 => {
+							let off = 8 + i * 12;
+							let seg = rescale_ms(read_be_u32(elst_body, off)? as u64, mvhd_timescale) as u32;
+							elst[elst_hdr + off..elst_hdr + off + 4].copy_from_slice(&seg.to_be_bytes());
+						}
+						1 => {
+							let off = 8 + i * 20;
+							let seg = rescale_ms(read_be_u64(elst_body, off)?, mvhd_timescale);
+							elst[elst_hdr + off..elst_hdr + off + 8].copy_from_slice(&seg.to_be_bytes());
+						}
+						other => bail!("mp4 audio: unsupported elst version {other}"),
+					}
+				}
+				boxed(b"edts", &elst)
+			}
+			None => Vec::new(),
+		};
+
+		let (_, _, mdia) = mp4_boxes(trak).find(|(k, _, _)| k == b"mdia").context("mp4 audio: no mdia")?;
+		let mdhd = mp4_boxes(mdia).find(|(k, _, _)| k == b"mdhd").context("mp4 audio: no mdhd")?.1.to_vec();
+		let hdlr = mp4_boxes(mdia).find(|(k, _, _)| k == b"hdlr").context("mp4 audio: no hdlr")?.1.to_vec();
+		let (_, _, minf) = mp4_boxes(mdia).find(|(k, _, _)| k == b"minf").context("mp4 audio: no minf")?;
+		let smhd = mp4_boxes(minf).find(|(k, _, _)| k == b"smhd").context("mp4 audio: no smhd")?.1.to_vec();
+		let dinf = mp4_boxes(minf).find(|(k, _, _)| k == b"dinf").context("mp4 audio: no dinf")?.1.to_vec();
+		let (_, _, stbl) = mp4_boxes(minf).find(|(k, _, _)| k == b"stbl").context("mp4 audio: no stbl")?;
+
+		let mut stsd = None;
+		let mut stts = None;
+		let mut stsz_raw = None;
+		let mut stsz_body = None;
+		let mut stsc_body = None;
+		let mut chunk_offsets: Option<Vec<u64>> = None;
+		let mut extra_stbl = Vec::new();
+		for (kind, full_box, body) in mp4_boxes(stbl) {
+			match &kind {
+				b"stsd" => stsd = Some(full_box.to_vec()),
+				b"stts" => stts = Some(full_box.to_vec()),
+				b"stsz" => {
+					stsz_raw = Some(full_box.to_vec());
+					stsz_body = Some(body);
+				}
+				b"stsc" => stsc_body = Some(body),
+				b"stco" => {
+					let count = read_be_u32(body, 4)? as usize;
+					let mut offsets = Vec::with_capacity(count);
+					for i in 0..count {
+						offsets.push(read_be_u32(body, 8 + i * 4)? as u64);
+					}
+					chunk_offsets = Some(offsets);
+				}
+				b"co64" => {
+					let count = read_be_u32(body, 4)? as usize;
+					let mut offsets = Vec::with_capacity(count);
+					for i in 0..count {
+						offsets.push(read_be_u64(body, 8 + i * 8)?);
+					}
+					chunk_offsets = Some(offsets);
+				}
+				b"sgpd" | b"sbgp" => extra_stbl.extend_from_slice(full_box),
+				_ => {}
+			}
+		}
+
+		let stsd = stsd.context("mp4 audio: no stsd")?;
+		let stts = stts.context("mp4 audio: no stts")?;
+		let stsz = stsz_raw.context("mp4 audio: no stsz")?;
+		let stsz_body = stsz_body.context("mp4 audio: no stsz")?;
+		let stsc_body = stsc_body.context("mp4 audio: no stsc")?;
+		let chunk_offsets = chunk_offsets.context("mp4 audio: no stco/co64")?;
+
+		let uniform_size = read_be_u32(stsz_body, 4)?;
+		let sample_count = read_be_u32(stsz_body, 8)?;
+		let mut sizes = Vec::with_capacity(sample_count as usize);
+		if uniform_size > 0 {
+			sizes.resize(sample_count as usize, uniform_size);
+		} else {
+			for i in 0..sample_count as usize {
+				sizes.push(read_be_u32(stsz_body, 12 + i * 4)?);
+			}
+		}
+		let total_bytes: usize = sizes.iter().map(|&s| s as usize).sum();
+
+		let stsc_count = read_be_u32(stsc_body, 4)? as usize;
+		let mut stsc = Vec::with_capacity(stsc_count);
+		for i in 0..stsc_count {
+			stsc.push((read_be_u32(stsc_body, 8 + i * 12)?, read_be_u32(stsc_body, 12 + i * 12)?));
+		}
+		if stsc.is_empty() && sample_count > 0 {
+			bail!("mp4 audio: empty stsc");
+		}
+
+		// Extract all raw AAC sample bytes into one contiguous block
+		let mut samples = Vec::with_capacity(total_bytes);
+		let mut sample_index = 0usize;
+		let mut stsc_index = 0usize;
+		for (chunk_idx, &chunk_offset) in chunk_offsets.iter().enumerate() {
+			let chunk_num = chunk_idx as u32 + 1;
+			while stsc_index + 1 < stsc.len() && stsc[stsc_index + 1].0 <= chunk_num {
+				stsc_index += 1;
+			}
+			let per_chunk = stsc[stsc_index].1 as usize;
+			let end = (sample_index + per_chunk).min(sizes.len());
+			let chunk_bytes: usize = sizes[sample_index..end].iter().map(|&s| s as usize).sum();
+			let start_off = usize::try_from(chunk_offset).context("mp4 audio: chunk offset overflow")?;
+			let slice = file.get(start_off..start_off.checked_add(chunk_bytes).context("mp4 audio: chunk range overflow")?).context("mp4 audio: chunk past EOF")?;
+			samples.extend_from_slice(slice);
+			sample_index = end;
+		}
+		if sample_index != sizes.len() || samples.len() != total_bytes {
+			bail!("mp4 audio: extracted {sample_index}/{} samples ({}/{total_bytes} bytes)", sizes.len(), samples.len());
+		}
+
+		Ok(AudioTrack { duration_ms, tkhd, edts, mdhd, hdlr, smhd, dinf, stsd, stts, stsz, extra_stbl, sample_count, samples })
+	}
+
+	fn trak_box(&self, audio_offset: u64) -> Vec<u8> {
+		let stsc = full(b"stsc", 0, 0, &be32(&[1, 1, self.sample_count, 1]));
+		let chunks = if audio_offset > u32::MAX as u64 {
+			full(b"co64", 0, 0, &[&be32(&[1])[..], &audio_offset.to_be_bytes()].concat())
+		} else {
+			full(b"stco", 0, 0, &be32(&[1, audio_offset as u32]))
+		};
+		let stbl = boxed(b"stbl", &[self.stsd.as_slice(), &self.stts, &stsc, &self.stsz, &chunks, &self.extra_stbl].concat());
+		let minf = boxed(b"minf", &[self.smhd.as_slice(), &self.dinf, &stbl].concat());
+		let mdia = boxed(b"mdia", &[self.mdhd.as_slice(), &self.hdlr, &minf].concat());
+		boxed(b"trak", &[self.tkhd.as_slice(), &self.edts, &mdia].concat())
+	}
 }
 
 /// A box: its size and type, then `body`.
@@ -84,6 +348,18 @@ impl Mp4Writer {
 	/// out of display order ([`Mp4Writer::write_at`]).
 	#[allow(clippy::too_many_arguments)]
 	pub fn create(path: &Path, width: u32, height: u32, fps: (u32, u32), sps: &[u8], pps: &[u8], frames: usize, label: &'static str, reordered: bool) -> Result<Self> {
+		Self::create_inner(path, width, height, fps, sps, pps, frames, label, reordered, None)
+	}
+
+	/// Like [`Mp4Writer::create`], reserving room in the leading `moov` slot for an AAC audio track of
+	/// `audio_frames` 48 kHz PCM frames ([`Mp4Writer::finish_with_audio`]).
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn create_for_audio(path: &Path, width: u32, height: u32, fps: (u32, u32), sps: &[u8], pps: &[u8], frames: usize, label: &'static str, reordered: bool, audio_frames: usize) -> Result<Self> {
+		Self::create_inner(path, width, height, fps, sps, pps, frames, label, reordered, Some(audio_frames))
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn create_inner(path: &Path, width: u32, height: u32, fps: (u32, u32), sps: &[u8], pps: &[u8], frames: usize, label: &'static str, reordered: bool, audio_frames: Option<usize>) -> Result<Self> {
 		if sps.len() < 4 || pps.is_empty() {
 			bail!("mp4: no SPS or PPS");
 		}
@@ -113,15 +389,30 @@ impl Mp4Writer {
 			room: 0,
 			mdat_at: 0,
 			written: 0,
+			audio_reserved: audio_frames.is_some(),
 		};
 		let ftyp = boxed(b"ftyp", b"isom\0\0\x02\0isomiso2avc1mp41");
 		writer.file.write_all(&ftyp)?;
-		// the index of `frames` frames at the most: 64-bit offsets, a sync sample table (none when every
-		// frame is a keyframe) of all but one; and the room for a free box's header after it
 		writer.room_at = ftyp.len() as u64;
-		let stss = 16 + 4 * frames as u64;
-		let ctts = if reordered { 16 + 8 * frames as u64 } else { 0 };
-		writer.room = writer.moov(&vec![0; frames], &vec![u64::MAX; frames], &(1..=frames as u32).collect::<Vec<_>>(), frames).len() as u64 + stss + ctts + 8;
+		writer.room = match audio_frames {
+			None => {
+				// the index of `frames` frames at the most: 64-bit offsets, a sync sample table (none when every
+				// frame is a keyframe) of all but one; and the room for a free box's header after it
+				let stss = 16 + 4 * frames as u64;
+				let ctts = if reordered { 16 + 8 * frames as u64 } else { 0 };
+				writer.moov_with_audio(&vec![0; frames], &vec![u64::MAX; frames], &(1..=frames as u32).collect::<Vec<_>>(), frames, None).len() as u64 + stss + ctts + 8
+			}
+			Some(pcm_frames) => {
+				// Tight faststart room for video (32-bit stco + realistic stss) plus a single-chunk AAC track
+				// (549..573 B fixed + 4 B per 1,024-sample AAC frame); overflows (>4 GB co64) fall back cleanly.
+				let kf = frames.min(frames / 25 + 8);
+				let stss = 16 + 4 * kf as u64;
+				let ctts = if reordered { 16 + 8 * frames as u64 } else { 0 };
+				let aac_samples = pcm_frames.div_ceil(1024) + 1;
+				let audio_trak = 608 + 4 * (aac_samples as u64 + 2);
+				writer.moov_with_audio(&vec![0; frames], &vec![0u64; frames], &(1..=frames as u32).collect::<Vec<_>>(), frames, None).len() as u64 + stss + ctts + audio_trak + 8
+			}
+		};
 		writer.file.write_all(&free(writer.room))?;
 		writer.mdat_at = writer.room_at + writer.room;
 		// the frames' box, 64-bit sized: its size is written at the end
@@ -158,19 +449,50 @@ impl Mp4Writer {
 	}
 
 	/// Writes the index into its room and the frames' size; the file is complete.
-	pub fn finish(mut self) -> Result<()> {
+	pub fn finish(self) -> Result<()> {
 		if self.sizes.len() != self.frames {
 			bail!("mp4: {} frames of the {} it was started for", self.sizes.len(), self.frames);
 		}
-		let moov = self.moov(&self.sizes, &self.offsets, &self.keyframes, self.frames);
+		let moov = self.moov_with_audio(&self.sizes, &self.offsets, &self.keyframes, self.frames, None);
 		if moov.len() as u64 + 8 > self.room {
-			bail!("mp4: an index of {} bytes in room for {}", moov.len(), self.room);
+			if !self.audio_reserved {
+				bail!("mp4: an index of {} bytes in room for {}", moov.len(), self.room);
+			}
+			return self.finish_moov_at_end(&moov);
 		}
+		self.write_faststart_moov(&moov)
+	}
+
+	/// Appends `audio`'s samples to `mdat` and writes both tracks' index into the leading `moov` room,
+	/// returning `Ok(true)`. If the combined `moov` exceeds the reserved room (e.g. a >4 GB file needing
+	/// `co64`), finishes video-only cleanly and returns `Ok(false)` so the caller can fall back to remux.
+	pub(crate) fn finish_with_audio(mut self, audio: &AudioTrack) -> Result<bool> {
+		if self.sizes.len() != self.frames {
+			bail!("mp4: {} frames of the {} it was started for", self.sizes.len(), self.frames);
+		}
+		let audio_offset = self.written;
+		let moov = self.moov_with_audio(&self.sizes, &self.offsets, &self.keyframes, self.frames, Some((audio, audio_offset)));
+		if moov.len() as u64 + 8 > self.room {
+			let video_moov = self.moov_with_audio(&self.sizes, &self.offsets, &self.keyframes, self.frames, None);
+			if video_moov.len() as u64 + 8 <= self.room {
+				self.write_faststart_moov(&video_moov)?;
+			} else {
+				self.finish_moov_at_end(&video_moov)?;
+			}
+			return Ok(false);
+		}
+		self.file.write_all(&audio.samples)?;
+		self.written += audio.samples.len() as u64;
+		self.write_faststart_moov(&moov)?;
+		Ok(true)
+	}
+
+	fn write_faststart_moov(mut self, moov: &[u8]) -> Result<()> {
 		let mdat = self.written - self.mdat_at;
 		self.file.flush()?;
 		let file = self.file.get_mut();
 		file.seek(SeekFrom::Start(self.room_at))?;
-		file.write_all(&moov)?;
+		file.write_all(moov)?;
 		file.write_all(&free(self.room - moov.len() as u64))?;
 		file.seek(SeekFrom::Start(self.mdat_at + 8))?;
 		file.write_all(&mdat.to_be_bytes())?;
@@ -178,17 +500,31 @@ impl Mp4Writer {
 		Ok(())
 	}
 
-	/// The index (`moov`) of frames of these sizes at these offsets with these keyframes.
-	fn moov(&self, sizes: &[u32], offsets: &[u64], keyframes: &[u32], frames: usize) -> Vec<u8> {
+	fn finish_moov_at_end(mut self, moov: &[u8]) -> Result<()> {
+		let mdat = self.written - self.mdat_at;
+		self.file.write_all(moov)?;
+		self.file.flush()?;
+		let file = self.file.get_mut();
+		file.seek(SeekFrom::Start(self.mdat_at + 8))?;
+		file.write_all(&mdat.to_be_bytes())?;
+		file.flush()?;
+		Ok(())
+	}
+
+	/// The index (`moov`) of video frames of these sizes at these offsets with these keyframes, plus an
+	/// optional embedded AAC track.
+	fn moov_with_audio(&self, sizes: &[u32], offsets: &[u64], keyframes: &[u32], frames: usize, audio: Option<(&AudioTrack, u64)>) -> Vec<u8> {
 		let media_duration = frames as u64 * self.delta as u64;
 		// the movie in milliseconds, rounded up (as ffmpeg's av_rescale_rnd rounds it up)
 		let duration = (media_duration * 1000).div_ceil(self.timescale as u64) as u32;
-		let mut mvhd = be32(&[0, 0, 1000, duration, 0x0001_0000]);
+		let movie_duration = audio.map_or(duration, |(track, _)| duration.max(track.duration_ms));
+		let next_track_id = if audio.is_some() { 3 } else { 2 };
+		let mut mvhd = be32(&[0, 0, 1000, movie_duration, 0x0001_0000]);
 		mvhd.extend_from_slice(&[0x01, 0x00, 0, 0]);
 		mvhd.extend_from_slice(&[0; 8]);
 		mvhd.extend(be32(&MATRIX));
 		mvhd.extend_from_slice(&[0; 24]);
-		mvhd.extend(be32(&[2]));
+		mvhd.extend(be32(&[next_track_id]));
 		let mvhd = full(b"mvhd", 0, 0, &mvhd);
 
 		let mut tkhd = be32(&[0, 0, 1, 0, duration, 0, 0]);
@@ -235,7 +571,8 @@ impl Mp4Writer {
 		let minf = boxed(b"minf", &[vmhd, dinf, stbl].concat());
 		let mdia = boxed(b"mdia", &[mdhd, hdlr, minf].concat());
 		let trak = boxed(b"trak", &[tkhd, edts, mdia].concat());
-		boxed(b"moov", &[mvhd, trak].concat())
+		let audio_trak = audio.map(|(track, offset)| track.trak_box(offset)).unwrap_or_default();
+		boxed(b"moov", &[mvhd, trak, audio_trak].concat())
 	}
 
 	/// The sample entry: an `avc1` with its `avcC` (the parameter sets) and `colr`.
@@ -343,6 +680,49 @@ mod tests {
 		assert_eq!(word(at("elst") + 16), 512, "the edit starts at the first frame shown");
 		let mut writer = Mp4Writer::create(&path, 64, 48, (30, 1), &sps, &pps, 2, "ror x264", false).unwrap();
 		assert!(writer.write_at(&[0; 8], true, 1).is_err(), "out of order where none was said");
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn an_mp4_embeds_an_aac_track_directly() {
+		let Some(ffmpeg) = crate::video::find_ffmpeg() else {
+			eprintln!("skipped: no ffmpeg");
+			return;
+		};
+		let dir = std::env::temp_dir().join(format!("ror-mp4-audio-test-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let m4a = dir.join("audio.m4a");
+		let status = std::process::Command::new(&ffmpeg)
+			.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.5", "-ac", "2", "-c:a", "aac", "-b:a", "128k", "-f", "mp4"])
+			.arg(&m4a)
+			.status()
+			.unwrap();
+		assert!(status.success());
+		let audio = AudioTrack::from_mp4(&m4a).unwrap();
+		assert!(audio.sample_count >= 24 && !audio.samples.is_empty());
+
+		let path = dir.join("clip.mp4");
+		let sps = [0x67, 0x42, 0xc0, 0x1e, 0xda];
+		let pps = [0x68, 0xce, 0x0f, 0xc8];
+		let mut writer = Mp4Writer::create_for_audio(&path, 64, 48, (30, 1), &sps, &pps, 15, "ror x264", false, 24_000).unwrap();
+		for index in 0..15usize {
+			writer.write(&[index as u8 + 1; 16], index == 0).unwrap();
+		}
+		assert!(writer.finish_with_audio(&audio).unwrap(), "AAC track fits in faststart room");
+		assert_eq!(crate::audio::tracks_in(&path, "mp4").unwrap(), (1, 1));
+		// Check top-level layout: ftyp, moov, free, mdat
+		let bytes = std::fs::read(&path).unwrap();
+		let kinds: Vec<[u8; 4]> = mp4_boxes(&bytes).map(|(kind, _, _)| kind).collect();
+		assert_eq!(kinds, [*b"ftyp", *b"moov", *b"free", *b"mdat"]);
+		// Room too small falls back cleanly without error
+		let fallback = dir.join("fallback.mp4");
+		let mut writer = Mp4Writer::create_for_audio(&fallback, 64, 48, (30, 1), &sps, &pps, 15, "ror x264", false, 0).unwrap();
+		writer.room = 64;
+		for index in 0..15usize {
+			writer.write(&[index as u8 + 1; 16], index == 0).unwrap();
+		}
+		assert!(!writer.finish_with_audio(&audio).unwrap(), "overflow returns false for remux fallback");
+		assert_eq!(crate::audio::tracks_in(&fallback, "mp4").unwrap(), (1, 0));
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }

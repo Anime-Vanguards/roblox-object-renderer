@@ -191,6 +191,13 @@ pub(crate) struct Log {
 	pub warnings: Vec<String>,
 }
 
+impl Log {
+	/// Whether any span overlaps `clip` (before asset lengths are decoded).
+	pub(crate) fn has_spans(&self, clip: &Clip) -> bool {
+		self.spans.iter().any(|span| clip.frame_at(span.from) < clip.frame_at(span.to))
+	}
+}
+
 /// Fast tail check for `events.json`: `ree record` writes `"sounds": []` as the last key of the root
 /// object when a recording played no sounds, after a potentially multi-megabyte `"output"` array.
 /// Reading only the last 128 bytes skips parsing `"output"` and starting the audio thread.
@@ -1445,21 +1452,65 @@ impl Sound {
 	/// whether it takes sound), each by a stream copy into a new file put in its place; the report of what
 	/// was heard (None: the log has no sound rows), and how long the sound took to make beside the frames
 	/// (ms: reading the log, fetching, decoding, mixing and encoding).
-	pub fn finish(mut self, ffmpeg: Option<&Path>, video: &Path, copies: &[(PathBuf, bool)]) -> (Option<AudioReport>, f64) {
+	#[cfg(test)]
+	pub(crate) fn finish(self, ffmpeg: Option<&Path>, video: &Path, copies: &[(PathBuf, bool)]) -> (Option<AudioReport>, f64) {
+		self.finish_into(ffmpeg, video, copies, None).expect("no pending MP4 to fail")
+	}
+
+	/// Like [`Sound::finish`], but when `pending_mp4` holds an open in-process [`crate::mp4::Mp4Writer`]
+	/// (x264 or NVENC), embeds the AAC track directly into `pending_mp4` without launching a remux
+	/// `ffmpeg` process (falling back to [`remux`] if the reserved `moov` room ever overflows).
+	pub(crate) fn finish_into(
+		mut self,
+		ffmpeg: Option<&Path>,
+		video: &Path,
+		copies: &[(PathBuf, bool)],
+		pending_mp4: Option<crate::video::PendingMp4>,
+	) -> Result<(Option<AudioReport>, f64)> {
 		let (prepared, made_ms) = if let Some(immediate) = self.immediate.take() {
 			(immediate, 0.0)
 		} else if let Some(thread) = self.thread.take() {
 			thread.join().unwrap_or_else(|_| (Prepared::Done { report: AudioReport { warnings: vec!["the sound's thread panicked".into()], ..Default::default() }, tracks: Vec::new() }, 0.0))
 		} else {
-			return (None, 0.0);
+			if let Some(pending) = pending_mp4 {
+				pending.finish_video_only()?;
+			}
+			return Ok((None, 0.0));
 		};
 		let (mut report, tracks) = match prepared {
-			Prepared::Nothing => return (None, made_ms),
+			Prepared::Nothing => {
+				if let Some(pending) = pending_mp4 {
+					pending.finish_video_only()?;
+				}
+				return Ok((None, made_ms));
+			}
 			Prepared::Done { report, tracks } => (report, tracks),
 		};
 		let track = |codec: Codec| tracks.iter().find(|(made, _)| *made == codec).map(|(_, file)| file.as_path());
+		let mut main_muxed = false;
+		if let Some(pending) = pending_mp4 {
+			if report.status != AudioStatus::Silent
+				&& let Some(aac) = track(Codec::Aac)
+			{
+				match crate::mp4::AudioTrack::from_mp4(aac) {
+					Ok(audio_track) => {
+						main_muxed = pending.finish_with_audio(&audio_track)?;
+					}
+					Err(error) => {
+						pending.finish_video_only()?;
+						if ffmpeg.is_none() {
+							report.warnings.push(format!("the sound track could not be put in {}: {error:#}", video.display()));
+							report.status = AudioStatus::Silent;
+							report.skipped = report.voices;
+						}
+					}
+				}
+			} else {
+				pending.finish_video_only()?;
+			}
+		}
 		if let Some(ffmpeg) = ffmpeg {
-			if report.status != AudioStatus::Silent {
+			if !main_muxed && report.status != AudioStatus::Silent {
 				let put = Codec::of(video).and_then(track).context("no track for the clip's file").and_then(|track| remux(ffmpeg, video, track));
 				if let Err(error) = put {
 					report.warnings.push(format!("the sound track could not be put in {}: {error:#}", video.display()));
@@ -1479,7 +1530,7 @@ impl Sound {
 		for (_, file) in &tracks {
 			let _ = std::fs::remove_file(file);
 		}
-		(Some(report), made_ms)
+		Ok((Some(report), made_ms))
 	}
 }
 

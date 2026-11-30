@@ -1883,12 +1883,54 @@ fn follow_playback<'s>(builder: &'s Builder, held: &Mutex<Vec<Kept<'s>>>, job: &
 	Ok(Some(playback))
 }
 
+/// An in-process MP4 (`x264` or `nvenc`) whose video frames are written and flushed, kept open until
+/// the parallel sound thread finishes its AAC track so [`crate::mp4::Mp4Writer::finish_with_audio`]
+/// can embed the track directly without an `ffmpeg` remux. Dropped unfinished, its temporary is removed.
+pub(crate) struct PendingMp4 {
+	mp4: Option<crate::mp4::Mp4Writer>,
+	temporary: PathBuf,
+	target: PathBuf,
+}
+
+impl PendingMp4 {
+	pub(crate) fn finish_with_audio(mut self, audio: &crate::mp4::AudioTrack) -> Result<bool> {
+		let mp4 = self.mp4.take().context("pending MP4 already finished")?;
+		let muxed = mp4.finish_with_audio(audio)?;
+		if muxed {
+			let (video_tracks, sound_tracks) = crate::audio::tracks_in(&self.temporary, "mp4")?;
+			if video_tracks != 1 || sound_tracks != 1 {
+				bail!("it came out with {video_tracks} video and {sound_tracks} sound tracks");
+			}
+		}
+		std::fs::rename(&self.temporary, &self.target).with_context(|| format!("writing {}", self.target.display()))?;
+		self.temporary.clear();
+		Ok(muxed)
+	}
+
+	pub(crate) fn finish_video_only(mut self) -> Result<()> {
+		let mp4 = self.mp4.take().context("pending MP4 already finished")?;
+		mp4.finish()?;
+		std::fs::rename(&self.temporary, &self.target).with_context(|| format!("writing {}", self.target.display()))?;
+		self.temporary.clear();
+		Ok(())
+	}
+}
+
+impl Drop for PendingMp4 {
+	fn drop(&mut self) {
+		drop(self.mp4.take());
+		if !self.temporary.as_os_str().is_empty() {
+			let _ = std::fs::remove_file(&self.temporary);
+		}
+	}
+}
+
 /// Where frames go: x264 in the process into ror's MP4, ffmpeg's stdin, ror's animated PNG, or a folder
 /// of PNGs.
 enum Encoder {
 	#[cfg(ror_x264)]
-	X264 { encoder: crate::x264::Encoder, mp4: crate::mp4::Mp4Writer, sei: Vec<u8>, temporary: PathBuf, target: PathBuf },
-	Nvenc { encoder: crate::nvenc::Encoder, mp4: crate::mp4::Mp4Writer, temporary: PathBuf, target: PathBuf },
+	X264 { encoder: crate::x264::Encoder, mp4: crate::mp4::Mp4Writer, sei: Vec<u8>, temporary: PathBuf, target: PathBuf, defer_finish: bool },
+	Nvenc { encoder: crate::nvenc::Encoder, mp4: crate::mp4::Mp4Writer, temporary: PathBuf, target: PathBuf, defer_finish: bool },
 	Ffmpeg { child: std::process::Child, input: Option<std::fs::File>, errors: std::thread::JoinHandle<String>, temporary: PathBuf, target: PathBuf, name: String, nv12: bool },
 	Apng { writer: Box<crate::apng::Writer>, temporary: PathBuf, target: PathBuf },
 	Frames { dir: PathBuf, width: u32, height: u32 },
@@ -2090,6 +2132,8 @@ struct EncodedVideo {
 	/// Each frame's encoder-side GPU readback wait time (ms), in order.
 	readback_ms: Vec<f64>,
 	copies: Vec<CopyResult>,
+	/// Open MP4 waiting for the sound thread's AAC track ([`PendingMp4::finish_with_audio`]).
+	pending_mp4: Option<PendingMp4>,
 }
 
 impl Encoder {
@@ -2116,7 +2160,8 @@ impl Encoder {
 		}
 	}
 
-	fn new(format: VideoFormat, ffmpeg: Option<&Path>, out: &Path, (width, height): (u32, u32), fps: f32, frames: usize, nvenc: Option<crate::nvenc::Rate>) -> Result<Encoder> {
+	#[allow(clippy::too_many_arguments)]
+	fn new(format: VideoFormat, ffmpeg: Option<&Path>, out: &Path, (width, height): (u32, u32), fps: f32, frames: usize, nvenc: Option<crate::nvenc::Rate>, audio_frames: Option<usize>) -> Result<Encoder> {
 		match format {
 			VideoFormat::Mp4 if nvenc.is_some() => {
 				let target = out.join(format.file_name());
@@ -2124,8 +2169,11 @@ impl Encoder {
 				let rate = crate::mp4::frame_rate(fps);
 				let mut encoder = crate::nvenc::Encoder::open(&crate::nvenc::Settings { width, height, fps: rate, rate: nvenc.expect("checked") })?;
 				let headers = encoder.headers()?;
-				let mp4 = crate::mp4::Mp4Writer::create(&temporary, width, height, rate, &headers.sps, &headers.pps, frames, "ror nvenc", true)?;
-				Ok(Encoder::Nvenc { encoder, mp4, temporary, target })
+				let mp4 = match audio_frames {
+					Some(af) => crate::mp4::Mp4Writer::create_for_audio(&temporary, width, height, rate, &headers.sps, &headers.pps, frames, "ror nvenc", true, af)?,
+					None => crate::mp4::Mp4Writer::create(&temporary, width, height, rate, &headers.sps, &headers.pps, frames, "ror nvenc", true)?,
+				};
+				Ok(Encoder::Nvenc { encoder, mp4, temporary, target, defer_finish: audio_frames.is_some() })
 			}
 			VideoFormat::Png => {
 				let dir = out.join(format.file_name());
@@ -2150,8 +2198,11 @@ impl Encoder {
 				let settings = crate::x264::Settings { width, height, fps: rate, preset: X264_PRESET.into(), crf: X264_CRF, threads: x264_threads(width, height) };
 				let mut encoder = crate::x264::Encoder::open(&settings)?;
 				let headers = encoder.headers()?;
-				let mp4 = crate::mp4::Mp4Writer::create(&temporary, width, height, rate, &headers.sps, &headers.pps, frames, "ror x264", false)?;
-				Ok(Encoder::X264 { encoder, mp4, sei: headers.sei, temporary, target })
+				let mp4 = match audio_frames {
+					Some(af) => crate::mp4::Mp4Writer::create_for_audio(&temporary, width, height, rate, &headers.sps, &headers.pps, frames, "ror x264", false, af)?,
+					None => crate::mp4::Mp4Writer::create(&temporary, width, height, rate, &headers.sps, &headers.pps, frames, "ror x264", false)?,
+				};
+				Ok(Encoder::X264 { encoder, mp4, sei: headers.sei, temporary, target, defer_finish: audio_frames.is_some() })
 			}
 			_ => {
 				let ffmpeg = ffmpeg.context("no ffmpeg")?;
@@ -2299,11 +2350,12 @@ impl Encoder {
 			readback_ms.push(stats.readback_ms);
 			result
 		};
+		let mut pending_mp4 = None;
 		let name = match self {
 			#[cfg(ror_x264)]
-			Encoder::X264 { mut encoder, mut mp4, sei, temporary, target } => {
+			Encoder::X264 { mut encoder, mut mp4, sei, temporary, target, defer_finish } => {
 				let mut flush_ms = 0.0;
-				let written = (|| -> Result<()> {
+				let written = (|| -> Result<Option<crate::mp4::Mp4Writer>> {
 					// x264's version SEI goes before the first frame's units, as ffmpeg puts it (its MP4
 					// keeps only the parameter sets aside)
 					let mut first = Some(sei);
@@ -2333,18 +2385,21 @@ impl Encoder {
 					}
 					flush_ms = started.elapsed().as_secs_f64() * 1000.0;
 					drop(encoder);
-					mp4.finish()
+					if defer_finish { Ok(Some(mp4)) } else { mp4.finish()?; Ok(None) }
 				})();
 				profile.pipe_ms += flush_ms;
-				if let Err(error) = written {
-					let _ = std::fs::remove_file(&temporary);
-					return Err(error);
+				match written {
+					Ok(Some(mp4)) => pending_mp4 = Some(PendingMp4 { mp4: Some(mp4), temporary, target }),
+					Ok(None) => std::fs::rename(&temporary, &target).with_context(|| format!("writing {}", target.display()))?,
+					Err(error) => {
+						let _ = std::fs::remove_file(&temporary);
+						return Err(error);
+					}
 				}
-				std::fs::rename(&temporary, &target).with_context(|| format!("writing {}", target.display()))?;
 				"x264".into()
 			}
-			Encoder::Nvenc { mut encoder, mut mp4, temporary, target } => {
-				let written = (|| -> Result<()> {
+			Encoder::Nvenc { mut encoder, mut mp4, temporary, target, defer_finish } => {
+				let written = (|| -> Result<Option<crate::mp4::Mp4Writer>> {
 					for frame in receiver {
 						consume(frame, &mut |nv12, profile| {
 							let started = Instant::now();
@@ -2361,13 +2416,16 @@ impl Encoder {
 						mp4.write_at(packet.data, packet.keyframe, packet.display)?;
 					}
 					drop(encoder);
-					mp4.finish()
+					if defer_finish { Ok(Some(mp4)) } else { mp4.finish()?; Ok(None) }
 				})();
-				if let Err(error) = written {
-					let _ = std::fs::remove_file(&temporary);
-					return Err(error);
+				match written {
+					Ok(Some(mp4)) => pending_mp4 = Some(PendingMp4 { mp4: Some(mp4), temporary, target }),
+					Ok(None) => std::fs::rename(&temporary, &target).with_context(|| format!("writing {}", target.display()))?,
+					Err(error) => {
+						let _ = std::fs::remove_file(&temporary);
+						return Err(error);
+					}
 				}
-				std::fs::rename(&temporary, &target).with_context(|| format!("writing {}", target.display()))?;
 				"nvenc".into()
 			}
 			Encoder::Frames { dir, width, height } => {
@@ -2429,7 +2487,7 @@ impl Encoder {
 				name
 			}
 		};
-		Ok(EncodedVideo { name, profile, thumbnails: kept, brightness, readback_ms, copies: copies.finish() })
+		Ok(EncodedVideo { name, profile, thumbnails: kept, brightness, readback_ms, copies: copies.finish(), pending_mp4 })
 	}
 }
 
@@ -2626,7 +2684,12 @@ fn run_admitted(
 	let _ = std::fs::remove_file(out.join(FAILED_FILE));
 	// started now, while the input loads and the camera is fitted (its process's start, a cold
 	// executable's first launch among it, off the clip's path); let go of if the clip fails first
-	let encoder = EncoderStarted(Some(Encoder::new(format, ffmpeg.as_deref(), &out, (view.width, view.height), job.fps, count, job.nvenc)?));
+	let audio_clip = crate::audio::Clip::new(job.start, job.speed, count, job.fps);
+	let expect_audio_frames = match &sound_sidecar {
+		Some(Ok((_, log))) if format == VideoFormat::Mp4 && job.times.is_none() && ffmpeg.is_some() && log.has_spans(&audio_clip) => Some(audio_clip.frames),
+		_ => None,
+	};
+	let encoder = EncoderStarted(Some(Encoder::new(format, ffmpeg.as_deref(), &out, (view.width, view.height), job.fps, count, job.nvenc, expect_audio_frames)?));
 	let copies = if job.copies.is_empty() || encoder.0.as_ref().is_some_and(Encoder::takes_nv12) {
 		CopyRuns::start(&job.copies, ffmpeg.as_deref(), (view.width, view.height), job.fps)?
 	} else {
@@ -2658,7 +2721,7 @@ fn run_admitted(
 			assets: renderer.assets.clone(),
 			cache: Some(scenes.audio_cache()),
 			out: out.clone(),
-			clip: crate::audio::Clip::new(job.start, job.speed, count, job.fps),
+			clip: audio_clip,
 			codecs,
 		})
 	});
@@ -2788,7 +2851,7 @@ fn run_admitted(
 	let mut first_view = None;
 	let render_start = Instant::now();
 	let mut drawn_at = None;
-	let (EncodedVideo { name: encoded, profile: encoder_profile, thumbnails: kept, brightness, readback_ms: encoder_readbacks, copies }, (motion, census, effects)) = std::thread::scope(|scope| -> Result<_> {
+	let (EncodedVideo { name: encoded, profile: encoder_profile, thumbnails: kept, brightness, readback_ms: encoder_readbacks, copies, pending_mp4 }, (motion, census, effects)) = std::thread::scope(|scope| -> Result<_> {
 		let (batch_sender, batch_receiver) = sync_channel::<Result<(Scene, PreparedSky, FrameTiming)>>(if builder.guis { GUI_FRAMES } else { SCENES_AHEAD });
 		let (found_sender, found_receiver) = sync_channel::<Result<(Scene, PreparedSky, FrameTiming, FrameGuis)>>(FOUND_FRAMES);
 		let (scene_sender, scene_receiver) = sync_channel::<Result<(ReadyFrame, f64)>>(4);
@@ -3006,10 +3069,18 @@ fn run_admitted(
 	lines.extend(lint.lines());
 	// the sound track into the clip's file and its copies', now their video is written
 	let audio_start = Instant::now();
-	let (audio, made_ms) = sound.map_or((None, 0.0), |sound| {
-		let written: Vec<(PathBuf, bool)> = copies.iter().zip(&copies_with_sound).filter(|(copy, _)| copy.written).map(|(copy, takes)| (copy.file.clone(), *takes)).collect();
-		sound.finish(ffmpeg.as_deref(), &out.join(format.file_name()), &written)
-	});
+	let (audio, made_ms) = match sound {
+		Some(sound) => {
+			let written: Vec<(PathBuf, bool)> = copies.iter().zip(&copies_with_sound).filter(|(copy, _)| copy.written).map(|(copy, takes)| (copy.file.clone(), *takes)).collect();
+			sound.finish_into(ffmpeg.as_deref(), &out.join(format.file_name()), &written, pending_mp4)?
+		}
+		None => {
+			if let Some(pending) = pending_mp4 {
+				pending.finish_video_only()?;
+			}
+			(None, 0.0)
+		}
+	};
 	profile.audio_made_ms = made_ms;
 	profile.audio_ms = audio_start.elapsed().as_secs_f64() * 1000.0;
 	timings.total_ms = started.elapsed().as_secs_f64() * 1000.0;
