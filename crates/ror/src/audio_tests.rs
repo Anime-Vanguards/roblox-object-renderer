@@ -583,6 +583,7 @@ fn specialized_voice_mix_is_bit_identical_to_reference_catmull_rom() {
 						looped,
 						playback_region: None,
 						loop_region: looped.then_some((0.02, 0.12)),
+						spatial: None,
 					},
 				};
 				let mut got_whole = vec![0.0f32; clip.frames * 2];
@@ -671,4 +672,185 @@ fn memory_admission_estimate_counts_heard_assets() {
 	assert_eq!(estimate_bytes(&log, &clip, VideoFormat::Gif, false), 0, "gif needs no audio");
 	let empty_log = Log::default();
 	assert_eq!(estimate_bytes(&empty_log, &clip, VideoFormat::Mp4, false), 0);
+}
+
+const SPATIAL: &[u8] = include_bytes!("../../../fixtures/sound-log/spatial/events.json");
+
+fn spatial_fixture() -> Log {
+	let file: LogFile = serde_json::from_slice(SPATIAL).unwrap();
+	let mut log = spans(&file.sounds, Version::Two);
+	place(&file.sounds, &file.listener, &mut log);
+	log
+}
+
+fn hearer(position: [f64; 3], right: [f64; 3]) -> Listener {
+	Listener { time: 0.0, position, right }
+}
+
+/// The client's curves (measured on a 0.747 client, ree's notes/engine.md "Sounds"): each mode on the scaled distance, the
+/// cut at max (past it, or where the scaled distance reaches it), RolloffScale 0 taken as 0.001, the constant-power pan
+#[test]
+fn a_spatial_voice_rolls_off_and_pans_as_a_client_hears_it() {
+	let at = |mode, min, max, scale, distance| Spatial { position: [0.0; 3], mode, min, max, scale }.attenuation(distance);
+	let near = |got: f64, wanted: f64| assert!((got - wanted).abs() < 1e-12, "{got} not {wanted}");
+	near(at(RollOff::Inverse, 10.0, 100.0, 1.0, 5.0), 1.0);
+	near(at(RollOff::Inverse, 10.0, 100.0, 1.0, 20.0), 0.5);
+	near(at(RollOff::Inverse, 10.0, 100.0, 1.0, 99.9), 10.0 / 99.9);
+	near(at(RollOff::Inverse, 10.0, 100.0, 1.0, 100.0), 0.0);
+	near(at(RollOff::Inverse, 10.0, 100.0, 0.5, 100.0), 10.0 / 55.0);
+	near(at(RollOff::Inverse, 10.0, 100.0, 0.5, 100.1), 0.0);
+	near(at(RollOff::Inverse, 10.0, 100.0, 2.0, 54.9), 10.0 / 99.8);
+	near(at(RollOff::Inverse, 10.0, 100.0, 2.0, 55.0), 0.0);
+	near(at(RollOff::Inverse, 10.0, 100.0, 0.0, 100.0), 10.0 / 10.09);
+	near(at(RollOff::Linear, 10.0, 100.0, 1.0, 50.0), 50.0 / 90.0);
+	near(at(RollOff::Linear, 4.0, 30.0, 1.0, 20.0), 10.0 / 26.0);
+	near(at(RollOff::LinearSquare, 10.0, 100.0, 1.0, 50.0), (50.0f64 / 90.0).powi(2));
+	near(at(RollOff::InverseTapered, 10.0, 100.0, 1.0, 60.0), 10.0 / 60.0);
+	near(at(RollOff::InverseTapered, 10.0, 100.0, 1.0, 70.0), (30.0f64 / 90.0).powi(2));
+	// the pan: a mono source's ears as fractions of the whole, at 5 studs (within min) to the front, right, left, behind, above
+	let ears = |position: [f64; 3]| Spatial { position, mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0 }.ears(&hearer([0.0; 3], [1.0, 0.0, 0.0]));
+	let close = |got: (f32, f32), wanted: (f64, f64)| assert!((got.0 as f64 - wanted.0).abs() < 1e-6 && (got.1 as f64 - wanted.1).abs() < 1e-6, "{got:?} not {wanted:?}");
+	let half = std::f64::consts::FRAC_1_SQRT_2;
+	close(ears([0.0, 0.0, -5.0]), (half, half));
+	close(ears([5.0, 0.0, 0.0]), (0.0, 1.0));
+	close(ears([-5.0, 0.0, 0.0]), (1.0, 0.0));
+	close(ears([0.0, 0.0, 5.0]), (half, half));
+	close(ears([0.0, 5.0, 0.0]), (half, half));
+	close(ears([0.0; 3]), (half, half));
+	let x = 0.5f64;
+	close(ears([2.5, 0.0, -5.0 * (0.75f64).sqrt()]), (((2.0 - x * x).sqrt() - x) / 2.0, ((2.0 - x * x).sqrt() + x) / 2.0));
+	// 30 studs to the side: a third, panned as when close
+	let far = Spatial { position: [30.0, 0.0, 0.0], mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0 }.ears(&hearer([0.0; 3], [1.0, 0.0, 0.0]));
+	close(far, (0.0, 1.0 / 3.0));
+	// a listener turned round (its RightVector -X) hears it on the left
+	close(Spatial { position: [5.0, 0.0, 0.0], mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0 }.ears(&hearer([0.0; 3], [-1.0, 0.0, 0.0])), (1.0, 0.0));
+}
+
+/// The spatial fixture (ree's tests/data/sound-log/spatial, recorded): the moving Sound's spans each placed where its row says,
+/// the attachment's voice where the attachment is, the flat Sound flat; an envelope for each placed voice, its moves ramping over a
+/// block of the client's mix
+#[test]
+fn the_spatial_log_reads_as_placed_voices() {
+	let log = spatial_fixture();
+	assert!(log.warnings.is_empty(), "{:?}", log.warnings);
+	let tone: Vec<&Span> = log.spans.iter().filter(|span| span.voice == 1).collect();
+	assert_eq!(tone[0].play.spatial.map(|spatial| (spatial.position, spatial.mode, spatial.min, spatial.max)), Some(([0.0, 10.0, -5.0], RollOff::Linear, 4.0, 40.0)));
+	let xs: Vec<f64> = tone.iter().filter_map(|span| span.play.spatial).map(|spatial| spatial.position[0]).collect();
+	assert_eq!(&xs[..31], (0..=30).map(f64::from).collect::<Vec<_>>().as_slice());
+	assert!(tone.iter().any(|span| span.play.spatial.is_none()), "taken out of its part, it plays flat a while");
+	// a voice's spans follow on without a gap
+	for pair in tone.windows(2) {
+		assert_eq!(pair[0].to, pair[1].from);
+	}
+	let chime: Vec<&Span> = log.spans.iter().filter(|span| span.voice == 2).collect();
+	assert_eq!(chime.len(), 1);
+	assert_eq!(chime[0].play.spatial.map(|spatial| spatial.position), Some([4.0, 10.0, 0.0]));
+	assert!(log.spans.iter().filter(|span| span.voice == 3).all(|span| span.play.spatial.is_none()));
+	let mut voices: Vec<u64> = log.envelopes.keys().copied().collect();
+	voices.sort_unstable();
+	assert_eq!(voices, [1, 2]);
+	// Tone starts at 5 studs in front (Linear from 4 to 40: 35/36), each ear at the square root of a half of that; its first move
+	// ramps to where x = 1 puts it, to the listener's right, until the next move a frame later (sooner than a block of the mix)
+	let envelope = &log.envelopes[&1];
+	let front = (std::f64::consts::FRAC_1_SQRT_2 * 35.0 / 36.0) as f32;
+	assert!(envelope[0].time == 0.01667 && (envelope[0].left - front).abs() < 1e-6 && envelope[0].left == envelope[0].right, "{:?}", envelope[0]);
+	assert_eq!((envelope[1].time, envelope[1].left, envelope[1].right), (0.05, envelope[0].left, envelope[0].right));
+	assert_eq!(envelope[2].time, 0.06667, "{:?}", envelope[2]);
+	assert!(envelope[2].right > envelope[2].left, "moved to the right of the listener: {:?}", envelope[2]);
+	// the roll-off's change after it kept still for three frames ramps over a whole block
+	let still = envelope.iter().position(|point| point.time == 0.6).unwrap();
+	assert!((envelope[still + 1].time - (0.6 + RAMP)).abs() < 1e-12, "{:?}", &envelope[still..still + 2]);
+	// the listener's switch to the turned part, then to the camera, are changes too: the still Chime has points there
+	let chime = &log.envelopes[&2];
+	assert!(chime.iter().any(|point| point.time == 0.66667) && chime.iter().any(|point| point.time == 0.7), "{chime:?}");
+}
+
+/// A placed voice mixes by its envelope: a mono source at gain × √2 × each ear's fraction (its flat level at the front), a
+/// stereo one as the sum of its channels; a log with places but no listener plays flat and says so
+#[test]
+fn a_placed_voice_mixes_by_its_envelope() {
+	let clip = Clip { start: 0.0, speed: 1.0, frames: 480 };
+	let mono = Source::whole_from(48_000, 1, vec![0.25; 48_000]);
+	let stereo = Source::whole_from(48_000, 2, [0.25f32, 0.125].repeat(48_000));
+	let spatial = Spatial { position: [5.0, 0.0, 0.0], mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0 };
+	let play = Play { sound_id: "id".into(), gain: 0.5, speed: 1.0, position: 0.0, looped: false, playback_region: None, loop_region: None, spatial: Some(spatial) };
+	let span = Span { voice: 1, from: 0.0, to: 1.0, play };
+	let envelope = vec![Point { time: 0.0, left: 0.25, right: 0.75 }];
+	let root2 = std::f32::consts::SQRT_2;
+	for (source, want) in [(&mono, (0.25 * 0.5 * root2 * 0.25, 0.25 * 0.5 * root2 * 0.75)), (&stereo, (0.375 * 0.5 * 0.25, 0.375 * 0.5 * 0.75))] {
+		let mut voice = Voice::new(&span, source, &clip);
+		voice.envelope = Some(&envelope);
+		let mut block = vec![0.0f32; clip.frames * 2];
+		voice.mix(&mut block, 0, &clip);
+		assert!((block[200] - want.0).abs() < 1e-6 && (block[201] - want.1).abs() < 1e-6, "{:?} not {want:?}", &block[200..202]);
+	}
+	// a ramp between two points: halfway there, halfway
+	let envelope = vec![Point { time: 0.0, left: 0.0, right: 0.0 }, Point { time: 0.005, left: 1.0, right: 0.5 }];
+	let mut voice = Voice::new(&span, &mono, &clip);
+	voice.envelope = Some(&envelope);
+	let mut block = vec![0.0f32; clip.frames * 2];
+	voice.mix(&mut block, 0, &clip);
+	let unit = 0.25 * 0.5 * root2;
+	assert!((block[120 * 2] - unit * 0.5).abs() < 1e-5 && (block[120 * 2 + 1] - unit * 0.25).abs() < 1e-5, "{:?}", &block[240..242]);
+	assert!((block[400 * 2] - unit).abs() < 1e-6, "past the ramp: {}", block[800]);
+	// no listener: flat, with a warning
+	let file: LogFile = serde_json::from_slice(SPATIAL).unwrap();
+	let mut log = spans(&file.sounds, Version::Two);
+	place(&file.sounds, &[], &mut log);
+	assert!(log.spans.iter().all(|span| span.play.spatial.is_none()) && log.envelopes.is_empty());
+	assert_eq!(log.warnings, ["events.json places 2 voices in the world but has no listener: they play flat"]);
+	// the shared, flat log: no places, no envelopes
+	let file: LogFile = serde_json::from_slice(FIXTURE).unwrap();
+	let mut flat = spans(&file.sounds, Version::Two);
+	place(&file.sounds, &file.listener, &mut flat);
+	assert!(flat.envelopes.is_empty() && flat.spans.iter().all(|span| span.play.spatial.is_none()));
+}
+
+/// A sine of 440 Hz at 1/8, `frames` long at 44.1 kHz, mono: the shared tones' shape.
+fn sine(frames: usize) -> Source {
+	Source::whole_from(44_100, 1, (0..frames).map(|n| (2.0 * std::f64::consts::PI * 440.0 * n as f64 / 44_100.0).sin() as f32 / 8.0).collect())
+}
+
+/// The mix of `log`'s spans over `clip`, every voice flat, from sines as long as the shared tones.
+fn flat_mix(log: &Log, clip: &Clip) -> Vec<f32> {
+	let (two, half) = (sine(88_200), sine(22_050));
+	let mut voices: Vec<Voice> = log.spans.iter().map(|span| Voice::new(span, if span.play.sound_id == HALF_ID { &half } else { &two }, clip)).collect();
+	let mut out = Vec::new();
+	mix(&mut voices, clip, &AtomicBool::new(false), &mut |block| {
+		out.extend_from_slice(block);
+		Ok(())
+	})
+	.unwrap();
+	out
+}
+
+/// A reader that plays every voice flat (an older ror's) hears nothing of the rows that only move a voice: the spatial fixture
+/// mixed flat is the same, to float rounding, as it is with those rows left out (each carries the playhead such a reader has
+/// reached, unrounded, so its new start lands where the voice already was)
+#[test]
+fn a_flat_reader_hears_no_seam_at_rows_that_only_move_a_voice() {
+	let file: LogFile = serde_json::from_slice(SPATIAL).unwrap();
+	let same = |a: &Row, b: &Row| {
+		(&a.sound_id, a.volume, a.group_volume, a.playback_speed, a.looped, a.playback_region, a.loop_region)
+			== (&b.sound_id, b.volume, b.group_volume, b.playback_speed, b.looped, b.playback_region, b.loop_region)
+	};
+	let mut last: HashMap<u64, &Row> = HashMap::new();
+	let mut kept: Vec<Row> = Vec::new();
+	let mut moved = 0;
+	for row in &file.sounds {
+		let voice = row.voice.unwrap();
+		if row.event == "set" && last.get(&voice).is_some_and(|prev| same(prev, row)) {
+			moved += 1;
+		} else {
+			kept.push(row.clone());
+		}
+		last.insert(voice, row);
+	}
+	assert_eq!(moved, 33, "the fixture's rows that only move a voice");
+	let clip = Clip { start: 0.0, speed: 1.0, frames: 48_000 * 3 / 2 };
+	let with = flat_mix(&spans(&file.sounds, Version::Two), &clip);
+	let without = flat_mix(&spans(&kept, Version::Two), &clip);
+	let worst = with.iter().zip(&without).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+	assert!(worst < 1e-6, "a flat reader hears the moves: {worst}");
+	assert!(with.iter().any(|sample| sample.abs() > 0.05), "the mix is heard");
 }

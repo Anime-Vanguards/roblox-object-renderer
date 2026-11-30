@@ -1,21 +1,21 @@
 -- The recording behind events.json (src/record/sound_log_tests.rs): every kind of sound-log row, a loop, a playback and a loop
 -- region, a seek, a SoundGroup and two voices on one path. Its tones are tests/data/sounds' two_44k_mono.ogg (2 s, as
--- rbxassetid://9100000007) and half_44k_mono.ogg (0.5 s, rbxassetid://9100000006), in the run's download cache.
+-- rbxassetid://9100000007) and half_44k_mono.ogg (0.5 s, rbxassetid://9100000006), in the run's download cache. Its Sounds are
+-- in a Folder, so they play flat and the rows carry no place (spatial/harness.luau places its voices).
 return function(Context)
 	local function Frames(Count)
 		for _ = 1, Count do
 			task.wait()
 		end
 	end
-	local Speaker = Instance.new("Part")
+	local Speaker = Instance.new("Folder")
 	Speaker.Name = "Speaker"
-	Speaker.Anchored = true
 	Speaker.Parent = workspace
 	local Group = Instance.new("SoundGroup")
 	Group.Name = "Effects"
 	Group.Volume = 0.5
 	Group.Parent = game:GetService("SoundService")
-	-- two Sounds of one name under one part: one path, two voices
+	-- two Sounds of one name in one folder: one path, two voices
 	local Long = Instance.new("Sound")
 	Long.Name = "Tone"
 	Long.SoundId = "rbxassetid://9100000007"

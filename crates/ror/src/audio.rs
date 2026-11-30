@@ -6,7 +6,10 @@
 //! applied in the file's order from the recording's start, so a clip that starts in the middle of a voice
 //! (a loop, a seek, a speed change) plays it from where the recording's playhead was. Each voice is heard at
 //! its own gain (`volume × groupVolume`), resampled at its speed and the clip's (a quarter-speed clip plays
-//! its sounds four times slower and lower), the same in both ears: no emitter position, no roll-off.
+//! its sounds four times slower and lower). A voice heard from a part or an attachment (a row's `emitter`, ree
+//! #80 D) is heard as a 0.747 client hears it: rolled off with its distance from the log's `listener` and
+//! panned by where it is to the listener's side ([`Spatial`], [`Envelope`]); every other voice the same in
+//! both ears, as before.
 //!
 //! The assets come through [`ror_assets::Assets`] (the cache, `--offline`), are decoded by the ffmpeg the
 //! clip already uses, and the mix, 48 kHz stereo made a block at a time, is encoded while the frames are
@@ -96,6 +99,22 @@ struct LogFile {
 	sound_version: Option<serde_json::Value>,
 	#[serde(default)]
 	sounds: Vec<Row>,
+	/// Where the recorded world heard from, from its first spatial voice on: `{time, cframe}` (12 numbers)
+	#[serde(default)]
+	listener: Vec<ListenerRow>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ListenerRow {
+	pub time: f64,
+	pub cframe: [f64; 12],
+}
+
+/// A row's `emitter`: what the voice is heard from (`kind` and `path` say what; only its world `position` is heard).
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct EmitterRow {
+	#[serde(default)]
+	position: Option<[f64; 3]>,
 }
 
 /// One row of the log: a change of what a voice plays, and everything it plays from then on.
@@ -126,6 +145,17 @@ pub(crate) struct Row {
 	playback_region: Option<[f64; 2]>,
 	#[serde(default)]
 	loop_region: Option<[f64; 2]>,
+	/// Where the voice is heard from (None or null: flat) and how it rolls off
+	#[serde(default)]
+	emitter: Option<EmitterRow>,
+	#[serde(default)]
+	roll_off_mode: Option<String>,
+	#[serde(default)]
+	roll_off_min_distance: Option<f64>,
+	#[serde(default)]
+	roll_off_max_distance: Option<f64>,
+	#[serde(default)]
+	roll_off_scale: Option<f64>,
 }
 
 fn half() -> f64 {
@@ -157,11 +187,146 @@ pub(crate) struct Play {
 	/// The part of the asset played and the part looped, in seconds (None: all of it; the part played)
 	pub playback_region: Option<(f64, f64)>,
 	pub loop_region: Option<(f64, f64)>,
+	/// Where it is heard from (None: flat, the same in both ears)
+	pub spatial: Option<Spatial>,
+}
+
+/// Where a voice is heard from, in world studs, and how it rolls off (a row's `emitter` and `rollOff*`; Roblox's
+/// defaults where a field is missing: Inverse, 10, 10,000 and 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Spatial {
+	pub position: [f64; 3],
+	pub mode: RollOff,
+	pub min: f64,
+	pub max: f64,
+	/// SoundService.RolloffScale
+	pub scale: f64,
+}
+
+/// Sound.RollOffMode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RollOff {
+	Inverse,
+	Linear,
+	LinearSquare,
+	InverseTapered,
+}
+
+impl RollOff {
+	fn of(name: &str) -> Option<RollOff> {
+		Some(match name {
+			"Inverse" => RollOff::Inverse,
+			"Linear" => RollOff::Linear,
+			"LinearSquare" => RollOff::LinearSquare,
+			"InverseTapered" => RollOff::InverseTapered,
+			_ => return None,
+		})
+	}
+}
+
+impl Spatial {
+	/// The voice's gain at `distance` studs from the listener, as a 0.747 client rolls a Sound off (measured
+	/// 2026-11-30 on own tones, every level within 0.11 % of the flat one: ree's notes/engine.md "Sounds"):
+	/// the curve is applied to the scaled distance `min + max(RolloffScale, 0.001) × (distance − min)`; 1 up to
+	/// `min`, silent past `max` and where the scaled distance reaches `max`; Inverse `min / d'`, Linear
+	/// `(max − d') / (max − min)`, LinearSquare that squared, InverseTapered the lesser of Inverse and
+	/// LinearSquare.
+	pub fn attenuation(&self, distance: f64) -> f64 {
+		if distance > self.max {
+			return 0.0;
+		}
+		if distance <= self.min {
+			return 1.0;
+		}
+		let scaled = self.min + self.scale.max(0.001) * (distance - self.min);
+		if scaled >= self.max {
+			return 0.0;
+		}
+		let inverse = self.min / scaled;
+		let linear = (self.max - scaled) / (self.max - self.min);
+		match self.mode {
+			RollOff::Inverse => inverse,
+			RollOff::Linear => linear,
+			RollOff::LinearSquare => linear * linear,
+			RollOff::InverseTapered => inverse.min(linear * linear),
+		}
+	}
+
+	/// What each ear hears of the voice from `listener`, as fractions of the whole source: the attenuation `a` and
+	/// a constant-power pan by `x`, the direction to the emitter along the listener's RightVector (0 at the
+	/// listener): `a × (√(2 − x²) ∓ x) / 2` (the client measured, 36 directions within 0.1 %). Front and back
+	/// sound alike, above is the centre, and distance does not change the pan.
+	pub fn ears(&self, listener: &Listener) -> (f32, f32) {
+		let offset = [self.position[0] - listener.position[0], self.position[1] - listener.position[1], self.position[2] - listener.position[2]];
+		let distance = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]).sqrt();
+		let a = self.attenuation(distance);
+		if a <= 0.0 {
+			return (0.0, 0.0);
+		}
+		let x = if distance > 0.0 { ((offset[0] * listener.right[0] + offset[1] * listener.right[1] + offset[2] * listener.right[2]) / distance).clamp(-1.0, 1.0) } else { 0.0 };
+		let r = (2.0 - x * x).sqrt();
+		((a * (r - x) / 2.0) as f32, (a * (r + x) / 2.0) as f32)
+	}
+}
+
+/// Where the recorded world heard from at a moment: the listener CFrame's position and RightVector.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Listener {
+	pub time: f64,
+	pub position: [f64; 3],
+	pub right: [f64; 3],
+}
+
+impl Listener {
+	fn of(row: &ListenerRow) -> Listener {
+		let c = &row.cframe;
+		Listener { time: row.time, position: [c[0], c[1], c[2]], right: [c[3], c[6], c[9]] }
+	}
+}
+
+/// How long a client's mixer takes to bring a voice to a new place: one block of its 48 kHz mix (1,024 frames,
+/// 21.3 ms), a ramp, so a moving voice does not click.
+const RAMP: f64 = 1024.0 / 48_000.0;
+
+/// A spatial voice's gains over the recording ([`envelopes`]): from each point's moment, its ears' gains (as
+/// [`Spatial::ears`] gives them) move linearly to the next point's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Point {
+	pub time: f64,
+	pub left: f32,
+	pub right: f32,
+}
+
+pub(crate) type Envelope = Vec<Point>;
+
+/// The gains of `envelope` at `time`, from the point at or before it (`index`).
+#[inline]
+fn ears_at(envelope: &[Point], index: usize, time: f64) -> (f32, f32) {
+	let point = envelope[index];
+	match envelope.get(index + 1) {
+		Some(next) if next.time > point.time && time > point.time => {
+			let f = (((time - point.time) / (next.time - point.time)) as f32).min(1.0);
+			(point.left + (next.left - point.left) * f, point.right + (next.right - point.right) * f)
+		}
+		_ => (point.left, point.right),
+	}
 }
 
 impl Row {
+	/// Where the row puts its voice (None: flat).
+	fn spatial(&self) -> Option<Spatial> {
+		Some(Spatial {
+			position: self.emitter.as_ref()?.position?,
+			mode: self.roll_off_mode.as_deref().and_then(RollOff::of).unwrap_or(RollOff::Inverse),
+			min: self.roll_off_min_distance.unwrap_or(10.0),
+			max: self.roll_off_max_distance.unwrap_or(10_000.0),
+			scale: self.roll_off_scale.unwrap_or(1.0),
+		})
+	}
+
 	fn play(&self, version: Version) -> Play {
 		Play {
+			spatial: if version == Version::Two { self.spatial() } else { None },
 			sound_id: self.sound_id.clone(),
 			gain: (self.volume * self.group_volume).max(0.0),
 			speed: self.playback_speed,
@@ -184,11 +349,13 @@ pub(crate) struct Span {
 	pub play: Play,
 }
 
-/// A log read: its spans in the order they start, and what was skipped reading it.
+/// A log read: its spans in the order they start, and what was skipped reading it; for its spatial voices, each
+/// one's gain envelope (by voice).
 #[derive(Debug, Default)]
 pub(crate) struct Log {
 	pub spans: Vec<Span>,
 	pub warnings: Vec<String>,
+	pub envelopes: HashMap<u64, Envelope>,
 }
 
 impl Log {
@@ -273,7 +440,124 @@ pub(crate) fn read_log(path: &Path) -> Result<Option<Log>> {
 		Some(value) if value.as_u64() == Some(2) => Version::Two,
 		Some(value) => bail!("events.json: sound log version {value}, where this ror reads versions 1 and 2"),
 	};
-	Ok(Some(spans(&log.sounds, version)))
+	let mut read = spans(&log.sounds, version);
+	place(&log.sounds, &log.listener, &mut read);
+	Ok(Some(read))
+}
+
+/// The gain envelopes of `log`'s spatial voices, from their rows and the listener ([`envelopes`]); with no
+/// listener a spatial voice plays flat, and the log says so.
+pub(crate) fn place(rows: &[Row], listener: &[ListenerRow], log: &mut Log) {
+	if !log.spans.iter().any(|span| span.play.spatial.is_some()) {
+		return;
+	}
+	if listener.is_empty() {
+		let voices = log.spans.iter().filter(|span| span.play.spatial.is_some()).map(|span| span.voice).collect::<std::collections::HashSet<_>>().len();
+		log.warnings.push(format!("events.json places {voices} voices in the world but has no listener: they play flat"));
+		for span in &mut log.spans {
+			span.play.spatial = None;
+		}
+		return;
+	}
+	let mut unknown = 0;
+	for row in rows {
+		if row.emitter.as_ref().is_some_and(|emitter| emitter.position.is_some()) && row.roll_off_mode.as_deref().is_some_and(|mode| RollOff::of(mode).is_none()) {
+			unknown += 1;
+		}
+	}
+	if unknown > 0 {
+		log.warnings.push(format!("events.json: {unknown} sound rows of a rollOffMode this ror does not know, rolled off as Inverse"));
+	}
+	let mut listener: Vec<Listener> = listener.iter().map(Listener::of).collect();
+	listener.sort_by(|a, b| a.time.total_cmp(&b.time));
+	log.envelopes = envelopes(rows, &listener);
+}
+
+/// Each spatial voice's gains over the recording, as a client's mixer moves them: a voice starts (`play`,
+/// `resume`, or a `set` that takes a flat voice into the world) at its gains there; at each later change of its
+/// place (a `set`) or of the listener (each `listener` entry) its gains ramp to the new ones over one block of the
+/// client's mix ([`RAMP`]), or until the next change if that comes sooner. The listener at a moment is its last
+/// entry by then (its first before it).
+pub(crate) fn envelopes(rows: &[Row], listener: &[Listener]) -> HashMap<u64, Envelope> {
+	enum Change {
+		Start(Option<Spatial>),
+		Set(Option<Spatial>),
+		Halt,
+		Listen,
+	}
+	let mut by_voice: BTreeMap<u64, Vec<&Row>> = BTreeMap::new();
+	for row in rows {
+		if let Some(voice) = row.voice {
+			by_voice.entry(voice).or_default().push(row);
+		}
+	}
+	let hearer = |time: f64| -> &Listener {
+		let index = listener.partition_point(|entry| entry.time <= time);
+		&listener[index.saturating_sub(1)]
+	};
+	let mut out = HashMap::new();
+	for (voice, rows) in by_voice {
+		if !rows.iter().any(|row| row.emitter.as_ref().is_some_and(|emitter| emitter.position.is_some())) {
+			continue;
+		}
+		let mut changes: Vec<(f64, Change)> = Vec::with_capacity(rows.len());
+		for row in &rows {
+			let spatial = row.spatial();
+			changes.push((
+				row.time,
+				match row.event.as_str() {
+					"play" | "resume" => Change::Start(spatial),
+					"set" => Change::Set(spatial),
+					_ => Change::Halt,
+				},
+			));
+		}
+		let (first, last) = (rows[0].time, rows.iter().rev().find(|row| matches!(row.event.as_str(), "stop" | "end")).map_or(f64::INFINITY, |row| row.time));
+		for entry in listener.iter().filter(|entry| entry.time > first && entry.time < last) {
+			changes.push((entry.time, Change::Listen));
+		}
+		// (rows before listener entries at one moment; each kind in its own order)
+		changes.sort_by(|a, b| a.0.total_cmp(&b.0).then((matches!(a.1, Change::Listen)).cmp(&matches!(b.1, Change::Listen))));
+		let mut envelope: Envelope = Vec::new();
+		let (mut place, mut heard, mut gains): (Option<Spatial>, bool, Option<(f32, f32)>) = (None, false, None);
+		for (index, (time, change)) in changes.iter().enumerate() {
+			let fresh = match change {
+				Change::Start(spatial) => {
+					place = *spatial;
+					heard = true;
+					true
+				}
+				Change::Set(spatial) => {
+					let fresh = place.is_none();
+					place = *spatial;
+					fresh
+				}
+				Change::Halt => {
+					heard = false;
+					false
+				}
+				Change::Listen => false,
+			};
+			let Some(spatial) = place.filter(|_| heard) else {
+				gains = None;
+				continue;
+			};
+			let target = spatial.ears(hearer(*time));
+			match gains.filter(|_| !fresh) {
+				Some((left, right)) => {
+					let until = changes.get(index + 1).map_or(f64::INFINITY, |next| next.0).min(time + RAMP);
+					envelope.push(Point { time: *time, left, right });
+					envelope.push(Point { time: until, left: target.0, right: target.1 });
+				}
+				None => envelope.push(Point { time: *time, left: target.0, right: target.1 }),
+			}
+			gains = Some(target);
+		}
+		if !envelope.is_empty() {
+			out.insert(voice, envelope);
+		}
+	}
+	out
 }
 
 /// The spans the rows make (rows at one time apply in the file's order).
@@ -380,7 +664,7 @@ pub(crate) fn spans(rows: &[Row], version: Version) -> Log {
 		warnings.push(format!("events.json: {count} sound rows of event {event:?}, which this ror does not know, skipped"));
 	}
 	spans.sort_by(|a, b| a.from.total_cmp(&b.from).then(a.voice.cmp(&b.voice)));
-	Log { spans, warnings }
+	Log { spans, warnings, envelopes: HashMap::new() }
 }
 
 /// The stretch of the recording a clip plays, as frames of the mix: frame `n` is the recording's moment
@@ -548,6 +832,8 @@ struct Voice<'a> {
 	loop_end: f64,
 	/// Where it plays from at `span.from`
 	position: f64,
+	/// A spatial voice's gains ([`envelopes`]): None plays it flat
+	envelope: Option<&'a [Point]>,
 }
 
 impl<'a> Voice<'a> {
@@ -580,7 +866,7 @@ impl<'a> Voice<'a> {
 			};
 			to = to.min(clip.frame_at(over));
 		}
-		Voice { span, source, from, to, end, loop_start, loop_end, position }
+		Voice { span, source, from, to, end, loop_start, loop_end, position, envelope: None }
 	}
 
 	/// Adds its frames `first..` of the mix into `block` (stereo, interleaved; frame `first` at the start).
@@ -596,11 +882,59 @@ impl<'a> Voice<'a> {
 		}
 		let looped = play.looped && self.loop_end > self.loop_start;
 		let out = &mut block[(start - first) * 2..(end - first) * 2];
+		if let Some(envelope) = self.envelope.filter(|envelope| !envelope.is_empty() && play.spatial.is_some()) {
+			match (self.source.channels == 1, looped) {
+				(true, false) => self.mix_spatial::<true, false>(out, start, clip, envelope),
+				(true, true) => self.mix_spatial::<true, true>(out, start, clip, envelope),
+				(false, false) => self.mix_spatial::<false, false>(out, start, clip, envelope),
+				(false, true) => self.mix_spatial::<false, true>(out, start, clip, envelope),
+			}
+			return;
+		}
 		match (self.source.channels == 1, looped) {
 			(true, false) => self.mix_loop::<true, false>(out, start, clip),
 			(true, true) => self.mix_loop::<true, true>(out, start, clip),
 			(false, false) => self.mix_loop::<false, false>(out, start, clip),
 			(false, true) => self.mix_loop::<false, true>(out, start, clip),
+		}
+	}
+
+	/// [`Voice::mix_loop`] for a spatial voice: each frame's gains from its envelope, a mono source panned as it
+	/// is and a stereo one as the sum of its channels, as the client does. Relative to the flat mix (a mono source
+	/// at its gain in each ear, a stereo one left to left and right to right), a voice at the listener's front
+	/// within its min distance is heard as it is flat when mono (the client plays a flat mono Sound at its gain ×
+	/// √½ in each ear, and a centred one the same), and its channels summed into each ear at √½ when stereo.
+	fn mix_spatial<const MONO: bool, const LOOPED: bool>(&self, out: &mut [f32], start: usize, clip: &Clip, envelope: &[Point]) {
+		let play = &self.span.play;
+		let gain = play.gain as f32;
+		let rate = self.source.rate as f64;
+		let loop_len = self.loop_end - self.loop_start;
+		let mut index = envelope.partition_point(|point| point.time <= clip.time(start)).saturating_sub(1);
+		for (offset, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+			let frame = start + offset;
+			let time = clip.time(frame);
+			let mut at = self.position + (time - self.span.from) * play.speed;
+			if LOOPED {
+				if at >= self.loop_end {
+					at = self.loop_start + (at - self.loop_end) % loop_len;
+				}
+			} else if at >= self.end {
+				break;
+			}
+			while index + 1 < envelope.len() && envelope[index + 1].time <= time {
+				index += 1;
+			}
+			let (left, right) = ears_at(envelope, index, time);
+			if MONO {
+				let sample = self.source.at_mono(at * rate) * gain * std::f32::consts::SQRT_2;
+				dst[0] += sample * left;
+				dst[1] += sample * right;
+			} else {
+				let (l, r) = self.source.at_stereo(at * rate);
+				let sample = (l + r) * gain;
+				dst[0] += sample * left;
+				dst[1] += sample * right;
+			}
 		}
 	}
 
@@ -1677,7 +2011,10 @@ fn prepare(request: Request, cancel: &AtomicBool) -> Prepared {
 	for span in &spans {
 		match sources.get(span.play.sound_id.as_str()) {
 			Some(Ok(source)) => {
-				let voice = Voice::new(span, source.as_ref(), clip);
+				let mut voice = Voice::new(span, source.as_ref(), clip);
+				if span.play.spatial.is_some() {
+					voice.envelope = log.envelopes.get(&span.voice).map(Vec::as_slice);
+				}
 				if voice.from < voice.to {
 					heard.insert(span.voice);
 					mixed.push(voice);
