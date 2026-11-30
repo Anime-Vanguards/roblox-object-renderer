@@ -6,10 +6,13 @@
 //! applied in the file's order from the recording's start, so a clip that starts in the middle of a voice
 //! (a loop, a seek, a speed change) plays it from where the recording's playhead was. Each voice is heard at
 //! its own gain (`volume × groupVolume`), resampled at its speed and the clip's (a quarter-speed clip plays
-//! its sounds four times slower and lower). A voice heard from a part or an attachment (a row's `emitter`, ree
-//! #80 D) is heard as a 0.747 client hears it: rolled off with its distance from the log's `listener` and
-//! panned by where it is to the listener's side ([`Spatial`], [`Envelope`]); every other voice the same in
-//! both ears, as before.
+//! its sounds four times slower and lower). As a 0.747 client plays it (measured through a silent WASAPI tap
+//! on own tones, 2026-11-30), a stereo asset is heard left in the left ear and right in the right at that
+//! gain, and a mono one in both ears at the gain times √½ (constant power at the centre, 3 dB below the gain;
+//! before 2026-11-30 this mix played mono at the full gain in each ear). A voice heard from a part or an
+//! attachment (a row's `emitter`, ree #80 D) is heard as the client hears it: rolled off with its distance
+//! from the log's `listener` and panned by where it is to the listener's side ([`Spatial`], [`Envelope`]);
+//! every other voice the same in both ears.
 //!
 //! The assets come through [`ror_assets::Assets`] (the cache, `--offline`), are decoded by the ffmpeg the
 //! clip already uses, and the mix, 48 kHz stereo made a block at a time, is encoded while the frames are
@@ -899,11 +902,10 @@ impl<'a> Voice<'a> {
 		}
 	}
 
-	/// [`Voice::mix_loop`] for a spatial voice: each frame's gains from its envelope, a mono source panned as it
-	/// is and a stereo one as the sum of its channels, as the client does. Relative to the flat mix (a mono source
-	/// at its gain in each ear, a stereo one left to left and right to right), a voice at the listener's front
-	/// within its min distance is heard as it is flat when mono (the client plays a flat mono Sound at its gain ×
-	/// √½ in each ear, and a centred one the same), and its channels summed into each ear at √½ when stereo.
+	/// [`Voice::mix_loop`] for a spatial voice: each frame's gains from its envelope (fractions of the whole
+	/// source an ear hears), a mono source panned as it is and a stereo one as the sum of its channels, as the
+	/// client does: a voice at the listener's front within its min distance is heard at its gain × √½ in each ear,
+	/// as a flat mono one is, and a stereo one's channels summed into each ear at √½.
 	fn mix_spatial<const MONO: bool, const LOOPED: bool>(&self, out: &mut [f32], start: usize, clip: &Clip, envelope: &[Point]) {
 		let play = &self.span.play;
 		let gain = play.gain as f32;
@@ -926,7 +928,7 @@ impl<'a> Voice<'a> {
 			}
 			let (left, right) = ears_at(envelope, index, time);
 			if MONO {
-				let sample = self.source.at_mono(at * rate) * gain * std::f32::consts::SQRT_2;
+				let sample = self.source.at_mono(at * rate) * gain;
 				dst[0] += sample * left;
 				dst[1] += sample * right;
 			} else {
@@ -942,7 +944,8 @@ impl<'a> Voice<'a> {
 	/// playhead and f32 Catmull-Rom evaluation order so output samples stay bit-identical.
 	fn mix_loop<const MONO: bool, const LOOPED: bool>(&self, out: &mut [f32], start: usize, clip: &Clip) {
 		let play = &self.span.play;
-		let gain = play.gain as f32;
+		// (a mono source at the centre: √½ of its gain in each ear, as a client plays it)
+		let gain = if MONO { play.gain as f32 * std::f32::consts::FRAC_1_SQRT_2 } else { play.gain as f32 };
 		let rate = self.source.rate as f64;
 		let loop_len = self.loop_end - self.loop_start;
 		for (offset, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {

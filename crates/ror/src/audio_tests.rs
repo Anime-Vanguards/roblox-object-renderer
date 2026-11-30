@@ -56,14 +56,14 @@ fn ramp(frames: usize) -> Source {
 }
 
 /// The frame of its asset (fractional) each frame of the clip plays of `voice`, by mixing its spans at gain 1
-/// from ramps as long as the tones; None where it is silent.
+/// from ramps as long as the tones (a mono ramp is heard at √½ in each ear); None where it is silent.
 fn played(log: &Log, voice: u64, clip: &Clip) -> Vec<Option<f64>> {
 	let (two, half) = (ramp(88_200), ramp(22_050));
 	let spans: Vec<Span> = log.spans.iter().filter(|span| span.voice == voice).map(|span| Span { play: Play { gain: 1.0, ..span.play.clone() }, ..span.clone() }).collect();
 	let mut voices: Vec<Voice> = spans.iter().map(|span| Voice::new(span, if span.play.sound_id == HALF_ID { &half } else { &two }, clip)).collect();
 	let mut out = Vec::new();
 	mix(&mut voices, clip, &AtomicBool::new(false), &mut |block| {
-		out.extend(block.chunks(2).map(|frame| (frame[0] != 0.0).then(|| frame[0] as f64 * 131_072.0 - 1000.0)));
+		out.extend(block.chunks(2).map(|frame| (frame[0] != 0.0).then(|| frame[0] as f64 * std::f64::consts::SQRT_2 * 131_072.0 - 1000.0)));
 		Ok(())
 	})
 	.unwrap();
@@ -247,15 +247,16 @@ fn video_hash(ffmpeg: &Path, file: &Path) -> String {
 	String::from_utf8(run_ffmpeg(ffmpeg, &["-i", file.to_str().unwrap(), "-map", "0:v:0", "-c", "copy", "-f", "streamhash", "-hash", "sha256", "-"])).unwrap()
 }
 
-/// What the shared log's sound must be at the recording's moment `time`, from the tones' own samples
-/// (`sin(2π 440 n / rate) / 8` at frame `n`) and each voice's gain where ree's playhead has it.
+/// What the shared log's sound must be in each ear at the recording's moment `time`, from the tones' own
+/// samples (`sin(2π 440 n / rate) / 8` at frame `n`, mono: √½ in each ear) and each voice's gain where ree's
+/// playhead has it.
 fn tone_at(time: f64) -> f64 {
 	let gain = |voice: u64| match voice {
 		1 if time < 0.15 => 0.25,
 		2 => 0.5,
 		_ => 0.125,
 	};
-	(1..=4).filter_map(|voice| ree_playhead(voice, time).map(|at| gain(voice) * 0.125 * (std::f64::consts::TAU * 440.0 * at).sin())).sum()
+	(1..=4).filter_map(|voice| ree_playhead(voice, time).map(|at| gain(voice) * std::f64::consts::FRAC_1_SQRT_2 * 0.125 * (std::f64::consts::TAU * 440.0 * at).sin())).sum()
 }
 
 fn rms(samples: impl Iterator<Item = f64>) -> f64 {
@@ -385,7 +386,7 @@ fn a_missing_asset_leaves_its_voice_out_and_says_so() {
 	// voice 1 alone: from its onset, at its gain
 	let heard = heard_in(&ffmpeg, &video);
 	let level = rms((1_440..4_320).map(|frame| heard[frame] as f64));
-	assert!((level / (0.25 * 0.125 / 2f64.sqrt()) - 1.0).abs() < 0.05, "{level}");
+	assert!((level / (0.25 * 0.125 / 2.0) - 1.0).abs() < 0.05, "{level}");
 	// every asset missing: nothing mixed, the video as it was
 	let video = video_file(&ffmpeg, &dir, "mp4", 1.0);
 	let before = std::fs::read(&video).unwrap();
@@ -491,7 +492,7 @@ fn a_clip_of_a_recording_with_sounds_carries_them() {
 	assert_eq!((tracks_in(&small, "mp4").unwrap(), tracks_in(&quiet, "mp4").unwrap()), ((1, 1), (1, 0)));
 	let heard = heard_in(&ffmpeg, &result.video);
 	let level = rms((1_440..4_320).map(|frame| heard[frame] as f64));
-	assert!((level / (0.25 * 0.125 / 2f64.sqrt()) - 1.0).abs() < 0.05, "voice 1 at its gain: {level}");
+	assert!((level / (0.25 * 0.125 / 2.0) - 1.0).abs() < 0.05, "voice 1 at its gain (√½ of it in each ear, mono): {level}");
 	// without the log: nothing said of sound, and the same video
 	std::fs::rename(take.join("events.json"), take.join("events.off")).unwrap();
 	let plain = crate::video::run(&renderer, &crate::job::SceneCache::default(), &job("plain", Vec::new()), None).unwrap();
@@ -590,7 +591,7 @@ fn specialized_voice_mix_is_bit_identical_to_reference_catmull_rom() {
 				let mut want = vec![0.0f32; clip.frames * 2];
 				let voice = Voice::new(&span, &whole, &clip);
 				voice.mix(&mut got_whole, 0, &clip);
-				let gain = span.play.gain as f32;
+				let gain = if channels == 1 { span.play.gain as f32 * std::f32::consts::FRAC_1_SQRT_2 } else { span.play.gain as f32 };
 				for frame in voice.from..voice.to {
 					let mut at = voice.position + (clip.time(frame) - span.from) * span.play.speed;
 					if looped {
@@ -765,7 +766,7 @@ fn the_spatial_log_reads_as_placed_voices() {
 	assert!(chime.iter().any(|point| point.time == 0.66667) && chime.iter().any(|point| point.time == 0.7), "{chime:?}");
 }
 
-/// A placed voice mixes by its envelope: a mono source at gain × √2 × each ear's fraction (its flat level at the front), a
+/// A placed voice mixes by its envelope: a mono source at gain × each ear's fraction (√½ each at the front: its flat level), a
 /// stereo one as the sum of its channels; a log with places but no listener plays flat and says so
 #[test]
 fn a_placed_voice_mixes_by_its_envelope() {
@@ -776,8 +777,7 @@ fn a_placed_voice_mixes_by_its_envelope() {
 	let play = Play { sound_id: "id".into(), gain: 0.5, speed: 1.0, position: 0.0, looped: false, playback_region: None, loop_region: None, spatial: Some(spatial) };
 	let span = Span { voice: 1, from: 0.0, to: 1.0, play };
 	let envelope = vec![Point { time: 0.0, left: 0.25, right: 0.75 }];
-	let root2 = std::f32::consts::SQRT_2;
-	for (source, want) in [(&mono, (0.25 * 0.5 * root2 * 0.25, 0.25 * 0.5 * root2 * 0.75)), (&stereo, (0.375 * 0.5 * 0.25, 0.375 * 0.5 * 0.75))] {
+	for (source, want) in [(&mono, (0.25 * 0.5 * 0.25, 0.25 * 0.5 * 0.75)), (&stereo, (0.375 * 0.5 * 0.25, 0.375 * 0.5 * 0.75))] {
 		let mut voice = Voice::new(&span, source, &clip);
 		voice.envelope = Some(&envelope);
 		let mut block = vec![0.0f32; clip.frames * 2];
@@ -790,7 +790,7 @@ fn a_placed_voice_mixes_by_its_envelope() {
 	voice.envelope = Some(&envelope);
 	let mut block = vec![0.0f32; clip.frames * 2];
 	voice.mix(&mut block, 0, &clip);
-	let unit = 0.25 * 0.5 * root2;
+	let unit = 0.25 * 0.5;
 	assert!((block[120 * 2] - unit * 0.5).abs() < 1e-5 && (block[120 * 2 + 1] - unit * 0.25).abs() < 1e-5, "{:?}", &block[240..242]);
 	assert!((block[400 * 2] - unit).abs() < 1e-6, "past the ramp: {}", block[800]);
 	// no listener: flat, with a warning
