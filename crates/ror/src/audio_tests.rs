@@ -692,7 +692,7 @@ fn hearer(position: [f64; 3], right: [f64; 3]) -> Listener {
 /// cut at max (past it, or where the scaled distance reaches it), RolloffScale 0 taken as 0.001, the constant-power pan
 #[test]
 fn a_spatial_voice_rolls_off_and_pans_as_a_client_hears_it() {
-	let at = |mode, min, max, scale, distance| Spatial { position: [0.0; 3], mode, min, max, scale }.attenuation(distance);
+	let at = |mode, min, max, scale, distance| Spatial { position: [0.0; 3], mode, min, max, scale, doppler: None }.attenuation(distance);
 	let near = |got: f64, wanted: f64| assert!((got - wanted).abs() < 1e-12, "{got} not {wanted}");
 	near(at(RollOff::Inverse, 10.0, 100.0, 1.0, 5.0), 1.0);
 	near(at(RollOff::Inverse, 10.0, 100.0, 1.0, 20.0), 0.5);
@@ -709,7 +709,7 @@ fn a_spatial_voice_rolls_off_and_pans_as_a_client_hears_it() {
 	near(at(RollOff::InverseTapered, 10.0, 100.0, 1.0, 60.0), 10.0 / 60.0);
 	near(at(RollOff::InverseTapered, 10.0, 100.0, 1.0, 70.0), (30.0f64 / 90.0).powi(2));
 	// the pan: a mono source's ears as fractions of the whole, at 5 studs (within min) to the front, right, left, behind, above
-	let ears = |position: [f64; 3]| Spatial { position, mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0 }.ears(&hearer([0.0; 3], [1.0, 0.0, 0.0]));
+	let ears = |position: [f64; 3]| Spatial { position, mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0, doppler: None }.ears(&hearer([0.0; 3], [1.0, 0.0, 0.0]));
 	let close = |got: (f32, f32), wanted: (f64, f64)| assert!((got.0 as f64 - wanted.0).abs() < 1e-6 && (got.1 as f64 - wanted.1).abs() < 1e-6, "{got:?} not {wanted:?}");
 	let half = std::f64::consts::FRAC_1_SQRT_2;
 	close(ears([0.0, 0.0, -5.0]), (half, half));
@@ -721,10 +721,10 @@ fn a_spatial_voice_rolls_off_and_pans_as_a_client_hears_it() {
 	let x = 0.5f64;
 	close(ears([2.5, 0.0, -5.0 * (0.75f64).sqrt()]), (((2.0 - x * x).sqrt() - x) / 2.0, ((2.0 - x * x).sqrt() + x) / 2.0));
 	// 30 studs to the side: a third, panned as when close
-	let far = Spatial { position: [30.0, 0.0, 0.0], mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0 }.ears(&hearer([0.0; 3], [1.0, 0.0, 0.0]));
+	let far = Spatial { position: [30.0, 0.0, 0.0], mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0, doppler: None }.ears(&hearer([0.0; 3], [1.0, 0.0, 0.0]));
 	close(far, (0.0, 1.0 / 3.0));
 	// a listener turned round (its RightVector -X) hears it on the left
-	close(Spatial { position: [5.0, 0.0, 0.0], mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0 }.ears(&hearer([0.0; 3], [-1.0, 0.0, 0.0])), (1.0, 0.0));
+	close(Spatial { position: [5.0, 0.0, 0.0], mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0, doppler: None }.ears(&hearer([0.0; 3], [-1.0, 0.0, 0.0])), (1.0, 0.0));
 }
 
 /// The spatial fixture (ree's tests/data/sound-log/spatial, recorded): the moving Sound's spans each placed where its row says,
@@ -773,7 +773,7 @@ fn a_placed_voice_mixes_by_its_envelope() {
 	let clip = Clip { start: 0.0, speed: 1.0, frames: 480 };
 	let mono = Source::whole_from(48_000, 1, vec![0.25; 48_000]);
 	let stereo = Source::whole_from(48_000, 2, [0.25f32, 0.125].repeat(48_000));
-	let spatial = Spatial { position: [5.0, 0.0, 0.0], mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0 };
+	let spatial = Spatial { position: [5.0, 0.0, 0.0], mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0, doppler: None };
 	let play = Play { sound_id: "id".into(), gain: 0.5, speed: 1.0, position: 0.0, looped: false, playback_region: None, loop_region: None, spatial: Some(spatial) };
 	let span = Span { voice: 1, from: 0.0, to: 1.0, play };
 	let envelope = vec![Point { time: 0.0, left: 0.25, right: 0.75 }];
@@ -853,4 +853,115 @@ fn a_flat_reader_hears_no_seam_at_rows_that_only_move_a_voice() {
 	let worst = with.iter().zip(&without).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
 	assert!(worst < 1e-6, "a flat reader hears the moves: {worst}");
 	assert!(with.iter().any(|sample| sample.abs() > 0.05), "the mix is heard");
+}
+
+/// The client's Doppler law (measured through the silent tap: notes/video-sound.md): pitch × 1 + DopplerScale × the speed at which
+/// emitter and listener close / (DistanceFactor × 10,190), along the line between them; none without the fields
+#[test]
+fn a_moving_voice_changes_pitch_as_a_client_hears_it() {
+	let at = |doppler| Spatial { position: [0.0, 0.0, -100.0], mode: RollOff::Inverse, min: 10.0, max: 1000.0, scale: 1.0, doppler };
+	let still = hearer([0.0; 3], [1.0, 0.0, 0.0]);
+	let near = |got: f64, wanted: f64| assert!((got - wanted).abs() < 1e-12, "{got} not {wanted}");
+	let approach = 1.0 + 200.0 / (3.33 * DOPPLER_SPEED);
+	near(at(Some((1.0, 3.33))).pitch(&still, [0.0, 0.0, 200.0], [0.0; 3]), approach);
+	near(at(Some((1.0, 3.33))).pitch(&still, [0.0, 0.0, -200.0], [0.0; 3]), 2.0 - approach);
+	near(at(Some((1.0, 3.33))).pitch(&still, [0.0; 3], [0.0, 0.0, -200.0]), approach);
+	near(at(Some((1.0, 3.33))).pitch(&still, [0.0, 0.0, -200.0], [0.0, 0.0, -200.0]), 1.0);
+	near(at(Some((1.0, 3.33))).pitch(&still, [200.0, 0.0, 0.0], [0.0; 3]), 1.0);
+	near(at(Some((2.0, 3.33))).pitch(&still, [0.0, 0.0, 200.0], [0.0; 3]), 1.0 + 400.0 / (3.33 * DOPPLER_SPEED));
+	near(at(Some((1.0, 10.0))).pitch(&still, [0.0, 0.0, 200.0], [0.0; 3]), 1.0 + 200.0 / (10.0 * DOPPLER_SPEED));
+	near(at(Some((0.0, 3.33))).pitch(&still, [0.0, 0.0, 200.0], [0.0; 3]), 1.0);
+	near(at(None).pitch(&still, [0.0, 0.0, 200.0], [0.0; 3]), 1.0);
+}
+
+/// A log of one looped voice (rbxassetid://1, 0.5 s of source) heard from a part that keeps still at z = -500 for `hold` frames,
+/// then moves 200 studs a second toward the listener for 60 frames (a row a frame), with or without the Doppler fields;
+/// `teleport` jumps it 100 studs after the hold instead of moving it.
+fn moving_log(doppler: bool, hold: u64, teleport: bool) -> (Vec<Row>, Vec<ListenerRow>) {
+	let fields = if doppler { r#","dopplerScale":1.0,"distanceFactor":3.33"# } else { "" };
+	let row = |frame: u64, event: &str, z: f64| {
+		format!(
+			r#"{{"time":{},"frame":{frame},"event":"{event}","voice":1,"soundId":"rbxassetid://1","volume":0.5,"playbackSpeed":1.0,"timePosition":{},"looped":true,"emitter":{{"kind":"BasePart","path":"P","position":[0.0,0.0,{z}]}},"rollOffMode":"Inverse","rollOffMinDistance":10000.0,"rollOffMaxDistance":20000.0,"rollOffScale":1.0{fields}}}"#,
+			frame as f64 / 60.0,
+			frame as f64 / 60.0
+		)
+	};
+	let mut rows = vec![row(0, "play", -500.0)];
+	if teleport {
+		rows.push(row(hold, "set", -400.0));
+	} else {
+		for step in 1..=60 {
+			rows.push(row(hold + step, "set", -500.0 + 200.0 * step as f64 / 60.0));
+		}
+	}
+	let text = format!(r#"{{"soundVersion":2,"sounds":[{}],"listener":[{{"time":0.0,"cframe":[0,0,0,1,0,0,0,1,0,0,0,1]}}]}}"#, rows.join(","));
+	let file: LogFile = serde_json::from_str(&text).unwrap();
+	(file.sounds, file.listener)
+}
+
+/// The drift a moving voice's Doppler gives it: from its second moving row (a velocity needs two places a frame apart) for a
+/// second (a frame less after a hold), at the law's rate; none for a log without the fields (it plays as it did), none for a voice that keeps still, and none
+/// for a jump after a hold (a teleport: a client hears one on about half of them)
+#[test]
+fn a_moving_voice_drifts_by_the_doppler_law() {
+	let rate = 200.0 / (3.33 * DOPPLER_SPEED);
+	for hold in [0, 30] {
+		let (rows, listener) = moving_log(true, hold, false);
+		let listener: Vec<Listener> = listener.iter().map(Listener::of).collect();
+		let drifts = drifts(&rows, &listener);
+		let drift = &drifts[&1];
+		let start = (hold + 1) as f64 / 60.0;
+		let after = drift.iter().rev().find(|point| point.time <= start + 1.0 + 1e-9).unwrap();
+		let total = after.drift + after.rate * (start + 1.0 - after.time);
+		// (after a hold the first move gives no velocity: a frame less)
+		let wanted = if hold == 0 { rate } else { rate * 59.0 / 60.0 };
+		assert!((total - wanted).abs() < 1e-9, "hold {hold}: drifted {total} s, the law gives {wanted} s");
+		assert!(drift.iter().all(|point| point.rate == 0.0 || (point.rate - rate).abs() < 1e-12), "{drift:?}");
+	}
+	let (rows, listener) = moving_log(false, 0, false);
+	assert!(drifts(&rows, &listener.iter().map(Listener::of).collect::<Vec<_>>()).is_empty(), "an older log plays as it did");
+	let (rows, listener) = moving_log(true, 30, true);
+	assert!(drifts(&rows, &listener.iter().map(Listener::of).collect::<Vec<_>>()).is_empty(), "a teleport after a hold: no Doppler");
+	// still: only the play row
+	let (rows, listener) = moving_log(true, 0, false);
+	assert!(drifts(&rows[..1], &listener.iter().map(Listener::of).collect::<Vec<_>>()).is_empty(), "a still voice: none");
+}
+
+/// Mixed, the moving voice's playhead runs faster by the law while it approaches and on without a seam across its 60 rows
+#[test]
+fn a_moving_voice_plays_on_without_a_seam_at_its_doppler_pitch() {
+	let (rows, listener_rows) = moving_log(true, 0, false);
+	let mut log = spans(&rows, Version::Two);
+	place(&rows, &listener_rows, &mut log);
+	assert_eq!(log.spans.len(), 61);
+	let clip = Clip { start: 0.0, speed: 1.0, frames: 48_000 * 3 / 2 };
+	// a ramp of 1.5 s at 48 kHz: each frame of the mix tells where in the source it played (centred: √½ an ear, a = 1)
+	let ramp = Source::whole_from(48_000, 1, (0..96_000).map(|index| (index + 1000) as f32 / 131_072.0).collect());
+	let spans: Vec<Span> = log.spans.iter().map(|span| Span { play: Play { gain: 1.0, looped: false, ..span.play.clone() }, ..span.clone() }).collect();
+	let mut voices: Vec<Voice> = spans
+		.iter()
+		.map(|span| {
+			let mut voice = Voice::new(span, &ramp, &clip);
+			voice.envelope = log.envelopes.get(&1).map(Vec::as_slice);
+			voice.drift = log.drifts.get(&1).map(Vec::as_slice);
+			voice
+		})
+		.collect();
+	let mut heard = Vec::new();
+	mix(&mut voices, &clip, &AtomicBool::new(false), &mut |block| {
+		heard.extend(block.chunks(2).map(|frame| frame[0] as f64 / std::f64::consts::FRAC_1_SQRT_2 * 131_072.0 - 1000.0));
+		Ok(())
+	})
+	.unwrap();
+	let rate = 200.0 / (3.33 * DOPPLER_SPEED);
+	// a frame of the mix a frame of the source, more by the law from 1/60 s to 61/60 s; no jump anywhere
+	let mut worst: f64 = 0.0;
+	for frame in 1_000..70_000 {
+		let time = frame as f64 / 48_000.0;
+		let want = if (1.0 / 60.0 + 0.001..61.0 / 60.0 - 0.001).contains(&time) { 1.0 + rate } else if time < 1.0 / 60.0 - 0.001 || time > 61.0 / 60.0 + 0.001 { 1.0 } else { continue };
+		worst = worst.max((heard[frame] - heard[frame - 1] - want).abs());
+	}
+	assert!(worst < 0.05, "the playhead steps {worst} frames off the law's rate");
+	let gained = (heard[60_000] - heard[500]) - 59_500.0;
+	assert!((gained - rate * 48_000.0).abs() < 0.5, "{gained} frames gained, the law gives {}", rate * 48_000.0);
 }

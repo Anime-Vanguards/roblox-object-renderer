@@ -11,8 +11,10 @@
 //! gain, and a mono one in both ears at the gain times √½ (constant power at the centre, 3 dB below the gain;
 //! before 2026-11-30 this mix played mono at the full gain in each ear). A voice heard from a part or an
 //! attachment (a row's `emitter`, ree #80 D) is heard as the client hears it: rolled off with its distance
-//! from the log's `listener` and panned by where it is to the listener's side ([`Spatial`], [`Envelope`]);
-//! every other voice the same in both ears.
+//! from the log's `listener` and panned by where it is to the listener's side ([`Spatial`], [`Envelope`]),
+//! and, where its rows carry SoundService's `dopplerScale` and `distanceFactor`, played faster as it and the
+//! listener close on each other and slower as they part, as the client's Doppler does ([`Spatial::pitch`],
+//! [`drifts`]); every other voice the same in both ears.
 //!
 //! The assets come through [`ror_assets::Assets`] (the cache, `--offline`), are decoded by the ffmpeg the
 //! clip already uses, and the mix, 48 kHz stereo made a block at a time, is encoded while the frames are
@@ -125,6 +127,9 @@ pub(crate) struct EmitterRow {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Row {
 	time: f64,
+	/// The recording's frame whose sample took the row (two rows a frame apart give a moving emitter's speed)
+	#[serde(default)]
+	frame: Option<u64>,
 	event: String,
 	#[serde(default)]
 	voice: Option<u64>,
@@ -159,6 +164,11 @@ pub(crate) struct Row {
 	roll_off_max_distance: Option<f64>,
 	#[serde(default)]
 	roll_off_scale: Option<f64>,
+	/// SoundService's DopplerScale and DistanceFactor (Doppler only where a row has one of them: 1 and 3.33 for the other)
+	#[serde(default)]
+	doppler_scale: Option<f64>,
+	#[serde(default)]
+	distance_factor: Option<f64>,
 }
 
 fn half() -> f64 {
@@ -204,7 +214,15 @@ pub(crate) struct Spatial {
 	pub max: f64,
 	/// SoundService.RolloffScale
 	pub scale: f64,
+	/// SoundService's DopplerScale and DistanceFactor; None (a log from before they were written): no Doppler
+	pub doppler: Option<(f64, f64)>,
 }
+
+/// The speed of sound in a client's Doppler, in DistanceFactor's units (meters) a second: pitch × `1 + DopplerScale ×
+/// v / (DistanceFactor × DOPPLER_SPEED)`, `v` the speed (studs/s) at which emitter and listener close on each other
+/// (measured 2026-11-30 through the silent tap: 21 glides of 25-800 studs/s, DopplerScale 0.5-4, DistanceFactor 1-10,
+/// the listener moving too; residual 0.04 % of pitch at most; linear to at least 1,600 studs/s).
+pub(crate) const DOPPLER_SPEED: f64 = 10_190.0;
 
 /// Sound.RollOffMode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +271,22 @@ impl Spatial {
 			RollOff::LinearSquare => linear * linear,
 			RollOff::InverseTapered => inverse.min(linear * linear),
 		}
+	}
+
+	/// The pitch a client gives the voice heard from `listener` while its emitter moves at `emitter` and the listener at
+	/// `moving` (studs/s): `1 + DopplerScale × closing / (DistanceFactor × DOPPLER_SPEED)`, `closing` the speed at which they
+	/// close along the line between them (each velocity taken along it, as the client's is); 1 without Doppler fields or at
+	/// the listener; never below 0.
+	pub fn pitch(&self, listener: &Listener, emitter: [f64; 3], moving: [f64; 3]) -> f64 {
+		let Some((scale, factor)) = self.doppler else { return 1.0 };
+		let offset = [self.position[0] - listener.position[0], self.position[1] - listener.position[1], self.position[2] - listener.position[2]];
+		let distance = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]).sqrt();
+		if distance <= 0.0 || factor <= 0.0 || scale == 0.0 {
+			return 1.0;
+		}
+		let relative = [emitter[0] - moving[0], emitter[1] - moving[1], emitter[2] - moving[2]];
+		let closing = -(offset[0] * relative[0] + offset[1] * relative[1] + offset[2] * relative[2]) / distance;
+		(1.0 + scale * closing / (factor * DOPPLER_SPEED)).max(0.0)
 	}
 
 	/// What each ear hears of the voice from `listener`, as fractions of the whole source: the attenuation `a` and
@@ -324,6 +358,10 @@ impl Row {
 			min: self.roll_off_min_distance.unwrap_or(10.0),
 			max: self.roll_off_max_distance.unwrap_or(10_000.0),
 			scale: self.roll_off_scale.unwrap_or(1.0),
+			doppler: match (self.doppler_scale, self.distance_factor) {
+				(None, None) => None,
+				(scale, factor) => Some((scale.unwrap_or(1.0), factor.unwrap_or(3.33))),
+			},
 		})
 	}
 
@@ -359,6 +397,8 @@ pub(crate) struct Log {
 	pub spans: Vec<Span>,
 	pub warnings: Vec<String>,
 	pub envelopes: HashMap<u64, Envelope>,
+	/// Each moving placed voice's Doppler drift ([`drifts`]); none for a voice whose pitch never moved
+	pub drifts: HashMap<u64, Vec<DriftPoint>>,
 }
 
 impl Log {
@@ -474,6 +514,130 @@ pub(crate) fn place(rows: &[Row], listener: &[ListenerRow], log: &mut Log) {
 	let mut listener: Vec<Listener> = listener.iter().map(Listener::of).collect();
 	listener.sort_by(|a, b| a.time.total_cmp(&b.time));
 	log.envelopes = envelopes(rows, &listener);
+	if rows.iter().any(|row| row.doppler_scale.is_some() || row.distance_factor.is_some()) {
+		log.drifts = drifts(rows, &listener);
+	}
+}
+
+/// From `time` on, a voice plays `drift` source seconds ahead of where its rows put it, gaining `rate` source seconds a
+/// second (its Doppler: [`drifts`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DriftPoint {
+	pub time: f64,
+	pub drift: f64,
+	pub rate: f64,
+}
+
+/// A velocity (studs/s) from `from` until `to`.
+type Motion = (f64, f64, [f64; 3]);
+
+/// The velocity at `time` of a list of [`Motion`]s (in order, not overlapping): zero between them.
+fn velocity_at(motions: &[Motion], time: f64) -> [f64; 3] {
+	let index = motions.partition_point(|motion| motion.0 <= time);
+	match index.checked_sub(1).map(|index| motions[index]) {
+		Some((_, to, velocity)) if time < to => velocity,
+		_ => [0.0; 3],
+	}
+}
+
+/// How far each moving placed voice has played ahead of (or behind) its rows' playhead, as a client's Doppler moves it
+/// ([`Spatial::pitch`]): its emitter's velocity from two of its rows a frame apart (a row a frame while it moves; the
+/// velocity held for one frame after the second), the listener's from two entries a frame apart (the frame's length
+/// from the rows' frames and times); the pitch at each change, held until the next; the drift summed over the time the
+/// voice is heard, from 0 at each start (play, resume). A place taken after the voice kept still (a teleport) gives no
+/// velocity: a client hears such a jump on about half of them, so it is not emulated. Voices whose pitch never moves
+/// from 1 get no list (and mix exactly as without Doppler).
+pub(crate) fn drifts(rows: &[Row], listener: &[Listener]) -> HashMap<u64, Vec<DriftPoint>> {
+	// the recording's frame length: the median of time over frames between rows of different frames (1/60 without any)
+	let mut steps: Vec<f64> = Vec::new();
+	let mut last: Option<(u64, f64)> = None;
+	for row in rows {
+		if let Some(frame) = row.frame {
+			if let Some((was, at)) = last
+				&& frame > was
+				&& row.time > at
+			{
+				steps.push((row.time - at) / (frame - was) as f64);
+			}
+			last = Some((frame, row.time));
+		}
+	}
+	steps.sort_by(f64::total_cmp);
+	let frame_length = steps.get(steps.len() / 2).copied().unwrap_or(1.0 / 60.0);
+	let mut moving: Vec<Motion> = Vec::new();
+	for pair in listener.windows(2) {
+		let span = pair[1].time - pair[0].time;
+		if span > 0.0 && span <= frame_length * 1.5 {
+			let step = [pair[1].position[0] - pair[0].position[0], pair[1].position[1] - pair[0].position[1], pair[1].position[2] - pair[0].position[2]];
+			moving.push((pair[1].time, pair[1].time + span, [step[0] / span, step[1] / span, step[2] / span]));
+		}
+	}
+	let hearer = |time: f64| -> &Listener {
+		let index = listener.partition_point(|entry| entry.time <= time);
+		&listener[index.saturating_sub(1)]
+	};
+	let mut by_voice: BTreeMap<u64, Vec<&Row>> = BTreeMap::new();
+	for row in rows {
+		if let Some(voice) = row.voice {
+			by_voice.entry(voice).or_default().push(row);
+		}
+	}
+	let mut out = HashMap::new();
+	for (voice, rows) in by_voice {
+		let places: Vec<(f64, u64, Spatial)> = rows.iter().filter_map(|row| Some((row.time, row.frame?, row.spatial()?))).collect();
+		if !places.iter().any(|place| place.2.doppler.is_some()) {
+			continue;
+		}
+		// the emitter's motion: a place a frame after another
+		let mut emitter: Vec<Motion> = Vec::new();
+		for pair in places.windows(2) {
+			let ((t0, f0, a), (t1, f1, b)) = (pair[0], pair[1]);
+			if f1 == f0 + 1 && t1 > t0 && a.position != b.position {
+				let span = t1 - t0;
+				let step = [b.position[0] - a.position[0], b.position[1] - a.position[1], b.position[2] - a.position[2]];
+				emitter.push((t1, t1 + span, [step[0] / span, step[1] / span, step[2] / span]));
+			}
+		}
+		let (first, last) = (rows[0].time, rows.iter().rev().find(|row| matches!(row.event.as_str(), "stop" | "end")).map_or(f64::INFINITY, |row| row.time));
+		let mut times: Vec<f64> = rows.iter().map(|row| row.time).collect();
+		for motion in emitter.iter().chain(moving.iter().filter(|motion| motion.1 > first && motion.0 < last)) {
+			times.push(motion.0);
+			times.push(motion.1);
+		}
+		times.retain(|time| time.is_finite() && *time >= first);
+		times.sort_by(f64::total_cmp);
+		times.dedup();
+		let mut points: Vec<DriftPoint> = Vec::new();
+		let (mut next_row, mut place, mut heard, mut speed, mut drift, mut at) = (0usize, None::<Spatial>, false, 1.0f64, 0.0f64, first);
+		let mut rate = 0.0f64;
+		for &time in &times {
+			drift += rate * (time - at);
+			at = time;
+			while next_row < rows.len() && rows[next_row].time <= time {
+				let row = rows[next_row];
+				match row.event.as_str() {
+					"play" | "resume" => {
+						heard = true;
+						drift = 0.0;
+					}
+					"pause" | "stop" | "end" => heard = false,
+					_ => {}
+				}
+				place = row.spatial();
+				speed = row.playback_speed;
+				next_row += 1;
+			}
+			rate = match place.filter(|_| heard) {
+				Some(spatial) => speed * (spatial.pitch(hearer(time), velocity_at(&emitter, time), velocity_at(&moving, time)) - 1.0),
+				None => 0.0,
+			};
+			points.push(DriftPoint { time, drift, rate });
+		}
+		if points.iter().any(|point| point.rate != 0.0) {
+			out.insert(voice, points);
+		}
+	}
+	out
 }
 
 /// Each spatial voice's gains over the recording, as a client's mixer moves them: a voice starts (`play`,
@@ -667,7 +831,7 @@ pub(crate) fn spans(rows: &[Row], version: Version) -> Log {
 		warnings.push(format!("events.json: {count} sound rows of event {event:?}, which this ror does not know, skipped"));
 	}
 	spans.sort_by(|a, b| a.from.total_cmp(&b.from).then(a.voice.cmp(&b.voice)));
-	Log { spans, warnings, envelopes: HashMap::new() }
+	Log { spans, warnings, envelopes: HashMap::new(), drifts: HashMap::new() }
 }
 
 /// The stretch of the recording a clip plays, as frames of the mix: frame `n` is the recording's moment
@@ -837,6 +1001,8 @@ struct Voice<'a> {
 	position: f64,
 	/// A spatial voice's gains ([`envelopes`]): None plays it flat
 	envelope: Option<&'a [Point]>,
+	/// A moving placed voice's Doppler drift ([`drifts`]): None plays it where its rows put it
+	drift: Option<&'a [DriftPoint]>,
 }
 
 impl<'a> Voice<'a> {
@@ -869,7 +1035,7 @@ impl<'a> Voice<'a> {
 			};
 			to = to.min(clip.frame_at(over));
 		}
-		Voice { span, source, from, to, end, loop_start, loop_end, position, envelope: None }
+		Voice { span, source, from, to, end, loop_start, loop_end, position, envelope: None, drift: None }
 	}
 
 	/// Adds its frames `first..` of the mix into `block` (stereo, interleaved; frame `first` at the start).
@@ -912,10 +1078,21 @@ impl<'a> Voice<'a> {
 		let rate = self.source.rate as f64;
 		let loop_len = self.loop_end - self.loop_start;
 		let mut index = envelope.partition_point(|point| point.time <= clip.time(start)).saturating_sub(1);
+		let mut moved = self.drift.map_or(0, |drift| drift.partition_point(|point| point.time <= clip.time(start)).saturating_sub(1));
 		for (offset, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
 			let frame = start + offset;
 			let time = clip.time(frame);
 			let mut at = self.position + (time - self.span.from) * play.speed;
+			// (Doppler: where the voice has drifted to since its start, held across its rows)
+			if let Some(drift) = self.drift {
+				while moved + 1 < drift.len() && drift[moved + 1].time <= time {
+					moved += 1;
+				}
+				let point = drift[moved];
+				if time >= point.time {
+					at += point.drift + point.rate * (time - point.time);
+				}
+			}
 			if LOOPED {
 				if at >= self.loop_end {
 					at = self.loop_start + (at - self.loop_end) % loop_len;
@@ -2017,6 +2194,7 @@ fn prepare(request: Request, cancel: &AtomicBool) -> Prepared {
 				let mut voice = Voice::new(span, source.as_ref(), clip);
 				if span.play.spatial.is_some() {
 					voice.envelope = log.envelopes.get(&span.voice).map(Vec::as_slice);
+					voice.drift = log.drifts.get(&span.voice).map(Vec::as_slice);
 				}
 				if voice.from < voice.to {
 					heard.insert(span.voice);

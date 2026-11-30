@@ -82,7 +82,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.01667,
@@ -111,7 +113,9 @@
       "rollOffMode": "Inverse",
       "rollOffMinDistance": 10.0,
       "rollOffMaxDistance": 10000.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.01667,
@@ -156,7 +160,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.06667,
@@ -185,7 +191,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.08333,
@@ -214,7 +222,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.1,
@@ -243,7 +253,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.11667,
@@ -272,7 +284,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.13333,
@@ -301,7 +315,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.15,
@@ -330,7 +346,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.16667,
@@ -359,7 +377,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.18333,
@@ -388,7 +408,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.2,
@@ -417,7 +439,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.21667,
@@ -446,7 +470,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.23333,
@@ -475,7 +501,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.25,
@@ -504,7 +532,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.26667,
@@ -533,7 +563,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.28333,
@@ -562,7 +594,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.3,
@@ -591,7 +625,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.31667,
@@ -620,7 +656,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.33333,
@@ -649,7 +687,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.35,
@@ -678,7 +718,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.36667,
@@ -707,7 +749,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.38333,
@@ -736,7 +780,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.4,
@@ -765,7 +811,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.41667,
@@ -794,7 +842,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.43333,
@@ -823,7 +873,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.45,
@@ -852,7 +904,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.46667,
@@ -881,7 +935,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.48333,
@@ -910,7 +966,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.5,
@@ -939,7 +997,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.51667,
@@ -984,7 +1044,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.53333,
@@ -1013,7 +1075,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 40.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.6,
@@ -1042,7 +1106,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 20.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.63333,
@@ -1088,7 +1154,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 20.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.73333,
@@ -1117,7 +1185,9 @@
       "rollOffMode": "Linear",
       "rollOffMinDistance": 4.0,
       "rollOffMaxDistance": 20.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     },
     {
       "time": 0.73333,
@@ -1146,7 +1216,9 @@
       "rollOffMode": "Inverse",
       "rollOffMinDistance": 10.0,
       "rollOffMaxDistance": 10000.0,
-      "rollOffScale": 1.0
+      "rollOffScale": 1.0,
+      "dopplerScale": 1.0,
+      "distanceFactor": 3.33
     }
   ]
 }
