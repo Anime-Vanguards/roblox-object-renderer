@@ -40,9 +40,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::video::VideoFormat;
@@ -53,6 +54,14 @@ pub const RATE: u32 = 48_000;
 const BLOCK: usize = 4_800;
 /// Assets decoded at once.
 const DECODES: usize = 4;
+/// Assets whose full decoded PCM fits in this bound (4 MB: ~11.8 s stereo or ~23.7 s mono at 44.1 kHz)
+/// are decoded whole so any subsequent clip over another timestamp range hits [`SourceCache`].
+const WHOLE_DECODE_BYTES: u64 = 4 << 20;
+/// Maximum decoded PCM kept in [`SourceCache`] across clips (128 MB), relieved under memory pressure.
+pub(crate) const CACHE_BUDGET: u64 = 128 << 20;
+/// Conservative per-asset decoded size estimate for an unbounded looped asset in memory admission
+/// (a 3-minute stereo 44.1 kHz song is ~63 MB).
+const UNBOUNDED_SOURCE_ESTIMATE: u64 = 64 << 20;
 
 /// What became of a clip's sound (`summary.json`'s `audio`), for a clip whose playback file has a sound
 /// log beside it with rows in it.
@@ -182,9 +191,70 @@ pub(crate) struct Log {
 	pub warnings: Vec<String>,
 }
 
+/// Fast tail check for `events.json`: `ree record` writes `"sounds": []` as the last key of the root
+/// object when a recording played no sounds, after a potentially multi-megabyte `"output"` array.
+/// Reading only the last 128 bytes skips parsing `"output"` and starting the audio thread.
+///
+/// Only matches a top-level `,"sounds":[]}` or `{"sounds":[]}` at EOF (optional JSON whitespace);
+/// nested objects (`[]}}`), arrays (`[]}]}`), strings (`"]}`), or non-empty arrays return `false` and
+/// fall through to [`read_log`]'s full JSON parse.
+pub(crate) fn tail_has_no_sounds(path: &Path) -> bool {
+	let Ok(mut file) = std::fs::File::open(path) else {
+		return false;
+	};
+	let Ok(len) = file.seek(SeekFrom::End(0)) else {
+		return false;
+	};
+	if len < 12 {
+		return false;
+	}
+	let start = len.saturating_sub(128);
+	if file.seek(SeekFrom::Start(start)).is_err() {
+		return false;
+	}
+	let mut buf = [0u8; 128];
+	let mut read = 0usize;
+	while read < buf.len() {
+		match file.read(&mut buf[read..]) {
+			Ok(0) => break,
+			Ok(n) => read += n,
+			Err(_) => return false,
+		}
+	}
+	tail_bytes_have_no_sounds(&buf[..read])
+}
+
+fn tail_bytes_have_no_sounds(mut tail: &[u8]) -> bool {
+	fn trim(mut s: &[u8]) -> &[u8] {
+		while let Some(&last) = s.last() {
+			if matches!(last, b' ' | b'\t' | b'\r' | b'\n') {
+				s = &s[..s.len() - 1];
+			} else {
+				break;
+			}
+		}
+		s
+	}
+	tail = trim(tail);
+	let Some(rest) = tail.strip_suffix(b"}") else { return false };
+	tail = trim(rest);
+	let Some(rest) = tail.strip_suffix(b"]") else { return false };
+	tail = trim(rest);
+	let Some(rest) = tail.strip_suffix(b"[") else { return false };
+	tail = trim(rest);
+	let Some(rest) = tail.strip_suffix(b":") else { return false };
+	tail = trim(rest);
+	let Some(rest) = tail.strip_suffix(b"\"sounds\"") else { return false };
+	tail = trim(rest);
+	matches!(tail.last(), Some(b',' | b'{'))
+}
+
 /// The log at `path` (an `events.json`): None when it has no sound rows; Err when it cannot be read or its
 /// version is not one this reads.
 pub(crate) fn read_log(path: &Path) -> Result<Option<Log>> {
+	if tail_has_no_sounds(path) {
+		return Ok(None);
+	}
 	let file = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
 	let log: LogFile = serde_json::from_reader(std::io::BufReader::new(file)).with_context(|| format!("reading {}", path.display()))?;
 	if log.sounds.is_empty() {
@@ -337,42 +407,124 @@ impl Clip {
 	}
 }
 
-/// An asset decoded: its frames from the first the stream plays to its last, interleaved.
+/// An asset decoded: all of its played frames (`whole == true`, `offset == 0`), or the window
+/// `[offset .. offset + stored_frames]` needed by a clip, interleaved f32.
 pub(crate) struct Source {
 	pub rate: u32,
 	/// 1 or 2
 	pub channels: usize,
+	/// Total frames the asset plays (`exact_total == true`), or a lower bound strictly past every frame
+	/// the clip's spans reach when decoded to a partial window.
+	pub total_frames: usize,
+	/// First frame index stored in `samples`.
+	pub offset: usize,
+	/// Whether `samples` holds every frame `0..total_frames` of the asset.
+	pub whole: bool,
+	/// Whether `total_frames` is the asset's exact length (from EOF, `last_granule`, or `mp3_layout`).
+	pub exact_total: bool,
 	pub samples: Vec<f32>,
 }
 
+#[inline(always)]
+fn catmull_rom(t: f32, p0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
+	p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)))
+}
+
 impl Source {
+	#[cfg(test)]
+	pub fn whole_from(rate: u32, channels: usize, samples: Vec<f32>) -> Source {
+		let total_frames = samples.len() / channels;
+		Source { rate, channels, total_frames, offset: 0, whole: true, exact_total: true, samples }
+	}
+
+	#[cfg(test)]
 	pub fn frames(&self) -> usize {
+		self.total_frames
+	}
+
+	pub fn stored_frames(&self) -> usize {
 		self.samples.len() / self.channels
+	}
+
+	pub fn bytes(&self) -> u64 {
+		(self.samples.len() * std::mem::size_of::<f32>()) as u64
 	}
 
 	/// Its length in seconds: a Sound's TimeLength
 	pub fn seconds(&self) -> f64 {
-		self.frames() as f64 / self.rate as f64
+		self.total_frames as f64 / self.rate as f64
 	}
 
-	/// The (left, right) at a fractional frame, Catmull-Rom between the frames on either side (none past
-	/// either end).
-	#[inline]
-	fn at(&self, position: f64) -> (f32, f32) {
+	/// Whether this source holds every frame needed for `window` (`None` asks for the whole asset).
+	pub fn covers(&self, window: Option<(usize, usize)>) -> bool {
+		if self.whole {
+			return true;
+		}
+		let Some((start, end)) = window else {
+			return false;
+		};
+		if start >= self.total_frames && self.exact_total {
+			return true;
+		}
+		start >= self.offset && end <= self.offset + self.stored_frames() && end <= self.total_frames
+	}
+
+	/// Mono Catmull-Rom sample at fractional frame `position`, bit-identical to the two-channel form.
+	#[inline(always)]
+	fn at_mono(&self, position: f64) -> f32 {
 		let whole = position.floor();
 		let t = (position - whole) as f32;
 		let index = whole as i64;
-		let frames = self.frames() as i64;
-		let frame = |at: i64| -> (f32, f32) {
-			if at < 0 || at >= frames {
-				return (0.0, 0.0);
-			}
-			let at = at as usize * self.channels;
-			if self.channels == 1 { (self.samples[at], self.samples[at]) } else { (self.samples[at], self.samples[at + 1]) }
+		let total = self.total_frames as i64;
+		let offset = self.offset as i64;
+		let local = index - offset;
+		let stored = self.samples.len() as i64;
+		let (p0, p1, p2, p3) = if index >= 1 && index + 2 < total && local >= 1 && local + 2 < stored {
+			let base = (local - 1) as usize;
+			let s = &self.samples[base..base + 4];
+			(s[0], s[1], s[2], s[3])
+		} else {
+			let sample = |at: i64| -> f32 {
+				if at < 0 || at >= total {
+					return 0.0;
+				}
+				let local = at - offset;
+				if local >= 0 { self.samples.get(local as usize).copied().unwrap_or(0.0) } else { 0.0 }
+			};
+			(sample(index - 1), sample(index), sample(index + 1), sample(index + 2))
 		};
-		let (a, b, c, d) = (frame(index - 1), frame(index), frame(index + 1), frame(index + 2));
-		let spline = |p0: f32, p1: f32, p2: f32, p3: f32| p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)));
-		(spline(a.0, b.0, c.0, d.0), spline(a.1, b.1, c.1, d.1))
+		catmull_rom(t, p0, p1, p2, p3)
+	}
+
+	/// Stereo Catmull-Rom `(left, right)` at fractional frame `position`.
+	#[inline(always)]
+	fn at_stereo(&self, position: f64) -> (f32, f32) {
+		let whole = position.floor();
+		let t = (position - whole) as f32;
+		let index = whole as i64;
+		let total = self.total_frames as i64;
+		let offset = self.offset as i64;
+		let local = index - offset;
+		let stored = (self.samples.len() / 2) as i64;
+		let (a, b, c, d) = if index >= 1 && index + 2 < total && local >= 1 && local + 2 < stored {
+			let base = (local - 1) as usize * 2;
+			let s = &self.samples[base..base + 8];
+			((s[0], s[1]), (s[2], s[3]), (s[4], s[5]), (s[6], s[7]))
+		} else {
+			let frame = |at: i64| -> (f32, f32) {
+				if at < 0 || at >= total {
+					return (0.0, 0.0);
+				}
+				let local = at - offset;
+				if local < 0 {
+					return (0.0, 0.0);
+				}
+				let base = local as usize * 2;
+				if base + 1 < self.samples.len() { (self.samples[base], self.samples[base + 1]) } else { (0.0, 0.0) }
+			};
+			(frame(index - 1), frame(index), frame(index + 1), frame(index + 2))
+		};
+		(catmull_rom(t, a.0, b.0, c.0, d.0), catmull_rom(t, a.1, b.1, c.1, d.1))
 	}
 }
 
@@ -430,23 +582,47 @@ impl<'a> Voice<'a> {
 		if play.speed <= 0.0 || play.gain <= 0.0 {
 			return;
 		}
-		let gain = play.gain as f32;
+		let start = self.from.max(first);
+		let end = self.to.min(first + block.len() / 2);
+		if start >= end {
+			return;
+		}
 		let looped = play.looped && self.loop_end > self.loop_start;
+		let out = &mut block[(start - first) * 2..(end - first) * 2];
+		match (self.source.channels == 1, looped) {
+			(true, false) => self.mix_loop::<true, false>(out, start, clip),
+			(true, true) => self.mix_loop::<true, true>(out, start, clip),
+			(false, false) => self.mix_loop::<false, false>(out, start, clip),
+			(false, true) => self.mix_loop::<false, true>(out, start, clip),
+		}
+	}
+
+	/// Specialized per-(mono/stereo, looped/unlooped) inner mix loop, preserving the exact f64
+	/// playhead and f32 Catmull-Rom evaluation order so output samples stay bit-identical.
+	fn mix_loop<const MONO: bool, const LOOPED: bool>(&self, out: &mut [f32], start: usize, clip: &Clip) {
+		let play = &self.span.play;
+		let gain = play.gain as f32;
 		let rate = self.source.rate as f64;
-		let last = first + block.len() / 2;
-		for frame in self.from.max(first)..self.to.min(last) {
+		let loop_len = self.loop_end - self.loop_start;
+		for (offset, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+			let frame = start + offset;
 			let mut at = self.position + (clip.time(frame) - self.span.from) * play.speed;
-			if looped {
+			if LOOPED {
 				if at >= self.loop_end {
-					at = self.loop_start + (at - self.loop_end) % (self.loop_end - self.loop_start);
+					at = self.loop_start + (at - self.loop_end) % loop_len;
 				}
 			} else if at >= self.end {
 				break;
 			}
-			let (left, right) = self.source.at(at * rate);
-			let out = (frame - first) * 2;
-			block[out] += left * gain;
-			block[out + 1] += right * gain;
+			if MONO {
+				let sample = self.source.at_mono(at * rate) * gain;
+				dst[0] += sample;
+				dst[1] += sample;
+			} else {
+				let (left, right) = self.source.at_stereo(at * rate);
+				dst[0] += left * gain;
+				dst[1] += right * gain;
+			}
 		}
 	}
 }
@@ -516,13 +692,31 @@ fn muxer(file: &Path) -> Result<&'static str> {
 	})
 }
 
-/// Whether an Ogg stream's first page holds a Vorbis identification header.
-fn is_vorbis(bytes: &[u8]) -> bool {
+/// Identification header of an Ogg Vorbis stream's first page.
+#[derive(Clone, Copy)]
+struct VorbisInfo {
+	rate: u32,
+	channels: usize,
+	last_granule: Option<u64>,
+}
+
+/// Parses an Ogg stream's first page for a Vorbis identification header (`\x01vorbis`): its rate,
+/// channel count and last granule position.
+fn vorbis_info(bytes: &[u8]) -> Option<VorbisInfo> {
 	if !bytes.starts_with(b"OggS") || bytes.len() < 27 {
-		return false;
+		return None;
 	}
 	let segments = bytes[26] as usize;
-	bytes.get(27 + segments..).is_some_and(|body| body.starts_with(b"\x01vorbis"))
+	let body = bytes.get(27 + segments..)?;
+	if !body.starts_with(b"\x01vorbis") || body.len() < 16 {
+		return None;
+	}
+	let channels = body[11] as usize;
+	let rate = u32::from_le_bytes(body[12..16].try_into().ok()?);
+	if channels == 0 || rate == 0 {
+		return None;
+	}
+	Some(VorbisInfo { rate, channels, last_granule: last_granule(bytes) })
 }
 
 /// An Ogg stream's last granule position: the frames a client plays of a stream starting at 0. Its first
@@ -544,12 +738,13 @@ fn last_granule(bytes: &[u8]) -> Option<u64> {
 	last
 }
 
-/// An MPEG audio Layer III frame header: its version bits (3 MPEG-1, 2 MPEG-2, 0 MPEG-2.5), rate, size in
-/// bytes and side information's size.
+/// An MPEG audio Layer III frame header: its version bits (3 MPEG-1, 2 MPEG-2, 0 MPEG-2.5), rate,
+/// channels, size in bytes and side information's size.
 #[derive(Clone, Copy)]
 struct Mp3Frame {
 	version: u8,
 	rate: u32,
+	channels: usize,
 	size: usize,
 	side: usize,
 }
@@ -566,12 +761,14 @@ impl Mp3Frame {
 		let mpeg1 = version == 3;
 		let rate: u32 = [44_100, 48_000, 32_000][rate_index] >> [2, 0, 1, 0][usize::from(version)];
 		let size = if mpeg1 { 144_000 } else { 72_000 } * usize::from(KBPS[usize::from(!mpeg1)][bitrate]) / rate as usize + usize::from((rates >> 1) & 1);
-		let side = match (mpeg1, mode >> 6 == 3) {
+		let mono = mode >> 6 == 3;
+		let channels = if mono { 1 } else { 2 };
+		let side = match (mpeg1, mono) {
 			(true, false) => 32,
 			(true, true) | (false, false) => 17,
 			(false, true) => 9,
 		};
-		Some(Mp3Frame { version, rate, size, side })
+		Some(Mp3Frame { version, rate, channels, size, side })
 	}
 
 	fn same_stream(self, next: Mp3Frame) -> bool {
@@ -579,12 +776,19 @@ impl Mp3Frame {
 	}
 }
 
+/// Client playback layout of an MP3 stream (ree's sound_length.rs `read_mp3`).
+#[derive(Clone, Copy)]
+struct Mp3Layout {
+	rate: u32,
+	channels: usize,
+	frames: usize,
+	silent: usize,
+}
+
 /// What a client plays of an MP3 (ree's sound_length.rs `read_mp3`, measured on a 0.747 client): every
 /// frame after the ID3v2 tags and any junk, with no gapless trims, a first frame that holds a Xing tag
-/// left out and one holding an Info or VBRI tag played as silence. The frames it plays, and those of
-/// silence a decode by ffmpeg lacks at its start (ffmpeg reads an Info or VBRI frame as its tag). None for
-/// bytes that are no MP3 ree reads.
-fn mp3_layout(bytes: &[u8]) -> Option<(usize, usize)> {
+/// left out and one holding an Info or VBRI tag played as silence. None for bytes that are no MP3 ree reads.
+fn mp3_layout(bytes: &[u8]) -> Option<Mp3Layout> {
 	let mut at = 0usize;
 	while let Some(&[b'I', b'D', b'3', _, _, flags, a, b, c, d]) = bytes.get(at..at + 10) {
 		if (a | b | c | d) & 0x80 != 0 {
@@ -611,31 +815,135 @@ fn mp3_layout(bytes: &[u8]) -> Option<(usize, usize)> {
 		frames -= 1;
 	}
 	let silent = if tag == Some(b"Info") || vbri == Some(b"VBRI") { per_frame } else { 0 };
-	(frames > 0).then_some((frames * per_frame, silent))
+	(frames > 0).then_some(Mp3Layout { rate: first.rate, channels: first.channels, frames: frames * per_frame, silent })
 }
 
-/// Decodes an asset's bytes with ffmpeg: an Ogg Vorbis stream from its first played frame to its last, an
-/// MP3 as a client plays every frame of it (module notes), anything else as ffmpeg trims it; more than two
-/// channels mixed down to two.
-pub(crate) fn decode(ffmpeg: &Path, bytes: &[u8]) -> Result<Source> {
-	let vorbis = is_vorbis(bytes);
-	let mp3 = if vorbis || bytes.starts_with(b"OggS") { None } else { mp3_layout(bytes) };
+/// Computes the frame window `[start, end)` needed from an asset for `spans` in `clip`, or `None` when
+/// decoding the whole asset is cheaper (small assets `<= WHOLE_DECODE_BYTES`, or spans covering most of
+/// the asset). Returns `Some((full, full))` when every span ends before the clip.
+fn needed_window(bytes: &[u8], spans: &[&Span], clip: &Clip) -> Option<(usize, usize)> {
+	let vorbis = vorbis_info(bytes);
+	let mp3 = if vorbis.is_some() || bytes.starts_with(b"OggS") { None } else { mp3_layout(bytes) };
+	let (rate, channels, full_frames, exact_frames) = match (vorbis, mp3) {
+		(Some(info), _) => {
+			let granule = info.last_granule? as usize;
+			(info.rate, info.channels.min(2), granule, None)
+		}
+		(_, Some(layout)) => (layout.rate, layout.channels.min(2), layout.frames, Some(layout.frames)),
+		_ => return None,
+	};
+	let full_bytes = full_frames as u64 * channels as u64 * 4;
+	if full_bytes <= WHOLE_DECODE_BYTES {
+		return None;
+	}
+	let mut min_frame = usize::MAX;
+	let mut max_frame = 0usize;
+	for span in spans {
+		let play = &span.play;
+		let c_from = clip.frame_at(span.from);
+		let c_to = clip.frame_at(span.to);
+		if c_from >= c_to {
+			continue;
+		}
+		if let Some(exact) = exact_frames {
+			let length = exact as f64 / rate as f64;
+			let (start, end) = match play.playback_region {
+				Some((min, max)) if max > min => (min.max(0.0).min(length), max.min(length)),
+				_ => (0.0, length),
+			};
+			let (loop_start, loop_end) = match play.loop_region {
+				Some((min, max)) if max > min && max.min(end) > min.max(start) => (min.max(start), max.min(end)),
+				_ => (start, end),
+			};
+			let position = play.position.max(start);
+			let looped = play.looped && loop_end > loop_start;
+			if play.speed <= 0.0 {
+				continue;
+			}
+			let at_first = position + (clip.time(c_from) - span.from) * play.speed;
+			let at_last = position + (clip.time(c_to - 1) - span.from) * play.speed;
+			let (lo_sec, hi_sec) = if looped {
+				if at_last < loop_end {
+					(at_first, at_last)
+				} else {
+					let lo = if at_first >= loop_end { loop_start } else { at_first.min(loop_start) };
+					(lo, loop_end)
+				}
+			} else {
+				if position >= end || at_first >= end {
+					continue;
+				}
+				(at_first, at_last.min(end))
+			};
+			let lo = ((lo_sec * rate as f64).floor() as i64 - 2).max(0) as usize;
+			let hi = (((hi_sec * rate as f64).ceil() as i64 + 4).max(0) as usize).min(exact);
+			min_frame = min_frame.min(lo);
+			max_frame = max_frame.max(hi);
+		} else {
+			let start_bound = match play.playback_region {
+				Some((min, max)) if max > min => min.max(0.0),
+				_ => 0.0,
+			};
+			let position = play.position.max(start_bound);
+			if play.speed <= 0.0 {
+				let hi = (((position * rate as f64).ceil() as i64 + 4).max(0) as usize).min(full_frames);
+				min_frame = 0;
+				max_frame = max_frame.max(hi);
+				continue;
+			}
+			let at_first = position + (clip.time(c_from) - span.from) * play.speed;
+			let at_end = position + (clip.time(c_to) - span.from) * play.speed;
+			if play.looped {
+				// Starting from frame 0 ensures that if the asset is shorter than `hi`, EOF delivers
+				// the whole file so wrapping stays exact.
+				let hi_sec = match (play.playback_region, play.loop_region) {
+					(Some((pmin, pmax)), Some((lmin, lmax))) if pmax > pmin && lmax > lmin && lmax.min(pmax) > lmin.max(pmin) => at_end.min(lmax.min(pmax)),
+					(_, Some((lmin, lmax))) if lmax > lmin => at_end.min(lmax),
+					(Some((pmin, pmax)), _) if pmax > pmin => at_end.min(pmax),
+					_ => at_end,
+				};
+				let hi = (((hi_sec * rate as f64).ceil() as i64 + 4).max(0) as usize).min(full_frames);
+				min_frame = 0;
+				max_frame = max_frame.max(hi);
+			} else {
+				let hi_sec = match play.playback_region {
+					Some((min, max)) if max > min => at_end.min(max),
+					_ => at_end,
+				};
+				let lo = ((at_first * rate as f64).floor() as i64 - 2).max(0) as usize;
+				let hi = (((hi_sec * rate as f64).ceil() as i64 + 4).max(0) as usize).min(full_frames);
+				min_frame = min_frame.min(lo);
+				max_frame = max_frame.max(hi);
+			}
+		}
+	}
+	if min_frame > max_frame || min_frame >= full_frames {
+		return Some((full_frames, full_frames));
+	}
+	let window_bytes = (max_frame - min_frame) as u64 * channels as u64 * 4;
+	if window_bytes * 2 >= full_bytes && full_bytes.saturating_sub(window_bytes) < WHOLE_DECODE_BYTES {
+		return None;
+	}
+	Some((min_frame, max_frame))
+}
+
+/// Runs ffmpeg to decode `bytes` with `filter`, streaming the WAV stdout directly into `Vec<f32>`
+/// (with `silence` leading silent frames, avoiding an intermediate whole-file byte buffer).
+fn run_decode_ffmpeg(ffmpeg: &Path, bytes: &[u8], skip_manual: bool, filter: &str, silence: usize, cap_frames: Option<usize>) -> Result<(u32, usize, Vec<f32>)> {
 	let mut command = Command::new(ffmpeg);
 	ror_assets::hide_api_key(&mut command);
 	command.args(["-hide_banner", "-nostats", "-loglevel", "error"]);
-	if vorbis || mp3.is_some() {
+	if skip_manual {
 		command.args(["-flags2", "skip_manual"]);
 	}
-	command.args(["-i", "pipe:0", "-map", "0:a:0", "-af"]);
-	command.arg(if vorbis { "aselect=gte(n\\,1),aformat=channel_layouts=mono|stereo" } else { "aformat=channel_layouts=mono|stereo" });
+	command.args(["-i", "pipe:0", "-map", "0:a:0", "-af", filter]);
 	command.args(["-c:a", "pcm_f32le", "-f", "wav", "pipe:1"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 	crate::video::below_normal(&mut command);
 	let mut child = command.spawn().with_context(|| format!("starting {}", ffmpeg.display()))?;
 	let mut stdin = child.stdin.take().context("ffmpeg's stdin")?;
 	let mut stderr = child.stderr.take().context("ffmpeg's stderr")?;
 	let mut stdout = child.stdout.take().context("ffmpeg's stdout")?;
-	let mut wav = Vec::new();
-	let (read, said) = std::thread::scope(|scope| {
+	let (decoded, said) = std::thread::scope(|scope| {
 		scope.spawn(move || {
 			// (a decoder that stops early closes the pipe: what it said explains it)
 			let _ = stdin.write_all(bytes);
@@ -645,62 +953,284 @@ pub(crate) fn decode(ffmpeg: &Path, bytes: &[u8]) -> Result<Source> {
 			let _ = stderr.read_to_string(&mut text);
 			text
 		});
-		let read = stdout.read_to_end(&mut wav);
-		(read, errors.join().unwrap_or_default())
+		let decoded = read_wav(&mut stdout, silence, cap_frames);
+		(decoded, errors.join().unwrap_or_default())
 	});
 	let status = child.wait()?;
-	read.context("reading ffmpeg's output")?;
 	if !status.success() {
 		bail!("ffmpeg could not decode it: {}", said.trim().lines().last().unwrap_or("no reason given"));
 	}
-	// (the tag frame a client plays and ffmpeg leaves out, as silence before ffmpeg's frames)
-	let (rate, channels, samples) = wav_samples(&wav, mp3.map_or(0, |(_, silent)| silent))?;
-	let mut source = Source { rate, channels, samples };
-	if vorbis && let Some(granule) = last_granule(bytes) {
-		let frames = (granule as usize).min(source.frames());
-		source.samples.truncate(frames * channels);
-	}
-	if let Some((frames, _)) = mp3 {
-		// (ending where the client's frames do)
-		source.samples.resize(frames * channels, 0.0);
-	}
-	if source.frames() == 0 {
-		bail!("no audio in it");
-	}
-	Ok(source)
+	decoded
 }
 
-/// A WAV of 32-bit float frames (ffmpeg's to a pipe: its data chunk's size not known, so read to the end):
-/// its rate, channels and samples.
-fn wav_samples(wav: &[u8], silence: usize) -> Result<(u32, usize, Vec<f32>)> {
-	if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+/// Decodes an asset's bytes with ffmpeg: an Ogg Vorbis stream from its first played frame to its last, an
+/// MP3 as a client plays every frame of it (module notes), anything else as ffmpeg trims it; more than two
+/// channels mixed down to two.
+#[cfg(test)]
+pub(crate) fn decode(ffmpeg: &Path, bytes: &[u8]) -> Result<Source> {
+	decode_window(ffmpeg, bytes, None)
+}
+
+/// Decodes either the full asset (`window == None`) or only frames `[start, end)` (`Some((start, end))`),
+/// producing samples bit-identical to decoding the whole asset and slicing `[start..end]`.
+pub(crate) fn decode_window(ffmpeg: &Path, bytes: &[u8], window: Option<(usize, usize)>) -> Result<Source> {
+	let vorbis = vorbis_info(bytes);
+	let mp3 = if vorbis.is_some() || bytes.starts_with(b"OggS") { None } else { mp3_layout(bytes) };
+	let skip_manual = vorbis.is_some() || mp3.is_some();
+	let base_af = if vorbis.is_some() { "aselect=gte(n\\,1),aformat=channel_layouts=mono|stereo" } else { "aformat=channel_layouts=mono|stereo" };
+
+	if let Some((win_start, win_end)) = window {
+		if let Some(layout) = mp3 {
+			let win_start = win_start.min(layout.frames);
+			let win_end = win_end.min(layout.frames);
+			if win_start >= win_end {
+				let filter = format!("{base_af},atrim=end_sample=1");
+				let (rate, channels, _) = run_decode_ffmpeg(ffmpeg, bytes, true, &filter, 0, Some(1))?;
+				return Ok(Source { rate, channels, total_frames: layout.frames, offset: layout.frames, whole: false, exact_total: true, samples: Vec::new() });
+			}
+			let want = win_end - win_start;
+			let lead_silence = layout.silent.saturating_sub(win_start).min(want);
+			let ff_start = win_start.saturating_sub(layout.silent);
+			let ff_end = win_end.saturating_sub(layout.silent);
+			if ff_start >= ff_end {
+				let filter = format!("{base_af},atrim=end_sample=1");
+				let (rate, channels, _) = run_decode_ffmpeg(ffmpeg, bytes, true, &filter, 0, Some(1))?;
+				return Ok(Source { rate, channels, total_frames: layout.frames, offset: win_start, whole: false, exact_total: true, samples: vec![0.0; lead_silence * channels] });
+			}
+			let filter = if ff_start == 0 {
+				format!("{base_af},atrim=end_sample={ff_end}")
+			} else {
+				format!("{base_af},atrim=start_sample={ff_start}:end_sample={ff_end}")
+			};
+			let (rate, channels, mut samples) = run_decode_ffmpeg(ffmpeg, bytes, true, &filter, lead_silence, Some(want))?;
+			samples.resize(want * channels, 0.0);
+			let whole = win_start == 0 && win_end == layout.frames;
+			return Ok(Source { rate, channels, total_frames: layout.frames, offset: win_start, whole, exact_total: true, samples });
+		}
+		if let Some(info) = vorbis {
+			let granule = info.last_granule.map(|g| g as usize);
+			let win_end = granule.map_or(win_end, |g| win_end.min(g));
+			if let Some(g) = granule
+				&& win_start >= g
+			{
+				let filter = format!("{base_af},atrim=end_sample=1");
+				let (rate, channels, probe) = run_decode_ffmpeg(ffmpeg, bytes, true, &filter, 0, Some(1))?;
+				if probe.is_empty() {
+					bail!("no audio in it");
+				}
+				return Ok(Source { rate, channels, total_frames: g, offset: g, whole: false, exact_total: true, samples: Vec::new() });
+			}
+			let want = win_end.saturating_sub(win_start);
+			let filter = if win_start == 0 {
+				format!("{base_af},atrim=end_sample={win_end}")
+			} else {
+				format!("{base_af},atrim=start_sample={win_start}:end_sample={win_end}")
+			};
+			let (rate, channels, mut samples) = run_decode_ffmpeg(ffmpeg, bytes, true, &filter, 0, Some(want))?;
+			let got = samples.len() / channels;
+			if got == 0 {
+				if win_start > 0 {
+					// A stream with shifted granules ended before `win_start`: decode whole for its true end.
+					return decode_window(ffmpeg, bytes, None);
+				}
+				bail!("no audio in it");
+			}
+			if got < want {
+				let total_frames = win_start + got;
+				return Ok(Source { rate, channels, total_frames, offset: win_start, whole: win_start == 0, exact_total: true, samples });
+			}
+			samples.truncate(want * channels);
+			let reached_granule = granule.is_some_and(|g| win_end >= g);
+			let whole = win_start == 0 && reached_granule;
+			return Ok(Source { rate, channels, total_frames: win_end, offset: win_start, whole, exact_total: reached_granule, samples });
+		}
+	}
+
+	let cap_frames = mp3.map(|layout| layout.frames).or_else(|| vorbis.and_then(|info| info.last_granule.map(|g| g as usize)));
+	let (rate, channels, mut samples) = run_decode_ffmpeg(ffmpeg, bytes, skip_manual, base_af, mp3.map_or(0, |layout| layout.silent), cap_frames)?;
+	if let Some(info) = vorbis
+		&& let Some(granule) = info.last_granule
+	{
+		let frames = (granule as usize).min(samples.len() / channels);
+		samples.truncate(frames * channels);
+	}
+	if let Some(layout) = mp3 {
+		// (ending where the client's frames do)
+		samples.resize(layout.frames * channels, 0.0);
+	}
+	let total_frames = samples.len() / channels;
+	if total_frames == 0 {
+		bail!("no audio in it");
+	}
+	Ok(Source { rate, channels, total_frames, offset: 0, whole: true, exact_total: true, samples })
+}
+
+/// Streams a WAV of 32-bit float frames from `reader` (ffmpeg's to a pipe: its data chunk's size is
+/// unknown, so read until EOF) directly into `Vec<f32>`, avoiding a whole-file byte buffer copy.
+fn read_wav(reader: &mut impl Read, silence: usize, cap_frames: Option<usize>) -> Result<(u32, usize, Vec<f32>)> {
+	let mut riff = [0u8; 12];
+	reader.read_exact(&mut riff).context("ffmpeg gave no WAV")?;
+	if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
 		bail!("ffmpeg gave no WAV");
 	}
-	let mut at = 12;
 	let mut format = None;
-	while at + 8 <= wav.len() {
-		let kind = &wav[at..at + 4];
-		let size = u32::from_le_bytes(wav[at + 4..at + 8].try_into()?) as usize;
-		if kind == b"fmt " && at + 16 <= wav.len() {
-			let channels = u16::from_le_bytes(wav[at + 10..at + 12].try_into()?) as usize;
-			let rate = u32::from_le_bytes(wav[at + 12..at + 16].try_into()?);
-			format = Some((rate, channels));
+	loop {
+		let mut head = [0u8; 8];
+		if reader.read_exact(&mut head).is_err() {
+			bail!("a WAV without its data");
 		}
+		let kind = &head[0..4];
+		let size = u32::from_le_bytes(head[4..8].try_into()?) as usize;
 		if kind == b"data" {
 			let (rate, channels) = format.context("a WAV without its format")?;
 			if !(1..=2).contains(&channels) || rate == 0 {
 				bail!("{channels} channels at {rate} Hz");
 			}
-			let data = &wav[at + 8..];
-			let data = &data[..data.len() / (4 * channels) * 4 * channels];
-			let mut samples = Vec::with_capacity(silence * channels + data.len() / 4);
+			let frame_bytes = 4 * channels;
+			let mut samples = Vec::with_capacity(cap_frames.map_or(silence * channels, |frames| frames.max(silence) * channels));
 			samples.resize(silence * channels, 0.0);
-			samples.extend(data.chunks_exact(4).map(|bytes| f32::from_le_bytes(bytes.try_into().expect("4 bytes"))));
+			// Aligned 64 KB staging buffer: read bytes straight into f32 slots on little-endian.
+			let mut chunk = vec![0.0f32; 16_384];
+			let mut carry = [0u8; 8];
+			let mut carry_len = 0usize;
+			loop {
+				let raw = bytemuck::cast_slice_mut::<f32, u8>(&mut chunk);
+				raw[..carry_len].copy_from_slice(&carry[..carry_len]);
+				let n = reader.read(&mut raw[carry_len..]).context("reading ffmpeg's output")?;
+				if n == 0 {
+					break;
+				}
+				let total = carry_len + n;
+				let complete = total / frame_bytes * frame_bytes;
+				carry_len = total - complete;
+				carry[..carry_len].copy_from_slice(&raw[complete..total]);
+				#[cfg(target_endian = "little")]
+				samples.extend_from_slice(&chunk[..complete / 4]);
+				#[cfg(not(target_endian = "little"))]
+				samples.extend(raw[..complete].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().expect("4 bytes"))));
+			}
 			return Ok((rate, channels, samples));
 		}
-		at += 8 + size + (size & 1);
+		let skip = size + (size & 1);
+		if kind == b"fmt " && size >= 16 {
+			let mut fmt = vec![0u8; skip];
+			reader.read_exact(&mut fmt).context("reading WAV format")?;
+			let channels = u16::from_le_bytes(fmt[2..4].try_into()?) as usize;
+			let rate = u32::from_le_bytes(fmt[4..8].try_into()?);
+			format = Some((rate, channels));
+		} else {
+			let mut discarded = reader.take(skip as u64);
+			std::io::copy(&mut discarded, &mut std::io::sink()).context("skipping WAV chunk")?;
+		}
 	}
-	bail!("a WAV without its data")
+}
+
+struct CacheEntry {
+	source: Arc<Source>,
+	last_used: u64,
+}
+
+/// Bounded LRU cache of decoded audio sources keyed by the compressed asset's BLAKE3 hash.
+/// Shared across clips in the render service via [`crate::job::SceneCache`], deduplicating concurrent
+/// decodes of the same asset and relieved under memory pressure ([`crate::job::relieve`]).
+pub(crate) struct SourceCache {
+	entries: Mutex<HashMap<[u8; 32], CacheEntry>>,
+	inflight: Mutex<HashMap<[u8; 32], Arc<Mutex<()>>>>,
+	tick: AtomicU64,
+	budget: u64,
+}
+
+impl Default for SourceCache {
+	fn default() -> Self {
+		Self::with_budget(CACHE_BUDGET)
+	}
+}
+
+impl SourceCache {
+	pub(crate) fn with_budget(budget: u64) -> Self {
+		Self { entries: Mutex::default(), inflight: Mutex::default(), tick: AtomicU64::new(0), budget }
+	}
+
+	/// Returns a cached decoded [`Source`] covering `window` (`None` for the whole asset), or decodes
+	/// and caches it under the BLAKE3 hash of `bytes`. Concurrent misses for one asset decode it once.
+	pub(crate) fn get_or_decode(&self, ffmpeg: &Path, bytes: &[u8], window: Option<(usize, usize)>) -> Result<Arc<Source>> {
+		let key = *blake3::hash(bytes).as_bytes();
+		if let Some(hit) = self.lookup(&key, window) {
+			return Ok(hit);
+		}
+		let turn = self.inflight.lock().entry(key).or_default().clone();
+		let result = {
+			let _turn = turn.lock();
+			if let Some(hit) = self.lookup(&key, window) {
+				Ok(hit)
+			} else {
+				let source = Arc::new(decode_window(ffmpeg, bytes, window)?);
+				if source.bytes() <= self.budget {
+					let tick = self.tick.fetch_add(1, Ordering::Relaxed);
+					let mut entries = self.entries.lock();
+					let replace = entries.get(&key).is_none_or(|existing| !(existing.source.whole && !source.whole));
+					if replace {
+						entries.insert(key, CacheEntry { source: source.clone(), last_used: tick });
+						Self::evict_locked(&mut entries, self.budget);
+					}
+				}
+				Ok(source)
+			}
+		};
+		let mut inflight = self.inflight.lock();
+		if Arc::strong_count(&turn) == 2 {
+			inflight.remove(&key);
+		}
+		result
+	}
+
+	fn lookup(&self, key: &[u8; 32], window: Option<(usize, usize)>) -> Option<Arc<Source>> {
+		let mut entries = self.entries.lock();
+		let entry = entries.get_mut(key)?;
+		if !entry.source.covers(window) {
+			return None;
+		}
+		entry.last_used = self.tick.fetch_add(1, Ordering::Relaxed);
+		Some(entry.source.clone())
+	}
+
+	fn evict_locked(entries: &mut HashMap<[u8; 32], CacheEntry>, budget: u64) -> u64 {
+		let mut total: u64 = entries.values().map(|entry| entry.source.bytes()).sum();
+		let before = total;
+		if total <= budget {
+			return 0;
+		}
+		// Evict idle LRU entries first, then active LRU entries so the cache never retains past budget.
+		let mut order: Vec<(bool, u64, [u8; 32])> = entries.iter().map(|(&key, entry)| (Arc::strong_count(&entry.source) > 1, entry.last_used, key)).collect();
+		order.sort_by_key(|&(in_use, tick, _)| (in_use, tick));
+		for (_, _, key) in order {
+			if total <= budget {
+				break;
+			}
+			if let Some(removed) = entries.remove(&key) {
+				total = total.saturating_sub(removed.source.bytes());
+			}
+		}
+		before - total
+	}
+
+	/// Drops every cached entry and returns the idle bytes freed immediately.
+	pub(crate) fn release_all(&self) -> u64 {
+		let mut entries = self.entries.lock();
+		let freed: u64 = entries.values().filter(|entry| Arc::strong_count(&entry.source) == 1).map(|entry| entry.source.bytes()).sum();
+		entries.clear();
+		freed
+	}
+
+	#[cfg(test)]
+	pub(crate) fn bytes(&self) -> u64 {
+		self.entries.lock().values().map(|entry| entry.source.bytes()).sum()
+	}
+
+	#[cfg(test)]
+	pub(crate) fn len(&self) -> usize {
+		self.entries.lock().len()
+	}
 }
 
 /// An encoder of the mix into a sound track file (the clip's codec, or a copy's).
@@ -777,11 +1307,15 @@ impl Drop for Track {
 pub(crate) struct Request {
 	/// The sound log (an `events.json` beside the playback file)
 	pub log: PathBuf,
+	/// Pre-parsed log from [`inspect_sidecar`], avoiding a second read of `events.json`.
+	pub parsed: Option<Result<Log, String>>,
 	pub format: VideoFormat,
 	/// A montage of `times`: no stretch of the recording to play
 	pub montage: bool,
 	pub ffmpeg: Option<PathBuf>,
 	pub assets: ror_assets::Assets,
+	/// Bounded decoded-source cache shared across clips in the render service.
+	pub cache: Option<Arc<SourceCache>>,
 	/// The clip's folder (the tracks' temporary files)
 	pub out: PathBuf,
 	pub clip: Clip,
@@ -802,30 +1336,109 @@ enum Prepared {
 pub(crate) struct Sound {
 	/// The work, and how long it took (ms)
 	thread: Option<std::thread::JoinHandle<(Prepared, f64)>>,
+	/// Settled without spawning a thread (empty log, montage, non-audio format, no ffmpeg, or bad log)
+	immediate: Option<Prepared>,
 	cancel: Arc<AtomicBool>,
 }
 
-/// The sound log beside a clip's playback file, if there is one.
+/// The sound log beside a clip's playback file, if there is one and its tail does not already say
+/// `"sounds": []`.
 pub(crate) fn sidecar(playback_file: Option<&Path>) -> Option<PathBuf> {
 	let log = playback_file?.with_file_name("events.json");
-	log.is_file().then_some(log)
+	(log.is_file() && !tail_has_no_sounds(&log)).then_some(log)
+}
+
+/// Reads `events.json` beside `playback_file` once if present and not trivially empty (`"sounds": []`).
+/// Returns `None` when there are no sound rows (zero thread, zero admission overhead), `Some(Ok(..))`
+/// when sound rows exist, or `Some(Err(..))` when the log could not be read or has an unsupported version.
+pub(crate) fn inspect_sidecar(playback_file: Option<&Path>) -> Option<Result<(PathBuf, Log), (PathBuf, String)>> {
+	let path = sidecar(playback_file)?;
+	match read_log(&path) {
+		Ok(Some(log)) => Some(Ok((path, log))),
+		Ok(None) => None,
+		Err(error) => Some(Err((path, format!("{error:#}")))),
+	}
+}
+
+/// Upper-bound estimate of decoded PCM f32 bytes this clip's sound spans will hold in RAM (for
+/// [`crate::budget::clip_need_with_audio`]).
+pub(crate) fn estimate_bytes(log: &Log, clip: &Clip, format: VideoFormat, montage: bool) -> u64 {
+	if montage || !matches!(format, VideoFormat::Mp4 | VideoFormat::Webm) {
+		return 0;
+	}
+	let mut by_id: HashMap<&str, (f64, f64, bool)> = HashMap::new();
+	for span in &log.spans {
+		let c_from = clip.frame_at(span.from);
+		let c_to = clip.frame_at(span.to);
+		if c_from >= c_to || span.play.sound_id.is_empty() {
+			continue;
+		}
+		let entry = by_id.entry(span.play.sound_id.as_str()).or_insert((f64::INFINITY, 0.0, false));
+		let play = &span.play;
+		if play.speed <= 0.0 {
+			continue;
+		}
+		let start_bound = match play.playback_region {
+			Some((min, max)) if max > min => min.max(0.0),
+			_ => 0.0,
+		};
+		let position = play.position.max(start_bound);
+		let at_first = position + (clip.time(c_from) - span.from) * play.speed;
+		let at_end = position + (clip.time(c_to) - span.from) * play.speed;
+		if !at_first.is_finite() || !at_end.is_finite() {
+			entry.2 = true;
+			continue;
+		}
+		if play.looped {
+			let hi_sec = match (play.playback_region, play.loop_region) {
+				(Some((pmin, pmax)), Some((lmin, lmax))) if pmax > pmin && lmax > lmin && lmax.min(pmax) > lmin.max(pmin) => at_end.min(lmax.min(pmax)),
+				(_, Some((lmin, lmax))) if lmax > lmin => at_end.min(lmax),
+				(Some((pmin, pmax)), _) if pmax > pmin => at_end.min(pmax),
+				_ => at_end,
+			};
+			entry.0 = 0.0;
+			entry.1 = entry.1.max(hi_sec);
+		} else {
+			let hi_sec = match play.playback_region {
+				Some((min, max)) if max > min => at_end.min(max),
+				_ => at_end,
+			};
+			entry.0 = entry.0.min(at_first.max(0.0));
+			entry.1 = entry.1.max(hi_sec);
+		}
+	}
+	let mut total = 0u64;
+	for (_, (lo, hi, unbounded)) in by_id {
+		let bytes = if unbounded || !lo.is_finite() || !hi.is_finite() {
+			UNBOUNDED_SOURCE_ESTIMATE
+		} else {
+			let secs = (hi - lo).max(0.0);
+			((secs * (RATE as f64 * 2.0 * 4.0)).ceil() as u64).max(WHOLE_DECODE_BYTES)
+		};
+		total = total.saturating_add(bytes);
+	}
+	total
 }
 
 impl Sound {
-	/// Reads the log, fetches and decodes the assets and encodes the mix, on a thread of its own.
-	pub fn start(request: Request) -> Sound {
+	/// Reads the log, fetches and decodes the assets and encodes the mix, on a thread of its own
+	/// (or settles immediately without spawning a thread when there is nothing to mix).
+	pub fn start(mut request: Request) -> Sound {
 		let cancel = Arc::new(AtomicBool::new(false));
+		if let Some(immediate) = settle_early(&mut request) {
+			return Sound { thread: None, immediate: Some(immediate), cancel };
+		}
 		let stop = cancel.clone();
 		let thread = std::thread::Builder::new()
 			.name("ror-audio".into())
 			.spawn(move || {
 				crate::video::thread_below_normal();
 				let started = std::time::Instant::now();
-				let prepared = prepare(&request, &stop);
+				let prepared = prepare(request, &stop);
 				(prepared, started.elapsed().as_secs_f64() * 1000.0)
 			})
 			.ok();
-		Sound { thread, cancel }
+		Sound { thread, immediate: None, cancel }
 	}
 
 	/// The tracks put into the clip's file (`video`) and its copies' (`copies`: those written, each with
@@ -833,8 +1446,13 @@ impl Sound {
 	/// was heard (None: the log has no sound rows), and how long the sound took to make beside the frames
 	/// (ms: reading the log, fetching, decoding, mixing and encoding).
 	pub fn finish(mut self, ffmpeg: Option<&Path>, video: &Path, copies: &[(PathBuf, bool)]) -> (Option<AudioReport>, f64) {
-		let Some(thread) = self.thread.take() else { return (None, 0.0) };
-		let (prepared, made_ms) = thread.join().unwrap_or_else(|_| (Prepared::Done { report: AudioReport { warnings: vec!["the sound's thread panicked".into()], ..Default::default() }, tracks: Vec::new() }, 0.0));
+		let (prepared, made_ms) = if let Some(immediate) = self.immediate.take() {
+			(immediate, 0.0)
+		} else if let Some(thread) = self.thread.take() {
+			thread.join().unwrap_or_else(|_| (Prepared::Done { report: AudioReport { warnings: vec!["the sound's thread panicked".into()], ..Default::default() }, tracks: Vec::new() }, 0.0))
+		} else {
+			return (None, 0.0);
+		};
 		let (mut report, tracks) = match prepared {
 			Prepared::Nothing => return (None, made_ms),
 			Prepared::Done { report, tracks } => (report, tracks),
@@ -878,14 +1496,52 @@ impl Drop for Sound {
 	}
 }
 
+/// Checks whether `request` can be answered immediately without starting the audio thread (empty log,
+/// failed parse, montage, format without sound, no ffmpeg, or no spans overlapping the clip).
+fn settle_early(request: &mut Request) -> Option<Prepared> {
+	let silent = |voices: usize, warnings: Vec<String>| Prepared::Done { report: AudioReport { status: AudioStatus::Silent, voices, skipped: voices, warnings }, tracks: Vec::new() };
+	if request.parsed.is_none() && tail_has_no_sounds(&request.log) {
+		return Some(Prepared::Nothing);
+	}
+	let parsed = request.parsed.as_ref()?;
+	let log = match parsed {
+		Ok(log) => log,
+		Err(error) => return Some(silent(0, vec![error.clone()])),
+	};
+	let mut warnings = log.warnings.clone();
+	if request.montage {
+		warnings.push("a clip of moments (--times) plays no stretch of the recording: no sound".into());
+		return Some(silent(0, warnings));
+	}
+	let clip = &request.clip;
+	let spans: Vec<&Span> = log.spans.iter().filter(|span| clip.frame_at(span.from) < clip.frame_at(span.to)).collect();
+	let voices_by_rows = |spans: &[&Span]| spans.iter().map(|span| span.voice).collect::<std::collections::HashSet<_>>().len();
+	if !matches!(request.format, VideoFormat::Mp4 | VideoFormat::Webm) {
+		warnings.push(format!("{} holds no sound", format!("{:?}", request.format).to_lowercase()));
+		return Some(silent(voices_by_rows(&spans), warnings));
+	}
+	if request.ffmpeg.is_none() {
+		warnings.push("no ffmpeg (ROR_FFMPEG, PATH or winget's Gyan.FFmpeg) to decode and encode sound: no sound".into());
+		return Some(silent(voices_by_rows(&spans), warnings));
+	}
+	if spans.is_empty() {
+		return Some(silent(0, warnings));
+	}
+	None
+}
+
 /// The clip's sound, made on [`Sound`]'s thread: the log read, its voices in the clip found, their assets
 /// fetched and decoded, and the mix encoded into a track per codec asked for.
-fn prepare(request: &Request, cancel: &AtomicBool) -> Prepared {
+fn prepare(request: Request, cancel: &AtomicBool) -> Prepared {
 	let silent = |voices: usize, warnings: Vec<String>| Prepared::Done { report: AudioReport { status: AudioStatus::Silent, voices, skipped: voices, warnings }, tracks: Vec::new() };
-	let log = match read_log(&request.log) {
-		Ok(Some(log)) => log,
-		Ok(None) => return Prepared::Nothing,
-		Err(error) => return silent(0, vec![format!("{error:#}")]),
+	let log = match request.parsed {
+		Some(Ok(log)) => log,
+		Some(Err(error)) => return silent(0, vec![error]),
+		None => match read_log(&request.log) {
+			Ok(Some(log)) => log,
+			Ok(None) => return Prepared::Nothing,
+			Err(error) => return silent(0, vec![format!("{error:#}")]),
+		},
 	};
 	let mut warnings = log.warnings;
 	if request.montage {
@@ -919,13 +1575,17 @@ fn prepare(request: &Request, cancel: &AtomicBool) -> Prepared {
 	if tracks.is_empty() {
 		return silent(voices_by_rows(&spans), warnings);
 	}
-	// each asset fetched (many at once) and decoded (a few at once)
+	// each asset fetched (many at once) and decoded (a few at once, reusing cached decodes and trimming
+	// large assets to the window the clip plays)
 	let mut ids: Vec<&str> = spans.iter().map(|span| span.play.sound_id.as_str()).filter(|id| !id.is_empty()).collect();
 	ids.sort_unstable();
 	ids.dedup();
 	let fetched = request.assets.fetch_many(&ids);
+	let spans_by_id: Vec<Vec<&Span>> = ids.iter().map(|&id| spans.iter().copied().filter(|span| span.play.sound_id == id).collect()).collect();
 	let next = AtomicUsize::new(0);
-	let decoded: Vec<parking_lot::Mutex<Option<Result<Source, String>>>> = ids.iter().map(|_| parking_lot::Mutex::new(None)).collect();
+	type DecodeSlot = Mutex<Option<Result<Arc<Source>, String>>>;
+	let decoded: Vec<DecodeSlot> = ids.iter().map(|_| Mutex::new(None)).collect();
+	let cache = request.cache.as_deref();
 	std::thread::scope(|scope| {
 		for _ in 0..DECODES.min(ids.len()) {
 			scope.spawn(|| {
@@ -935,7 +1595,14 @@ fn prepare(request: &Request, cancel: &AtomicBool) -> Prepared {
 						break;
 					}
 					let source = match &fetched[index] {
-						Ok(asset) => decode(ffmpeg, &asset.bytes).map_err(|error| format!("{}: {error:#}", ids[index])),
+						Ok(asset) => {
+							let window = needed_window(&asset.bytes, &spans_by_id[index], clip);
+							let got = match cache {
+								Some(cache) => cache.get_or_decode(ffmpeg, &asset.bytes, window),
+								None => decode_window(ffmpeg, &asset.bytes, window).map(Arc::new),
+							};
+							got.map_err(|error| format!("{}: {error:#}", ids[index]))
+						}
 						Err(error) => Err(error.to_string()),
 					};
 					*decoded[index].lock() = Some(source);
@@ -943,7 +1610,7 @@ fn prepare(request: &Request, cancel: &AtomicBool) -> Prepared {
 			});
 		}
 	});
-	let mut sources: HashMap<&str, Result<Source, String>> = HashMap::new();
+	let mut sources: HashMap<&str, Result<Arc<Source>, String>> = HashMap::new();
 	for (id, source) in ids.iter().zip(decoded) {
 		sources.insert(id, source.into_inner().unwrap_or_else(|| Err(format!("{id}: not decoded"))));
 	}
@@ -959,7 +1626,7 @@ fn prepare(request: &Request, cancel: &AtomicBool) -> Prepared {
 	for span in &spans {
 		match sources.get(span.play.sound_id.as_str()) {
 			Some(Ok(source)) => {
-				let voice = Voice::new(span, source, clip);
+				let voice = Voice::new(span, source.as_ref(), clip);
 				if voice.from < voice.to {
 					heard.insert(span.voice);
 					mixed.push(voice);

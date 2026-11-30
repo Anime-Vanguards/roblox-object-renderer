@@ -52,7 +52,7 @@ fn the_shared_log_reads_as_each_voice_s_spans() {
 /// A source whose every frame holds its own index (plus 1000, over 2^17: exact in f32, under 1): a mix of it
 /// at gain 1 tells which frame each frame of the mix played.
 fn ramp(frames: usize) -> Source {
-	Source { rate: 44_100, channels: 1, samples: (0..frames).map(|index| (index + 1000) as f32 / 131_072.0).collect() }
+	Source::whole_from(44_100, 1, (0..frames).map(|index| (index + 1000) as f32 / 131_072.0).collect())
 }
 
 /// The frame of its asset (fractional) each frame of the clip plays of `voice`, by mixing its spans at gain 1
@@ -264,7 +264,7 @@ fn rms(samples: impl Iterator<Item = f64>) -> f64 {
 }
 
 fn request(log: PathBuf, assets: ror_assets::Assets, ffmpeg: &Path, out: &Path, clip: Clip, codec: Codec) -> Request {
-	Request { log, format: if codec == Codec::Aac { VideoFormat::Mp4 } else { VideoFormat::Webm }, montage: false, ffmpeg: Some(ffmpeg.to_path_buf()), assets, out: out.to_path_buf(), clip, codecs: vec![codec] }
+	Request { log, parsed: None, format: if codec == Codec::Aac { VideoFormat::Mp4 } else { VideoFormat::Webm }, montage: false, ffmpeg: Some(ffmpeg.to_path_buf()), assets, cache: None, out: out.to_path_buf(), clip, codecs: vec![codec] }
 }
 
 #[test]
@@ -502,4 +502,173 @@ fn a_clip_of_a_recording_with_sounds_carries_them() {
 	assert_eq!(video_hash(&ffmpeg, &plain.video), video_hash(&ffmpeg, &result.video), "the clip's video packets with sound and without");
 	drop(renderer);
 	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn empty_sounds_tail_check_matches_only_top_level_empty_arrays() {
+	assert!(tail_bytes_have_no_sounds(br#"{"output": [], "soundVersion": 2, "sounds": []}"#));
+	assert!(tail_bytes_have_no_sounds(b"{\n  \"output\": [],\n  \"soundVersion\": 2,\n  \"sounds\": [  ]\n}\n"));
+	assert!(tail_bytes_have_no_sounds(br#"{"sounds":[]}"#));
+	assert!(!tail_bytes_have_no_sounds(br#"{"output": {"sounds": []}}"#));
+	assert!(!tail_bytes_have_no_sounds(br#"{"output": [{"sounds": []}]}"#));
+	assert!(!tail_bytes_have_no_sounds(br#"{"output": ["\"sounds\": []}"]}"#));
+	assert!(!tail_bytes_have_no_sounds(br#"{"output": [], "sounds": [{"time": 0, "event": "play"}]}"#));
+	assert!(!tail_bytes_have_no_sounds(br#"{"output": []}"#));
+
+	let dir = scratch("tail");
+	let playback = dir.join("playback.json");
+	let events = dir.join("events.json");
+	std::fs::write(&playback, "{}").unwrap();
+	let mut big = String::from(r#"{"output": ["#);
+	for i in 0..2000 {
+		if i > 0 {
+			big.push(',');
+		}
+		big.push_str(r#"{"text": "a long log line from ree"}"#);
+	}
+	big.push_str(r#"], "soundVersion": 2, "sounds": []}"#);
+	std::fs::write(&events, &big).unwrap();
+	assert!(tail_has_no_sounds(&events));
+	assert!(sidecar(Some(&playback)).is_none(), "empty sounds skips sidecar");
+	assert!(inspect_sidecar(Some(&playback)).is_none());
+	assert!(read_log(&events).unwrap().is_none());
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn specialized_voice_mix_is_bit_identical_to_reference_catmull_rom() {
+	fn ref_at(samples: &[f32], channels: usize, position: f64) -> (f32, f32) {
+		let whole = position.floor();
+		let t = (position - whole) as f32;
+		let index = whole as i64;
+		let frames = (samples.len() / channels) as i64;
+		let frame = |at: i64| -> (f32, f32) {
+			if at < 0 || at >= frames {
+				return (0.0, 0.0);
+			}
+			let at = at as usize * channels;
+			if channels == 1 { (samples[at], samples[at]) } else { (samples[at], samples[at + 1]) }
+		};
+		let (a, b, c, d) = (frame(index - 1), frame(index), frame(index + 1), frame(index + 2));
+		let spline = |p0: f32, p1: f32, p2: f32, p3: f32| p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)));
+		(spline(a.0, b.0, c.0, d.0), spline(a.1, b.1, c.1, d.1))
+	}
+
+	for channels in [1usize, 2] {
+		for rate in [44_100u32, 48_000] {
+			let frames = 24_000usize;
+			let samples: Vec<f32> = (0..frames * channels).map(|i| ((i as f64 * 0.137).sin() * 0.7) as f32).collect();
+			let whole = Source::whole_from(rate, channels, samples.clone());
+			// Also a partial-window source covering frames 10_000..23_000 (the unlooped span plays 0.25..0.45 s = 11_025..21_600)
+			let partial = Source {
+				rate,
+				channels,
+				total_frames: frames,
+				offset: 10_000,
+				whole: false,
+				exact_total: true,
+				samples: samples[10_000 * channels..23_000 * channels].to_vec(),
+			};
+			let clip = Clip::new(0.15, 1.0, 12, 60.0);
+			for looped in [false, true] {
+				let span = Span {
+					voice: 1,
+					from: 0.0,
+					to: 1.0,
+					play: Play {
+						sound_id: "id".into(),
+						gain: 0.37,
+						speed: if looped { 1.25 } else { 1.0 },
+						position: if looped { 0.0 } else { 0.1 },
+						looped,
+						playback_region: None,
+						loop_region: looped.then_some((0.02, 0.12)),
+					},
+				};
+				let mut got_whole = vec![0.0f32; clip.frames * 2];
+				let mut want = vec![0.0f32; clip.frames * 2];
+				let voice = Voice::new(&span, &whole, &clip);
+				voice.mix(&mut got_whole, 0, &clip);
+				let gain = span.play.gain as f32;
+				for frame in voice.from..voice.to {
+					let mut at = voice.position + (clip.time(frame) - span.from) * span.play.speed;
+					if looped {
+						if at >= voice.loop_end {
+							at = voice.loop_start + (at - voice.loop_end) % (voice.loop_end - voice.loop_start);
+						}
+					} else if at >= voice.end {
+						break;
+					}
+					let (l, r) = ref_at(&samples, channels, at * rate as f64);
+					want[frame * 2] += l * gain;
+					want[frame * 2 + 1] += r * gain;
+				}
+				assert!(got_whole.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "ch={channels} rate={rate} looped={looped}");
+				if !looped {
+					let mut got_partial = vec![0.0f32; clip.frames * 2];
+					Voice::new(&span, &partial, &clip).mix(&mut got_partial, 0, &clip);
+					assert!(got_partial.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "partial ch={channels} rate={rate}");
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn partial_window_decode_is_bit_identical_to_whole_decode() {
+	let Some(ffmpeg) = crate::video::find_ffmpeg() else {
+		eprintln!("skipped: no ffmpeg");
+		return;
+	};
+	let onset_info = &include_bytes!("../../../fixtures/sounds/onset_info_44k_mono.mp3")[..];
+	let stereo_mp3 = &include_bytes!("../../../fixtures/sounds/lame_cbr_44k_stereo.mp3")[..];
+	for (name, bytes, windows) in [
+		("two_44k_mono.ogg", TWO, vec![(0, 8_000), (20_000, 32_000), (80_000, 88_200)]),
+		("onset_info_44k_mono.mp3", onset_info, vec![(0, 500), (0, 2_500), (500, 2_500), (44_000, 50_000), (85_000, 91_008)]),
+		("lame_cbr_44k_stereo.mp3", stereo_mp3, vec![(0, 4_000), (500, 4_000), (10_000, 14_976)]),
+	] {
+		let full = decode(&ffmpeg, bytes).unwrap();
+		for (start, end) in windows {
+			let part = decode_window(&ffmpeg, bytes, Some((start, end))).unwrap();
+			assert_eq!((part.rate, part.channels, part.offset), (full.rate, full.channels, start), "{name} [{start}..{end})");
+			let want = &full.samples[start * full.channels..end * full.channels];
+			assert_eq!(part.samples.len(), want.len(), "{name} [{start}..{end}) len");
+			assert!(part.samples.iter().zip(want).all(|(a, b)| a.to_bits() == b.to_bits()), "{name} [{start}..{end}) bit-identical");
+		}
+	}
+}
+
+#[test]
+fn source_cache_reuses_decodes_bounds_memory_and_releases_on_relief() {
+	let Some(ffmpeg) = crate::video::find_ffmpeg() else {
+		eprintln!("skipped: no ffmpeg");
+		return;
+	};
+	// Budget fits TWO (~352 KB) + HALF (~88 KB) = ~440 KB? Set budget to 400 KB so adding HALF evicts TWO.
+	let cache = SourceCache::with_budget(400_000);
+	let a1 = cache.get_or_decode(&ffmpeg, TWO, None).unwrap();
+	let a2 = cache.get_or_decode(&ffmpeg, TWO, Some((1000, 5000))).unwrap();
+	assert!(Arc::ptr_eq(&a1, &a2), "whole cached entry serves any sub-window without re-decoding");
+	assert_eq!(cache.len(), 1);
+	drop((a1, a2));
+	// Adding HALF pushes total past 400 KB: TWO (LRU idle) is evicted.
+	let b = cache.get_or_decode(&ffmpeg, HALF, None).unwrap();
+	assert!(cache.bytes() <= 400_000, "cache stays within budget: {}", cache.bytes());
+	assert_eq!(cache.len(), 1);
+	drop(b);
+	let freed = cache.release_all();
+	assert!(freed > 0 && cache.len() == 0 && cache.bytes() == 0);
+}
+
+#[test]
+fn memory_admission_estimate_counts_heard_assets() {
+	let log = fixture();
+	let clip = Clip::new(0.0, 1.0, 54, 30.0);
+	// Two distinct assets heard in the clip: at least 2 * WHOLE_DECODE_BYTES (8 MB)
+	let est = estimate_bytes(&log, &clip, VideoFormat::Mp4, false);
+	assert!(est >= 2 * WHOLE_DECODE_BYTES, "{est}");
+	assert_eq!(estimate_bytes(&log, &clip, VideoFormat::Mp4, true), 0, "montage needs no audio");
+	assert_eq!(estimate_bytes(&log, &clip, VideoFormat::Gif, false), 0, "gif needs no audio");
+	let empty_log = Log::default();
+	assert_eq!(estimate_bytes(&empty_log, &clip, VideoFormat::Mp4, false), 0);
 }

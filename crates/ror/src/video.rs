@@ -2537,15 +2537,33 @@ pub fn run_with(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 	let pixels = view.width as u64 * view.height as u64 * (view.supersample.max(1) as u64).pow(2);
 	let key = format!("video {} {:?} {}x{}x{} {:?}", job.input, job.playback_file, view.width, view.height, view.supersample, job.format);
 	let input_bytes = crate::budget::file_bytes([Some(std::path::Path::new(&job.input)), job.playback_file.as_deref(), job.map.as_ref().map(|map| std::path::Path::new(&map.file))].into_iter().flatten());
-	let mut admitted = crate::job::admit(renderer, scenes, &format!("video of {}", job.input), key, crate::budget::clip_need(pixels, input_bytes))?;
-	let result = run_admitted(renderer, scenes, job, gpu, early, std::env::var_os("ROR_PROFILE").is_some());
+	// Inspect events.json once (fast tail check skips empty sound logs without parsing or spawning a
+	// thread), so decoded audio sources are counted in memory admission and never parsed twice.
+	let sound_sidecar = crate::audio::inspect_sidecar(job.playback_file.as_deref());
+	let audio_bytes = match &sound_sidecar {
+		Some(Ok((_, log))) if job.times.is_none() && job.fps > 0.0 && job.fps <= 240.0 && job.duration > 0.0 && job.duration.is_finite() && job.speed > 0.0 && job.speed.is_finite() => {
+			let count = ((job.duration / job.speed * job.fps).round() as usize).max(1);
+			crate::audio::estimate_bytes(log, &crate::audio::Clip::new(job.start, job.speed, count, job.fps), job.format, false)
+		}
+		_ => 0,
+	};
+	let mut admitted = crate::job::admit(renderer, scenes, &format!("video of {}", job.input), key, crate::budget::clip_need_with_audio(pixels, input_bytes, audio_bytes))?;
+	let result = run_admitted(renderer, scenes, job, gpu, early, std::env::var_os("ROR_PROFILE").is_some(), sound_sidecar);
 	if result.is_ok() {
 		admitted.finished();
 	}
 	result
 }
 
-fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: Option<&GpuGate>, early: Option<&mut dyn FnMut(&VideoResult)>, profile_frames: bool) -> Result<VideoResult> {
+fn run_admitted(
+	renderer: &Renderer,
+	scenes: &SceneCache,
+	job: &VideoJob,
+	gpu: Option<&GpuGate>,
+	early: Option<&mut dyn FnMut(&VideoResult)>,
+	profile_frames: bool,
+	sound_sidecar: Option<Result<(PathBuf, crate::audio::Log), (PathBuf, String)>>,
+) -> Result<VideoResult> {
 	let started = Instant::now();
 	let mut timings = VideoTimings::default();
 	let mut profile = OutputProfile::default();
@@ -2618,7 +2636,11 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 	// the recording's sounds, mixed and encoded beside the frames (crate::audio): a clip of a playback file
 	// with a sound log beside it. A copy takes them unless its arguments say `-an`
 	let copies_with_sound: Vec<bool> = job.copies.iter().map(|copy| !copy.args.iter().any(|arg| arg == "-an")).collect();
-	let sound = crate::audio::sidecar(job.playback_file.as_deref()).map(|log| {
+	let sound = sound_sidecar.map(|sidecar| {
+		let (log, parsed) = match sidecar {
+			Ok((path, log)) => (path, Ok(log)),
+			Err((path, error)) => (path, Err(error)),
+		};
 		// the clip's codec, then any other its copies take
 		let made = job.copies.iter().zip(&copies_with_sound).filter(|(_, sound)| !copies.is_empty() && **sound);
 		let mut codecs = Vec::new();
@@ -2629,10 +2651,12 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 		}
 		crate::audio::Sound::start(crate::audio::Request {
 			log,
+			parsed: Some(parsed),
 			format,
 			montage: job.times.is_some(),
 			ffmpeg: ffmpeg.clone(),
 			assets: renderer.assets.clone(),
+			cache: Some(scenes.audio_cache()),
 			out: out.clone(),
 			clip: crate::audio::Clip::new(job.start, job.speed, count, job.fps),
 			codecs,
@@ -4189,10 +4213,10 @@ mod tests {
 		};
 
 		let scenes = SceneCache::default();
-		let _dense = run_admitted(&renderer, &scenes, &make_job("dense", None), None, None, false).unwrap();
-		let _sparse_a = run_admitted(&renderer, &scenes, &make_job("sparse-a", Some(vec![0.0, 0.5, 0.9])), None, None, false).unwrap();
-		let _sparse_b = run_admitted(&renderer, &scenes, &make_job("sparse-b", Some(vec![0.0, 0.5, 0.9])), None, None, false).unwrap();
-		let _profiled = run_admitted(&renderer, &scenes, &make_job("profiled", Some(vec![0.0, 0.5, 0.9])), None, None, true).unwrap();
+		let _dense = run_admitted(&renderer, &scenes, &make_job("dense", None), None, None, false, None).unwrap();
+		let _sparse_a = run_admitted(&renderer, &scenes, &make_job("sparse-a", Some(vec![0.0, 0.5, 0.9])), None, None, false, None).unwrap();
+		let _sparse_b = run_admitted(&renderer, &scenes, &make_job("sparse-b", Some(vec![0.0, 0.5, 0.9])), None, None, false, None).unwrap();
+		let _profiled = run_admitted(&renderer, &scenes, &make_job("profiled", Some(vec![0.0, 0.5, 0.9])), None, None, true, None).unwrap();
 
 		// Sparse --times frames must be byte-for-byte identical to the matching dense frames.
 		for (sparse_i, dense_i) in [(0usize, 0usize), (1, 5), (2, 9)] {

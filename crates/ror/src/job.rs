@@ -255,6 +255,8 @@ pub struct SceneCache {
 	maps: Mutex<HashMap<PathBuf, (FileStamp, Arc<scene::load::Document>)>>,
 	/// Videos' inputs ([`crate::video::FixedInput`]) by [`SceneCache::video_key`], the last used last
 	videos: Mutex<Vec<(String, Arc<crate::video::FixedInput>)>>,
+	/// Decoded sound assets kept across clips ([`crate::audio::SourceCache`]), bounded and relieved on memory pressure
+	audio: Arc<crate::audio::SourceCache>,
 	/// The file being loaded into each cache, so jobs missing the same one at once load it once
 	loading: Loading,
 	/// The draws under way, so jobs asking for the same views of a scene at once draw them once
@@ -520,15 +522,26 @@ impl SceneCache {
 		self.drawing.shared.load(std::sync::atomic::Ordering::Relaxed)
 	}
 
+	/// The decoded-sound cache shared by clips running against this `SceneCache`.
+	pub(crate) fn audio_cache(&self) -> Arc<crate::audio::SourceCache> {
+		self.audio.clone()
+	}
+
 	/// Lets go of every video input kept.
 	pub(crate) fn release_video_inputs(&self) {
 		self.videos.lock().clear();
 	}
 
-	/// Lets go of every parsed scene, map, place and video input kept (the jobs holding one keep theirs):
-	/// for a process short of memory, the next job reads its files again.
+	/// Lets go of every decoded sound asset kept; returns the idle bytes freed.
+	pub(crate) fn release_audio(&self) -> u64 {
+		self.audio.release_all()
+	}
+
+	/// Lets go of every parsed scene, map, place, video input and decoded sound kept (the jobs holding
+	/// one keep theirs): for a process short of memory, the next job reads its files again.
 	pub fn release_all(&self) {
 		self.release_video_inputs();
+		self.audio.release_all();
 		self.entries.lock().clear();
 		self.maps.lock().clear();
 		self.places.lock().clear();
@@ -912,7 +925,7 @@ pub(crate) fn admit(renderer: &Renderer, scenes: &SceneCache, what: &str, key: S
 /// commit fell, or the renderer's bytes freed where that is not known.
 pub fn relieve(renderer: &Renderer, scenes: &SceneCache, goal: u64) -> u64 {
 	let before = crate::process_commit();
-	let freed = renderer.relieve(goal);
+	let freed = renderer.relieve(goal).saturating_add(scenes.release_audio());
 	scenes.release_all();
 	crate::release_free_memory();
 	match (before, crate::process_commit()) {

@@ -219,6 +219,12 @@ pub fn clip_need(pixels: u64, input_bytes: u64) -> Need {
 	}
 }
 
+/// [`clip_need`] with decoded sound sources added: PCM f32 stays in system RAM (both resident and
+/// committed).
+pub(crate) fn clip_need_with_audio(pixels: u64, input_bytes: u64, audio_bytes: u64) -> Need {
+	clip_need(pixels, input_bytes).add(Need { resident: audio_bytes, commit: audio_bytes })
+}
+
 /// A guess at a still job's need from its views' pixels and its input files' bytes. Measured as
 /// [`clip_need`]'s: a model's four 1024² stills 94-112 MB resident, 297-325 MB committed; a map's
 /// 32 views at 1080p peaked at 1.7 GB of commit (views draw eight at a time). The guess for the model:
@@ -1055,6 +1061,9 @@ mod tests {
 		// and both cover what one took alone (2026-11-02: 319 MB resident, 1069 MB committed at most)
 		let clip = clip_need(2560 * 1440, 20 << 10);
 		assert!(clip.resident < clip.commit / 2 && clip.resident > 319 << 20 && clip.commit > 1069 << 20, "{clip:?}");
+		let with_audio = clip_need_with_audio(2560 * 1440, 20 << 10, 64 << 20);
+		assert_eq!(with_audio.resident, clip.resident + (64 << 20));
+		assert_eq!(with_audio.commit, clip.commit + (64 << 20));
 	}
 
 	#[test]
