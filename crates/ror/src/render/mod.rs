@@ -582,6 +582,21 @@ struct BloomUniform {
 /// the fog off still leaves the default fog: x 0.0009 60 studs away, 2 of 255 on black at +2 EV.
 const FOG_END_LIMIT: f32 = 100000.0;
 
+/// How many studs further than its centre a see-through part (and its decals) sorts among what blends:
+/// in a Roblox client (part-sort-back) a half-transparent plate draws over a particle square at the
+/// same spot only once more than 0.09-0.11 studs nearer, and over a half-clear SurfaceGui of ZOffset z
+/// only once nearer than the face by more than z + 0.01-0.03 (a particle or a Beam by z - 0.08), alike
+/// at 20, 40 and 80 studs, for ZOffset -2, 0 and 3 and Transparency 0.2 and 0.5; a thick part counts
+/// from its centre, not its near face.
+pub(crate) const PART_SORT_BACK: f32 = 0.10;
+
+/// A MeshPart's InitialSize axis this thin or thinner is a flat mesh's: drawn flat, the mesh's own
+/// depth not stretched to the part's Size (a Roblox client, mesh-flat-axis: a game's quad mesh, its
+/// corners 1.3e-6 studs either side of its plane, on a part 100 studs deep draws flat with its decal as
+/// on a thin plate, where stretching by Size / InitialSize tipped it 45 degrees and smeared the decal;
+/// quads 2e-5 studs deep and more are stretched alike in both).
+const MESH_FLAT_EXTENT: f32 = 1e-5;
+
 /// How the sun's shadow maps are drawn at a graphics quality (notes/render.md "Shadows"): what of them
 /// changes with the level. `SUN_SHADOWS` is quality 21's; a view at a lower level (`ViewRequest::quality`)
 /// draws 21's cascades to its own reach (crate::quality::Quality::sun_shadows: [`view_sun_cascades`]).
@@ -1568,6 +1583,7 @@ fn effect_hash(scene: &Scene) -> (u64, HashMap<String, String>, usize) {
 	scene.particles.len().hash(&mut hasher);
 	for emitter in &scene.particles {
 		hash_uri(emitter.texture.as_deref(), &mut hasher);
+		emitter.first_pack.hash(&mut hasher);
 	}
 	scene.beams.len().hash(&mut hasher);
 	for beam in &scene.beams {
@@ -1637,6 +1653,7 @@ struct Defaults {
 	empty_moments: wgpu::TextureView,
 	/// A one-layer array: no local light shadow maps
 	empty_light_shadows: wgpu::TextureView,
+	empty_light_moments: wgpu::TextureView,
 	/// One identity matrix: no local light shadow faces
 	no_light_matrices: wgpu::Buffer,
 	/// A view's light clusters when it sorts none ([`light_clusters`])
@@ -2021,6 +2038,24 @@ fn hidden_effects(scene: &Scene, effects: &[(usize, (Vec3, Vec3))], camera: &Cam
 	effects.iter().filter(|(_, bounds)| !culler.visible(*bounds)).map(|(index, _)| *index).collect()
 }
 
+/// The draws of each depth-of-field layer (`steps`, the far blur's step it holds), of `count` draws that blend whose
+/// far blur rounds to `far_steps` (0 past its end): those of its step, in blend order, found in one pass over them.
+fn layer_draws(far_steps: &[u8], count: usize, steps: &[u8]) -> Vec<Vec<usize>> {
+	let mut layer_of = [usize::MAX; 256];
+	for (layer, step) in steps.iter().enumerate() {
+		layer_of[*step as usize] = layer;
+	}
+	let mut draws: Vec<Vec<usize>> = vec![Vec::new(); steps.len()];
+	if !steps.is_empty() {
+		for index in 0..count {
+			if let Some(layer) = draws.get_mut(layer_of[far_steps.get(index).copied().unwrap_or(0) as usize]) {
+				layer.push(index);
+			}
+		}
+	}
+	draws
+}
+
 /// The blend order cut into runs (`legacy[i]`: whether its i-th draw is a legacy effect's): what blends up
 /// to the first legacy effect (drawn with the scene, perhaps nothing), then each run of legacy effects and
 /// each run of what blends after one, in order.
@@ -2042,6 +2077,7 @@ struct PendingShadows {
 	key: Vec<u8>,
 	maps: shadow_reuse::Maps,
 	texture: wgpu::Texture,
+	moments_texture: Option<wgpu::Texture>,
 }
 
 /// What a frame bind group gives the shader of local lights: a view's lights, their shadow maps
@@ -2049,6 +2085,7 @@ struct PendingShadows {
 struct LightBindings<'a> {
 	lights: &'a wgpu::Buffer,
 	shadow_maps: &'a wgpu::TextureView,
+	shadow_moments: &'a wgpu::TextureView,
 	shadow_matrices: &'a wgpu::Buffer,
 	/// Their voxels baked for the view ([`voxel_field`])
 	voxel_field: &'a wgpu::TextureView,
@@ -2156,13 +2193,10 @@ const LIGHT_GRID_OPEN: f32 = 0.986;
 
 /// The light grid's voxels as a 3D texture (RG8: the sky's visibility, the sun's light where its shadow maps are not
 /// drawn or 1; X fastest, then Y, then Z), sampled trilinearly, in a texture `make` gives (a render's lease's, or a
-/// new one).
-fn light_grid_texture(gpu: &Gpu, make: impl FnOnce(&wgpu::TextureDescriptor) -> wgpu::Texture, dims: [u32; 3], values: &[u8], sun: Option<&[u8]>) -> wgpu::TextureView {
+/// new one). With `from` (a texture holding the grid a state was updated from and the box of voxels whose values may
+/// differ: lightgrid::Change) that texture is copied on the GPU and only the voxels in the box written over it.
+fn light_grid_texture(gpu: &Gpu, make: impl FnOnce(&wgpu::TextureDescriptor) -> wgpu::Texture, dims: [u32; 3], values: &[u8], sun: Option<&[u8]>, from: Option<(&wgpu::Texture, [usize; 3], [usize; 3])>) -> wgpu::TextureView {
 	let size = wgpu::Extent3d { width: dims[0], height: dims[1], depth_or_array_layers: dims[2] };
-	let texels: Vec<u8> = match sun {
-		Some(sun) => values.iter().zip(sun).flat_map(|(&sky, &sun)| [sky, sun]).collect(),
-		None => values.iter().flat_map(|&sky| [sky, 255]).collect(),
-	};
 	let texture = make(&wgpu::TextureDescriptor {
 		label: Some("light grid"),
 		size,
@@ -2170,15 +2204,36 @@ fn light_grid_texture(gpu: &Gpu, make: impl FnOnce(&wgpu::TextureDescriptor) -> 
 		sample_count: 1,
 		dimension: wgpu::TextureDimension::D3,
 		format: wgpu::TextureFormat::Rg8Unorm,
-		usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+		usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
 		view_formats: &[],
 	});
-	gpu.queue.write_texture(
-		texture.as_image_copy(),
-		&texels,
-		wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(dims[0] * 2), rows_per_image: Some(dims[1]) },
-		size,
-	);
+	let texel = |index: usize| [values[index], sun.map_or(255, |sun| sun[index])];
+	let (min, max) = match from {
+		Some((from, min, max)) => {
+			// (submitted before the voxels are written: a queue's writes go before the next submission's commands)
+			let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("light grid kept") });
+			encoder.copy_texture_to_texture(from.as_image_copy(), texture.as_image_copy(), size);
+			gpu.queue.submit([encoder.finish()]);
+			(min, max)
+		}
+		None => ([0; 3], dims.map(|n| n as usize)),
+	};
+	if (0..3).all(|axis| min[axis] < max[axis]) {
+		let [nx, ny, _] = dims.map(|n| n as usize);
+		let mut texels = Vec::with_capacity((max[0] - min[0]) * (max[1] - min[1]) * (max[2] - min[2]) * 2);
+		for z in min[2]..max[2] {
+			for y in min[1]..max[1] {
+				let row = nx * (y + ny * z);
+				texels.extend((row + min[0]..row + max[0]).flat_map(texel));
+			}
+		}
+		gpu.queue.write_texture(
+			wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d { x: min[0] as u32, y: min[1] as u32, z: min[2] as u32 }, aspect: wgpu::TextureAspect::All },
+			&texels,
+			wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((max[0] - min[0]) as u32 * 2), rows_per_image: Some((max[1] - min[1]) as u32) },
+			wgpu::Extent3d { width: (max[0] - min[0]) as u32, height: (max[1] - min[1]) as u32, depth_or_array_layers: (max[2] - min[2]) as u32 },
+		);
+	}
 	texture.create_view(&Default::default())
 }
 
@@ -2210,6 +2265,9 @@ fn light_shadow_size(lights: usize) -> u32 {
 }
 /// Each face's field of view: wider than 90° so the filter taps around a face's edge stay on it.
 const LIGHT_SHADOW_FOV: f32 = 100.0;
+/// A SurfaceLight's six faces' near plane, of the way from its shadow's point to the face (shadow_light;
+/// lights.wgsl `surface_light_shadow` reads its depth with it): just short of 1 / √3.
+const SIX_FACES_NEAR: f32 = 0.99 / 1.732_050_8;
 /// From this distance to the camera surfaces take local light from the lights' voxels alone, which
 /// no part shadows (light-far; common.wgsl LOCAL_LIGHT_FAR_END): a light whose reach lies wholly
 /// beyond it needs no shadow maps.
@@ -2304,7 +2362,7 @@ fn light_shadow_matrices_at(light: &ShadowLight) -> [Mat4; 6] {
 		let projection = Mat4::perspective_rh(2.0 * light.aim.w.atan(), 1.0, light.near, light.reach.max(light.near + 0.1));
 		return [projection * Mat4::look_at_rh(light.origin, light.origin + direction, up); 6];
 	}
-	let projection = Mat4::perspective_rh(LIGHT_SHADOW_FOV.to_radians(), 1.0, 0.05, light.reach.max(0.1));
+	let projection = Mat4::perspective_rh(LIGHT_SHADOW_FOV.to_radians(), 1.0, light.near, light.reach.max(light.near + 0.1));
 	let faces = [(Vec3::X, Vec3::Y), (Vec3::NEG_X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::NEG_Y, Vec3::Z), (Vec3::Z, Vec3::Y), (Vec3::NEG_Z, Vec3::Y)];
 	let position = light.origin;
 	faces.map(|(direction, up)| projection * Mat4::look_at_rh(position, position + direction, up))
@@ -2344,8 +2402,12 @@ fn light_data(light: &crate::scene::Light) -> LightData {
 		// longer side; past 120 degrees as if at 90 (light-surface-rect, -apex: a slab's shadow edge
 		// puts the point 3.46 / 2.00 / 1.70 / 1.39 behind a 4-stud face at Angle 60 / 90 / 100 / 110,
 		// 1.14 at 120 (light-shadows surface), 2.00 at 130, 140, 150, 170 and 180, also on a carrier 3
-		// studs thick; 4.1 behind 8 x 2, 2 x 8 and 8 x 8 faces at 90, 4.0 at 180)
-		let angle = if light.angle > 120.0 { 90.0 } else { light.angle.max(1.0) };
+		// studs thick; 4.1 behind 8 x 2, 2 x 8 and 8 x 8 faces at 90, 4.0 at 180), no narrower than 10
+		// degrees: a narrower face's shadow is not nearly parallel (a Roblox client, 0.748: the sides of
+		// blocks before 8-100-stud faces of Angle 0 lit from the edge facing the light by as far into its
+		// shadow as that apex puts them, lights.wgsl `surface_light_shadow`; the depth its variance floor
+		// grows with, surface_light_through_width, takes the same 10 degrees)
+		let angle = if light.angle > 120.0 { 90.0 } else { light.angle.max(10.0) };
 		apex = right[3].max(up[3]) / (angle * 0.5).to_radians().tan();
 		// up to 120 degrees what it lights lies in that frustum: one face aimed down it, a little wider
 		// for the filter's taps, keeps Studio's crisp narrow shadows (light-surface-apex-small: Angle 0-60,
@@ -2381,8 +2443,12 @@ fn shadow_light(light: &LightData) -> ShadowLight {
 	let origin = Vec3::new(light.position[0], light.position[1], light.position[2]) - direction * light.shadow[2];
 	// nothing behind the face casts (fixtures/local-lights.luau "carriers": an opaque carrier, or a plate
 	// between the face and this point, shadows nothing in a Roblox client): the aimed face's near plane
-	// lies on the face, six faces cut it in the shadow pass (ShadowLight::clip_plane)
-	let near = light.shadow[2].max(0.05);
+	// lies on the face, six faces cut it in the shadow pass (ShadowLight::clip_plane). What lies before
+	// the face is at least 1 / √3 of the way to it along the axis of the face it falls in, which is
+	// its depth there: six faces' near plane sits just short of that (a point light's at 0.05), where
+	// at 0.05 the depth of a board 75 studs out came back to within 0.007 studs alone, and the variance
+	// of its far side (lights.wgsl `surface_light_shadow`) flickered by 2 of 255
+	let near = if light.extra[2] > 0.0 { light.shadow[2].max(0.05) } else { (light.shadow[2] * SIX_FACES_NEAR).max(0.05) };
 	ShadowLight { origin, reach: light.color[3] + light.shadow[2], aim: Vec4::from((direction, light.extra[2])), near, face: light.shadow[2] }
 }
 
@@ -2583,6 +2649,18 @@ impl Renderer {
 				view_formats: &[],
 			})
 			.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+		let empty_light_moments = device
+			.create_texture(&wgpu::TextureDescriptor {
+				label: Some("no light moments"),
+				size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: wgpu::TextureDimension::D2,
+				format: SUN_MOMENTS_FORMAT,
+				usage: wgpu::TextureUsages::TEXTURE_BINDING,
+				view_formats: &[],
+			})
+			.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
 		let no_bloom = device
 			.create_texture(&wgpu::TextureDescriptor {
 				label: Some("no bloom"),
@@ -2627,13 +2705,14 @@ impl Renderer {
 			empty_shadow,
 			empty_moments,
 			empty_light_shadows,
+			empty_light_moments,
 			no_light_matrices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
 				label: Some("no light shadow matrices"),
 				contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array_2d()),
 				usage: wgpu::BufferUsages::STORAGE,
 			}),
 			no_light_clusters: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("no light clusters"), contents: &[0; 16], usage: wgpu::BufferUsages::STORAGE }),
-			no_light_grid: light_grid_texture(&gpu, |desc| gpu.device.create_texture(desc), [1, 1, 1], &[255], None),
+			no_light_grid: light_grid_texture(&gpu, |desc| gpu.device.create_texture(desc), [1, 1, 1], &[255], None, None),
 			no_clouds: clouds::empty(&gpu),
 			cloud_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
 				label: Some("clouds"),
@@ -4134,9 +4213,10 @@ impl Renderer {
 			Geometry::CornerWedge => (primitive(Primitive::CornerWedge), Affine3A::from_scale(size), false),
 			Geometry::MeshPart { mesh, initial_size, .. } => {
 				// the mesh's own origin at the part, scaled by Size / InitialSize; an absent InitialSize
-				// counts as (1, 1, 1) (mesh-origin; notes/mesh.md "Placement in Studio")
+				// counts as (1, 1, 1) (mesh-origin; notes/mesh.md "Placement in Studio"), and so does an
+				// axis of a flat mesh no deeper than MESH_FLAT_EXTENT
 				let gpu_mesh = self.load_mesh(mesh)?;
-				let reference = Vec3::select(initial_size.cmpgt(Vec3::splat(1e-6)), *initial_size, Vec3::ONE);
+				let reference = Vec3::select(initial_size.cmpgt(Vec3::splat(MESH_FLAT_EXTENT)), *initial_size, Vec3::ONE);
 				(gpu_mesh, Affine3A::from_scale(size / reference), true)
 			}
 			Geometry::Union { asset, mesh_data, initial_size, .. } => {
@@ -4212,7 +4292,7 @@ impl Renderer {
 			.parts
 			.iter()
 			.flat_map(|part| part.decals.iter().map(|decal| transcode::image_key(&decal.texture)))
-			.chain(scene.particles.iter().filter_map(|emitter| emitter.texture.as_deref().map(transcode::image_key)))
+			.chain(scene.particles.iter().filter_map(transcode::emitter_key))
 			.collect::<std::collections::HashSet<_>>()
 			.into_iter()
 			.collect();
@@ -4391,10 +4471,8 @@ impl Renderer {
 			let uris: std::collections::HashSet<String> = scene
 				.particles
 				.iter()
-				.filter_map(|emitter| emitter.texture.as_deref())
-				.chain(scene.beams.iter().filter_map(|beam| beam.texture.as_deref()))
-				.chain(scene.trails.iter().filter_map(|trail| trail.texture.as_deref()))
-				.map(transcode::image_key)
+				.filter_map(transcode::emitter_key)
+				.chain(scene.beams.iter().filter_map(|beam| beam.texture.as_deref()).chain(scene.trails.iter().filter_map(|trail| trail.texture.as_deref())).map(transcode::image_key))
 				.collect();
 			// those already loaded found here, the rest loaded together (a clip's frames find them all)
 			let mut found: Vec<(String, Arc<GpuTexture>)> = Vec::new();
@@ -4644,7 +4722,9 @@ impl Renderer {
 				}
 			}
 		}
-		self.materials.lock().retain(|_, material| material.strong_count() > 0);
+		if clip.is_none() || self.materials.lock().len() > 2048 {
+			self.materials.lock().retain(|_, material| material.strong_count() > 0);
+		}
 		if profile {
 			eprintln!("profile: textures {:.1} ms", phase.elapsed().as_secs_f64() * 1000.0);
 		}
@@ -4765,7 +4845,7 @@ impl Renderer {
 		// floor fully without them)
 		self.memory_checkpoint("parts prepared");
 		let light_grid_start = Instant::now();
-		let grid = (scene.environment.global_shadows && light_grid_enabled()).then(|| self.light_grid(scene, lease, grid_sun_for(scene, views, bounds))).flatten();
+		let grid = (scene.environment.global_shadows && light_grid_enabled()).then(|| self.light_grid(scene, lease, grid_sun_for(scene, views, bounds), clip.is_some())).flatten();
 		self.memory_checkpoint("light grid");
 		stats.light_grid_ms = light_grid_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -4837,7 +4917,7 @@ impl Renderer {
 		if wanted.is_none() || *sun == wanted {
 			return geometry;
 		}
-		match self.light_grid(scene, lease, wanted) {
+		match self.light_grid(scene, lease, wanted, false) {
 			Some(grid) => Arc::new(geometry.with_grid(&grid)),
 			None => geometry,
 		}
@@ -4846,33 +4926,52 @@ impl Renderer {
 	/// The light grid (`lightgrid::build`), kept by the parts that fill it: a clip whose moving parts
 	/// do not fill it (meshes, invisible or shadowless parts) builds it once. A scene following one
 	/// with as many fillers (a clip's next frame, its limbs moved) is updated from that one's grid
-	/// where they differ (`lightgrid::build_from`, exactly the grid built anew); a scene's first grid
-	/// keeps only what tells the next one so.
-	fn light_grid(&self, scene: &Scene, lease: &reuse::Lease, sun: Option<Vec3>) -> Option<Arc<prepared::PreparedGrid>> {
+	/// where they differ (`lightgrid::build_from`, exactly the grid built anew), and drawn as that grid
+	/// was where none of its voxels changed, else from a copy of its texture with the voxels that changed
+	/// written over it. A scene's first grid keeps only what tells the next one so, a clip's (`clip`) what
+	/// updates it.
+	fn light_grid(&self, scene: &Scene, lease: &reuse::Lease, sun: Option<Vec3>, clip: bool) -> Option<Arc<prepared::PreparedGrid>> {
 		let key = lightgrid::key(scene, sun);
 		if let Some(grid) = self.preparations.grid(&key) {
 			return Some(grid);
 		}
-		let previous = self.preparations.take_grid_state(lightgrid::filler_count(scene));
+		let (previous, drawn) = self.preparations.take_grid_state(lightgrid::filler_count(scene)).unzip();
 		let moving = previous.is_some();
-		let mut state = lightgrid::build_from(scene, previous, moving, sun)?;
+		let mut state = lightgrid::build_from(scene, previous, moving || clip, sun)?;
 		let dims = [state.dims[0] as u32, state.dims[1] as u32, state.dims[2] as u32];
 		let size = Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32) * lightgrid::VOXEL;
-		let mut texture = None;
-		let view = light_grid_texture(&self.gpu, |desc| {
-			let made = lease.texture(desc);
-			texture = Some(made.clone());
-			made
-		}, dims, &state.values, state.sun.as_deref());
-		let prepared = Arc::new(prepared::PreparedGrid { texture: texture?, view, origin: state.origin, size, sun: state.sun.as_ref().and(sun), bytes: state.values.len() as u64 * 2 });
-		// a moving scene's grid is drawn once: its texture goes back to the pool with the lease
+		let carried = state.sun.as_ref().and(sun);
+		// (the grid drawn from the state this one was updated from holds its values outside the change)
+		let drawn = drawn.flatten().filter(|drawn| drawn.sun == carried && state.change != lightgrid::Change::Anew);
+		let prepared = match drawn {
+			Some(drawn) if state.change.none() => drawn,
+			drawn => {
+				let from = match (&drawn, state.change) {
+					(Some(drawn), lightgrid::Change::Within { min, max }) => Some((&drawn.texture, min, max)),
+					_ => None,
+				};
+				let mut texture = None;
+				let view = light_grid_texture(&self.gpu, |desc| {
+					let made = lease.texture(desc);
+					texture = Some(made.clone());
+					made
+				}, dims, &state.values, state.sun.as_deref(), from);
+				Arc::new(prepared::PreparedGrid { texture: texture?, view, origin: state.origin, size, sun: carried, bytes: state.values.len() as u64 * 2 })
+			}
+		};
+		// a moving scene's grid is not kept by its parts
 		if !moving && self.preparations.keep_grid(key, prepared.clone()) {
 			lease.hand_out(&prepared.texture);
 		}
 		if !state.kept() {
 			state.forget();
 		}
-		self.preparations.keep_grid_state(state);
+		// one kept to update holds the grid drawn from it, out of the lease's pool: the next grid starts from its texture
+		let drawn = state.kept().then(|| {
+			lease.hand_out(&prepared.texture);
+			prepared.clone()
+		});
+		self.preparations.keep_grid_state(state, drawn);
 		Some(prepared)
 	}
 
@@ -5427,12 +5526,13 @@ impl Renderer {
 	/// below the shadow cut in Transparency (light-shadows, light-transparency), and of them only what reaches the
 	/// light's sphere and the face's view.
 	#[allow(clippy::too_many_arguments)]
-	fn render_light_shadow_maps(&self, prepared: &Prepared, lights: &[ShadowLight], size: u32, groups: &residency::ViewGroups, lease: &reuse::Lease, profile: &profile::Profile, encoder: &mut wgpu::CommandEncoder, publish: &mut Vec<PendingShadows>) -> wgpu::TextureView {
+	fn render_light_shadow_maps(&self, prepared: &Prepared, lights: &[ShadowLight], size: u32, groups: &residency::ViewGroups, lease: &reuse::Lease, profile: &profile::Profile, encoder: &mut wgpu::CommandEncoder, publish: &mut Vec<PendingShadows>) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
 		let key = shadow_reuse::local_key(lights, size);
 		if prepared.immutable && let Some(maps) = self.shadows.get(prepared.casters(), &key, &self.reuse) {
 			let view = maps.view.clone();
+			let moments = maps.moments.clone();
 			lease.hold(maps);
-			return view;
+			return (view, moments);
 		}
 		let keep = prepared.immutable && self.shadows.repeated(prepared.casters(), &key);
 		let matrices: Vec<Mat4> = lights.iter().flat_map(light_shadow_matrices_at).collect();
@@ -5546,10 +5646,123 @@ impl Renderer {
 			}
 		}
 		let view = texture.create_view(&wgpu::TextureViewDescriptor { label: Some("light shadow maps"), dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+		let moment_layers: u32 = lights.iter().filter(|shadow| shadow.face > 0.0).map(|shadow| if shadow.aim.w > 0.0 { 1 } else { 6 }).sum();
+		let (moments_view, moments_texture, moments_bytes) = if moment_layers > 0 {
+			let moments_desc = wgpu::TextureDescriptor {
+				label: Some("surface shadow moments"),
+				size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: moment_layers },
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: wgpu::TextureDimension::D2,
+				format: SUN_MOMENTS_FORMAT,
+				usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+				view_formats: &[],
+			};
+			let moments_tex = if keep { lease.kept(&moments_desc) } else { lease.scratch(&moments_desc) };
+			let rows_desc = wgpu::TextureDescriptor {
+				label: Some("surface shadow rows"),
+				size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: wgpu::TextureDimension::D2,
+				format: SUN_MOMENTS_FORMAT,
+				usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+				view_formats: &[],
+			};
+			let rows_tex = lease.scratch(&rows_desc);
+			let rows_view = rows_tex.create_view(&Default::default());
+			let reach = (4.0 * size as f32 / 1024.0).round().max(1.0);
+			let device = &self.gpu.device;
+			let mut next_moment_layer = 0u32;
+			for (light_index, shadow) in lights.iter().enumerate() {
+				if shadow.face <= 0.0 {
+					continue;
+				}
+				let aimed = shadow.aim.w > 0.0;
+				let near = shadow.near;
+				let far = shadow.reach.max(near + 0.1);
+				let face_count = if aimed { 1 } else { 6 };
+				for face in 0..face_count {
+					let layer = (light_index * 6 + face) as u32;
+					let moment_layer = next_moment_layer;
+					next_moment_layer += 1;
+					let uniform = SunBlurUniform {
+						params: [near, far, reach, layer as f32],
+						depth: [0.0; 4],
+						region: [size as f32, 0.0, 0.0, 0.0],
+						place: [0.0; 4],
+					};
+					let uniform_buffer = lease.buffer("surface shadow blur", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&uniform));
+					let rows_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+						label: Some("surface shadow rows"),
+						layout: &self.pipelines.surface_shadow_rows_layout,
+						entries: &[
+							wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() },
+							wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&view) },
+						],
+					});
+					{
+						let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+							label: Some("surface shadow rows"),
+							color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+								view: &rows_view,
+								depth_slice: None,
+								resolve_target: None,
+								ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+							})],
+							depth_stencil_attachment: None,
+							timestamp_writes: profile.pass("surface shadow rows"),
+							occlusion_query_set: None,
+						});
+						pass.set_pipeline(self.pipelines.get(Key::SurfaceShadowRows));
+						pass.set_bind_group(0, &rows_group, &[]);
+						pass.draw(0..3, 0..1);
+					}
+					let cols_target = moments_tex.create_view(&wgpu::TextureViewDescriptor {
+						label: Some("surface shadow moments layer"),
+						dimension: Some(wgpu::TextureViewDimension::D2),
+						base_array_layer: moment_layer,
+						array_layer_count: Some(1),
+						..Default::default()
+					});
+					let cols_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+						label: Some("surface shadow cols"),
+						layout: &self.pipelines.sun_blur_layout,
+						entries: &[
+							wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() },
+							wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&rows_view) },
+						],
+					});
+					{
+						let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+							label: Some("surface shadow cols"),
+							color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+								view: &cols_target,
+								depth_slice: None,
+								resolve_target: None,
+								ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+							})],
+							depth_stencil_attachment: None,
+							timestamp_writes: profile.pass("surface shadow cols"),
+							occlusion_query_set: None,
+						});
+						pass.set_pipeline(self.pipelines.get(Key::SurfaceShadowCols));
+						pass.set_bind_group(0, &cols_group, &[]);
+						pass.draw(0..3, 0..1);
+					}
+				}
+			}
+			let m_view = moments_tex.create_view(&wgpu::TextureViewDescriptor { label: Some("surface shadow moments"), dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+			let m_bytes = size as u64 * size as u64 * moment_layers as u64 * SUN_MOMENTS_FORMAT.block_copy_size(None).unwrap() as u64;
+			(Some(m_view), Some(moments_tex), m_bytes)
+		} else {
+			(None, None, 0)
+		};
 		if keep {
-			publish.push(PendingShadows { key, maps: shadow_reuse::Maps { view: view.clone(), places: Vec::new(), bytes: size as u64 * size as u64 * layers as u64 * SHADOW_FORMAT.block_copy_size(Some(wgpu::TextureAspect::DepthOnly)).unwrap() as u64 }, texture });
+			let depth_bytes = size as u64 * size as u64 * layers as u64 * SHADOW_FORMAT.block_copy_size(Some(wgpu::TextureAspect::DepthOnly)).unwrap() as u64;
+			publish.push(PendingShadows { key, maps: shadow_reuse::Maps { view: view.clone(), moments: moments_view.clone(), places: Vec::new(), bytes: depth_bytes + moments_bytes }, texture, moments_texture });
 		}
-		view
+		(view, moments_view)
 	}
 
 	/// The draws among `casters` whose colour map's alpha cuts their shadow, each with its material's
@@ -5774,7 +5987,7 @@ impl Renderer {
 			}
 		}
 		if keep {
-			publish.push(PendingShadows { key, maps: shadow_reuse::Maps { view: atlas.clone(), places: places.clone(), bytes: width as u64 * height as u64 * SUN_MOMENTS_FORMAT.block_copy_size(None).unwrap() as u64 }, texture: atlas_texture });
+			publish.push(PendingShadows { key, maps: shadow_reuse::Maps { view: atlas.clone(), moments: None, places: places.clone(), bytes: width as u64 * height as u64 * SUN_MOMENTS_FORMAT.block_copy_size(None).unwrap() as u64 }, texture: atlas_texture, moments_texture: None });
 		}
 		(atlas, places)
 	}
@@ -5799,7 +6012,7 @@ impl Renderer {
 
 	/// Local light bindings for passes that shade nothing.
 	fn no_light_bindings<'a>(&'a self, prepared: &'a Prepared) -> LightBindings<'a> {
-		LightBindings { lights: &prepared.no_lights, shadow_maps: &self.defaults.empty_light_shadows, shadow_matrices: &self.defaults.no_light_matrices, voxel_field: &self.defaults.no_voxel_field, clusters: &self.defaults.no_light_clusters }
+		LightBindings { lights: &prepared.no_lights, shadow_maps: &self.defaults.empty_light_shadows, shadow_moments: &self.defaults.empty_light_moments, shadow_matrices: &self.defaults.no_light_matrices, voxel_field: &self.defaults.no_voxel_field, clusters: &self.defaults.no_light_clusters }
 	}
 
 	fn frame_bind_group(&self, prepared: &Prepared, frame_buffer: &wgpu::Buffer, lights: &LightBindings, shadow: &wgpu::TextureView, scene_depth: &wgpu::TextureView, occlusion: &wgpu::TextureView, scene_color: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -5841,6 +6054,7 @@ impl Renderer {
 				wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&prepared.environment.faded) },
 				wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(lights.voxel_field) },
 				wgpu::BindGroupEntry { binding: 20, resource: lights.clusters.as_entire_binding() },
+				wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(lights.shadow_moments) },
 			],
 		})
 	}
@@ -5944,12 +6158,20 @@ impl Renderer {
 		// order, an orbit around a lit place drew every light's six faces again every frame
 		shadowed.sort_by_key(|&index| places[index]);
 		let mut shadow_lights: Vec<ShadowLight> = Vec::with_capacity(shadowed.len());
+		let mut surface_moment_layer = 0u32;
 		for index in shadowed {
 			let light = &mut lights[index];
 			light.shadow[0] = (shadow_lights.len() * 6) as f32;
 			light.shadow[3] = shadow_size as f32;
 			// from behind a SurfaceLight's face (light_data)
-			shadow_lights.push(shadow_light(light));
+			let sl = shadow_light(light);
+			if sl.face > 0.0 {
+				light.extra[3] = surface_moment_layer as f32;
+				surface_moment_layer += if sl.aim.w > 0.0 { 1 } else { 6 };
+			} else {
+				light.extra[3] = -1.0;
+			}
+			shadow_lights.push(sl);
 		}
 		let shadow_matrices: Vec<Mat4> = shadow_lights.iter().flat_map(light_shadow_matrices_at).collect();
 		let lights_buffer = (!lights.is_empty()).then(|| lease.buffer("lights", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&lights)));
@@ -6078,8 +6300,8 @@ impl Renderer {
 		// the effects this view shows (the particles' notes kept for where they were made before)
 		let mut particle_missing = Vec::new();
 		let particle_view = self.particle_geometry(scene, &prepared.particles, &camera, width as f32 / height as f32, quality.particle_rate, &mut particle_missing, lease);
-		let beam_view = self.beam_geometry(scene, &camera, lease);
-		let trail_view = self.trail_geometry(scene, &camera, lease);
+		let beam_view = self.beam_geometry(scene, &camera, width as f32 / height as f32, lease);
+		let trail_view = self.trail_geometry(scene, &camera, width as f32 / height as f32, lease);
 		// emitters and beams that ZOffset brings in front of what hides them where they stand are dropped by
 		// a Roblox client's occlusion culling, which tests where they stand (`fixtures/draw-order.luau`
 		// "cull", "cull2": a beam and a square 36 studs out with ZOffset 10 behind a 10 x 10 block at 30, head-on
@@ -6087,12 +6309,40 @@ impl Renderer {
 		// out in front of it, they show; notes/occlusion.md)
 		let (hidden_emitters, hidden_beams) = {
 			let aspect = width as f32 / height as f32;
-			let emitters: Vec<(usize, (Vec3, Vec3))> = particle_view.draws.iter().filter(|draw| scene.particles[draw.emitter].z_offset > 0.0).filter_map(|draw| particles_box(prepared.particles.of(draw.emitter)).map(|bounds| (draw.emitter, bounds))).collect();
-			let beams: Vec<(usize, (Vec3, Vec3))> = beam_view.draws.iter().filter(|draw| scene.beams[draw.beam].z_offset > 0.0).map(|draw| (draw.beam, beam_box(&scene.beams[draw.beam]))).collect();
-			let load = |parts: &[Arc<Part>]| self.load_cost_meshes(parts);
-			let hidden_emitters = hidden_effects(scene, &emitters, &camera, aspect, load);
-			let hidden_beams = hidden_effects(scene, &beams, &camera, aspect, load);
-			(hidden_emitters, hidden_beams)
+			let mut combined: Vec<(usize, (Vec3, Vec3))> = Vec::new();
+			let emitter_count = {
+				for draw in &particle_view.draws {
+					if scene.particles[draw.emitter].z_offset > 0.0
+						&& let Some(bounds) = particles_box(prepared.particles.of(draw.emitter))
+					{
+						combined.push((draw.emitter, bounds));
+					}
+				}
+				combined.len()
+			};
+			for draw in &beam_view.draws {
+				if scene.beams[draw.beam].z_offset > 0.0 {
+					combined.push((draw.beam, beam_box(&scene.beams[draw.beam])));
+				}
+			}
+			if combined.is_empty() {
+				(Vec::new(), Vec::new())
+			} else {
+				// Tag each entry by position so emitters and beams share ONE part scan, ONE mesh-stat
+				// lookup and ONE CPU occlusion rasterisation instead of running twice per frame.
+				let tagged: Vec<(usize, (Vec3, Vec3))> = combined.iter().enumerate().map(|(pos, &(_, bounds))| (pos, bounds)).collect();
+				let hidden = hidden_effects(scene, &tagged, &camera, aspect, |parts| self.load_cost_meshes(parts));
+				let mut hidden_emitters = Vec::new();
+				let mut hidden_beams = Vec::new();
+				for pos in hidden {
+					if pos < emitter_count {
+						hidden_emitters.push(combined[pos].0);
+					} else {
+						hidden_beams.push(combined[pos].0);
+					}
+				}
+				(hidden_emitters, hidden_beams)
+			}
 		};
 		// the lights' voxels where those with LightInfluence read them, baked once (voxel_field), as far
 		// from the camera as they take any (VOXEL_LIGHT_REACH)
@@ -6122,7 +6372,8 @@ impl Renderer {
 		});
 		let light_bindings = LightBindings {
 			lights: lights_buffer.as_ref().unwrap_or(&prepared.no_lights),
-			shadow_maps: shadow_maps.as_ref().unwrap_or(&self.defaults.empty_light_shadows),
+			shadow_maps: shadow_maps.as_ref().map(|(maps, _)| maps).unwrap_or(&self.defaults.empty_light_shadows),
+			shadow_moments: shadow_maps.as_ref().and_then(|(_, moments)| moments.as_ref()).unwrap_or(&self.defaults.empty_light_moments),
 			shadow_matrices: shadow_matrices_buffer.as_ref().unwrap_or(&self.defaults.no_light_matrices),
 			voxel_field: baked.as_ref().unwrap_or(&self.defaults.no_voxel_field),
 			clusters: clusters_buffer.as_ref().unwrap_or(&self.defaults.no_light_clusters),
@@ -6402,18 +6653,19 @@ impl Renderer {
 			let composited = target("legacy composite", HDR_FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
 			(msaa, layer, composited)
 		});
-		// transparent parts and beams together, back to front along this camera's forward axis
+		// transparent parts and beams together, back to front along this camera's forward axis, a part
+		// PART_SORT_BACK further than its centre
 		// (Camera::depth; beam-order: a transparent part in front of a beam covers it)
 		// with multisampling, parts at Transparency 0 whose SurfaceAppearance is in AlphaMode Transparency
 		// are drawn by alpha to coverage with the opaque parts, not blended in this order
-		let mut transparent: Vec<(f32, Blended)> = visible_draws.iter().copied().filter(|draw| draw.transparent && !draw.decal && (!draw.highlight_only || draw.glass) && !(coverage && draw.write_depth)).map(|draw| (camera.depth(draw.center), Blended::Part(draw))).collect();
+		let mut transparent: Vec<(f32, Blended)> = visible_draws.iter().copied().filter(|draw| draw.transparent && !draw.decal && (!draw.highlight_only || draw.glass) && !(coverage && draw.write_depth)).map(|draw| (camera.depth(draw.center) + PART_SORT_BACK, Blended::Part(draw))).collect();
 		// a see-through part's decals (an invisible one's too) sort with it, drawn after it in ZIndex
 		// order: Studio draws a particle 1.5 studs behind an invisible plate's decal under the decal and
 		// one in front over it, and a half-transparent plate under its own decal (particle-decal-order;
 		// an effect's clash: its smoke behind the comet's decals)
 		let mut see_through_decals: Vec<&DrawItem> = visible_draws.iter().copied().filter(|draw| draw.decal && draw.transparent).collect();
 		see_through_decals.sort_by_key(|draw| draw.decal_order);
-		transparent.extend(see_through_decals.into_iter().map(|draw| (camera.depth(draw.center), Blended::Decal(draw))));
+		transparent.extend(see_through_decals.into_iter().map(|draw| (camera.depth(draw.center) + PART_SORT_BACK, Blended::Decal(draw))));
 		transparent.extend(beam_view.draws.iter().filter(|draw| prepared.beam_textures[draw.beam].is_some() && !hidden_beams.contains(&draw.beam)).map(|draw| (camera.depth(draw.center), Blended::Beam(draw))));
 		transparent.extend(trail_view.draws.iter().filter(|draw| prepared.trail_textures[draw.trail].is_some()).map(|draw| (camera.depth(draw.center), Blended::Trail(draw))));
 		stats.missing.extend(particle_missing);
@@ -6435,8 +6687,10 @@ impl Renderer {
 			}
 		}
 		legacy_draws.sort_by(|a, b| b.0.total_cmp(&a.0));
-		// GUIs sort by their face's centre or their anchor; on a shared face a higher ZOffset draws later
-		transparent.extend(view_guis.draws.iter().filter(|draw| !draw.overlay).map(|draw| (camera.depth(draw.center) - draw.z_offset * 1e-3, Blended::Gui(draw))));
+		// GUIs sort by their face's centre or their anchor, a SurfaceGui moved by its ZOffset in studs
+		// (guis::surface_sort_offset): a SurfaceGui of ZOffset 3 draws over particles up to 2.9 studs in
+		// front of its face, so a higher ZOffset on a shared face draws later too
+		transparent.extend(view_guis.draws.iter().filter(|draw| !draw.overlay).map(|draw| (camera.depth(draw.center) - draw.sort_offset, Blended::Gui(draw))));
 		// at one distance parts, beams and trails draw before particles and GUIs after them
 		// (particle-part-ties: a white particle at the centre of a red ball, ForceField or
 		// SmoothPlastic, draws over it whatever their sizes or their order in the file); emitters
@@ -6753,8 +7007,9 @@ impl Renderer {
 		// far half it draws, shown; an effect's black hole draws its particles over its eight spheres).
 		// `glass` / `rest` say which of the two it draws (the depth of field's layers take the rest),
 		// `step` the far blur step of the rest it draws (its layer), every one when None.
-		let draw_transparent = |pass: &mut wgpu::RenderPass, glass: bool, rest: bool, step: Option<u8>, range: std::ops::Range<usize>| {
-			for (_, item) in transparent.iter().filter(|_| glass) {
+		// what blends, `indices` of it in blend order: Glass first where `glass`, the rest where `rest`
+		let draw_transparent = |pass: &mut wgpu::RenderPass, glass: bool, rest: bool, indices: &mut dyn Iterator<Item = usize>| {
+			for (_, item) in transparent.iter().take(if glass { transparent.len() } else { 0 }) {
 				if let Blended::Part(draw) = item
 					&& draw.glass
 				{
@@ -6765,9 +7020,38 @@ impl Renderer {
 					pass.draw_indexed(draw.indices.clone(), 0, draw.instance..draw.instance + 1);
 				}
 			}
-			for (index, (_, item)) in transparent.iter().enumerate() {
-				if !rest || !range.contains(&index) || step.is_some_and(|step| far_steps.get(index).copied().unwrap_or(0) != step) {
-					continue;
+			// a Roblox client's scene target stops what blends at its cap each time (particle.wgsl
+			// `fs_target_cap`): where particles, beams or trails that add light drew, the target goes down to
+			// it before anything blends over them, and at the end (stacked solid beams of LightEmission 1
+			// under a black square of Transparency 0.5 read 224 in a Roblox client, 0.748, quality 21)
+			let mut added: Option<[f32; 4]> = None;
+			let cap = |pass: &mut wgpu::RenderPass, area: [f32; 4]| {
+				let (width, height) = (render_width as f32, render_height as f32);
+				let x0 = ((area[0] * 0.5 + 0.5) * width).floor().clamp(0.0, width) as u32;
+				let x1 = ((area[2] * 0.5 + 0.5) * width).ceil().clamp(0.0, width) as u32;
+				let y0 = ((0.5 - area[3] * 0.5) * height).floor().clamp(0.0, height) as u32;
+				let y1 = ((0.5 - area[1] * 0.5) * height).ceil().clamp(0.0, height) as u32;
+				if x1 > x0 && y1 > y0 {
+					pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+					pass.set_pipeline(self.particles.target_cap(samples));
+					pass.draw(0..3, 0..1);
+					pass.set_scissor_rect(0, 0, render_width, render_height);
+				}
+			};
+			for (_, item) in indices.take_while(|_| rest).map(|index| &transparent[index]) {
+				let (adds, over, area) = match item {
+					Blended::Particles(draw) => (draw.adds, draw.over, draw.screen),
+					Blended::Beam(draw) => (draw.adds, draw.over, draw.screen),
+					Blended::Trail(draw) => (draw.adds, draw.over, draw.screen),
+					Blended::Legacy(_) => (false, false, [0.0; 4]),
+					_ => (false, true, [-1.0, -1.0, 1.0, 1.0]),
+				};
+				if over && let Some(was) = added && area[0] <= was[2] && area[2] >= was[0] && area[1] <= was[3] && area[3] >= was[1] {
+					cap(pass, was);
+					added = None;
+				}
+				if adds {
+					added = Some(added.map_or(area, |was| [was[0].min(area[0]), was[1].min(area[1]), was[2].max(area[2]), was[3].max(area[3])]));
 				}
 				match item {
 					Blended::Part(draw) if draw.glass => {}
@@ -6796,6 +7080,9 @@ impl Renderer {
 					Blended::Legacy(_) => {}
 					Blended::Gui(draw) => self.draw_gui(pass, view_guis, draw, samples),
 				}
+			}
+			if let Some(area) = added {
+				cap(pass, area);
 			}
 		};
 		{
@@ -6883,7 +7170,7 @@ impl Renderer {
 			profile.end(&mut pass, decal_time);
 			if !split {
 				let transparent_time = profile.start(&mut pass, "main transparent");
-				draw_transparent(&mut pass, true, true, None, first_run.clone());
+				draw_transparent(&mut pass, true, true, &mut first_run.clone());
 				profile.end(&mut pass, transparent_time);
 			}
 		}
@@ -6951,11 +7238,13 @@ impl Renderer {
 				occlusion_query_set: None,
 			});
 			pass.set_bind_group(0, &frame_group, &[]);
-			draw_transparent(&mut pass, true, late_layers.is_empty(), None, first_run.clone());
+			draw_transparent(&mut pass, true, late_layers.is_empty(), &mut first_run.clone());
 		}
 		// what blends, into its layers for the depth of field, the farthest-blurred first, depth-tested
 		// against the scene (and the depth its cut-out parts write, kept from layer to layer)
-		for (index, (step, msaa, layer)) in late_layers.iter().enumerate() {
+		let steps: Vec<u8> = late_layers.iter().map(|(step, _, _)| *step).collect();
+		let late_draws = layer_draws(&far_steps, transparent.len(), &steps);
+		for (index, ((_, msaa, layer), draws)) in late_layers.iter().zip(&late_draws).enumerate() {
 			let last = index + 1 == late_layers.len();
 			let (view, resolve_target) = match msaa {
 				Some(msaa) => (msaa, Some(layer)),
@@ -6978,7 +7267,7 @@ impl Renderer {
 				occlusion_query_set: None,
 			});
 			pass.set_bind_group(0, &frame_group, &[]);
-			draw_transparent(&mut pass, false, true, Some(*step), 0..transparent.len());
+			draw_transparent(&mut pass, false, true, &mut draws.iter().copied());
 		}
 		if let Some((msaa, layer, _)) = &legacy_targets
 			&& interleaved
@@ -7014,7 +7303,7 @@ impl Renderer {
 								}
 							}
 						}
-						BlendRun::Blended(range) => draw_transparent(&mut pass, false, true, None, range.clone()),
+						BlendRun::Blended(range) => draw_transparent(&mut pass, false, true, &mut range.clone()),
 					}
 				}
 				let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -7175,9 +7464,12 @@ impl Renderer {
 		if let Some(capture) = capture {
 			capture.end();
 		}
-		for PendingShadows { key, maps, texture } in publish {
-			if self.shadows.insert(prepared.casters(), key, maps, texture.clone(), &self.reuse) {
+		for PendingShadows { key, maps, texture, moments_texture } in publish {
+			if self.shadows.insert(prepared.casters(), key, maps, texture.clone(), moments_texture.clone(), &self.reuse) {
 				lease.hand_out(&texture);
+				if let Some(moments) = &moments_texture {
+					lease.hand_out(moments);
+				}
 			}
 		}
 		profile.report(&self.gpu, submission, profile_readback, width, height);
@@ -8305,6 +8597,55 @@ mod vertex_colour_tests {
 		bytes
 	}
 
+	/// A flat mesh draws flat however deep its part (MESH_FLAT_EXTENT): in a Roblox client (mesh-flat-axis)
+	/// a game's quad mesh, its corners 1.3e-6 studs either side of its plane, on a part 100 studs deep
+	/// draws as on a thin plate. Here a 4-stud quad whose top edge sits 6.5e-7 studs nearer than its
+	/// bottom one, on a part 4 studs deep, seen head-on, is as wide at its top as at its bottom; before,
+	/// Size / InitialSize stretched that 1.3e-6 to the part's 4 studs and tipped the quad 45 degrees.
+	#[test]
+	fn a_flat_meshs_noise_is_not_stretched_to_its_parts_depth() {
+		let state = std::env::temp_dir().join(format!("ror-flat-mesh-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let noise = 6.5e-7f32;
+		let mut bytes = b"version 2.00\n".to_vec();
+		bytes.extend_from_slice(&12u16.to_le_bytes());
+		bytes.extend_from_slice(&[36, 12]);
+		bytes.extend_from_slice(&4u32.to_le_bytes());
+		bytes.extend_from_slice(&4u32.to_le_bytes());
+		for (x, y) in [(-2.0f32, -2.0f32), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)] {
+			let z = if y > 0.0 { -noise } else { noise };
+			for value in [x, y, z, 0.0, 0.0, -1.0, (x + 2.0) / 4.0, (y + 2.0) / 4.0, 0.0] {
+				bytes.extend_from_slice(&value.to_le_bytes());
+			}
+		}
+		for face in [[0u32, 1, 2], [0, 2, 3], [0, 2, 1], [0, 3, 2]] {
+			for index in face {
+				bytes.extend_from_slice(&index.to_le_bytes());
+			}
+		}
+		let path = state.join("flat.mesh");
+		std::fs::write(&path, bytes).unwrap();
+		let uri = format!("file:///{}", path.display().to_string().replace('\\', "/"));
+		let size = 96u32;
+		let request = ViewRequest { width: size, height: size, camera: CameraSpec::LookAt { eye: [0.0, 0.0, -12.0], target: [0.0; 3], fov: 40.0 }, background: Background::Color([0.0; 3]), bloom: false, ..Default::default() };
+		let mut model = crate::scene::build::ModelBuilder::new("Model");
+		let part = model.part(&crate::scene::build::PartSpec { class: "MeshPart", name: "Quad".into(), size: glam::Vec3::new(4.0, 4.0, 4.0), color: [255; 3], material: 288, cast_shadow: false, ..Default::default() });
+		model.set(part, "MeshContent", Content::from_uri(uri.as_str()));
+		model.set(part, "InitialSize", Vector3::new(4.0, 4.0, 2.0 * noise));
+		let scene = crate::scene::extract::extract(&model.into_document());
+		let (images, _) = renderer.render(&scene, std::slice::from_ref(&request)).unwrap();
+		let rgba = &images[0].rgba;
+		let lit = |row: u32| (0..size).filter(|&column| rgba[((row * size + column) * 4) as usize] > 100).count();
+		let rows: Vec<u32> = (0..size).filter(|&row| lit(row) > 0).collect();
+		let (top, bottom) = (lit(rows[1]), lit(rows[rows.len() - 2]));
+		assert!(rows.len() > 20 && top.abs_diff(bottom) <= 1, "the quad's top row {top} px wide, its bottom {bottom} ({} rows)", rows.len());
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
 	/// A MeshPart's FileMesh vertex colours multiply its TextureID / TextureContent as they multiply its
 	/// colour, whatever its Color; under a SurfaceAppearance in AlphaMode Overlay they tint the part
 	/// colour its map reveals and not the map, and in AlphaMode Transparency they do nothing
@@ -8989,6 +9330,51 @@ mod surface_light_shadow_tests {
 		};
 		let (lit, shadowed) = (back(false), back(true));
 		assert!(lit > 50.0 && shadowed < 0.1 * lit, "the board's far side: {shadowed} with Shadows, {lit} without");
+		// a wide face lets light through what is thin along its shadow's depth (lights.wgsl
+		// `surface_light_through`): the far side of a board 0.5 studs thick 10 studs before a 40-stud face
+		// of Angle 0 keeps most of the light, one 6 studs thick none (the client: 0.25-21 stud boards before
+		// faces of 8-214 studs)
+		let wide = |thickness: f32, shadows: bool| {
+			let lamp = Lamp { at: Vec3::new(0.0, 20.0, -0.5), size: Vec3::new(40.0, 40.0, 1.0), opaque: false, face: 2, angle: 0.0, range: 100.0, shadows };
+			let far = 10.0 + thickness;
+			level(&renderer, &scene(&lamp, &[(Vec3::new(0.0, 20.0, 10.0 + thickness * 0.5), Vec3::new(12.0, 12.0, thickness))], false), [3.0, 22.0, far + 30.0], [0.0, 20.0, far])
+		};
+		let (lit, thin, thick) = (wide(0.5, false), wide(0.5, true), wide(6.0, true));
+		assert!(lit > 50.0 && thin > 0.85 * lit && thin < lit && thick < 0.05 * lit, "a wide face's board, 0.5 and 6 studs thick: {thin} and {thick} with Shadows, {lit} without");
+		// the variance near what casts (lights.wgsl `surface_light_shadow`; the client, 0.748): an 8-stud face
+		// of Angle 0 lights the side of a board 1.28 studs thick 2 studs before it whole (ror's filter had
+		// dimmed it to 0.6 at its far edge), and a 25-stud face the side of a 7.5-stud block 6.25 studs before
+		// it from the edge facing the light only: 0.3 studs from that edge most of the light, 6 studs in none
+		// (ror had lit it whole, its shadow's point 1,400 studs back)
+		let side = |face: f32, block: f32, out: f32, along: f32, shadows: bool| {
+			let lamp = Lamp { at: Vec3::new(0.0, 20.0, -0.5), size: Vec3::new(face, face, 1.0), opaque: false, face: 2, angle: 0.0, range: 60.0, shadows };
+			let width = 0.3 * face;
+			let at = Vec3::new(0.0, 20.0, out + block * 0.5);
+			let seen = [width * 0.5, 20.0, out + along];
+			level(&renderer, &scene(&lamp, &[(at, Vec3::new(width, width, block))], false), [seen[0] + 8.0, 20.0, seen[2]], seen)
+		};
+		let (lit, thin) = (side(8.0, 1.28, 2.0, 0.9, false), side(8.0, 1.28, 2.0, 0.9, true));
+		assert!(lit > 50.0 && thin > 0.97 * lit, "a thin board's side by its far edge: {thin} with Shadows, {lit} without");
+		let (lit, front, deep) = (side(25.0, 7.5, 6.25, 0.3, false), side(25.0, 7.5, 6.25, 0.3, true), side(25.0, 7.5, 6.25, 6.0, true));
+		assert!(lit > 50.0 && front > 0.7 * lit && deep < 0.05 * lit, "a block's side 0.3 and 6 studs from its front edge: {front} and {deep} with Shadows, {lit} without");
+		// the floor behind a board 1 stud thick on it, 6.25 studs before a 25-stud face of Angle 0 crossing
+		// the floor, lies in its shadow (the client: black; ror's lookup, pushed towards the light by the
+		// floor's slope, rose over the board and lit it)
+		let behind = |shadows: bool| {
+			let lamp = Lamp { at: Vec3::new(0.0, 3.75, -0.5), size: Vec3::new(25.0, 25.0, 1.0), opaque: false, face: 2, angle: 0.0, range: 60.0, shadows };
+			level(&renderer, &scene(&lamp, &[(Vec3::new(0.0, 3.75, 6.75), Vec3::new(7.5, 7.5, 1.0))], true), [0.0, 30.0, 10.5], [0.0, 0.0, 10.0])
+		};
+		let (lit, shadowed) = (behind(false), behind(true));
+		assert!(lit > 50.0 && shadowed < 0.05 * lit, "the floor behind a board: {shadowed} with Shadows, {lit} without");
+		// six faces (Angle 180) read a board's far side as one aimed face (Angle 90) does, as in the client
+		// (23 of 255 either way behind a board 1 stud thick 25 studs before a 100-stud face): their near
+		// plane at 0.05 studs had left its depth 0.007 studs coarse, 31 and flickering by 2 for the aimed 28
+		let far_side = |angle: f32| {
+			let lamp = Lamp { at: Vec3::new(0.0, 20.0, -0.5), size: Vec3::new(100.0, 100.0, 1.0), opaque: false, face: 2, angle, range: 100.0, shadows: true };
+			level(&renderer, &scene(&lamp, &[(Vec3::new(0.0, 20.0, 25.5), Vec3::new(30.0, 30.0, 1.0))], false), [0.0, 20.0, 60.0], [0.0, 20.0, 26.0])
+		};
+		let (aimed, six) = (far_side(90.0), far_side(180.0));
+		assert!(aimed > 5.0 && (six - aimed).abs() < 0.03 * aimed + 0.3, "a board's far side, Angle 90 and 180: {aimed} and {six}");
 		// a 2-stud face of Angle 180 along a floor (Front) with its centre 0.5 studs up, so that its
 		// shadow's point lies 1 stud behind it at that height: 13 studs out the floor keeps 0.93 of the
 		// unshadowed light in Studio (light-graze-kinds), as the grazing rule from that point gives at a

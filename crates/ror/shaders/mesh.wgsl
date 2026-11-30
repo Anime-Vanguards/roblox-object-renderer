@@ -424,7 +424,8 @@ fn specular_fade(world_position: vec3<f32>) -> vec2<f32> {
 // α = mix(0.089, 1, roughness)² times (1 + α²), V = 8 / ((1 + 3 n·h)(1 + 6 v·h)) per unit of a texture's white
 // (DIRECT_SPECULAR; no n·l nor n·v in it) and F = F0 + (1 - F0)(1 - v·h)⁵ with F0 = mix(0.04, albedo, m): one lobe for
 // dielectrics and metals, m the metalness and s EnvironmentSpecularScale, both times the fade with the view depth.
-// `wrap` raises the diffuse term's n·l (at most 1; a SurfaceLight's face, `local_lights`).
+// `wrap` raises the n·l both terms take (at most 1; a SurfaceLight's face, `local_lights`: its specular takes the
+// size term as its diffuse does, notes/render.md "Local lights").
 // With `bare` the same light on the surface with a black albedo comes beside it (`glint`: no diffuse, a
 // metal's share rising from black; what Part.Reflectance and Glass keep on top of their mirror image,
 // shade_surface).
@@ -448,7 +449,7 @@ fn direct_light(surface: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radi
 	let rise = schlick_rise(v_dot_h);
 	let f = surface.specular_f0 + (vec3<f32>(1.0) - surface.specular_f0) * rise;
 	let diffuse = (1.0 - surface.metalness) * (vec3<f32>(1.0) - surface.sky_share * f) * surface.albedo / PI * diffuse_cos;
-	let n_dot_l = max(dot(n, l), 0.0);
+	let n_dot_l = diffuse_cos;
 	if (n_dot_l <= 0.0) {
 		lit.light = diffuse * radiance;
 		return lit;

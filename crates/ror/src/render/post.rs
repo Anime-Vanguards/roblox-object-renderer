@@ -167,9 +167,9 @@ impl PostPipelines {
 			let rays = matches!(pass, Pass::SunRays);
 			let module = self.modules[rays as usize].get_or_init(|| {
 				let (label, source) = if rays {
-					("sun rays", format!("{}\n{}", self.fullscreen, include_str!("../../shaders/sun_rays.wgsl")))
+					("sun rays", format!("{}\n{}", super::pipelines::shader_source("fullscreen.wgsl", self.fullscreen), super::pipelines::shader_source("sun_rays.wgsl", include_str!("../../shaders/sun_rays.wgsl"))))
 				} else {
-					("post", format!("{}\n{}\n{}", self.common, self.fullscreen, include_str!("../../shaders/post.wgsl")))
+					("post", format!("{}\n{}\n{}", super::pipelines::shader_source("common.wgsl", self.common), super::pipelines::shader_source("fullscreen.wgsl", self.fullscreen), super::pipelines::shader_source("post.wgsl", include_str!("../../shaders/post.wgsl"))))
 				};
 				device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) })
 			});

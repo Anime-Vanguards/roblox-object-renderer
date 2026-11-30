@@ -116,6 +116,9 @@ pub struct ParticleEmitter {
 	/// A legacy effect's rotation turns its texture within the quad, which keeps facing the camera
 	/// upright (the ForceField's rings spin flattened).
 	pub spin_texture: bool,
+	/// Its texture is drawn from its transcode's first pack alone, the 32 x 32 one: a Roblox client
+	/// streams the larger packs in only once a texture is drawn ([`super::Playback::texture_streaming`]).
+	pub first_pack: bool,
 	/// World studs per second its Drag pulls the particles' velocity towards: Workspace.GlobalWind with
 	/// WindAffectsDrag, else none (and none in a file without a Workspace).
 	pub wind: Vec3,
@@ -412,6 +415,7 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, _warnings: 
 		premultiplied: false,
 		alpha_ramp: (0.0, 0.0),
 		spin_texture: false,
+		first_pack: false,
 		wind: if props::bool(instance, "WindAffectsDrag", false) { global_wind(document) } else { Vec3::ZERO },
 	})
 }

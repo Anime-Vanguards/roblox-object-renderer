@@ -139,6 +139,10 @@ pub struct Skins {
 	/// time): the first copy of a pose is drawn and let go, the second kept.
 	posed: Cache<String, GpuMesh>,
 	seen: Mutex<std::collections::HashSet<String>>,
+	/// Weak references to single-use posed copies currently alive on a frame (e.g. a skinned model
+	/// shared by the main scene and a ViewportFrame on the same frame): lets the second consumer reuse
+	/// the live GPU vertex buffer without re-skinning or promoting one-frame poses into `posed`.
+	in_flight: Mutex<HashMap<String, std::sync::Weak<GpuMesh>>>,
 	/// By mesh and part index.
 	live: Mutex<HashMap<(String, usize), LivePart>>,
 	/// Reusable vertex buffers for single-use posed copies.
@@ -154,6 +158,7 @@ impl Default for Skins {
 			sources: Cache::new(512 << 20),
 			posed: Cache::new(1 << 30),
 			seen: Mutex::default(),
+			in_flight: Mutex::default(),
 			live: Mutex::default(),
 			scratch: Arc::new(VertexBufferPool::new(64 << 20)),
 			totals: Default::default(),
@@ -170,6 +175,7 @@ impl Skins {
 	/// Lets go of every posed copy; returns their bytes.
 	pub(super) fn release_posed(&self) -> u64 {
 		self.seen.lock().clear();
+		self.in_flight.lock().clear();
 		self.posed.shrink_to(0) + self.scratch.clear()
 	}
 
@@ -318,7 +324,7 @@ impl Renderer {
 		let key = format!("{stamped}#{hash:016x}");
 		let pose = |pooled: bool| {
 			let start = std::time::Instant::now();
-			let vertices = skin(&source, &matrices, mesh_scale, origin);
+			let (vertices, drawn) = skin_with_bounds(&source, &matrices, mesh_scale, origin);
 			let skinned = start.elapsed();
 			let bytes: &[u8] = bytemuck::cast_slice(&vertices);
 			let (vertex_buffer, guard) = if pooled {
@@ -346,7 +352,7 @@ impl Renderer {
 				high_quality: bind.high_quality,
 				// the bind pose's bounds: the part's mesh transform stays the bind mesh's
 				bounds: bind.bounds,
-				drawn: drawn_bounds(&source, &vertices).unwrap_or(bind.drawn),
+				drawn: drawn.unwrap_or(bind.drawn),
 				bind: Some(bind.vertex_buffer.clone()),
 				decal_faces: None,
 				vertex_alpha: bind.vertex_alpha,
@@ -363,6 +369,10 @@ impl Renderer {
 		if let Some(mesh) = self.skins.posed.get(&key) {
 			return Ok((Some(mesh), true));
 		}
+		if let Some(mesh) = self.skins.in_flight.lock().get(&key).and_then(std::sync::Weak::upgrade) {
+			self.skins.posed.hits.fetch_add(1, Ordering::Relaxed);
+			return Ok((Some(mesh), true));
+		}
 		let first = {
 			let mut seen = self.skins.seen.lock();
 			if seen.len() >= SEEN_POSES {
@@ -372,7 +382,13 @@ impl Renderer {
 		};
 		let mesh = if first {
 			self.skins.posed.misses.fetch_add(1, Ordering::Relaxed);
-			Arc::new(pose(true)?)
+			let mesh = Arc::new(pose(true)?);
+			let mut in_flight = self.skins.in_flight.lock();
+			if in_flight.len() >= 256 {
+				in_flight.retain(|_, weak| weak.strong_count() > 0);
+			}
+			in_flight.insert(key, Arc::downgrade(&mesh));
+			mesh
 		} else {
 			self.skins.posed.get_or_load(&key, || pose(false))?
 		};
@@ -394,7 +410,7 @@ impl Renderer {
 			return part.mesh.clone();
 		}
 		let start = std::time::Instant::now();
-		let vertices = skin(source, matrices, mesh_scale, origin);
+		let (vertices, drawn) = skin_with_bounds(source, matrices, mesh_scale, origin);
 		let skinned = start.elapsed();
 		let bytes: &[u8] = bytemuck::cast_slice(&vertices);
 		let mut live = self.skins.live.lock();
@@ -411,7 +427,7 @@ impl Renderer {
 			lods: bind.lods.clone(),
 			high_quality: bind.high_quality,
 			bounds: bind.bounds,
-			drawn: drawn_bounds(source, &vertices).unwrap_or(bind.drawn),
+			drawn: drawn.unwrap_or(bind.drawn),
 			bind: Some(bind.vertex_buffer.clone()),
 			decal_faces: None,
 			vertex_alpha: bind.vertex_alpha,
@@ -493,25 +509,48 @@ impl Renderer {
 	}
 }
 
-/// The box of the vertices LOD0 draws (mesh space): a posed copy's own, as `geometry::from_mesh`
-/// measures the bind mesh's (`None` without any).
-fn drawn_bounds(source: &SkinSource, vertices: &[Vertex]) -> Option<(Vec3, Vec3)> {
-	let (low, high) = source.used.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), &index| {
-		let position = Vec3::from(vertices[index as usize].position);
-		(low.min(position), high.max(position))
-	});
-	(low.x <= high.x).then_some((low, high))
+/// Bone matrix pre-folded into mesh space (`L_pos = S^-1 * L * S`, `t_pos = S^-1 * (t - L * (S * c))`)
+/// so the per-vertex skinning loop needs zero divisions by `scale` and handles uniform-scale normals
+/// and tangents with the exact same blended matrix.
+#[inline(always)]
+fn fold_bone(matrix: &Affine3A, scale: Vec3A, inv_scale: Vec3A, scaled_centre: Vec3A) -> Affine3A {
+	let l = matrix.matrix3;
+	let linear = Mat3A::from_cols(
+		l.x_axis * scale.x * inv_scale,
+		l.y_axis * scale.y * inv_scale,
+		l.z_axis * scale.z * inv_scale,
+	);
+	let translation = (matrix.translation - l * scaled_centre) * inv_scale;
+	Affine3A { matrix3: linear, translation }
 }
 
 #[inline(always)]
-fn skin_vertex(vertex: &mut Vertex, weights: [f32; 4], joints: [u16; 4], matrices: &[Affine3A], scale: Vec3A, centre: Vec3A, origin: Vec3A) {
+fn apply_skin(vertex: &mut Vertex, linear: Mat3A, translation: Vec3A, centre: Vec3A, uniform_scale: bool, scale2: Vec3A, inv_scale2: Vec3A) {
+	vertex.position = (linear * Vec3A::from(vertex.position) + translation + centre).to_array();
+	let n = Vec3A::from(vertex.normal);
+	let normal = if uniform_scale { linear * n } else { scale2 * (linear * (n * inv_scale2)) };
+	vertex.normal = normal.normalize_or_zero().to_array();
+	let tangent = (linear * Vec3A::new(vertex.tangent[0], vertex.tangent[1], vertex.tangent[2])).normalize_or_zero();
+	vertex.tangent = [tangent.x, tangent.y, tangent.z, vertex.tangent[3]];
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn skin_vertex(vertex: &mut Vertex, weights: [f32; 4], joints: [u16; 4], folded: &[Affine3A], centre: Vec3A, unweighted_pos: [f32; 3], uniform_scale: bool, scale2: Vec3A, inv_scale2: Vec3A) {
+	let w0 = weights[0];
+	// Fast path for rigid single-bone vertices (very common on armor/claws/scales): skip scaling & summing.
+	if w0 == 1.0 && weights[1] == 0.0 && weights[2] == 0.0 && weights[3] == 0.0 {
+		let m = &folded[joints[0] as usize];
+		apply_skin(vertex, m.matrix3, m.translation, centre, uniform_scale, scale2, inv_scale2);
+		return;
+	}
 	let mut linear = Mat3A::ZERO;
 	let mut translation = Vec3A::ZERO;
 	let mut total = 0.0;
 	for slot in 0..4 {
 		let weight = weights[slot];
 		if weight > 0.0 {
-			let matrix = &matrices[joints[slot] as usize];
+			let matrix = &folded[joints[slot] as usize];
 			linear += matrix.matrix3 * weight;
 			translation += matrix.translation * weight;
 			total += weight;
@@ -519,43 +558,63 @@ fn skin_vertex(vertex: &mut Vertex, weights: [f32; 4], joints: [u16; 4], matrice
 	}
 	// unweighted: a client blends in world space, so nothing moves the vertex off the world origin
 	if total <= 0.0 {
-		vertex.position = (origin / scale + centre).to_array();
+		vertex.position = unweighted_pos;
 		return;
 	}
-	let position = linear * (scale * (Vec3A::from(vertex.position) - centre)) + translation;
-	vertex.position = (position / scale + centre).to_array();
-	// normals transform with the inverse scale, tangents with the scale
-	vertex.normal = (scale * (linear * (Vec3A::from(vertex.normal) / scale))).normalize_or_zero().to_array();
-	let tangent = Vec3A::new(vertex.tangent[0], vertex.tangent[1], vertex.tangent[2]);
-	let tangent = ((linear * (tangent * scale)) / scale).normalize_or_zero();
-	vertex.tangent = [tangent.x, tangent.y, tangent.z, vertex.tangent[3]];
+	apply_skin(vertex, linear, translation, centre, uniform_scale, scale2, inv_scale2);
 }
 
 /// Linear blend skinning in the part's space of the vertices LOD0 draws (the rest keep their bind
-/// pose), stored back in mesh space: positions through the inverse of the mesh scale, normals and
-/// tangents so that the shader's transforms of the part's matrix give the skinned directions. A vertex
-/// without weights goes to `origin`, the world origin in the part's space.
-fn skin(source: &SkinSource, matrices: &[Affine3A], mesh_scale: MeshScale, origin: Vec3A) -> Vec<Vertex> {
+/// pose), stored back in mesh space, computing the posed LOD0 bounds in the same pass (avoiding a
+/// second scan over the vertex buffer).
+fn skin_with_bounds(source: &SkinSource, matrices: &[Affine3A], mesh_scale: MeshScale, origin: Vec3A) -> (Vec<Vertex>, Option<(Vec3, Vec3)>) {
 	let MeshScale { scale, centre } = mesh_scale;
+	let inv_scale = Vec3A::ONE / scale;
+	let scaled_centre = scale * centre;
+	let uniform_scale = (scale.x - scale.y).abs() <= 1e-6 && (scale.y - scale.z).abs() <= 1e-6;
+	let scale2 = scale * scale;
+	let inv_scale2 = inv_scale * inv_scale;
+	let unweighted_pos = (origin * inv_scale + centre).to_array();
+	let folded: Vec<Affine3A> = matrices.iter().map(|m| fold_bone(m, scale, inv_scale, scaled_centre)).collect();
 	let mut vertices = source.vertices.clone();
-	if source.used.len() >= 4096 {
+	let (low, high) = if source.used.len() >= 4096 {
 		let all_used = source.used_bits.is_empty();
-		vertices.par_chunks_mut(1024).enumerate().for_each(|(chunk, slice)| {
-			let base = chunk * 1024;
-			for (offset, vertex) in slice.iter_mut().enumerate() {
-				let index = base + offset;
-				if all_used || ((source.used_bits[index >> 6] >> (index & 63)) & 1) != 0 {
-					skin_vertex(vertex, source.weights[index], source.joints[index], matrices, scale, centre, origin);
+		vertices
+			.par_chunks_mut(1024)
+			.enumerate()
+			.map(|(chunk, slice)| {
+				let base = chunk * 1024;
+				let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+				for (offset, vertex) in slice.iter_mut().enumerate() {
+					let index = base + offset;
+					if all_used || ((source.used_bits[index >> 6] >> (index & 63)) & 1) != 0 {
+						skin_vertex(vertex, source.weights[index], source.joints[index], &folded, centre, unweighted_pos, uniform_scale, scale2, inv_scale2);
+						let pos = Vec3::from(vertex.position);
+						low = low.min(pos);
+						high = high.max(pos);
+					}
 				}
-			}
-		});
+				(low, high)
+			})
+			.reduce(|| (Vec3::INFINITY, Vec3::NEG_INFINITY), |(a_l, a_h), (b_l, b_h)| (a_l.min(b_l), a_h.max(b_h)))
 	} else {
+		let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
 		for &index in &source.used {
 			let index = index as usize;
-			skin_vertex(&mut vertices[index], source.weights[index], source.joints[index], matrices, scale, centre, origin);
+			let vertex = &mut vertices[index];
+			skin_vertex(vertex, source.weights[index], source.joints[index], &folded, centre, unweighted_pos, uniform_scale, scale2, inv_scale2);
+			let pos = Vec3::from(vertex.position);
+			low = low.min(pos);
+			high = high.max(pos);
 		}
-	}
-	vertices
+		(low, high)
+	};
+	(vertices, (low.x <= high.x).then_some((low, high)))
+}
+
+#[cfg(test)]
+fn skin(source: &SkinSource, matrices: &[Affine3A], mesh_scale: MeshScale, origin: Vec3A) -> Vec<Vertex> {
+	skin_with_bounds(source, matrices, mesh_scale, origin).0
 }
 
 #[cfg(test)]

@@ -554,7 +554,7 @@ impl Gpu {
 		if std::env::var("ROR_GPU_PROFILE").is_ok_and(|value| value == "1") {
 			wanted |= wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
 		}
-		if std::env::var("ROR_PIPELINE_CACHE").is_ok_and(|value| value == "0") {
+		if std::env::var("ROR_PIPELINE_CACHE").is_ok_and(|value| value == "0") || std::env::var_os("ROR_SHADER_DIR").is_some_and(|value| !value.is_empty()) {
 			wanted.remove(wgpu::Features::PIPELINE_CACHE);
 		}
 		let features = adapter.features() & wanted;
@@ -566,6 +566,7 @@ impl Gpu {
 		// local lights' shadow arrays take six layers a light, up to MAX_SHADOW_LIGHTS (wgpu's default
 		// 256 held 42: a map's gameplay views reach more and the render panicked)
 		limits.max_texture_array_layers = supported.max_texture_array_layers.min(2048);
+		limits.max_sampled_textures_per_shader_stage = supported.max_sampled_textures_per_shader_stage.min(32).max(limits.max_sampled_textures_per_shader_stage);
 		let descriptor = wgpu::DeviceDescriptor { label: Some("ror device"), required_features: features, required_limits: limits, memory_hints, ..Default::default() };
 		let (device, queue) = match low_priority_device(&adapter, &descriptor) {
 			Some(made) => made,

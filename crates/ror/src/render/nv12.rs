@@ -10,6 +10,30 @@ pub(crate) struct VideoReadback {
 	pub flatten: bool,
 }
 
+/// Brightness counts accumulated on the GPU during the NV12 compute pass and appended as a 16-byte
+/// tail to the NV12 readback buffer, avoiding a full-frame CPU read over the mapped staging buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Nv12Stats {
+	pub sum: u32,
+	pub bright: u32,
+	pub near_white: u32,
+}
+
+/// Above this pixel count `sum` (`pixels * 235`) could approach `u32::MAX`, so the CPU fallback measures instead.
+pub(crate) const MAX_GPU_STATS_PIXELS: u64 = 16_000_000;
+pub(crate) const GPU_STATS_BYTES: u64 = 16;
+
+pub(crate) fn read_gpu_stats(mapped: &[u8], width: u32, height: u32) -> Option<Nv12Stats> {
+	let pixels = width as usize * height as usize;
+	let aligned = (pixels * 3 / 2).next_multiple_of(4);
+	let tail = mapped.get(aligned..aligned + GPU_STATS_BYTES as usize)?;
+	Some(Nv12Stats {
+		sum: u32::from_le_bytes(tail[0..4].try_into().ok()?),
+		bright: u32::from_le_bytes(tail[4..8].try_into().ok()?),
+		near_white: u32::from_le_bytes(tail[8..12].try_into().ok()?),
+	})
+}
+
 pub(super) struct Conversion {
 	layout: wgpu::BindGroupLayout,
 	pipeline: wgpu::ComputePipeline,
@@ -23,25 +47,34 @@ impl Conversion {
 				wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
 				wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
 				wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+				wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
 			],
 		});
-		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("video NV12"), source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/nv12.wgsl").into()) });
+		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("video NV12"), source: wgpu::ShaderSource::Wgsl(super::pipelines::shader_source("nv12.wgsl", include_str!("../../shaders/nv12.wgsl"))) });
 		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("video NV12"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
 		let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("video NV12"), layout: Some(&pipeline_layout), module: &module, entry_point: Some("convert"), compilation_options: Default::default(), cache });
 		Self { layout, pipeline }
 	}
 
 	pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, lease: &Lease, image: &wgpu::TextureView, (width, height): (u32, u32), flatten: bool, profile: &Profile) -> ids::Readback {
-		let size = (width as u64 * height as u64 * 3 / 2).next_multiple_of(4);
+		let pixels = width as u64 * height as u64;
+		let measure = pixels <= MAX_GPU_STATS_PIXELS;
+		let size = (pixels * 3 / 2).next_multiple_of(4);
+		let total_size = if measure { size + GPU_STATS_BYTES } else { size };
 		let packed = lease.empty_buffer("video NV12", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, size);
-		let readback = lease.empty_buffer("video NV12 readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, size);
-		let settings = lease.buffer("video NV12 settings", wgpu::BufferUsages::UNIFORM, bytemuck::cast_slice(&[width, height, u32::from(flatten), 0]));
+		let stats = lease.empty_buffer("video NV12 stats", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, GPU_STATS_BYTES);
+		if measure {
+			encoder.clear_buffer(&stats, 0, None);
+		}
+		let readback = lease.empty_buffer("video NV12 readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, total_size);
+		let settings = lease.buffer("video NV12 settings", wgpu::BufferUsages::UNIFORM, bytemuck::cast_slice(&[width, height, u32::from(flatten), u32::from(measure)]));
 		let group = lease.device().create_bind_group(&wgpu::BindGroupDescriptor {
 			label: Some("video NV12"), layout: &self.layout,
 			entries: &[
 				wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(image) },
 				wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &packed, offset: 0, size: std::num::NonZeroU64::new(size) }) },
 				wgpu::BindGroupEntry { binding: 2, resource: settings.as_entire_binding() },
+				wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &stats, offset: 0, size: std::num::NonZeroU64::new(GPU_STATS_BYTES) }) },
 			],
 		});
 		{
@@ -52,7 +85,10 @@ impl Conversion {
 			pass.dispatch_workgroups(groups.min(256), groups.div_ceil(256), 1);
 		}
 		encoder.copy_buffer_to_buffer(&packed, 0, &readback, 0, size);
-		ids::Readback { buffer: readback, bytes_per_row: size as u32 }
+		if measure {
+			encoder.copy_buffer_to_buffer(&stats, 0, &readback, size, GPU_STATS_BYTES);
+		}
+		ids::Readback { buffer: readback, bytes_per_row: total_size as u32 }
 	}
 }
 
@@ -139,6 +175,13 @@ mod tests {
 				let mapped = slice.get_mapped_range();
 				let expected = from_rgba(&rgba, width, height, flatten);
 				assert!(mapped[..expected.len()].iter().zip(&expected).all(|(&actual, &expected)| actual.abs_diff(expected) <= 1), "{width}x{height}, flatten={flatten}");
+				let gpu_stats = read_gpu_stats(&mapped, width, height).expect("GPU brightness stats tail");
+				let cpu_stats = crate::video::nv12_brightness(&mapped[..expected.len()], width as usize, height as usize);
+				let gpu_mean = gpu_stats.sum as f64 / (width as f64 * height as f64);
+				let gpu_luma = ((gpu_mean - 16.0) / 219.0).clamp(0.0, 1.0);
+				assert!((gpu_luma - cpu_stats.luma).abs() <= 1e-6, "luma mismatch {width}x{height} flatten={flatten}: gpu={gpu_luma} cpu={}", cpu_stats.luma);
+				assert_eq!(gpu_stats.bright as u64, cpu_stats.bright, "bright mismatch {width}x{height} flatten={flatten}");
+				assert_eq!(gpu_stats.near_white as u64, cpu_stats.near_white, "near_white mismatch {width}x{height} flatten={flatten}");
 				drop(mapped);
 				readback.buffer.unmap();
 			}

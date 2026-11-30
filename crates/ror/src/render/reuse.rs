@@ -544,6 +544,24 @@ mod tests {
 		assert_eq!(reuse.stats().0, 0);
 	}
 
+	/// A light grid's texture read back: x fastest, then y, then z; the sky's visibility and the sun's light in each texel.
+	fn read_grid(gpu: &Gpu, texture: &wgpu::Texture) -> Vec<u8> {
+		let size = texture.size();
+		let row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+		let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * size.height * size.depth_or_array_layers) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+		let mut encoder = gpu.device.create_command_encoder(&Default::default());
+		encoder.copy_texture_to_buffer(
+			texture.as_image_copy(),
+			wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(size.height) } },
+			size,
+		);
+		gpu.queue.submit([encoder.finish()]);
+		readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+		gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).expect("GPU wait");
+		let mapped = readback.slice(..).get_mapped_range();
+		(0..size.height * size.depth_or_array_layers).flat_map(|line| mapped[(line * row) as usize..(line * row + size.width * 2) as usize].to_vec()).collect()
+	}
+
 	#[test]
 	fn light_grid_voxels_arrive_in_order() {
 		let gpu = Gpu::new().expect("a GPU (or the software adapter)");
@@ -552,41 +570,67 @@ mod tests {
 		let dims = [5u32, 3, 4];
 		let values: Vec<u8> = (0..60u8).map(|index| index * 4 + 1).collect();
 		let sun: Vec<u8> = (0..60u8).map(|index| 255 - index * 3).collect();
-		// readable here
-		fn copyable<'a>(desc: &wgpu::TextureDescriptor<'a>) -> wgpu::TextureDescriptor<'a> {
-			wgpu::TextureDescriptor { usage: desc.usage | wgpu::TextureUsages::COPY_SRC, ..desc.clone() }
-		}
 		// twice: a kept texture written over
-		crate::render::light_grid_texture(&gpu, |desc| lease.texture(&copyable(desc)), dims, &[0; 60], None);
+		crate::render::light_grid_texture(&gpu, |desc| lease.texture(desc), dims, &[0; 60], None, None);
 		drop(lease);
 		let lease = reuse.lease(&gpu);
 		let mut taken = None;
 		crate::render::light_grid_texture(
 			&gpu,
 			|desc| {
-				let texture = lease.texture(&copyable(desc));
+				let texture = lease.texture(desc);
 				taken = Some(texture.clone());
 				texture
 			},
 			dims,
 			&values,
 			Some(&sun),
+			None,
 		);
 		let texture = taken.expect("the grid's texture");
-		let row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-		let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * dims[1] * dims[2]) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-		let mut encoder = gpu.device.create_command_encoder(&Default::default());
-		encoder.copy_texture_to_buffer(
-			texture.as_image_copy(),
-			wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(dims[1]) } },
-			texture.size(),
-		);
-		gpu.queue.submit([encoder.finish()]);
-		readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-		gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).expect("GPU wait");
-		let mapped = readback.slice(..).get_mapped_range();
-		// x fastest, then y, then z; the sky's visibility and the sun's light in each texel
-		let read: Vec<u8> = (0..dims[1] * dims[2]).flat_map(|line| mapped[(line * row) as usize..(line * row + dims[0] * 2) as usize].to_vec()).collect();
-		assert_eq!(read, values.iter().zip(&sun).flat_map(|(&sky, &sun)| [sky, sun]).collect::<Vec<u8>>());
+		assert_eq!(read_grid(&gpu, &texture), values.iter().zip(&sun).flat_map(|(&sky, &sun)| [sky, sun]).collect::<Vec<u8>>());
+	}
+
+	/// A grid drawn from the one before it: that one's texture copied, the voxels in the changed box written over it,
+	/// gives every voxel's new values, whatever texture the pool hands it.
+	#[test]
+	fn a_light_grid_from_the_one_before_writes_only_what_changed() {
+		let gpu = Gpu::new().expect("a GPU (or the software adapter)");
+		let reuse = Reuse::default();
+		let dims = [5u32, 3, 4];
+		let index = |x: usize, y: usize, z: usize| x + 5 * (y + 3 * z);
+		let values: Vec<u8> = (0..60u8).map(|index| index * 4 + 1).collect();
+		let sun: Vec<u8> = (0..60u8).map(|index| 255 - index * 3).collect();
+		let (mut next, mut next_sun) = (values.clone(), sun.clone());
+		let (min, max) = ([1, 0, 2], [4, 2, 4]);
+		for z in min[2]..max[2] {
+			for y in min[1]..max[1] {
+				for x in min[0]..max[0] {
+					next[index(x, y, z)] ^= 0x5a;
+					next_sun[index(x, y, z)] = next_sun[index(x, y, z)].wrapping_add(17);
+				}
+			}
+		}
+		let lease = reuse.lease(&gpu);
+		let mut before = None;
+		crate::render::light_grid_texture(&gpu, |desc| {
+			let texture = lease.texture(desc);
+			before = Some(texture.clone());
+			texture
+		}, dims, &values, Some(&sun), None);
+		let before = before.unwrap();
+		lease.hand_out(&before);
+		// (the pool's other grid texture, holding other values, is what the next one is made in)
+		crate::render::light_grid_texture(&gpu, |desc| lease.texture(desc), dims, &[9; 60], None, None);
+		drop(lease);
+		let lease = reuse.lease(&gpu);
+		let mut after = None;
+		crate::render::light_grid_texture(&gpu, |desc| {
+			let texture = lease.texture(desc);
+			after = Some(texture.clone());
+			texture
+		}, dims, &next, Some(&next_sun), Some((&before, min, max)));
+		assert_eq!(read_grid(&gpu, &after.unwrap()), next.iter().zip(&next_sun).flat_map(|(&sky, &sun)| [sky, sun]).collect::<Vec<u8>>());
+		assert_eq!(read_grid(&gpu, &before), values.iter().zip(&sun).flat_map(|(&sky, &sun)| [sky, sun]).collect::<Vec<u8>>(), "the one before is left as it was");
 	}
 }

@@ -13,7 +13,9 @@ struct Post {
 
 impl Post {
 	fn new() -> Self {
-		let state = std::env::temp_dir().join(format!("ror-post-test-{}", std::process::id()));
+		static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+		let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let state = std::env::temp_dir().join(format!("ror-post-test-{}-{id}", std::process::id()));
 		std::fs::create_dir_all(&state).unwrap();
 		let gpu = crate::render::test_gpu();
 		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
@@ -110,4 +112,27 @@ fn sun_rays_fade_by_the_sun_s_angle_from_the_view_s_axis() {
 	// 40 degrees off a 50 degree view's axis lies past its edge (34.5 degrees across): under cos 40
 	let past = fade(40.0, 50.0);
 	assert!(past < 40f32.to_radians().cos() - 0.02 && past > 0.65, "a sun past the view's edge: fade {past}, the client 0.73-0.75");
+}
+
+/// Each depth-of-field layer draws what it did when every layer looked through all that blends for its step: the
+/// same draws, in blend order, under any steps, a draw past the steps' end in the layer of step 0, none of a step
+/// with no layer.
+#[test]
+fn depth_of_field_layers_draw_what_each_step_holds() {
+	let mut seed = 0x51f1_5eedu32;
+	let mut random = move |below: u32| {
+		seed ^= seed << 13;
+		seed ^= seed >> 17;
+		seed ^= seed << 5;
+		seed % below
+	};
+	for round in 0..200 {
+		let count = random(60) as usize;
+		let far_steps: Vec<u8> = (0..count.saturating_sub(random(4) as usize)).map(|_| random(super::post::FAR_STEPS + 1) as u8).collect();
+		let mut steps: Vec<u8> = (0..random(6)).map(|_| random(super::post::FAR_STEPS + 1) as u8).collect();
+		steps.sort_unstable_by(|a, b| b.cmp(a));
+		steps.dedup();
+		let looked: Vec<Vec<usize>> = steps.iter().map(|&step| (0..count).filter(|&index| far_steps.get(index).copied().unwrap_or(0) == step).collect()).collect();
+		assert_eq!(super::layer_draws(&far_steps, count, &steps), looked, "round {round}");
+	}
 }

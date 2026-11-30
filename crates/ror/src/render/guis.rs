@@ -489,7 +489,8 @@ impl GuiPipelines {
 			layout: &layout,
 			entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&blank) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) }],
 		});
-		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gui"), source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{SHADOW}\n{LIGHTS}\n{GUI}\n{VOXEL_READ}").into()) });
+		let source = format!("{}\n{}\n{}\n{}\n{}", super::pipelines::shader_source("common.wgsl", COMMON), super::pipelines::shader_source("shadow.wgsl", SHADOW), super::pipelines::shader_source("lights.wgsl", LIGHTS), super::pipelines::shader_source("gui.wgsl", GUI), super::pipelines::shader_source("voxel_read.wgsl", VOXEL_READ));
+		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gui"), source: wgpu::ShaderSource::Wgsl(source.into()) });
 		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gui"), bind_group_layouts: &[frame_layout, &layout, &window_layout], push_constant_ranges: &[] });
 		let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("gui composite"),
@@ -559,7 +560,7 @@ impl GuiPipelines {
 		self.maker.once(&self.composite, &"gui composite", || {
 			let module = self.maker.device.create_shader_module(wgpu::ShaderModuleDescriptor {
 				label: Some("gui composite"),
-				source: wgpu::ShaderSource::Wgsl(GUI_COMPOSITE.into()),
+				source: wgpu::ShaderSource::Wgsl(super::pipelines::shader_source("gui_composite.wgsl", GUI_COMPOSITE)),
 			});
 			let layout = self.maker.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
 				label: Some("gui composite"),
@@ -586,6 +587,21 @@ impl GuiPipelines {
 	}
 }
 
+/// How far a SurfaceGui's image lies behind its face in the order transparent geometry blends in,
+/// studs, before its ZOffset.
+pub(crate) const SURFACE_GUI_SORT_BACK: f32 = 0.08;
+
+/// How many studs a SurfaceGui of `z_offset` sorts nearer the camera than its face: ZOffset moves it
+/// that many studs towards the camera, as a ParticleEmitter's does, less [`SURFACE_GUI_SORT_BACK`].
+/// In a Roblox client (gui-zoffset-order) a particle square or a Beam in front of a half-clear
+/// SurfaceGui draws over it once it is nearer than the face by more than ZOffset - 0.08 studs (under
+/// it at 0.09 short, over at 0.07 short, alike 20, 40 and 80 studs out and for ZOffset 0, 1, 1.5, 3
+/// and 6; behind the face for -2), the face and not the part's centre counting on a 4-stud slab. A
+/// see-through part sorts [`super::PART_SORT_BACK`] further than its centre, so it needs ZOffset + 0.02.
+pub(crate) fn surface_sort_offset(z_offset: f32) -> f32 {
+	z_offset - SURFACE_GUI_SORT_BACK
+}
+
 /// GUI textures that could not be drawn recently (not tried again for a while).
 #[derive(Default)]
 pub struct GuiFailures {
@@ -603,9 +619,10 @@ pub(super) struct GuiDraw {
 	corners: [Vec3; 4],
 	normal: Vec3,
 	params: [f32; 4],
-	/// The point it sorts by among transparent geometry, and its order on a shared face (ZOffset).
+	/// The point it sorts by among transparent geometry, and how many studs its place in that order
+	/// moves towards the camera from there (a SurfaceGui's [`surface_sort_offset`]).
 	pub center: Vec3,
-	pub z_offset: f32,
+	pub sort_offset: f32,
 	/// AlwaysOnTop: in the layer over the finished image.
 	pub overlay: bool,
 	/// A ScreenGui's DisplayOrder: in that layer over the world's GUIs, by DisplayOrder.
@@ -762,6 +779,27 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 					(depth > camera.near).then(|| glam::Vec2::new(relative.dot(across) / depth, relative.dot(upward) / depth) * focal)
 				};
 				let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(u, v)| project(surface.point(u, v)));
+				// Frustum-cull SurfaceGuis whose 4 corners all lie behind the near plane, or (when
+				// clipped to the face) all lie strictly outside one viewport edge: skips off-screen
+				// ViewportFrame portal renders and GUI texture lookups entirely.
+				let half_w = (width * if gui.always_on_top { 1 } else { supersample }) as f32 * 0.5;
+				let half_h = (height * if gui.always_on_top { 1 } else { supersample }) as f32 * 0.5;
+				let clipped_to_face = gui.clips || (gui.solid == Some([0, 0, 0, 0]) && gui.viewports.iter().all(|v| v.kind == ViewportKind::Window));
+				let off_screen = match corners {
+					[None, None, None, None] => true,
+					[Some(a), Some(b), Some(c), Some(d)] if clipped_to_face => {
+						let pts = [a, b, c, d];
+						pts.iter().all(|p| p.x < -half_w)
+							|| pts.iter().all(|p| p.x > half_w)
+							|| pts.iter().all(|p| p.y < -half_h)
+							|| pts.iter().all(|p| p.y > half_h)
+					}
+					_ => false,
+				};
+				if off_screen {
+					skipped.push(crate::scene::guis::SkippedGui { path: gui.path.clone(), reason: "outside view frustum".into() });
+					continue;
+				}
 				let key = GuiKey::new(content_hash, surface.canvas, surface_scale(surface.canvas, corners), gui.clips).with_glyph_scale(SURFACE_GLYPH_SCALE);
 				let [left, top, right, bottom] = key.extent();
 				// a framed ViewportFrame's picture as tall as the view shows the frame (its sides projected),
@@ -779,7 +817,7 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 					normal,
 					params: [gui.light_influence, gui.brightness, 0.0, 0.0],
 					center,
-					z_offset: surface.z_offset,
+					sort_offset: surface_sort_offset(surface.z_offset),
 					overlay: gui.always_on_top,
 					screen: None,
 					framed,
@@ -824,7 +862,20 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 				let x = relative.dot(right) / depth * focal + grid_width * 0.5 + billboard.size_offset[0] * pixel_width;
 				let y = -relative.dot(up) / depth * focal + grid_height * 0.5 - billboard.size_offset[1] * pixel_height;
 				let (content_hash, local_snaps) = crate::scene::guis::stamp_gui_hash(gui.base_content_hash, &gui.local_files);
-				let key = GuiKey::new(content_hash, [pixel_width / gui_scale, pixel_height / gui_scale], gui_scale, gui.clips);
+				let key = if gui.scale_invariant {
+					// Pure scale-only clipping BillboardGui (no pixel offsets/text/borders): bucket
+					// the texture's longer side up to a power-of-2 size (preserving exact aspect ratio)
+					// so moving cameras reuse one GPU texture instead of re-rasterising and uploading
+					// a fresh texture on every 1-pixel change. Exact on-screen quad corners stay unchanged.
+					let longest = pixel_width.max(pixel_height).min(MAX_TEXTURE);
+					let bucket = (longest.ceil() as u32).max(64).next_power_of_two().min(MAX_TEXTURE as u32) as f32;
+					let max_scale = x_scale.max(y_scale).max(1e-6);
+					let tex_w = (bucket * (x_scale / max_scale)).round().max(1.0);
+					let tex_h = (bucket * (y_scale / max_scale)).round().max(1.0);
+					GuiKey::new(content_hash, [tex_w, tex_h], 1.0, true)
+				} else {
+					GuiKey::new(content_hash, [pixel_width / gui_scale, pixel_height / gui_scale], gui_scale, gui.clips)
+				};
 				// the texture's margins in these pixels (wider than its texels when a big billboard's
 				// texture is drawn at a smaller scale)
 				let [margin_x, margin_y] = key.margin().map(|margin| margin as f32 * gui_scale / key.scale());
@@ -845,7 +896,7 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 					normal: back,
 					params: [gui.light_influence, gui.brightness, 0.0, 0.0],
 					center: position,
-					z_offset: 0.0,
+					sort_offset: 0.0,
 					overlay,
 					screen: None,
 					framed,
@@ -898,7 +949,7 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 					normal: back,
 					params: [0.0, 1.0, 0.0, 0.0],
 					center: camera.eye - back * depth,
-					z_offset: 0.0,
+					sort_offset: 0.0,
 					overlay: true,
 					screen: Some(screen.display_order),
 					framed,
@@ -982,7 +1033,7 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 						// (z: its transparency, the fade)
 						params: [0.0, 1.0, 1.0 - opacity, 0.0],
 						center: anchor,
-						z_offset: 0.0,
+						sort_offset: 0.0,
 						overlay: true,
 						screen: None,
 						framed: Vec::new(),
@@ -1009,7 +1060,7 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 					normal: back,
 					params: [0.0, 1.0, 0.0, 0.0],
 					center: camera.eye - back * depth,
-					z_offset: 0.0,
+					sort_offset: 0.0,
 					overlay: true,
 					screen: Some(i32::MAX),
 					framed: Vec::new(),
@@ -1042,7 +1093,7 @@ pub(super) struct ViewGui {
 	layers: Vec<(Option<Arc<GuiTexture>>, wgpu::BindGroup)>,
 	vertices: std::ops::Range<u32>,
 	pub center: Vec3,
-	pub z_offset: f32,
+	pub sort_offset: f32,
 	pub overlay: bool,
 	pub screen: Option<i32>,
 }
@@ -1372,11 +1423,20 @@ impl Renderer {
 					Some(texture) => {
 						textures.insert(key, texture);
 					}
-					None => match clip.as_ref().and_then(|clip| clip.ahead.get(&key)) {
-						Some(image) => {
-							images.insert(key, (image.clone(), true));
+					None => match gui.solid.filter(|_| key.inset().is_none() && Arc::ptr_eq(content, &gui.content)) {
+						Some(rgba) => {
+							if let Ok(image) = GuiImage::from_rgba(1, 1, rgba.to_vec()) {
+								images.insert(key, (Arc::new(image), true));
+							} else {
+								missing.push((frame, key, gui, content, snaps));
+							}
 						}
-						None => missing.push((frame, key, gui, content, snaps)),
+						None => match clip.as_ref().and_then(|clip| clip.ahead.get(&key)) {
+							Some(image) => {
+								images.insert(key, (image.clone(), true));
+							}
+							None => missing.push((frame, key, gui, content, snaps)),
+						},
 					},
 				}
 			}
@@ -1656,6 +1716,96 @@ impl Renderer {
 		for (_, image, _) in &wanted {
 			offsets.push(total);
 			total += image.size().next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+		}
+		// Fast path for tiny GUI textures (e.g. 1x1 synthetic solid fills): write straight via
+		// queue.write_texture so they never stall waiting for the multi-megabyte staging buffer's
+		// previous GPU fence or submit an extra empty command encoder.
+		if total <= 65_536 {
+			let max_dimension = device.limits().max_texture_dimension_2d;
+			let mut made = Vec::with_capacity(wanted.len());
+			for (key, image, cached) in wanted {
+				let (width, height) = (image.width, image.height);
+				if width > max_dimension || height > max_dimension {
+					warnings.push(format!("GUI texture: gui: texture size {width}x{height} unsupported"));
+					skipped.entry(key).or_insert_with(|| format!("texture upload failed: gui: texture size {width}x{height} unsupported"));
+					continue;
+				}
+				let size = image.size() as usize;
+				let mut bytes = vec![0u8; size];
+				let mut ok = true;
+				for (piece, start) in image.pieces() {
+					let length = GUI_CHUNK.min(size - start);
+					if let Err(error) = GuiImage::unpack(piece, &mut bytes[start..start + length]) {
+						warnings.push(format!("GUI texture: {error:#}"));
+						skipped.entry(key).or_insert_with(|| format!("texture upload failed: {error:#}"));
+						ok = false;
+						break;
+					}
+				}
+				if !ok {
+					continue;
+				}
+				let recycle = (!cached).then_some(&self.gui_uploads);
+				let reused = recycle.and_then(|uploads| uploads.take(width, height, image.levels));
+				let raw = match &reused {
+					Some((texture, _, _)) => texture.clone(),
+					None => device.create_texture(&wgpu::TextureDescriptor {
+						label: Some("gui"),
+						size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+						mip_level_count: image.levels,
+						sample_count: 1,
+						dimension: wgpu::TextureDimension::D2,
+						format: wgpu::TextureFormat::Rgba8Unorm,
+						usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+						view_formats: &[],
+					}),
+				};
+				let (layout, layout_size) = GuiImage::layout(width, height, image.levels);
+				for (level, (w, h, row, offset)) in layout.into_iter().enumerate() {
+					let start = offset as usize;
+					let end = (start + row as usize * h as usize).min(bytes.len());
+					self.gpu.queue.write_texture(
+						wgpu::TexelCopyTextureInfo { texture: &raw, mip_level: level as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+						&bytes[start..end],
+						wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+						wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+					);
+				}
+				let tex_bytes = (0..image.levels).map(|level| ((width >> level).max(1) as u64) * ((height >> level).max(1) as u64) * 4).sum::<u64>().min(layout_size);
+				let (texture, group) = match reused {
+					Some((_, view, group)) => (GpuTexture::whole(raw, view, width, height, [true, false, false], tex_bytes), group),
+					None => {
+						let view = raw.create_view(&wgpu::TextureViewDescriptor::default());
+						let texture = GpuTexture::whole(raw, view, width, height, [true, false, false], tex_bytes);
+						let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+							label: Some("gui"),
+							layout: &self.guis.layout,
+							entries: &[
+								wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&texture.view()) },
+								wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.guis.sampler) },
+							],
+						});
+						(texture, group)
+					}
+				};
+				let [margin_x, margin_y] = key.margin().map(|margin| 2.0 * margin as f32);
+				let [canvas_width, canvas_height] = key.canvas().map(|size| size * key.scale());
+				let uv = [((canvas_width + margin_x) / width as f32).min(1.0), ((canvas_height + margin_y) / height as f32).min(1.0)];
+				made.push((key, cached, GuiTexture { texture, group, uv, recycle: recycle.cloned() }));
+			}
+			for (key, cached, texture) in made {
+				let texture = if cached { self.gui_textures.get_or_load(&key, || Ok(texture)) } else { Ok(Arc::new(texture)) };
+				match texture {
+					Ok(texture) => {
+						textures.insert(key, texture);
+					}
+					Err(error) => {
+						warnings.push(format!("GUI texture: {error:#}"));
+						skipped.entry(key).or_insert_with(|| format!("texture upload failed: {error:#}"));
+					}
+				}
+			}
+			return;
 		}
 		// the next of the two staging buffers kept between frames, mapped again once its last copies are
 		// done (made larger when this frame's images need more); another upload using them meanwhile
@@ -2027,7 +2177,7 @@ impl Renderer {
 				// what draws over it: its own image (a missing one, rur having failed, as nothing)
 				layers.push((framed.over.and_then(|key| textures.get(&key)).cloned(), world_group("gui framed", &uniform, &picture.view, None)));
 			}
-			out.push(ViewGui { texture: texture.clone(), window, layers, vertices: start..vertices.len() as u32, center: draw.center, z_offset: draw.z_offset, overlay: draw.overlay, screen: draw.screen });
+			out.push(ViewGui { texture: texture.clone(), window, layers, vertices: start..vertices.len() as u32, center: draw.center, sort_offset: draw.sort_offset, overlay: draw.overlay, screen: draw.screen });
 		}
 		let buffer = (!vertices.is_empty()).then(|| lease.buffer("guis", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&vertices)));
 		ViewGuis { buffer, draws: out }
@@ -2229,6 +2379,202 @@ mod tests {
 	use super::*;
 	use crate::render::gui_files::gui_image;
 
+	/// A SurfaceGui's ZOffset moves it that many studs towards the camera in the blend order, less 0.08
+	/// (surface_sort_offset): in a Roblox client (gui-zoffset-order) yellow particle squares 2.9 studs in
+	/// front of a half-clear blue SurfaceGui of ZOffset 3 draw under it and 3.1 studs in front over it,
+	/// as do squares on the face whose own ZOffset is 2.9 and 3.1; on a GUI of ZOffset 0 a square 0.07
+	/// studs behind the face still draws over it and one 0.09 behind under it. Before, a GUI kept its
+	/// face's place whatever its ZOffset and every square in front drew over it (an effect's portal
+	/// under the neon frames its emitters scatter round it).
+	#[test]
+	fn a_surface_guis_zoffset_moves_it_in_the_blend_order() {
+		use crate::render::camera::CameraSpec;
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use glam::Affine3A;
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint, ContentId, Enum, NumberRange, NumberSequence, NumberSequenceKeypoint, Vector2};
+
+		let state = std::env::temp_dir().join(format!("ror-gui-zoffset-order-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let white = state.join("white.png");
+		crate::output::write_png(&white, 8, 8, &[255u8; 4].repeat(64), false).unwrap();
+		let white = format!("file:///{}", white.display().to_string().replace('\\', "/"));
+		let yellow = Color3::new(1.0, 1.0, 0.0);
+		// squares (studs in front of the face, their ZOffset) across a 0.002-stud plate 40 studs out
+		let squares: [(f32, f32); 4] = [(2.9, 0.0), (3.1, 0.0), (0.0, 2.9), (0.0, 3.1)];
+		let column = |index: usize| -3.0 + index as f32 * 2.0;
+		let scene = |gui_z_offset: f32, squares: &[(f32, f32)]| {
+			let mut model = ModelBuilder::new("Order");
+			let plate = model.part(&PartSpec { name: "Plate".into(), size: Vec3::new(10.0, 4.0, 0.002), transparency: 1.0, cast_shadow: false, ..Default::default() });
+			model.child(
+				plate,
+				InstanceBuilder::new("SurfaceGui")
+					.with_property("Face", Enum::from_u32(5))
+					.with_property("CanvasSize", Vector2::new(200.0, 80.0))
+					.with_property("LightInfluence", 0.0f32)
+					.with_property("Brightness", 1.0f32)
+					.with_property("ZOffset", gui_z_offset),
+			);
+			for (index, (nearer, z_offset)) in squares.iter().enumerate() {
+				// kept at one place and size on screen however near
+				let scale = (40.0 - nearer) / 40.0;
+				let holder = model.part(&PartSpec { name: format!("Holder{index}"), cframe: Affine3A::from_translation(Vec3::new(column(index) * scale, 0.0, -nearer)), size: Vec3::splat(0.01), transparency: 1.0, cast_shadow: false, ..Default::default() });
+				model.child(
+					holder,
+					InstanceBuilder::new("ParticleEmitter")
+						.with_property("Texture", ContentId::from(white.clone()))
+						.with_property("Color", ColorSequence { keypoints: vec![ColorSequenceKeypoint::new(0.0, yellow), ColorSequenceKeypoint::new(1.0, yellow)] })
+						.with_property("Size", NumberSequence { keypoints: vec![NumberSequenceKeypoint::new(0.0, 0.4 * scale, 0.0), NumberSequenceKeypoint::new(1.0, 0.4 * scale, 0.0)] })
+						.with_property("Lifetime", NumberRange::new(5.0, 5.0))
+						.with_property("Speed", NumberRange::new(0.0, 0.0))
+						.with_property("Rate", 2.0f32)
+						.with_property("ZOffset", *z_offset)
+						.with_property("LightEmission", 0.0f32)
+						.with_property("LightInfluence", 0.0f32),
+				);
+			}
+			crate::scene::extract::extract(&model.into_document())
+		};
+		let request = ViewRequest { width: 160, height: 96, camera: CameraSpec::LookAt { eye: [0.0, 0.0, -40.0], target: [0.0, 0.0, 0.0], fov: 20.0 }, background: super::super::Background::Color([0.0, 0.0, 0.0]), bloom: false, ..Default::default() };
+		// whether each square shows yellow over the GUI's half-clear blue (else blue over yellow)
+		let over = |scene: &Scene, count: usize| -> Vec<bool> {
+			let camera = request.camera.place(None, request.width, request.height);
+			let mut images = Vec::new();
+			for draw in plan(scene, &camera, &request) {
+				let (columns, rows) = rur::image_size(draw.key.canvas(), draw.key.scale(), draw.key.margin());
+				let rgba: Vec<u8> = (0..columns * rows).flat_map(|_| [0u8, 0, 255, 128]).collect();
+				images.push((draw.key, Arc::new(GuiImage::from_rgba(columns, rows, rgba).unwrap()), false));
+			}
+			assert_eq!(images.len(), 1, "the GUI is planned");
+			let (mut textures, mut warnings, mut skipped) = (HashMap::new(), Vec::new(), HashMap::new());
+			renderer.upload_guis(images, &mut textures, &mut warnings, &mut skipped);
+			assert!(warnings.is_empty(), "{warnings:?}");
+			let (pending, mut stats) = renderer.submit_views(scene, std::slice::from_ref(&request), None, None, Some((textures, skipped)), None, None).unwrap();
+			let image = pending.into_iter().next().unwrap().finish(&mut stats).unwrap();
+			let project = camera.view_projection(request.width as f32 / request.height as f32);
+			(0..count)
+				.map(|index| {
+					let clip = project * Vec3::new(column(index), 0.0, 0.0).extend(1.0);
+					let (x, y) = (((clip.x / clip.w * 0.5 + 0.5) * request.width as f32) as usize, ((0.5 - clip.y / clip.w * 0.5) * request.height as f32) as usize);
+					let pixel = &image.rgba[(y * request.width as usize + x) * 4..][..3];
+					assert!(pixel[0] > 60, "square {index} shows ({pixel:?})");
+					pixel[1] > 200 && pixel[2] < 100
+				})
+				.collect()
+		};
+		assert_eq!(over(&scene(3.0, &squares), squares.len()), vec![false, true, false, true], "2.9 / 3.1 studs nearer, ZOffset 2.9 / 3.1, against a GUI of ZOffset 3");
+		let margin = [(-0.09, 0.0), (-0.07, 0.0), (0.0, 0.0), (0.5, 0.0)];
+		assert_eq!(over(&scene(0.0, &margin), margin.len()), vec![false, true, true, true], "0.09 / 0.07 studs behind, on, 0.5 in front of a GUI of ZOffset 0");
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A see-through part sorts a tenth of a stud further than its centre (render::PART_SORT_BACK): in a
+	/// Roblox client (part-sort-back) half-transparent Neon plates 3.01 studs in front of a half-clear
+	/// blue SurfaceGui of ZOffset 3 draw under it and 3.03 in front over it, where particle squares
+	/// already draw over it from 2.93; and a plate 0.09 studs in front of a red particle square draws under
+	/// it, 0.11 in front over it. Before, a plate sorted at its centre: over the GUI from 2.93 and over the
+	/// square from any distance in front.
+	#[test]
+	fn a_see_through_part_sorts_a_tenth_of_a_stud_behind_its_centre() {
+		use crate::render::camera::CameraSpec;
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use glam::Affine3A;
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint, ContentId, Enum, NumberRange, NumberSequence, NumberSequenceKeypoint, Vector2};
+
+		let state = std::env::temp_dir().join(format!("ror-part-sort-back-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let white = state.join("white.png");
+		crate::output::write_png(&white, 8, 8, &[255u8; 4].repeat(64), false).unwrap();
+		let white = format!("file:///{}", white.display().to_string().replace('\\', "/"));
+		let column = |index: usize| -3.0 + index as f32 * 2.0;
+		const NEON: u32 = 288;
+		// plates (studs in front of the face, colour) before a 0.002-stud plate 40 studs out holding a
+		// half-clear SurfaceGui of ZOffset 3 (`gui`) or a red particle square at each plate's spot
+		let scene = |gui: bool, plates: &[(f32, [u8; 3])]| {
+			let mut model = ModelBuilder::new("Order");
+			let face = model.part(&PartSpec { name: "Face".into(), size: Vec3::new(10.0, 4.0, 0.002), transparency: 1.0, cast_shadow: false, ..Default::default() });
+			if gui {
+				model.child(
+					face,
+					InstanceBuilder::new("SurfaceGui")
+						.with_property("Face", Enum::from_u32(5))
+						.with_property("CanvasSize", Vector2::new(200.0, 80.0))
+						.with_property("LightInfluence", 0.0f32)
+						.with_property("Brightness", 1.0f32)
+						.with_property("ZOffset", 3.0f32),
+				);
+			}
+			let red = Color3::new(1.0, 0.0, 0.0);
+			for (index, (nearer, color)) in plates.iter().enumerate() {
+				// kept at one place and size on screen however near
+				let scale = (40.0 - nearer) / 40.0;
+				let at = Vec3::new(column(index) * scale, 0.0, -nearer);
+				model.part(&PartSpec { name: format!("Plate{index}"), cframe: Affine3A::from_translation(at), size: Vec3::new(0.8 * scale, 0.8 * scale, 0.01), color: *color, material: NEON, transparency: 0.5, cast_shadow: false, ..Default::default() });
+				if !gui {
+					let holder = model.part(&PartSpec { name: format!("Holder{index}"), cframe: Affine3A::from_translation(Vec3::new(column(index), 0.0, 0.0)), size: Vec3::splat(0.01), transparency: 1.0, cast_shadow: false, ..Default::default() });
+					model.child(
+						holder,
+						InstanceBuilder::new("ParticleEmitter")
+							.with_property("Texture", ContentId::from(white.clone()))
+							.with_property("Color", ColorSequence { keypoints: vec![ColorSequenceKeypoint::new(0.0, red), ColorSequenceKeypoint::new(1.0, red)] })
+							.with_property("Size", NumberSequence { keypoints: vec![NumberSequenceKeypoint::new(0.0, 0.6, 0.0), NumberSequenceKeypoint::new(1.0, 0.6, 0.0)] })
+							.with_property("Lifetime", NumberRange::new(5.0, 5.0))
+							.with_property("Speed", NumberRange::new(0.0, 0.0))
+							.with_property("Rate", 2.0f32)
+							.with_property("LightEmission", 0.0f32)
+							.with_property("LightInfluence", 0.0f32),
+					);
+				}
+			}
+			crate::scene::extract::extract(&model.into_document())
+		};
+		let request = ViewRequest { width: 160, height: 96, camera: CameraSpec::LookAt { eye: [0.0, 0.0, -40.0], target: [0.0, 0.0, 0.0], fov: 20.0 }, background: super::super::Background::Color([0.0, 0.0, 0.0]), bloom: false, ..Default::default() };
+		// each plate's pixel
+		let pixels = |scene: &Scene, count: usize| -> Vec<[u8; 3]> {
+			let camera = request.camera.place(None, request.width, request.height);
+			let mut images = Vec::new();
+			for draw in plan(scene, &camera, &request) {
+				let (columns, rows) = rur::image_size(draw.key.canvas(), draw.key.scale(), draw.key.margin());
+				let rgba: Vec<u8> = (0..columns * rows).flat_map(|_| [0u8, 0, 255, 128]).collect();
+				images.push((draw.key, Arc::new(GuiImage::from_rgba(columns, rows, rgba).unwrap()), false));
+			}
+			let (mut textures, mut warnings, mut skipped) = (HashMap::new(), Vec::new(), HashMap::new());
+			renderer.upload_guis(images, &mut textures, &mut warnings, &mut skipped);
+			assert!(warnings.is_empty(), "{warnings:?}");
+			let (pending, mut stats) = renderer.submit_views(scene, std::slice::from_ref(&request), None, None, Some((textures, skipped)), None, None).unwrap();
+			let image = pending.into_iter().next().unwrap().finish(&mut stats).unwrap();
+			let project = camera.view_projection(request.width as f32 / request.height as f32);
+			(0..count)
+				.map(|index| {
+					let clip = project * Vec3::new(column(index), 0.0, 0.0).extend(1.0);
+					let (x, y) = (((clip.x / clip.w * 0.5 + 0.5) * request.width as f32) as usize, ((0.5 - clip.y / clip.w * 0.5) * request.height as f32) as usize);
+					let pixel = &image.rgba[(y * request.width as usize + x) * 4..][..3];
+					[pixel[0], pixel[1], pixel[2]]
+				})
+				.collect()
+		};
+		// yellow plates against the GUI: over it, their yellow outweighs its blue
+		let plates = [(3.01, [255, 255, 0]), (3.03, [255, 255, 0]), (2.9, [255, 255, 0]), (3.5, [255, 255, 0])];
+		let over: Vec<bool> = pixels(&scene(true, &plates), plates.len()).iter().map(|pixel| pixel[1] > pixel[2]).collect();
+		assert_eq!(over, vec![false, true, false, true], "plates 3.01 / 3.03 / 2.9 / 3.5 studs before a GUI of ZOffset 3");
+		// blue plates before red squares: over one, their blue shows
+		let plates = [(0.09, [0, 0, 255]), (0.11, [0, 0, 255]), (0.0, [0, 0, 255]), (0.5, [0, 0, 255])];
+		let seen = pixels(&scene(false, &plates), plates.len());
+		assert!(seen.iter().all(|pixel| pixel[0] > 60), "every square shows: {seen:?}");
+		let over: Vec<bool> = seen.iter().map(|pixel| pixel[2] > 60).collect();
+		assert_eq!(over, vec![false, true, false, true], "plates 0.09 / 0.11 / 0 / 0.5 studs before particle squares: {seen:?}");
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
 	#[test]
 	fn gui_images_keep_their_levels_through_files_and_pieces() {
 		// odd sides and several pieces
@@ -2298,6 +2644,8 @@ mod tests {
 			clips: true,
 			z_index_behavior: 1,
 			viewports: Vec::new(),
+			solid: None,
+			scale_invariant: false,
 		};
 		let guis: Vec<Gui> = (0..9).map(|index| gui(&format!("Gui{index}"))).collect();
 		let content = Arc::new(Vec::new());
@@ -2350,6 +2698,8 @@ mod tests {
 			clips: false,
 			z_index_behavior: 1,
 			viewports: vec![Viewport { placement: vec![frame], tint: [1.0; 4], scene: Arc::new(Scene::default()), kind: ViewportKind::Framed(framed), corner_radius: None, rotation: 0.0 }],
+			solid: None,
+			scale_invariant: false,
 		};
 		let scene = Scene { guis: vec![gui], ..Default::default() };
 		let request = ViewRequest { width: 1280, height: 720, camera: CameraSpec::LookAt { eye: [0.0, 0.0, -20.0], target: [0.0; 3], fov: 40.0 }, ..Default::default() };
@@ -2398,6 +2748,8 @@ mod tests {
 			clips: true,
 			z_index_behavior: 1,
 			viewports: vec![framed([1.0, 0.0, 1.0, 0.0], [0.0; 4]), framed([0.5, 0.0, 1.0, 0.0], [0.5, 0.0, 0.0, 0.0])],
+			solid: None,
+			scale_invariant: false,
 		};
 		// (744 GUI pixels tall: 1440 device pixels are 1.93 a GUI pixel, 112 of them the top bar's in play)
 		for (width, height, inset, whole, half) in [(2560, 1440, false, (1323, 744), (661, 744)), (2560, 1440, true, (1323, 686), (661, 686)), (5120, 1440, false, (2048, 576), (1323, 744))] {
@@ -2835,6 +3187,8 @@ mod tests {
 			clips: false,
 			z_index_behavior: 1,
 			viewports: Vec::new(),
+			solid: None,
+			scale_invariant: false,
 		};
 		let scene = Scene { guis: vec![gui], ..Default::default() };
 		let request = ViewRequest { width: 1644, height: 1116, camera: CameraSpec::LookAt { eye: [0.0, 0.0, -8.0], target: [0.0; 3], fov: 70.0 }, ..Default::default() };
@@ -2873,6 +3227,8 @@ mod tests {
 			clips: false,
 			z_index_behavior: 1,
 			viewports: Vec::new(),
+			solid: None,
+			scale_invariant: false,
 		};
 		let request = ViewRequest { width: 1572, height: 862, supersample: 2, camera: CameraSpec::LookAt { eye: [2040.0, 2050.0, 2000.0], target: [2048.0; 3], fov: 70.0 }, ..Default::default() };
 		let camera = request.camera.place(None, request.width, request.height);

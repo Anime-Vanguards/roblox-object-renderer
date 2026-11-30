@@ -17,7 +17,9 @@ struct Views {
 
 impl Views {
 	fn new() -> Self {
-		let state = std::env::temp_dir().join(format!("ror-quality-shading-test-{}", std::process::id()));
+		static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+		let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let state = std::env::temp_dir().join(format!("ror-quality-shading-test-{}-{id}", std::process::id()));
 		std::fs::create_dir_all(&state).unwrap();
 		let gpu = crate::render::test_gpu();
 		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });

@@ -55,18 +55,66 @@ fn joint_rank(class: &str) -> u8 {
 #[derive(Default)]
 pub struct Skeletons {
 	/// Parts joined to each part (either side of the joint).
-	joined: Option<HashMap<Ref, Vec<Joined>>>,
+	joined: Option<Arc<HashMap<Ref, Vec<Joined>>>>,
 	/// The Bones under each part (`None`: none).
 	under: HashMap<Ref, Option<Arc<Skeleton>>>,
 	/// Merged skeletons per list of sources.
 	merged: HashMap<Vec<Ref>, Option<Arc<Skeleton>>>,
 }
 
+/// A document's joints as [`Skeletons`] reads them, found once for a clip's frames (scene::extract::RootReuse):
+/// which parts each joins, and the joints with every instance above one. A moment that sets no joint's Part0 or
+/// Part1 and moves none of those instances to another parent leaves them as they are ([`Joints::hold`]): what
+/// joins what, and the joints' order (a moved instance with no joint in it does not change the order of those
+/// around it).
+pub struct Joints {
+	joined: Arc<HashMap<Ref, Vec<Joined>>>,
+	holders: std::collections::HashSet<Ref, foldhash::fast::RandomState>,
+}
+
+impl Joints {
+	pub fn new(document: &Document) -> Self {
+		let joined = joints(document);
+		let mut holders: std::collections::HashSet<Ref, foldhash::fast::RandomState> = Default::default();
+		let mut stack = vec![document.dom.root_ref()];
+		while let Some(referent) = stack.pop() {
+			let Some(instance) = document.dom.get_by_ref(referent) else {
+				continue;
+			};
+			if is_joint(instance) {
+				let mut current = referent;
+				while let Some(instance) = document.dom.get_by_ref(current) {
+					if !holders.insert(current) {
+						break;
+					}
+					current = instance.parent();
+				}
+			}
+			stack.extend(instance.children().iter().copied());
+		}
+		Self { joined: Arc::new(joined), holders }
+	}
+
+	/// Whether the document with a moment's `changes` (scene::playback::Undo::changes) joins the parts this one
+	/// found, in the same order.
+	pub fn hold(&self, changes: impl Iterator<Item = super::playback::Change>) -> bool {
+		changes.into_iter().all(|change| match change {
+			super::playback::Change::Property(referent, name) => !(matches!(name.as_str(), "Part0" | "Part1") && self.holders.contains(&referent)),
+			super::playback::Change::Parent(referent, _) => !self.holders.contains(&referent),
+		})
+	}
+}
+
 impl Skeletons {
+	/// Skeletons reading `joints`' parts joined, found before (a document a moment changed as [`Joints::hold`] says).
+	pub fn with_joints(joints: &Joints) -> Self {
+		Self { joined: Some(joints.joined.clone()), ..Default::default() }
+	}
+
 	/// The skeleton of a MeshPart: the Bones under it, overridden by those under the parts joined
 	/// to it. `None` when there are none.
 	pub fn for_part(&mut self, document: &Document, part: Ref) -> Option<Arc<Skeleton>> {
-		let joined = self.joined.get_or_insert_with(|| joints(document));
+		let joined = self.joined.get_or_insert_with(|| Arc::new(joints(document)));
 		// lowest precedence first: the MeshPart's own Bones, then its joined parts of the same Model:
 		// Motor6Ds, then welds, then WeldConstraints, each kind in joint order
 		let mut sources = vec![part];
@@ -112,7 +160,7 @@ fn joints(document: &Document) -> HashMap<Ref, Vec<Joined>> {
 		let Some(instance) = document.dom.get_by_ref(referent) else {
 			continue;
 		};
-		if props::is_a(instance, "JointInstance") || instance.class == "WeldConstraint" {
+		if is_joint(instance) {
 			let part = |name: &str| match instance.properties.get(&rbx_dom_weak::ustr(name)) {
 				Some(Variant::Ref(reference)) if reference.is_some() => Some(*reference),
 				_ => None,
@@ -127,6 +175,11 @@ fn joints(document: &Document) -> HashMap<Ref, Vec<Joined>> {
 		stack.extend(instance.children().iter().rev().copied());
 	}
 	joined
+}
+
+/// Whether an instance joins two parts ([`joints`]).
+fn is_joint(instance: &rbx_dom_weak::Instance) -> bool {
+	props::is_a(instance, "JointInstance") || instance.class == "WeldConstraint"
 }
 
 /// The nearest Model ancestor of an instance (Workspace counts, as in Studio), `None` without one.
@@ -201,6 +254,73 @@ mod tests {
 		let mut bones: Vec<(String, Vec3)> = part.skeleton.as_ref().map(|skeleton| skeleton.bones.iter().map(|(name, world)| (name.clone(), Vec3::from(world.translation))).collect()).unwrap_or_default();
 		bones.sort_by(|a, b| a.0.cmp(&b.0));
 		bones
+	}
+
+	/// A clip's moments read the joints its document had found once while a moment changes none of them
+	/// (super::Joints): a joined part changed otherwise, a joint's Part0 set to another part, the joint taken out
+	/// of the world and put back. Every moment's skeleton is the one the document walked whole gives.
+	#[test]
+	fn a_clips_moments_read_the_joints_they_have() {
+		use crate::scene::playback::{Action, Playback};
+		let mut model = ModelBuilder::new("Test");
+		let root = model.model;
+		let part = mesh_part(&mut model, root, Vec3::ZERO, true);
+		bone(&mut model, part, "Shared", Vec3::Y);
+		let rig = |model: &mut ModelBuilder, name: &str, x: f32| model.child(root, InstanceBuilder::new("Part").with_name(name).with_property("CFrame", cframe(Affine3A::from_translation(Vec3::new(x, 0.0, 0.0)))));
+		let (a, b) = (rig(&mut model, "RigA", 1.0), rig(&mut model, "RigB", 2.0));
+		bone(&mut model, a, "Shared", Vec3::ZERO);
+		bone(&mut model, b, "Shared", Vec3::ZERO);
+		model.child(part, InstanceBuilder::new("Weld").with_name("Weld").with_property("Part0", Variant::Ref(a)).with_property("Part1", Variant::Ref(part)));
+		let mut document = model.into_document();
+		let action = |at: f32, target: &str| Action { at, target: target.into(), ..Default::default() };
+		let playback = Playback {
+			actions: vec![
+				Action { set: [("Transparency".to_string(), serde_json::json!(0.5))].into(), ..action(0.5, "Test.RigA") },
+				Action { set: [("Part0".to_string(), serde_json::json!("Test.RigB"))].into(), ..action(1.0, "Test.Body.Weld") },
+				Action { parent: Some(String::new()), ..action(2.0, "Test.Body.Weld") },
+				Action { parent: Some("Test.Body".into()), ..action(3.0, "Test.Body.Weld") },
+			],
+			..Default::default()
+		};
+		let mut reuse = None;
+		let mut held = 0;
+		for time in [0.0f32, 0.75, 1.5, 0.25, 2.5, 3.5, 0.75, 1.25, 2.25, 0.6] {
+			let resolved = playback.resolve_at(&document, time).unwrap();
+			// (found on the document before the moment changes it, as a clip's producer does)
+			let reuse = reuse.get_or_insert_with(|| extract::RootReuse::new(&document, &resolved.touched()));
+			let undo = resolved.apply_state(&mut document).unwrap();
+			held += usize::from(reuse.joints().hold(undo.changes()));
+			let reused = extract::extract_reusing(&document, reuse, &undo);
+			let whole = extract::extract(&document);
+			assert!(reused == whole, "at {time} s");
+			let expected = match time {
+				t if t < 1.0 => Vec3::new(1.0, 0.0, 0.0),
+				t if t < 2.0 => Vec3::new(2.0, 0.0, 0.0),
+				t if t < 3.0 => Vec3::Y,
+				_ => Vec3::new(2.0, 0.0, 0.0),
+			};
+			assert_eq!(body_bones(&reused), vec![("Shared".to_string(), expected)], "at {time} s");
+			undo.restore(&mut document);
+		}
+		assert!(held >= 4, "only {held} moments kept the joints");
+	}
+
+	/// What changes the joints found ([`super::Joints::hold`]): a joint's Part0 or Part1, a joint or an instance above
+	/// one moved; not a joint's other properties, nor a part with no joint in it moved.
+	#[test]
+	fn joints_hold_unless_a_joint_or_what_holds_one_changes() {
+		use crate::scene::playback::Change;
+		let mut model = ModelBuilder::new("Test");
+		let root = model.model;
+		let part = mesh_part(&mut model, root, Vec3::ZERO, true);
+		let other = rig(&mut model, root, Vec3::X);
+		let weld = model.child(part, InstanceBuilder::new("Weld").with_property("Part0", Variant::Ref(other)).with_property("Part1", Variant::Ref(part)));
+		let joints = super::Joints::new(&model.into_document());
+		let name = rbx_dom_weak::ustr;
+		assert!(joints.hold([Change::Property(weld, name("C0")), Change::Property(other, name("CFrame")), Change::Parent(other, root)].into_iter()));
+		for change in [Change::Property(weld, name("Part0")), Change::Property(weld, name("Part1")), Change::Parent(weld, part), Change::Parent(part, root)] {
+			assert!(!joints.hold(std::iter::once(change)));
+		}
 	}
 
 	#[test]

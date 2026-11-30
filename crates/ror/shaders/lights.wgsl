@@ -9,6 +9,8 @@
 // the view's lights by cluster (render::light_clusters): a bit per light, frame.light_clusters.w u32s a
 // cluster
 @group(0) @binding(20) var<storage, read> light_clusters: array<u32>;
+// pre-filtered box moments (E[d - near], E[(d - near)^2], min(d), max(d)) for SurfaceLight shadow faces
+@group(0) @binding(21) var light_shadow_moments: texture_2d_array<f32>;
 
 // Local lights (notes/render.md "Local lights"). No inverse square: full strength out to 0.71 ·
 // Range, then (1 - smoothstep(0.71 R, R, d)) / (1 + ((d - 0.71 R) / 10.5)²), steeper the longer the
@@ -62,16 +64,21 @@ fn light_shadow(light: Light, world_position: vec3<f32>, geometric_normal: vec3<
 	// off the surface, and towards the light by as much as the surface recedes across the filter
 	// disk (the slope of a surface the light grazes would shadow itself otherwise), up to tan θ 50
 	// (light-graze-kinds: capped at 10, lights 0.05-0.2 studs over a floor shadowed it to 0.53-0.95
-	// of itself where Studio keeps 0.66-1.03 as `light_graze` gives). A surface turned away from a
-	// SurfaceLight (its size term lights it) is not lifted: what stands between it and the light shadows
-	// it (fixtures/local-lights.luau "backs": the far side of a board 1 or 2 studs thick before a
-	// SurfaceLight keeps none of the light in a Roblox client, where the lift crossed the board; one 0.2
-	// thick keeps 0.58 at Angle 0, 0.26 at 30 and 0.10 at 90 and 180, not modelled)
+	// of itself where Studio keeps 0.66-1.03 as `light_graze` gives). A SurfaceLight's shadow is not
+	// pushed towards it (surface_light_shadow: its variance keeps a grazed floor whole, and the push
+	// lifted the floor behind a board out of the board's shadow, lit where a Roblox client leaves it
+	// black), and a surface turned away from one (its size term lights it) is not lifted either: what
+	// stands between it and the light shadows it by how thick it is (fixtures/local-lights.luau "backs":
+	// the far side of a board 1 or 2 studs thick before a SurfaceLight keeps none of the light in a
+	// Roblox client, where the lift crossed the board; one 0.2 thick keeps 0.58 at Angle 0, 0.26 at 30
+	// and 0.10 at 90 and 180)
 	let l = -from_light / max(length(from_light), 1e-4);
 	let facing = dot(geometric_normal, l);
 	let n_dot_l = clamp(facing, 0.02, 1.0);
-	let slope = select(0.0, sqrt(1.0 - n_dot_l * n_dot_l) / n_dot_l, facing >= 0.0 || u32(light.position.w) != 2u);
-	let lifted = world_position + geometric_normal * (texel * 1.5) + l * (disk * slope);
+	let surface = u32(light.position.w) == 2u;
+	let towards = facing >= 0.0 || !surface;
+	let slope = select(0.0, sqrt(1.0 - n_dot_l * n_dot_l) / n_dot_l, towards && !surface);
+	let lifted = world_position + geometric_normal * select(0.0, texel * 1.5, towards) + l * (disk * slope);
 	let clip = light_shadow_matrices[layer] * vec4<f32>(lifted, 1.0);
 	let ndc = clip.xyz / clip.w;
 	let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
@@ -85,11 +92,131 @@ fn light_shadow(light: Light, world_position: vec3<f32>, geometric_normal: vec3<
 		vec2<f32>(-0.24188840, 0.99706507), vec2<f32>(-0.81409955, 0.91437590),
 		vec2<f32>(0.19984126, 0.78641367), vec2<f32>(0.14383161, -0.14100790),
 	);
+	if (surface) {
+		return surface_light_shadow(light, uv, ndc.z, layer, face);
+	}
 	var sum = 0.0;
 	for (var i = 0; i < 16; i++) {
 		sum += textureSampleCompareLevel(light_shadow_maps, shadow_sampler, uv + taps[i] * (LIGHT_SHADOW_FILTER / LIGHT_SHADOW_TEXELS), layer, ndc.z);
 	}
 	return sum / 16.0;
+}
+
+// A SurfaceLight's shadow is a variance shadow map's (a Roblox client, 0.748, quality 21): the mean μ
+// and the variance σ² of the depth its map holds over a box of SURFACE_SHADOW_BOX texels each way of
+// a face's 1024 (as wide in the light's view at 512 and 256), read bilinearly, against the point's
+// depth d: whole where μ lies at or past it, else Chebyshev's bound σ² / (σ² + (d - μ)²), σ² no
+// smaller than m² (surface_light_through_width), less 0.205 of light bleeding. Where the box holds only
+// what is in front, the far side of a board Δ thick keeps (p - 0.205) / 0.795, p = m² / (m² + Δ²): a
+// board a twentieth of a 214-stud face thick most of the light, a block of 20 studs none. Near what
+// casts, the box mixes in what lies beyond it, and the variance lights the point: a board's sides lit
+// whole and its far side lit along a rim 4 texels wide, sharp, a block's sides lit from the edge
+// facing the light fading over 2-4 texels of the map, nothing drawn counting as SURFACE_SHADOW_BEYOND
+// m past the point (a Roblox client, 0.748, quality 21: boards and blocks before faces of 8, 25
+// and 100 studs at Angle 0, 90 and 180, seen from behind and from the side, and over floors).
+const SURFACE_SHADOW_BOX: f32 = 4.0;
+const SURFACE_SHADOW_BEYOND: f32 = 12.0;
+const SURFACE_THROUGH_BLEED: f32 = 0.205;
+const SIX_FACES_NEAR: f32 = 0.99 / 1.7320508;
+
+fn surface_light_shadow(light: Light, uv: vec2<f32>, ndc_depth: f32, layer: u32, face: u32) -> f32 {
+	// render::shadow_light: the aimed face's near plane on the face, six faces' just short of 1 / √3 of
+	// the way to it (SIX_FACES_NEAR)
+	let near = select(max(light.shadow.z * SIX_FACES_NEAR, 0.05), max(light.shadow.z, 0.05), light.extra.z > 0.0);
+	let far = max(light.color.w + light.shadow.z, near + 0.1);
+	let far_near = far * near;
+	let far_minus_near = far - near;
+	let depth = far_near / (far - ndc_depth * far_minus_near);
+	let m = surface_light_through_width(light);
+	let size = vec2<f32>(textureDimensions(light_shadow_maps));
+	let at = uv * size - 0.5;
+	let first = floor(at);
+	let part = at - first;
+	let last = size - 1.0;
+	let beyond = SURFACE_SHADOW_BEYOND * m;
+	// Fast path from pre-filtered separable box moments (shadow_blur.wgsl): algebraically identical
+	// to the full 2D box loop whenever no texel in the box hits the `beyond` clamp (~99% of pixels).
+	let m_dims = vec2<f32>(textureDimensions(light_shadow_moments));
+	if (light.extra.w >= 0.0 && m_dims.x == size.x) {
+		let moment_layer = i32(light.extra.w) + i32(face);
+		let c00 = vec2<i32>(clamp(first, vec2<f32>(0.0), last));
+		let c10 = vec2<i32>(clamp(first + vec2<f32>(1.0, 0.0), vec2<f32>(0.0), last));
+		let c01 = vec2<i32>(clamp(first + vec2<f32>(0.0, 1.0), vec2<f32>(0.0), last));
+		let c11 = vec2<i32>(clamp(first + vec2<f32>(1.0, 1.0), vec2<f32>(0.0), last));
+		let m00 = textureLoad(light_shadow_moments, c00, moment_layer, 0);
+		let m10 = textureLoad(light_shadow_moments, c10, moment_layer, 0);
+		let m01 = textureLoad(light_shadow_moments, c01, moment_layer, 0);
+		let m11 = textureLoad(light_shadow_moments, c11, moment_layer, 0);
+		let box_min = min(min(m00.z, m10.z), min(m01.z, m11.z));
+		if (box_min >= depth) {
+			return 1.0;
+		}
+		let box_max = max(max(m00.w, m10.w), max(m01.w, m11.w));
+		if (box_max <= depth + beyond) {
+			let wx0 = 1.0 - part.x;
+			let wy0 = 1.0 - part.y;
+			let r0 = m00.xy * wx0 + m10.xy * part.x;
+			let r1 = m01.xy * wx0 + m11.xy * part.x;
+			let moments = r0 * wy0 + r1 * part.y;
+			let mean = moments.x + near - depth;
+			if (mean >= 0.0) {
+				return 1.0;
+			}
+			let variance = max(moments.y - moments.x * moments.x, m * m);
+			let p = variance / (variance + mean * mean);
+			return saturate((p - SURFACE_THROUGH_BLEED) / (1.0 - SURFACE_THROUGH_BLEED));
+		}
+	}
+	// Exact fallback for silhouette-edge pixels straddling `depth + beyond`
+	let reach = i32(max(round(SURFACE_SHADOW_BOX * light.shadow.w / LIGHT_SHADOW_TEXELS), 1.0));
+	let wx0 = 1.0 - part.x;
+	let wx1 = part.x;
+	let last_x = i32(last.x);
+	let last_y = i32(last.y);
+	let base_x = i32(first.x);
+	let base_y = i32(first.y);
+	let x_lo = clamp(base_x - reach, 0, last_x);
+	let x_hi = clamp(base_x + reach + 1, 0, last_x);
+	var mean = 0.0;
+	var square = 0.0;
+	for (var y = -reach; y <= reach + 1; y++) {
+		let wy = select(select(1.0, part.y, y == reach + 1), 1.0 - part.y, y == -reach);
+		let py = clamp(base_y + y, 0, last_y);
+		let s_lo = textureLoad(light_shadow_maps, vec2<i32>(x_lo, py), i32(layer), 0);
+		let z_lo = min(far_near / (far - s_lo * far_minus_near) - depth, beyond);
+		let s_hi = textureLoad(light_shadow_maps, vec2<i32>(x_hi, py), i32(layer), 0);
+		let z_hi = min(far_near / (far - s_hi * far_minus_near) - depth, beyond);
+		var row_mean = wx0 * z_lo + wx1 * z_hi;
+		var row_sq = wx0 * z_lo * z_lo + wx1 * z_hi * z_hi;
+		for (var x = -reach + 1; x <= reach; x++) {
+			let px = clamp(base_x + x, 0, last_x);
+			let stored = textureLoad(light_shadow_maps, vec2<i32>(px, py), i32(layer), 0);
+			let z = min(far_near / (far - stored * far_minus_near) - depth, beyond);
+			row_mean += z;
+			row_sq += z * z;
+		}
+		mean += wy * row_mean;
+		square += wy * row_sq;
+	}
+	let count = f32(2 * reach + 1) * f32(2 * reach + 1);
+	mean /= count;
+	if (mean >= 0.0) {
+		return 1.0;
+	}
+	let variance = max(square / count - mean * mean, m * m);
+	let p = variance / (variance + mean * mean);
+	return saturate((p - SURFACE_THROUGH_BLEED) / (1.0 - SURFACE_THROUGH_BLEED));
+}
+
+// m, the variance's floor: 0.0037 of the depth the map spans, the apex of the face's frustum (light.shadow.z:
+// its longer half side over the tangent of half its Angle, no narrower than 10 degrees, past 120 as at 90,
+// render::light_data) and the Range, at most 120 (the client's far sides of boards 0.02-21 studs thick before
+// faces of 8-214 studs, Angle 0-180, Range 40-250, 2-54 studs out)
+const SURFACE_THROUGH_SCALE: f32 = 0.0037;
+const SURFACE_THROUGH_MAX_RANGE: f32 = 120.0;
+
+fn surface_light_through_width(light: Light) -> f32 {
+	return SURFACE_THROUGH_SCALE * (light.shadow.z + min(light.color.w, SURFACE_THROUGH_MAX_RANGE));
 }
 
 // What a shadowed light keeps of itself on a surface it grazes, Studio's own self-shadowing that the
@@ -196,7 +323,13 @@ fn local_light_share(index: u32, world_position: vec3<f32>, geometric_normal: ve
 	}
 	if (light.shadow.x >= 0.0 && strength > 0.0) {
 		strength *= light_shadow(light, world_position, geometric_normal);
-		if (kind == 2u) {
+		if (kind == 2u && light.extra.z > 0.0) {
+			// a face of Angle up to 120, its one shadow face aimed down the normal (render::light_data), darkens
+			// nothing it grazes: balls 6-24 studs across beside faces of 8, 40 and 214 studs at Angle 0, 30
+			// and 90 read the unshadowed light where their surface turns from the face, in a Roblox client
+			// (notes/render.md "Local lights", aimed faces), where this rule from the apex had taken up to
+			// 0.26 of it
+		} else if (kind == 2u) {
 			// (a surface turned away from that point casts nothing there to shadow itself with: the size
 			// term lights it whole, light-attack's floor-level face of Angle 180 over a unit)
 			let to_apex = light.position.xyz - light.direction.xyz * light.shadow.z - world_position;

@@ -122,6 +122,8 @@ struct FrameChanges {
 	extra_humanoid_parents: FastSet<Ref>,
 	/// Leaf parts that had a child reparented into them this frame (must walk children normally).
 	non_leaf: FastSet<Ref>,
+	/// Whether the moment joins the parts the base document joins ([`super::bones::Joints::hold`])
+	joints_hold: bool,
 }
 
 /// A clip's document's walk cut into stretches, the entries of those that read only their own
@@ -138,6 +140,8 @@ pub struct RootReuse {
 	leaf_of: FastMap<Ref, Ref>,
 	/// Parents that hold a `Humanoid` child in the base document (parts under them are limbs).
 	humanoid_parents: FastSet<Ref>,
+	/// The base document's joints, for the skinned parts of moments that change none
+	joints: super::bones::Joints,
 }
 
 impl RootReuse {
@@ -226,7 +230,13 @@ impl RootReuse {
 				}
 			}
 		}
-		Self { pieces: vec![None; units.len()], units, unit_of, leaf_parts, leaf_of, humanoid_parents }
+		Self { pieces: vec![None; units.len()], units, unit_of, leaf_parts, leaf_of, humanoid_parents, joints: super::bones::Joints::new(document) }
+	}
+
+	/// The base document's joints ([`super::bones::Joints`]).
+	#[cfg(test)]
+	pub(crate) fn joints(&self) -> &super::bones::Joints {
+		&self.joints
 	}
 
 	/// What `undo`'s moment changed in each kept stretch and leaf part. A changed parent counts in
@@ -238,6 +248,7 @@ impl RootReuse {
 			dirty_ancestors: Default::default(),
 			extra_humanoid_parents: Default::default(),
 			non_leaf: Default::default(),
+			joints_hold: self.joints.hold(undo.changes()),
 		};
 		for change in undo.changes() {
 			match change {
@@ -465,7 +476,11 @@ fn extract_with(document: &Document, roots: &[Ref], reuse: Option<(&mut RootReus
 		Some(service) => read_material_service(document, service),
 		None => without_material_service(document),
 	};
-	let mut skeletons = Skeletons::default();
+	// (the joints a clip's base document has, while the moment changes none)
+	let mut skeletons = match (&reuse, &changes) {
+		(Some(reuse), Some(changes)) if changes.joints_hold => Skeletons::with_joints(&reuse.joints),
+		_ => Skeletons::default(),
+	};
 	let mut characters = Characters::default();
 	// each drawn part's index by its referent, and the Highlights met on the way (the enabled ones,
 	// and all of them)

@@ -50,7 +50,8 @@ impl IdPipelines {
 				count: None,
 			}],
 		});
-		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ids"), source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{IDS}").into()) });
+		let source = format!("{}\n{}", super::pipelines::shader_source("common.wgsl", COMMON), super::pipelines::shader_source("ids.wgsl", IDS));
+		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ids"), source: wgpu::ShaderSource::Wgsl(source.into()) });
 		let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ids"), bind_group_layouts: &[frame_layout, &ids_layout], push_constant_ranges: &[] });
 		let pipeline = |label: &str, format: wgpu::TextureFormat, write_depth: bool, compare: wgpu::CompareFunction, write_ids: bool, cull_mode: Option<wgpu::Face>| {
 			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -177,7 +178,8 @@ impl LayerPipelines {
 				},
 			],
 		});
-		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("layers"), source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{LAYERS}").into()) });
+		let source = format!("{}\n{}", super::pipelines::shader_source("common.wgsl", COMMON), super::pipelines::shader_source("layers.wgsl", LAYERS));
+		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("layers"), source: wgpu::ShaderSource::Wgsl(source.into()) });
 		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("layers"), bind_group_layouts: &[frame_layout, &layout], push_constant_ranges: &[] });
 		let pipeline = |label: &str, cull_mode: Option<wgpu::Face>| {
 			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

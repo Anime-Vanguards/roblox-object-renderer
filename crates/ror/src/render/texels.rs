@@ -214,7 +214,7 @@ impl super::Renderer {
 	/// making it, none cached offline, not fetched now), why: a stand-in, reported and not kept.
 	pub(super) fn texture_image(&self, uri: &str, usage: TextureUse) -> Result<(ror_image::Image, Option<String>)> {
 		match super::transcode::parse_layer_key(uri) {
-			Some((layer, asset)) => match self.transcode_image(asset, layer) {
+			Some((layer, asset)) => match self.transcode_chain(asset, layer, super::transcode::is_first_pack(uri)) {
 				Ok(image) => Ok((image, None)),
 				// an image asset without a transcode draws its upload, as does one whose transcode is
 				// not to be had now; TexturePack layers are only keyed once they loaded

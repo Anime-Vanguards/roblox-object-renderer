@@ -124,7 +124,7 @@ impl<'a> PendingView<'a> {
 
 	/// Streams tightly packed NV12 and, at sheet moments, the exact lossless RGBA. Frames with
 	/// CPU overlays convert after composition instead, so their colour and ordering stay intact.
-	pub(crate) fn with_nv12<T>(mut self, stats: &mut RenderStats, consume: impl FnOnce(&[u8], Option<&[u8]>) -> Result<T>) -> Result<T> {
+	pub(crate) fn with_nv12<T>(mut self, stats: &mut RenderStats, consume: impl FnOnce(&[u8], Option<&[u8]>, Option<super::nv12::Nv12Stats>) -> Result<T>) -> Result<T> {
 		let Some(mut rows) = self.nv12.take() else {
 			let flatten = self.flatten;
 			let mut conversion_ms = 0.0;
@@ -132,7 +132,7 @@ impl<'a> PendingView<'a> {
 				let started = Instant::now();
 				let nv12 = super::nv12::from_rgba(rgba, image.width, image.height, flatten);
 				conversion_ms = started.elapsed().as_secs_f64() * 1000.0;
-				consume(&nv12, Some(rgba))
+				consume(&nv12, Some(rgba), None)
 			});
 			stats.readback_ms += conversion_ms;
 			return result;
@@ -142,12 +142,13 @@ impl<'a> PendingView<'a> {
 		let mapped = rows.readback.buffer.slice(..rows.readback.bytes_per_row as u64).get_mapped_range();
 		stats.readback_ms += started.elapsed().as_secs_f64() * 1000.0;
 		let size = self.image.width as usize * self.image.height as usize * 3 / 2;
+		let gpu_stats = super::nv12::read_gpu_stats(&mapped, self.image.width, self.image.height);
 		let renderer = self.renderer;
 		let result = if self.rgba.is_some() {
 			// Sheet moments can use the original mapped RGBA too, without copying a full frame.
-			self.with_rgba(stats, |_, rgba| consume(&mapped[..size], Some(rgba)))
+			self.with_rgba(stats, |_, rgba| consume(&mapped[..size], Some(rgba), gpu_stats))
 		} else {
-			consume(&mapped[..size], None)
+			consume(&mapped[..size], None, gpu_stats)
 		};
 		drop(mapped);
 		rows.readback.buffer.unmap();
@@ -159,7 +160,7 @@ impl<'a> PendingView<'a> {
 	/// [`PendingView::with_nv12`], the frame's NV12 kept after it ([`Held`]: its staging buffer, unmapped
 	/// and not given back, or the bytes converted on the CPU) for the encoder to take again when the next
 	/// frame is the same one (video.rs).
-	pub(crate) fn with_nv12_held<T>(mut self, stats: &mut RenderStats, consume: impl FnOnce(&[u8], Option<&[u8]>) -> Result<T>) -> Result<(T, Held<'a>)> {
+	pub(crate) fn with_nv12_held<T>(mut self, stats: &mut RenderStats, consume: impl FnOnce(&[u8], Option<&[u8]>, Option<super::nv12::Nv12Stats>) -> Result<T>) -> Result<(T, Held<'a>)> {
 		let (renderer, submission) = (self.renderer, self.submission);
 		let Some(mut rows) = self.nv12.take() else {
 			let flatten = self.flatten;
@@ -169,7 +170,7 @@ impl<'a> PendingView<'a> {
 				let started = Instant::now();
 				kept = super::nv12::from_rgba(rgba, image.width, image.height, flatten);
 				conversion_ms = started.elapsed().as_secs_f64() * 1000.0;
-				consume(&kept, Some(rgba))
+				consume(&kept, Some(rgba), None)
 			});
 			stats.readback_ms += conversion_ms;
 			return result.map(|result| (result, Held { renderer, submission, source: HeldSource::Owned(kept) }));
@@ -180,7 +181,8 @@ impl<'a> PendingView<'a> {
 		let mapped = rows.readback.buffer.slice(..length).get_mapped_range();
 		stats.readback_ms += started.elapsed().as_secs_f64() * 1000.0;
 		let size = self.image.width as usize * self.image.height as usize * 3 / 2;
-		let result = if self.rgba.is_some() { self.with_rgba(stats, |_, rgba| consume(&mapped[..size], Some(rgba))) } else { consume(&mapped[..size], None) };
+		let gpu_stats = super::nv12::read_gpu_stats(&mapped, self.image.width, self.image.height);
+		let result = if self.rgba.is_some() { self.with_rgba(stats, |_, rgba| consume(&mapped[..size], Some(rgba), gpu_stats)) } else { consume(&mapped[..size], None, gpu_stats) };
 		drop(mapped);
 		rows.readback.buffer.unmap();
 		rows.mapping = false;

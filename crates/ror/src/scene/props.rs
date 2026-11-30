@@ -217,21 +217,32 @@ pub fn is_a(instance: &Instance, class: &str) -> bool {
 }
 
 pub fn class_is_a(name: &str, class: &str) -> bool {
-	if name == class {
-		return true;
-	}
-	let database = database();
-	let Some(descriptor) = database.classes.get(name) else {
-		return false;
-	};
-	let mut current = descriptor.superclass;
-	while let Some(parent) = current {
-		if parent == class {
-			return true;
-		}
-		current = database.classes.get(parent).and_then(|descriptor| descriptor.superclass);
-	}
-	false
+	name == class || ancestry(name).is_some_and(|superclasses| superclasses.contains(&class))
+}
+
+/// A class's superclasses in the reflection database, nearest first (the chain ends at a superclass the database does
+/// not describe); `None` for a class it does not describe. Found once per class: a walk up the chain hashed each
+/// superclass's name, on every instance a clip's frame reads.
+fn ancestry(name: &str) -> Option<&'static [&'static str]> {
+	type Chains = std::collections::HashMap<&'static str, Vec<&'static str>, foldhash::fast::RandomState>;
+	static CHAINS: std::sync::OnceLock<Chains> = std::sync::OnceLock::new();
+	let chains = CHAINS.get_or_init(|| {
+		let database = database();
+		database
+			.classes
+			.iter()
+			.map(|(name, descriptor)| {
+				let mut chain = Vec::new();
+				let mut current = descriptor.superclass;
+				while let Some(parent) = current {
+					chain.push(parent);
+					current = database.classes.get(parent).and_then(|descriptor| descriptor.superclass);
+				}
+				(*name, chain)
+			})
+			.collect()
+	});
+	chains.get(name).map(Vec::as_slice)
 }
 
 #[cfg(test)]

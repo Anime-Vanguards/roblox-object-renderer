@@ -1720,11 +1720,17 @@ mod tests {
 			client.set_nodelay(true).unwrap();
 			std::io::Write::write_all(&mut client, first.as_bytes()).unwrap();
 			let (stream, _) = listener.accept().unwrap();
+			// synchronize thread startup before starting CONTROL_LOOK so OS scheduling jitter
+			// under parallel test load does not expire the peek window before the writer wakes
+			let ready = Arc::new(std::sync::Barrier::new(2));
+			let writer_ready = ready.clone();
 			let writer = std::thread::spawn(move || {
-				std::thread::sleep(Duration::from_millis(20));
+				writer_ready.wait();
+				std::thread::sleep(Duration::from_millis(10));
 				std::io::Write::write_all(&mut client, format!("{rest} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).unwrap();
 				client
 			});
+			ready.wait();
 			let control = control_request(&stream);
 			let _client = writer.join().unwrap();
 			let request = http::read_request(&stream).unwrap();
@@ -1857,7 +1863,7 @@ mod tests {
 			let (running, most, ran) = (running.clone(), most.clone(), ran.clone());
 			move |id: usize| {
 				most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-				std::thread::sleep(Duration::from_millis(4));
+				std::thread::sleep(Duration::from_millis(25));
 				ran.lock().push(id);
 				running.fetch_sub(1, Ordering::SeqCst);
 				id

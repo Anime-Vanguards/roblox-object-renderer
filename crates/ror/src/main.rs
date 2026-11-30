@@ -904,7 +904,12 @@ fn playback_args(args: &TimelineArgs) -> Result<PlaybackInput> {
 	let changed = args.changes.is_some_and(|changes| !changes.set.is_empty() || !changes.tween.is_empty() || !changes.parent.is_empty());
 	// the command's own setting goes in its job: a running service's environment is not the caller's
 	let salt = std::env::var("ROR_PARTICLE_SALT").unwrap_or_default();
-	let has_cli_overrides = !args.emit.is_empty() || !args.enable.is_empty() || !args.disable.is_empty() || changed || !salt.is_empty();
+	// seconds a texture is drawn from its first pack after its first particles (Playback::texture_streaming)
+	let streaming = match std::env::var("ROR_TEXTURE_STREAMING") {
+		Ok(value) if !value.trim().is_empty() => value.trim().parse::<f32>().ok().filter(|seconds| seconds.is_finite() && *seconds >= 0.0).context("ROR_TEXTURE_STREAMING: seconds, 0 or more")?,
+		_ => 0.0,
+	};
+	let has_cli_overrides = !args.emit.is_empty() || !args.enable.is_empty() || !args.disable.is_empty() || changed || !salt.is_empty() || streaming > 0.0;
 	if args.playback.is_none() && args.time.is_none() && !has_cli_overrides {
 		return Ok(PlaybackInput::default());
 	}
@@ -921,6 +926,7 @@ fn playback_args(args: &TimelineArgs) -> Result<PlaybackInput> {
 	if !salt.is_empty() {
 		overlay.salt = salt;
 	}
+	overlay.texture_streaming = streaming;
 	// <path>[=value][@seconds]; a quoted segment (["a=b@c"]) may hold either sign
 	let split = |spec: &str| -> Result<(String, Option<String>, f32)> {
 		let mut quote: Option<char> = None;
@@ -1172,7 +1178,7 @@ fn render(mut args: RenderArgs) -> Result<()> {
 		report_held(&renderer);
 		Ok(value)
 	};
-	let mut result = if args.no_service || std::env::var_os("ROR_NO_SERVICE").is_some() {
+	let mut result = if args.no_service || run_in_process_env() {
 		run_in_process()?
 	} else {
 		match ror::service::client::render(&output::state_dir(), &job, args.offline) {
@@ -1185,9 +1191,7 @@ fn render(mut args: RenderArgs) -> Result<()> {
 		}
 	};
 	if let Some(missing) = result.pointer("/stats/missing").and_then(|value| value.as_array()) {
-		for missing in missing {
-			eprintln!("ror: missing: {}", missing.as_str().unwrap_or_default());
-		}
+		eprint_missing(missing);
 	}
 	if let Some(count) = result.pointer("/stats/untrustedStampHashes").and_then(|value| value.as_u64()).filter(|&count| count > 0) {
 		eprintln!("ror: note: {count} local file(s) hashed in full because their volume provided no trusted OS stamp (docs/local-files.md)");
@@ -1201,6 +1205,34 @@ fn render(mut args: RenderArgs) -> Result<()> {
 	}
 	output::print_json(&result, !args.json)?;
 	Ok(())
+}
+
+/// Prints `stats.missing` to stderr, collapsing repeated per-part messages that share the same
+/// underlying missing-asset reason (after the first `": "`) so large instanced scenes do not flood
+/// stderr with thousands of duplicate lines.
+fn eprint_missing(missing: &[serde_json::Value]) {
+	const MAX_PER_REASON: usize = 3;
+	let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+	let mut order: Vec<&str> = Vec::new();
+	for item in missing {
+		let line = item.as_str().unwrap_or_default();
+		let reason = line.split_once(": ").map(|(_, rest)| rest).unwrap_or(line);
+		let count = seen.entry(reason).or_insert_with(|| {
+			order.push(reason);
+			0
+		});
+		*count += 1;
+		if *count <= MAX_PER_REASON {
+			eprintln!("ror: missing: {line}");
+		}
+	}
+	for reason in order {
+		if let Some(&count) = seen.get(reason) {
+			if count > MAX_PER_REASON {
+				eprintln!("ror: missing: ... and {} more with: {reason}", count - MAX_PER_REASON);
+			}
+		}
+	}
 }
 
 /// Parses `--camera-track`'s JSON array of camera keys (normalization and any default-key skip
@@ -1361,7 +1393,7 @@ fn video(mut args: VideoArgs) -> Result<()> {
 		report_held(&renderer);
 		Ok(value)
 	};
-	let mut result = if args.no_service || std::env::var_os("ROR_NO_SERVICE").is_some() {
+	let mut result = if args.no_service || run_in_process_env() {
 		run_in_process()?
 	} else {
 		match ror::service::client::video(&output::state_dir(), &job, args.offline) {
@@ -1374,9 +1406,7 @@ fn video(mut args: VideoArgs) -> Result<()> {
 		}
 	};
 	if let Some(missing) = result.pointer("/stats/missing").and_then(|value| value.as_array()) {
-		for missing in missing {
-			eprintln!("ror: missing: {}", missing.as_str().unwrap_or_default());
-		}
+		eprint_missing(missing);
 	}
 	if let Some(count) = result.pointer("/stats/untrustedStampHashes").and_then(|value| value.as_u64()).filter(|&count| count > 0) {
 		eprintln!("ror: note: {count} local file(s) hashed in full because their volume provided no trusted OS stamp (docs/local-files.md)");
@@ -2037,7 +2067,7 @@ fn cost(mut args: CostArgs) -> Result<()> {
 		report_held(&renderer);
 		Ok(value)
 	};
-	let result = if args.no_service || std::env::var_os("ROR_NO_SERVICE").is_some() {
+	let result = if args.no_service || run_in_process_env() {
 		run_in_process()?
 	} else {
 		match ror::service::client::render(&output::state_dir(), &job, args.offline) {
@@ -2423,7 +2453,7 @@ fn main() {
 	ror::report_crashes();
 	let cli = Cli::parse();
 	// a command the render service works for sets up none of what working here takes
-	if !sends_its_work(&cli.command, std::env::var_os("ROR_NO_SERVICE").is_some()) {
+	if !sends_its_work(&cli.command, run_in_process_env()) {
 		ror::work_here();
 	}
 	let result = run(cli.command);
@@ -2441,6 +2471,10 @@ fn main() {
 /// thread pool ([`ror::work_here`]: a job object and 8 threads, for a request and its answer), and sets
 /// them up itself if it comes to do the work here after all (the service refused it). `here`: every
 /// command works in its own process (`ROR_NO_SERVICE`).
+fn run_in_process_env() -> bool {
+	std::env::var_os("ROR_NO_SERVICE").is_some() || std::env::var_os("ROR_SHADER_DIR").is_some_and(|value| !value.is_empty())
+}
+
 fn sends_its_work(command: &Command, here: bool) -> bool {
 	match command {
 		// a Studio export and a script's recording are work of this process

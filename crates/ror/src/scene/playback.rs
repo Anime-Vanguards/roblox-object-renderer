@@ -103,6 +103,21 @@ pub struct Playback {
 	/// In the job, not the environment, so it reaches whichever service runs it.
 	#[serde(default, skip_serializing_if = "String::is_empty")]
 	pub salt: String,
+	/// Seconds a texture is drawn from its transcode's first pack (32 x 32) after its first particles
+	/// leave (`ROR_TEXTURE_STREAMING`; 0, the default: whole chains from the start). A Roblox client
+	/// fetches a texture's larger packs only once it draws the texture, preloaded or not, and draws the
+	/// first pack until they come (notes/render.md "Texture streaming", a 0.748 client: sixteen still
+	/// particles of eight textures preloaded and emitted at once show their 32 x 32 packs in the first
+	/// frame, ror's first packs 96.2 % of pixels within 2 of 255 there against 85.3 % for its whole
+	/// chains; textures drawn for the first time show the larger packs 0.2 to 0.65 s on; a recorded
+	/// effect's sheets 0.22 s after their first Emit still the first pack, at 0.39 s the whole). How long
+	/// depends on the network: a recording compared with a take of its first play wants about 0.3.
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub texture_streaming: f32,
+}
+
+fn is_zero(value: &f32) -> bool {
+	*value == 0.0
 }
 
 /// One key of the camera a playback was watched through: from `at` the camera stands at this Roblox
@@ -599,6 +614,23 @@ fn rotation(transform: &Affine3A) -> Quat {
 pub fn between(a: &Affine3A, b: &Affine3A, alpha: f32) -> Affine3A {
 	let position = Vec3::from(a.translation).lerp(Vec3::from(b.translation), alpha);
 	Affine3A::from_rotation_translation(rotation(a).slerp(rotation(b), alpha), position)
+}
+
+/// Marks the emitters whose texture a Roblox client still draws from its first pack at `time`
+/// ([`Playback::texture_streaming`]): those whose texture first left any emitter (`firsts`, each
+/// emitter's first emission) less than `window` seconds before.
+fn streamed_textures(emitters: &mut [super::particles::ParticleEmitter], firsts: &[Option<f32>], time: f32, window: f32) {
+	let mut first_of: std::collections::HashMap<&str, f32> = std::collections::HashMap::new();
+	for (emitter, first) in emitters.iter().zip(firsts) {
+		if let (Some(texture), Some(first)) = (emitter.texture.as_deref(), *first) {
+			let entry = first_of.entry(texture).or_insert(first);
+			*entry = entry.min(first);
+		}
+	}
+	let fresh: std::collections::HashSet<String> = first_of.into_iter().filter(|&(_, first)| first <= time + 1e-6 && time - first < window).map(|(texture, _)| texture.to_string()).collect();
+	for emitter in emitters.iter_mut() {
+		emitter.first_pack = emitter.texture.as_deref().is_some_and(|texture| fresh.contains(texture));
+	}
 }
 
 /// The last world update before `time`: the playback's frames, else the 1/60 s grid ([`frame_times`]);
@@ -1468,6 +1500,17 @@ impl Timeline {
 		self
 	}
 
+	/// When an emitter on this timeline first sends particles out: its first Emit, or its first switch
+	/// on while it has a Rate; None if never.
+	fn first_emission(&self, rate: f32) -> Option<f32> {
+		let emit = self.emits.first().map(|burst| burst.at);
+		let on = if rate > 0.0 { self.enabled.iter().find(|(_, on)| *on).map(|&(time, _)| time) } else { None };
+		match (emit, on) {
+			(Some(emit), Some(on)) => Some(emit.min(on)),
+			(emit, on) => emit.or(on),
+		}
+	}
+
 	fn enabled_at(&self, t: f32) -> bool {
 		let index = self.enabled.partition_point(|(time, _)| *time <= t + 1e-6);
 		index > 0 && self.enabled[index - 1].1
@@ -2015,6 +2058,9 @@ impl Playback {
 		}
 		if !overlay.salt.is_empty() {
 			self.salt = overlay.salt;
+		}
+		if overlay.texture_streaming > 0.0 {
+			self.texture_streaming = overlay.texture_streaming;
 		}
 		self.actions.extend(overlay.actions);
 		self.tweens.extend(overlay.tweens);
@@ -3802,6 +3848,14 @@ impl Resolved<'_> {
 			scene.particles.par_iter_mut().for_each(play);
 		} else {
 			scene.particles.iter_mut().for_each(play);
+		}
+		if self.playback.texture_streaming > 0.0 {
+			let firsts: Vec<Option<f32>> = scene
+				.particles
+				.iter()
+				.map(|emitter| emitter.referent.and_then(|referent| self.timelines.get(&referent)).and_then(|timeline| timeline.first_emission(emitter.rate)))
+				.collect();
+			streamed_textures(&mut scene.particles, &firsts, time, self.playback.texture_streaming);
 		}
 		let particle_ms = particle_start.elapsed().as_secs_f64() * 1000.0;
 		// beams: TextureSpeed scrolls the texture frame by frame, each frame by its step times the speed
@@ -5786,6 +5840,56 @@ mod tests {
 
 		assert_eq!(s_pretty, s_compact);
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A texture draws from its first pack for `texture_streaming` seconds after any emitter first sends it
+	/// out (Emit or a switch on with a Rate), and from its whole chain after; every emitter sharing it
+	/// alike, and nothing without the setting.
+	#[test]
+	fn texture_streaming_marks_textures_first_sent_out_within_the_window() {
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::{ContentId, NumberRange};
+
+		let mut model = ModelBuilder::new("Fx");
+		let part = model.part(&PartSpec { name: "Part".into(), size: Vec3::splat(2.0), ..PartSpec::default() });
+		let emitter = |name: &str, texture: &str, rate: f32| {
+			InstanceBuilder::new("ParticleEmitter").with_name(name).with_property("Enabled", false).with_property("Rate", rate).with_property("Lifetime", NumberRange::new(2.0, 2.0)).with_property("Texture", ContentId::from(texture))
+		};
+		// the old sheet left at 0 (Old) and again at 1 from another emitter (Again); the new one at 1 (Burst);
+		// a third switched on at 1 with a Rate (Stream); a fourth never sent out (Idle); one switched on
+		// without a Rate sends nothing (NoRate) and leaves its texture as Idle's
+		model.child(part, emitter("Old", "rbxassetid://11", 0.0));
+		model.child(part, emitter("Again", "rbxassetid://11", 0.0));
+		model.child(part, emitter("Burst", "rbxassetid://12", 0.0));
+		model.child(part, emitter("Stream", "rbxassetid://13", 30.0));
+		model.child(part, emitter("Idle", "rbxassetid://14", 0.0));
+		model.child(part, emitter("NoRate", "rbxassetid://14", 0.0));
+		let actions = vec![
+			Action { at: 0.0, target: "Fx.Part.Old".into(), emit: Some(Emit::Count(1)), ..Default::default() },
+			Action { at: 1.0, target: "Fx.Part.Again".into(), emit: Some(Emit::Count(1)), ..Default::default() },
+			Action { at: 1.0, target: "Fx.Part.Burst".into(), emit: Some(Emit::Count(1)), ..Default::default() },
+			Action { at: 1.0, target: "Fx.Part.Stream".into(), enabled: Some(true), ..Default::default() },
+			Action { at: 0.5, target: "Fx.Part.NoRate".into(), enabled: Some(true), ..Default::default() },
+		];
+		let base = model.into_document();
+		let streamed_at = |time: f32, window: f32| -> Vec<(String, bool)> {
+			let mut document = base.copy();
+			let playback = Playback { time, actions: actions.clone(), texture_streaming: window, ..Default::default() };
+			let resolved = playback.resolve(&document).unwrap();
+			let undo = resolved.apply_state(&mut document).unwrap();
+			let mut scene = crate::scene::extract::extract(&document);
+			resolved.apply_history(&document, &mut scene);
+			undo.restore(&mut document);
+			let mut out: Vec<(String, bool)> = scene.particles.iter().map(|emitter| (emitter.path.rsplit('.').next().unwrap().to_string(), emitter.first_pack)).collect();
+			out.sort();
+			out
+		};
+		let marked = |time: f32, window: f32| -> Vec<String> { streamed_at(time, window).into_iter().filter(|(_, first)| *first).map(|(name, _)| name).collect() };
+		assert_eq!(marked(1.1, 0.3), vec!["Burst".to_string(), "Stream".to_string()], "the sheet sent out at 0 is whole for every emitter of it");
+		assert_eq!(marked(0.1, 0.3), vec!["Again".to_string(), "Old".to_string()], "nothing else has left yet");
+		assert!(marked(1.31, 0.3).is_empty(), "past the window every texture is whole");
+		assert!(marked(1.1, 0.0).is_empty(), "no setting: whole chains");
 	}
 
 	/// `frame_times` sorts unsorted user-provided `Playback::frames` and drops non-finite values so

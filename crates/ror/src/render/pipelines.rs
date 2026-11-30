@@ -34,6 +34,19 @@ const OPAQUE_SHARE: &str = include_str!("../../shaders/opaque_share.wgsl");
 /// A window's world's opaque share (`ViewImage::opaque_share`)
 pub const OPAQUE_SHARE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
+/// Load a WGSL shader from `$ROR_SHADER_DIR/<name>` when set, falling back to `embedded`.
+/// Lets WGSL edits take effect without rebuilding the binary.
+pub(crate) fn shader_source(name: &str, embedded: &'static str) -> std::borrow::Cow<'static, str> {
+	if let Some(dir) = std::env::var_os("ROR_SHADER_DIR").filter(|value| !value.is_empty()) {
+		let path = std::path::Path::new(&dir).join(name);
+		match std::fs::read_to_string(&path) {
+			Ok(text) => return std::borrow::Cow::Owned(text),
+			Err(err) => eprintln!("ror: ROR_SHADER_DIR could not read {}: {err}", path.display()),
+		}
+	}
+	std::borrow::Cow::Borrowed(embedded)
+}
+
 /// The ambient occlusion's inputs: the opaque surfaces' depth (ao.wgsl `surface` makes their world positions
 /// from it) and normal.
 pub const AO_SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
@@ -61,6 +74,9 @@ pub enum Key {
 	SunDepthFront,
 	SunMoments,
 	SunBlur,
+	/// Pre-filtered separable box moments for SurfaceLight shadow faces (`fs_surface_shadow_rows`, `fs_surface_shadow_cols`)
+	SurfaceShadowRows,
+	SurfaceShadowCols,
 	/// The ambient occlusion after its prepass (render::ao): the multisampled prepass resolved to one
 	/// sample per pixel, the half-resolution depth and normals, the disk over them, the blur of its results
 	/// and each pixel's of those
@@ -111,7 +127,7 @@ pub enum Key {
 
 impl Key {
 	/// How many there are ([`Key::index`]).
-	const COUNT: usize = 57;
+	const COUNT: usize = 59;
 
 	/// With a sample count the pipelines are made for: one [`SAMPLE_COUNTS`] lacks draws with the
 	/// first's.
@@ -163,6 +179,8 @@ impl Key {
 			Key::Decal(samples, bind_pose) => 50 + sample(samples) * 2 + bind_pose as usize,
 			Key::Sky(samples) => 54 + sample(samples),
 			Key::AoHalf => 56,
+			Key::SurfaceShadowRows => 57,
+			Key::SurfaceShadowCols => 58,
 		}
 	}
 
@@ -176,6 +194,8 @@ impl Key {
 			Key::SunDepthFront,
 			Key::SunMoments,
 			Key::SunBlur,
+			Key::SurfaceShadowRows,
+			Key::SurfaceShadowCols,
 			Key::AoResolve,
 			Key::AoHalf,
 			Key::Ao,
@@ -310,6 +330,7 @@ pub struct Pipelines {
 	pub ao_sampler: wgpu::Sampler,
 	pub sun_moments_layout: wgpu::BindGroupLayout,
 	pub sun_blur_layout: wgpu::BindGroupLayout,
+	pub surface_shadow_rows_layout: wgpu::BindGroupLayout,
 	/// Texture residency's feedback (render::residency): a material's sampler and maps' sizes and
 	/// slots, and the buffer the fragments record into
 	pub residency_material_layout: wgpu::BindGroupLayout,
@@ -412,6 +433,8 @@ impl Pipelines {
 				texture_entry(19, wgpu::TextureViewDimension::Cube, float),
 				// the view's lights by cluster (render::light_clusters)
 				buffer_entry(20, wgpu::BufferBindingType::Storage { read_only: true }),
+				// pre-filtered box moments for SurfaceLight shadow maps (shadow_blur.wgsl)
+				texture_entry(21, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Float { filterable: false }),
 			],
 		});
 		let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -516,6 +539,10 @@ impl Pipelines {
 			label: Some("sun blur"),
 			entries: &[buffer_entry(0, wgpu::BufferBindingType::Uniform), texture_entry(2, wgpu::TextureViewDimension::D2, unfiltered)],
 		});
+		let surface_shadow_rows_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+			label: Some("surface shadow rows"),
+			entries: &[buffer_entry(0, wgpu::BufferBindingType::Uniform), texture_entry(3, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Depth)],
+		});
 		let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
 			label: Some("mesh"),
 			bind_group_layouts: &[&frame_layout, &material_layout],
@@ -593,6 +620,7 @@ impl Pipelines {
 			ao_sampler,
 			sun_moments_layout,
 			sun_blur_layout,
+			surface_shadow_rows_layout,
 			residency_material_layout,
 			residency_layout,
 			opaque_share_layouts,
@@ -618,14 +646,16 @@ impl Pipelines {
 	/// A shader module, its source read (naga) the first time a pipeline of its is made.
 	fn module(&self, module: Module) -> &wgpu::ShaderModule {
 		self.modules[module as usize].get_or_init(|| {
+			let common = || shader_source("common.wgsl", COMMON);
+			let fullscreen = || shader_source("fullscreen.wgsl", FULLSCREEN);
 			let (label, source) = match module {
-				Module::Mesh => ("mesh", format!("{COMMON}\n{SHADOW}\n{LIGHTS}\n{MESH}\n{VOXEL_READ}")),
-				Module::Sky => ("sky", format!("{COMMON}\n{FULLSCREEN}\n{CLOUDS}\n{SKY}")),
-				Module::Resolve => ("resolve", format!("{COMMON}\n{FULLSCREEN}\n{RESOLVE}")),
-				Module::Bloom => ("bloom", format!("{COMMON}\n{FULLSCREEN}\n{BLOOM}")),
-				Module::Ao => ("ao", format!("{COMMON}\n{FULLSCREEN}\n{AO}")),
-				Module::SunBlur => ("sun blur", format!("{FULLSCREEN}\n{SHADOW_BLUR}")),
-				Module::OpaqueShare => ("opaque share", format!("{FULLSCREEN}\n{OPAQUE_SHARE}")),
+				Module::Mesh => ("mesh", format!("{}\n{}\n{}\n{}\n{}", common(), shader_source("shadow.wgsl", SHADOW), shader_source("lights.wgsl", LIGHTS), shader_source("mesh.wgsl", MESH), shader_source("voxel_read.wgsl", VOXEL_READ))),
+				Module::Sky => ("sky", format!("{}\n{}\n{}\n{}", common(), fullscreen(), shader_source("clouds.wgsl", CLOUDS), shader_source("sky.wgsl", SKY))),
+				Module::Resolve => ("resolve", format!("{}\n{}\n{}", common(), fullscreen(), shader_source("resolve.wgsl", RESOLVE))),
+				Module::Bloom => ("bloom", format!("{}\n{}\n{}", common(), fullscreen(), shader_source("bloom.wgsl", BLOOM))),
+				Module::Ao => ("ao", format!("{}\n{}\n{}", common(), fullscreen(), shader_source("ao.wgsl", AO))),
+				Module::SunBlur => ("sun blur", format!("{}\n{}", fullscreen(), shader_source("shadow_blur.wgsl", SHADOW_BLUR))),
+				Module::OpaqueShare => ("opaque share", format!("{}\n{}", fullscreen(), shader_source("opaque_share.wgsl", OPAQUE_SHARE))),
 			};
 			self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) })
 		})
@@ -706,6 +736,8 @@ impl Pipelines {
 			Key::SunDepthFront => self.sun_depth_pipeline(back),
 			Key::SunMoments => self.sun_pass("sun moments", &self.sun_moments_layout, "fs_sun_moments"),
 			Key::SunBlur => self.sun_pass("sun blur", &self.sun_blur_layout, "fs_sun_blur"),
+			Key::SurfaceShadowRows => self.sun_pass("surface shadow rows", &self.surface_shadow_rows_layout, "fs_surface_shadow_rows"),
+			Key::SurfaceShadowCols => self.sun_pass("surface shadow cols", &self.sun_blur_layout, "fs_surface_shadow_cols"),
 			Key::AoResolve => self.ao_resolve_pipeline(),
 			Key::AoHalf => self.ao_pipeline("fs_ao_half", &[ao_target(AO_HALF_FORMAT), ao_target(AO_NORMAL_FORMAT)]),
 			Key::Ao => self.ao_pipeline("fs_ao", &[ao_target(AO_HALF_FORMAT)]),

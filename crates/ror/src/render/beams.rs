@@ -82,7 +82,8 @@ impl BeamPipelines {
 			mipmap_filter: wgpu::FilterMode::Linear,
 			..Default::default()
 		});
-		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("beam"), source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{BEAM}\n{}", super::pipelines::VOXEL_READ).into()) });
+		let source = format!("{}\n{}\n{}", super::pipelines::shader_source("common.wgsl", COMMON), super::pipelines::shader_source("beam.wgsl", BEAM), super::pipelines::shader_source("voxel_read.wgsl", super::pipelines::VOXEL_READ));
+		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("beam"), source: wgpu::ShaderSource::Wgsl(source.into()) });
 		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("beam"), bind_group_layouts: &[frame_layout, &layout], push_constant_ranges: &[] });
 		Self { layout, sampler, module, pipeline_layout, pipelines: Default::default(), maker }
 	}
@@ -145,6 +146,11 @@ pub struct BeamDraw {
 	pub beam: usize,
 	pub vertices: Range<u32>,
 	pub center: Vec3,
+	/// As `ParticleDraw`'s: whether it adds light (LightEmission above 0), whether it blends over what is there
+	/// (below 1), and the box it covers in clip space, for the scene target's cap
+	pub adds: bool,
+	pub over: bool,
+	pub screen: [f32; 4],
 }
 
 impl super::Renderer {
@@ -191,7 +197,8 @@ impl super::Renderer {
 	}
 
 	/// The beams' triangles seen from `camera`.
-	pub(super) fn beam_geometry(&self, scene: &Scene, camera: &Camera, lease: &super::reuse::Lease) -> ViewBeams {
+	pub(super) fn beam_geometry(&self, scene: &Scene, camera: &Camera, aspect: f32, lease: &super::reuse::Lease) -> ViewBeams {
+		let view_proj = camera.view_projection(aspect);
 		let mut vertices = Vec::new();
 		let mut draws = Vec::new();
 		let back = Vec3::from(camera.world.z_axis).normalize_or(Vec3::Z);
@@ -199,7 +206,8 @@ impl super::Renderer {
 			let start = vertices.len() as u32;
 			let center = triangles(beam, camera.eye, back, &mut vertices);
 			if vertices.len() as u32 > start {
-				draws.push(BeamDraw { beam: index, vertices: start..vertices.len() as u32, center });
+				let screen = super::particles::clip_box(vertices[start as usize..].iter().map(|vertex| Vec3::from(vertex.position)), &view_proj);
+				draws.push(BeamDraw { beam: index, vertices: start..vertices.len() as u32, center, adds: beam.light_emission > 0.0, over: beam.light_emission < 1.0, screen });
 			}
 		}
 		let buffer = (!vertices.is_empty()).then(|| lease.buffer("beams", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&vertices)));

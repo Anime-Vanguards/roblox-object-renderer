@@ -67,14 +67,16 @@ fn vs_particle(input: ParticleInput) -> ParticleOutput {
 	return output;
 }
 
-// Lit like beams: the sun at full strength, 0.92 of the parts' flat ambient (particle-basic: lit-flat 126
-// against parts' 129) and the sky's irradiance by the particle's normal, the same at its four corners:
+// Particles take the sun at full strength, flat ambient at 1.947 times the squared colour, and the
+// sky's irradiance by the particle's normal. The ambient factor converts the parts' 1.9815 scale
+// (Roblox 0.748, quality 21: white particles at Ambient or OutdoorAmbient 0.6 and 0.8 read 158 and 199).
+// The sky's light is the same at the four corners:
 // per vertex, not per pixel (an aura at 1650 px: its particles 2.67 -> 2.25 ms a view). The
 // corners' own normal, where a pixel's interpolated one could differ in its last bit: of 94 match-map
 // views 3 had a pixel 1 / 255 off, the light-particle and particle calibrations none
 fn particle_lit(normal: vec3<f32>) -> vec3<f32> {
 	let n = normalize(normal);
-	return frame.sun_color.rgb / PI + max(frame.ambient.rgb, frame.outdoor_ambient.rgb) * 0.92 + max(sh_irradiance(frame, n), vec3<f32>(0.0)) / PI * frame.environment.x;
+	return frame.sun_color.rgb / PI + max(frame.ambient.rgb, frame.outdoor_ambient.rgb) * (1.947 / 1.9815) + max(sh_irradiance(frame, n), vec3<f32>(0.0)) / PI * frame.environment.x;
 }
 
 // A particle at this pixel: its emitted radiance, its opacity (the particle's times its texel's) and
@@ -166,7 +168,7 @@ fn particle_light(input: ParticleOutput, texel: vec4<f32>) -> ParticleLight {
 fn fs_particle(input: ParticleOutput) -> @location(0) vec4<f32> {
 	let texel = particle_texel(input);
 	if (particle_coverage(input, texel) == 0.0) {
-		return vec4<f32>(0.0);
+		discard;
 	}
 	let light = particle_light(input, texel);
 	// fog fades what it shows and covers alike (fog_kept)
@@ -208,3 +210,22 @@ fn fs_particle_linear(input: ParticleOutput) -> @location(0) vec4<f32> {
 	}
 	return vec4<f32>(max(radiance, vec3<f32>(0.0)) * light.alpha, saturate(light.alpha * (1.0 - input.params.z)));
 }
+
+// The scene target's cap (render::Renderer's transparent draws, `TargetCap`): a Roblox client's scene target
+// keeps √(x / 7.75) of the exposed light in 10 bits, so whatever blends there stops at 7.75 each time it
+// blends, where ror's float target adds on. Over the place of what added past it, before what blends over
+// that and once at the end, a triangle covering the view takes the target down to the cap (blended with
+// Min): a stack of additive white squares under a black one of Transparency 0.5 reads 224 of 255 in the
+// client (half the cap), 255 in ror before; at Transparency 0.2, 97 against 254.
+@vertex
+fn vs_target_cap(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+	let uv = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+	return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_target_cap() -> @location(0) vec4<f32> {
+	return vec4<f32>(vec3<f32>(sqrt(TARGET_CAP / frame.environment.z)), 1.0);
+}
+
+const TARGET_CAP: f32 = 7.75;

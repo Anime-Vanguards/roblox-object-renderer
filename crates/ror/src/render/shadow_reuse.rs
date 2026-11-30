@@ -23,6 +23,9 @@ const KEPT_MAPS: usize = 8;
 #[derive(Clone)]
 pub(super) struct Maps {
 	pub view: wgpu::TextureView,
+	/// Pre-filtered SurfaceLight shadow moments (`light_shadow_moments`), when a local-light cache entry
+	/// holds at least one shadowed SurfaceLight
+	pub moments: Option<wgpu::TextureView>,
 	/// The sun's atlas: where it holds each cascade (none for a local light's maps)
 	pub places: Vec<super::SunPlace>,
 	pub bytes: u64,
@@ -34,6 +37,7 @@ struct Kept {
 	/// Held too by every frame drawing with them, until it is submitted
 	maps: Arc<Maps>,
 	texture: wgpu::Texture,
+	moments_texture: Option<wgpu::Texture>,
 	used: Instant,
 }
 
@@ -46,6 +50,9 @@ impl Kept {
 	fn let_go(self, reuse: &Reuse) {
 		if Arc::strong_count(&self.maps) == 1 {
 			reuse.give_back(self.texture);
+			if let Some(moments) = self.moments_texture {
+				reuse.give_back(moments);
+			}
 		}
 	}
 }
@@ -106,7 +113,7 @@ impl Shadows {
 	}
 
 	/// Whether the maps were retained: the caller then removes their texture from its lease.
-	pub fn insert(&self, geometry: &Arc<PreparedGeometry>, key: Vec<u8>, maps: Maps, texture: wgpu::Texture, reuse: &Reuse) -> bool {
+	pub fn insert(&self, geometry: &Arc<PreparedGeometry>, key: Vec<u8>, maps: Maps, texture: wgpu::Texture, moments_texture: Option<wgpu::Texture>, reuse: &Reuse) -> bool {
 		if maps.bytes > self.budget {
 			return false;
 		}
@@ -116,7 +123,7 @@ impl Shadows {
 		if let Some(index) = kept.iter().position(|entry| entry.key == key && Weak::ptr_eq(&entry.geometry, &geometry)) {
 			kept.swap_remove(index).let_go(reuse);
 		}
-		kept.push(Kept { geometry, key, maps: Arc::new(maps), texture, used: Instant::now() });
+		kept.push(Kept { geometry, key, maps: Arc::new(maps), texture, moments_texture, used: Instant::now() });
 		let mut total: u64 = kept.iter().map(|entry| entry.maps.bytes).sum();
 		while total > self.budget || kept.len() > KEPT_MAPS {
 			let oldest = kept.iter().enumerate().min_by_key(|(_, entry)| entry.used).map(|(index, _)| index).unwrap();

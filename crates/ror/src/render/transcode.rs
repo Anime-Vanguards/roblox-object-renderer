@@ -105,13 +105,42 @@ pub(super) fn image_key(uri: &str) -> String {
 	if asset && enabled() { layer_key(Transcode::Image, uri) } else { uri.to_string() }
 }
 
-/// (layer, pack URI) of a [`layer_key`].
+/// (layer, pack URI) of a [`layer_key`] (or a [`first_pack_key`]: the image layer).
 pub(super) fn parse_layer_key(key: &str) -> Option<(Transcode, &str)> {
 	let (name, pack) = key.strip_prefix(LAYER_PREFIX)?.split_once(':')?;
 	// the layer, before its target and version
 	let name = name.split_once('@').map_or(name, |(name, _)| name);
+	if name == FIRST_PACK {
+		return Some((Transcode::Image, pack));
+	}
 	let layer = [Transcode::Image, Transcode::PackColor, Transcode::PackNormal, Transcode::PackMetalnessRoughness].into_iter().find(|&layer| layer_name(layer) == name)?;
 	Some((layer, pack))
+}
+
+/// The layer name of a [`first_pack_key`].
+const FIRST_PACK: &str = "image-first";
+
+/// The texture key of an image asset's transcode drawn from its first pack alone (32 x 32 and its
+/// mips), as a Roblox client draws a texture whose larger packs it has not streamed in yet
+/// (scene::Playback::texture_streaming); other content as [`image_key`] keys it.
+pub(super) fn first_pack_key(uri: &str) -> String {
+	let asset = matches!(ror_assets::ContentId::parse(uri), Ok(ror_assets::ContentId::Asset { .. }));
+	if !(asset && enabled()) {
+		return uri.to_string();
+	}
+	let phone = if transcode_target() == TranscodeTarget::Phone { PHONE } else { "" };
+	format!("{LAYER_PREFIX}{FIRST_PACK}{phone}@{}:{uri}", transcode_version().name())
+}
+
+/// Whether a texture key draws its transcode's first pack alone ([`first_pack_key`]).
+pub(super) fn is_first_pack(key: &str) -> bool {
+	key.strip_prefix(LAYER_PREFIX).and_then(|rest| rest.split_once(':')).is_some_and(|(name, _)| name.split_once('@').map_or(name, |(name, _)| name) == FIRST_PACK)
+}
+
+/// The texture key a particle emitter's texture is drawn with: its first pack's while a client streams
+/// it in ([`first_pack_key`]), else [`image_key`]'s.
+pub(super) fn emitter_key(emitter: &crate::scene::particles::ParticleEmitter) -> Option<String> {
+	emitter.texture.as_deref().map(|uri| if emitter.first_pack { first_pack_key(uri) } else { image_key(uri) })
 }
 
 /// Everything drawing `scene` downloads: meshes and unions, SurfaceAppearance TexturePacks (their
@@ -199,7 +228,8 @@ impl Renderer {
 	/// (fetched side by side on threads of their own: this runs inside the texture cache's one-time
 	/// load, where a rayon worker could steal a render task waiting on that same load), joined.
 	/// Errors when the asset has none (not an asset id, not an image, still being made).
-	pub(super) fn transcode_image(&self, uri: &str, transcode: Transcode) -> Result<ror_image::Image> {
+	/// With `first_only`, its first pack alone (a client streaming the rest in: [`first_pack_key`]).
+	pub(super) fn transcode_chain(&self, uri: &str, transcode: Transcode, first_only: bool) -> Result<ror_image::Image> {
 		let decode = |pack: u32| -> Result<ror_image::Image> {
 			// the asset error kept as it is: whether the upload stands in for it (stand_in_reason)
 			let fetched = self.assets.fetch_transcode(uri, transcode, pack).map_err(anyhow::Error::new)?;
@@ -207,7 +237,7 @@ impl Renderer {
 		};
 		let first = decode(0)?;
 		let packs = ror_image::ktx2_pack_table(&first).len() as u32;
-		let mut image = if packs == 0 {
+		let mut image = if packs == 0 || first_only {
 			first
 		} else {
 			let rest = std::thread::scope(|scope| {
@@ -305,6 +335,14 @@ mod tests {
 			assert_eq!(parse_layer_key(&key), Some((layer, "rbxassetid://123456789")));
 		}
 		assert_eq!(parse_layer_key("rbxassetid://1"), None);
+		// a texture streaming in: its own key (its own texture file), the image layer of the same asset
+		if enabled() {
+			let first = first_pack_key("rbxassetid://123456789");
+			assert_ne!(first, image_key("rbxassetid://123456789"));
+			assert_eq!(parse_layer_key(&first), Some((Transcode::Image, "rbxassetid://123456789")));
+			assert!(is_first_pack(&first) && !is_first_pack(&image_key("rbxassetid://123456789")) && !is_first_pack("rbxassetid://1"));
+		}
+		assert_eq!(first_pack_key("rbxasset://textures/face.png"), "rbxasset://textures/face.png", "not an asset: as image_key keys it");
 		assert_eq!(parse_layer_key("ror-transcode:other:rbxassetid://1"), None);
 		// image keys only for asset ids
 		assert_eq!(image_key("rbxasset://textures/face.png"), "rbxasset://textures/face.png");

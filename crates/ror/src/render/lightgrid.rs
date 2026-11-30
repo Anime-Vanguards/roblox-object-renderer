@@ -474,13 +474,67 @@ pub fn grid_sun(scene: &Scene) -> Option<Vec3> {
 }
 
 /// What a build keeps for the next one's update: each filler's key and voxels, the voxels'
-/// transmissions and the light entering every layer.
+/// transmissions and the light entering every layer, and what the sun's light was propagated with.
 struct Detail {
 	keys: Vec<u8>,
 	ranges: Vec<std::ops::Range<usize>>,
 	filled: Vec<Vec<(u32, f32)>>,
 	transmission: Vec<f32>,
 	entering: Vec<f32>,
+	/// The sun the state's `sun` was propagated from and whether its transmissions were its own ([`sun_differs`])
+	sun_from: Option<(Vec3, bool)>,
+	/// What lets the sun's light be propagated again only where it can change ([`propagate_sun_again`])
+	sun: Option<SunDetail>,
+}
+
+/// Each voxel's sun light (as the transmissions' layout) and, where upright sheets make them differ from the sky's
+/// ([`sun_differs`]), the transmissions the sun passed through and the sheets' own voxel lists.
+struct SunDetail {
+	light: Vec<f32>,
+	own: Option<SunOwn>,
+}
+
+struct SunOwn {
+	transmission: Vec<f32>,
+	/// A sheet's voxels for the sun ([`SUN_SHEET`]), none for the other fillers (theirs are the sky's)
+	sheets: Vec<Option<Vec<(u32, f32)>>>,
+}
+
+impl SunOwn {
+	fn bytes(&self) -> usize {
+		self.transmission.len() * 4 + self.sheets.iter().map(|sheet| sheet.as_ref().map_or(0, |voxels| voxels.len() * 8) + 24).sum::<usize>()
+	}
+}
+
+/// Which of a grid's voxels may hold other values than the grid it was updated from ([`GridState::change`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Change {
+	/// Built anew, from no grid.
+	Anew,
+	/// Those within the box from `min` to `max` (voxels along X, Y and Z, `max` excluded): none when it is empty.
+	Within { min: [usize; 3], max: [usize; 3] },
+}
+
+impl Change {
+	const NONE: Change = Change::Within { min: [usize::MAX; 3], max: [0; 3] };
+
+	/// No voxel's values changed.
+	pub fn none(&self) -> bool {
+		matches!(self, Change::Within { min, max } if (0..3).any(|axis| min[axis] >= max[axis]))
+	}
+
+	fn add(&mut self, x: usize, y: usize, z: usize) {
+		if let Change::Within { min, max } = self {
+			for (axis, at) in [x, y, z].into_iter().enumerate() {
+				min[axis] = min[axis].min(at);
+				max[axis] = max[axis].max(at + 1);
+			}
+		}
+	}
+
+	fn whole(dims: [usize; 3]) -> Change {
+		Change::Within { min: [0; 3], max: dims }
+	}
 }
 
 /// A built grid, with what its next update needs when it was asked to keep that.
@@ -491,6 +545,8 @@ pub struct GridState {
 	pub values: Vec<u8>,
 	/// The sun's light per voxel, as [`LightGrid::sun`]
 	pub sun: Option<Vec<u8>>,
+	/// Where its values differ from those of the grid it was updated from
+	pub change: Change,
 	fillers: usize,
 	detail: Option<Detail>,
 }
@@ -511,9 +567,16 @@ impl GridState {
 		self.sun = None;
 	}
 
+	/// Lets go of what only propagates the sun's light again where it changed (the next update propagates it anew
+	/// where any of its transmissions changed); whether there was any.
+	pub fn forget_sun(&mut self) -> bool {
+		self.detail.as_mut().and_then(|detail| detail.sun.take()).is_some()
+	}
+
 	pub fn bytes(&self) -> u64 {
 		let detail = self.detail.as_ref().map_or(0, |detail| {
-			detail.keys.len() + detail.ranges.len() * 16 + detail.filled.iter().map(|voxels| voxels.len() * 8 + 24).sum::<usize>() + (detail.transmission.len() + detail.entering.len()) * 4
+			let sun = detail.sun.as_ref().map_or(0, |sun| sun.light.len() * 4 + sun.own.as_ref().map_or(0, SunOwn::bytes));
+			detail.keys.len() + detail.ranges.len() * 16 + detail.filled.iter().map(|voxels| voxels.len() * 8 + 24).sum::<usize>() + (detail.transmission.len() + detail.entering.len()) * 4 + sun
 		});
 		(self.values.len() + self.sun.as_ref().map_or(0, Vec::len) + detail) as u64
 	}
@@ -539,11 +602,11 @@ pub fn build_from(scene: &Scene, previous: Option<GridState>, keep: bool, sun: O
 		return None;
 	}
 	let (min, dims) = frame(&fillers);
-	if let Some(GridState { origin, dims: kept_dims, values, detail: Some(detail), .. }) = previous
+	if let Some(GridState { origin, dims: kept_dims, values, sun: kept_sun, detail: Some(detail), .. }) = previous
 		&& origin == min
 		&& kept_dims == dims
 		&& detail.ranges.len() == ranges.len()
-		&& let Some(state) = update(&fillers, (&keys, &ranges), (min, dims), values, detail, keep, sun)
+		&& let Some(state) = update(&fillers, (&keys, &ranges), (min, dims), (values, kept_sun), detail, keep, sun)
 	{
 		return Some(state);
 	}
@@ -612,9 +675,9 @@ struct Blocks {
 const BLOCK: usize = 4;
 
 impl Blocks {
-	fn new(fillers: &[Filler], filled: &[Vec<(u32, f32)>], min: Vec3, dims: [usize; 3]) -> Self {
+	fn new<V: AsRef<[(u32, f32)]>>(fillers: &[Filler], filled: &[V], min: Vec3, dims: [usize; 3]) -> Self {
 		let blocks = dims.map(|voxels| voxels.div_ceil(BLOCK));
-		let reaches: Vec<Option<([usize; 3], [usize; 3])>> = fillers.iter().zip(filled).map(|(filler, filled)| if filled.is_empty() { None } else { reach(filler, min, dims) }).collect();
+		let reaches: Vec<Option<([usize; 3], [usize; 3])>> = fillers.iter().zip(filled).map(|(filler, filled)| if filled.as_ref().is_empty() { None } else { reach(filler, min, dims) }).collect();
 		let each = |first: [usize; 3], last: [usize; 3], visit: &mut dyn FnMut(usize)| {
 			for y in first[1] / BLOCK..=last[1] / BLOCK {
 				for z in first[2] / BLOCK..=last[2] / BLOCK {
@@ -697,10 +760,28 @@ fn full(fillers: &[Filler], (keys, ranges): (Vec<u8>, Vec<std::ops::Range<usize>
 	let transmission = combine(fillers, &filled, (min, dims), top);
 	let mut entering = keep.then(|| vec![0.0f32; nx * ny * nz]);
 	let values = propagate(&transmission, dims, entering.as_deref_mut());
-	let sun = sun.map(|sun| propagate_sun(&sun_transmission(fillers, &filled, &transmission, (min, dims)), dims, sun));
+	let differs = sun_differs(fillers);
+	let (sun_values, sun_detail) = match sun {
+		Some(sun) => {
+			let (values, detail) = sun_anew(fillers, &filled, &transmission, (min, dims), sun, keep);
+			(Some(values), detail)
+		}
+		None => (None, None),
+	};
 	let filled = keep.then_some(filled);
-	let detail = filled.zip(entering).map(|(filled, entering)| Detail { keys, ranges, filled, transmission, entering });
-	GridState { origin: min, dims, values, sun, fillers: fillers.len(), detail }
+	let sun_from = sun.map(|sun| (sun, differs));
+	let detail = filled.zip(entering).map(|(filled, entering)| Detail { keys, ranges, filled, transmission, entering, sun_from, sun: sun_detail });
+	GridState { origin: min, dims, values, sun: sun_values, change: Change::Anew, fillers: fillers.len(), detail }
+}
+
+/// The sun's light through the grid built anew ([`propagate_sun`]) and, with `keep`, what propagates it again
+/// only where it changes ([`SunDetail`]).
+fn sun_anew(fillers: &[Filler], filled: &[Vec<(u32, f32)>], transmission: &[f32], (min, dims): (Vec3, [usize; 3]), sun: Vec3, keep: bool) -> (Vec<u8>, Option<SunDetail>) {
+	let own = sun_differs(fillers).then(|| sun_own(fillers, filled, (min, dims)));
+	let through = own.as_ref().map_or(transmission, |own| own.transmission.as_slice());
+	let mut light = keep.then(|| vec![0.0f32; through.len()]);
+	let values = propagate_sun(through, dims, sun, light.as_deref_mut());
+	(values, light.map(|light| SunDetail { light, own }))
 }
 
 /// Every voxel's transmission (1 open; index x + nx (z + nz y), layer-major for the propagation) from the voxels each
@@ -732,26 +813,33 @@ fn combine<V: AsRef<[(u32, f32)]>>(fillers: &[Filler], filled: &[V], (min, dims)
 	transmission
 }
 
-/// The transmissions the sun's light passes through: the sky's (`transmission`, from `filled`), but an upright sheet
-/// fills the voxel its top edge stands in by the whole share it covers ([`SUN_SHEET`]); the sky's own when no filler is a
-/// sheet.
-fn sun_transmission<'a>(fillers: &[Filler], filled: &[Vec<(u32, f32)>], transmission: &'a [f32], (min, dims): (Vec3, [usize; 3])) -> std::borrow::Cow<'a, [f32]> {
+/// Whether the transmissions the sun's light passes through differ from the sky's: an upright sheet fills the voxel its
+/// top edge stands in by the whole share it covers for the sun ([`SUN_SHEET`]).
+fn sun_differs(fillers: &[Filler]) -> bool {
+	tune().sun_sheet != tune().sheet && fillers.iter().any(|filler| filler.sheet.is_some())
+}
+
+/// The transmissions the sun's light passes through where they differ from the sky's ([`sun_differs`]): the sheets'
+/// voxels taken again for the sun, the other fillers' as the sky's (`filled`).
+fn sun_own(fillers: &[Filler], filled: &[Vec<(u32, f32)>], (min, dims): (Vec3, [usize; 3])) -> SunOwn {
 	let top = tune().sun_sheet;
-	if top == tune().sheet || fillers.iter().all(|filler| filler.sheet.is_none()) {
-		return std::borrow::Cow::Borrowed(transmission);
-	}
 	let sheets: Vec<Option<Vec<(u32, f32)>>> = fillers.par_iter().map(|filler| filler.sheet.is_some().then(|| voxels(filler, min, dims, top))).collect();
-	let lists: Vec<&[(u32, f32)]> = sheets.iter().zip(filled).map(|(sheet, filled)| sheet.as_deref().unwrap_or(filled)).collect();
-	std::borrow::Cow::Owned(combine(fillers, &lists, (min, dims), top))
+	let transmission = combine(fillers, &sun_lists(&sheets, filled), (min, dims), top);
+	SunOwn { transmission, sheets }
+}
+
+/// Each filler's voxels for the sun: a sheet's own, the others' the sky's.
+fn sun_lists<'a>(sheets: &'a [Option<Vec<(u32, f32)>>], filled: &'a [Vec<(u32, f32)>]) -> Vec<&'a [(u32, f32)]> {
+	sheets.iter().zip(filled).map(|(sheet, filled)| sheet.as_deref().unwrap_or(filled)).collect()
 }
 
 /// The transmission [`full`] gives one voxel: the parts covering all of it in their order, then
 /// those covering some of it together. `near` names the fillers that can cover it, ascending ([`Blocks::near`]).
-fn voxel_transmission(voxel: u32, near: &[u32], fillers: &[Filler], filled: &[Vec<(u32, f32)>], min: Vec3, dims: [usize; 3], top: f32) -> f32 {
+fn voxel_transmission<V: AsRef<[(u32, f32)]>>(voxel: u32, near: &[u32], fillers: &[Filler], filled: &[V], min: Vec3, dims: [usize; 3], top: f32) -> f32 {
 	let mut transmission = 1.0f32;
 	let mut partial: Vec<(usize, f32)> = Vec::new();
 	for number in near.iter().map(|number| *number as usize) {
-		let voxels = &filled[number];
+		let voxels = filled[number].as_ref();
 		let (Some(first), Some(last)) = (voxels.first(), voxels.last()) else {
 			continue;
 		};
@@ -809,9 +897,11 @@ impl Columns {
 /// [`full`]'s grid from a kept one whose fillers are as many and fill the same grid: the voxels
 /// the changed fillers covered or cover now get their transmission again ([`voxel_transmission`]),
 /// and where one changed, the light below it is propagated again over the columns it can reach (a
-/// voxel's light reads the 3 x 3 columns above it: one more column on each side per layer down).
-/// `None` when the changes cover more than a layer's voxels: building anew is then as quick.
-fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>]), (min, dims): (Vec3, [usize; 3]), mut values: Vec<u8>, mut detail: Detail, keep: bool, sun: Option<Vec3>) -> Option<GridState> {
+/// voxel's light reads the 3 x 3 columns above it: one more column on each side per layer down), and
+/// the sun's light where it can change ([`propagate_sun_again`]): under the same sun with no transmission
+/// changed it is the kept one. `None` when the changes cover more than a layer's voxels: building anew is
+/// then as quick.
+fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>]), (min, dims): (Vec3, [usize; 3]), (mut values, kept_sun): (Vec<u8>, Option<Vec<u8>>), mut detail: Detail, keep: bool, sun: Option<Vec3>) -> Option<GridState> {
 	let [nx, ny, nz] = dims;
 	let changed: Vec<usize> = (0..fillers.len()).filter(|&number| keys[ranges[number].clone()] != detail.keys[detail.ranges[number].clone()]).collect();
 	let top = tune().sheet;
@@ -836,14 +926,18 @@ fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>])
 	#[cfg(test)]
 	tests::UPDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	let mut columns: Vec<Option<Columns>> = vec![None; ny];
+	// the voxels whose transmission changed
+	let mut through: Vec<u32> = Vec::new();
 	for (&voxel, transmission) in affected.iter().zip(transmissions) {
 		let old = &mut detail.transmission[voxel as usize];
 		if old.to_bits() != transmission.to_bits() {
 			*old = transmission;
+			through.push(voxel);
 			let (x, rest) = (voxel as usize % nx, voxel as usize / nx);
 			Columns::add(&mut columns[rest / nz], x, rest % nz);
 		}
 	}
+	let mut change = Change::NONE;
 	// a layer's light reads the layer above's: from the highest changed layer down
 	let mut reached: Option<Columns> = None;
 	for y in (0..ny.saturating_sub(1)).rev() {
@@ -859,7 +953,12 @@ fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>])
 			for x in region.x0..region.x1 {
 				let light = entering_at(above, layer, x, z, nx, nz);
 				here[x + nx * z] = light;
-				values[x + nx * (y + ny * z)] = visibility(light);
+				let value = visibility(light);
+				let at = &mut values[x + nx * (y + ny * z)];
+				if *at != value {
+					*at = value;
+					change.add(x, y, z);
+				}
 			}
 		}
 	}
@@ -867,9 +966,72 @@ fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>])
 		detail.keys = keys.to_vec();
 		detail.ranges = ranges.to_vec();
 	}
-	// (the sun's light is propagated anew: it reaches along every axis, further than the sky's columns)
-	let sun = sun.map(|sun| propagate_sun(&sun_transmission(fillers, &detail.filled, &detail.transmission, (min, dims)), dims, sun));
-	Some(GridState { origin: min, dims, values, sun, fillers: fillers.len(), detail: keep.then_some(detail) })
+	// the sun's light: the kept one where nothing it passes through changed under the same sun, else propagated again
+	// where it can change, else anew
+	let sun_from = sun.map(|sun| (sun, sun_differs(fillers)));
+	let same = sun_from.is_some() && detail.sun_from == sun_from && kept_sun.is_some();
+	let mut sun_detail = detail.sun.take().filter(|_| same);
+	// (the sun's own transmissions where sheets make them differ: those the changed fillers covered or cover now for the sun)
+	let through = match sun_detail.as_mut().map(|kept| kept.own.as_mut()) {
+		_ if !same => None,
+		Some(Some(own)) => Some(own_again(fillers, &changed, &affected, own, &detail.filled, (min, dims))),
+		_ if sun_from.is_some_and(|(_, differs)| differs) => None,
+		_ => Some(through),
+	};
+	let sun_values = match (sun, through, kept_sun) {
+		(None, _, kept) => {
+			if kept.is_some() {
+				change = Change::whole(dims);
+			}
+			None
+		}
+		(Some(_), Some(through), Some(kept)) if through.is_empty() => Some(kept),
+		(Some(sun), Some(through), Some(mut kept)) if sun_detail.is_some() => {
+			let SunDetail { light, own } = sun_detail.as_mut().unwrap();
+			let transmission = own.as_ref().map_or(detail.transmission.as_slice(), |own| own.transmission.as_slice());
+			propagate_sun_again(transmission, &through, light, &mut kept, dims, sun, &mut change);
+			Some(kept)
+		}
+		(Some(sun), _, _) => {
+			let (values, kept) = sun_anew(fillers, &detail.filled, &detail.transmission, (min, dims), sun, keep);
+			sun_detail = kept;
+			change = Change::whole(dims);
+			Some(values)
+		}
+	};
+	detail.sun_from = sun_from;
+	detail.sun = sun_detail;
+	Some(GridState { origin: min, dims, values, sun: sun_values, change, fillers: fillers.len(), detail: keep.then_some(detail) })
+}
+
+/// The sun's own transmissions again ([`SunOwn`]) where the `changed` fillers covered or cover now (`affected`, their
+/// sky voxels; a sheet's own for the sun), `filled` already the sky's new lists: the voxels whose transmission changed.
+fn own_again(fillers: &[Filler], changed: &[usize], affected: &[u32], own: &mut SunOwn, filled: &[Vec<(u32, f32)>], (min, dims): (Vec3, [usize; 3])) -> Vec<u32> {
+	let top = tune().sun_sheet;
+	let fresh: Vec<Option<Vec<(u32, f32)>>> = changed.par_iter().map(|&number| fillers[number].sheet.is_some().then(|| voxels(&fillers[number], min, dims, top))).collect();
+	let mut voxels: Vec<u32> = changed.iter().zip(&fresh).flat_map(|(&number, sheet)| own.sheets[number].iter().chain(sheet).flatten().map(|&(voxel, _)| voxel)).chain(affected.iter().copied()).collect();
+	voxels.sort_unstable();
+	voxels.dedup();
+	for (&number, sheet) in changed.iter().zip(fresh) {
+		own.sheets[number] = sheet;
+	}
+	let lists = sun_lists(&own.sheets, filled);
+	let transmissions: Vec<f32> = if voxels.len() < 64 {
+		let all: Vec<u32> = (0..fillers.len() as u32).collect();
+		voxels.par_iter().map(|&voxel| voxel_transmission(voxel, &all, fillers, &lists, min, dims, top)).collect()
+	} else {
+		let blocks = Blocks::new(fillers, &lists, min, dims);
+		voxels.par_iter().map(|&voxel| voxel_transmission(voxel, blocks.near(voxel), fillers, &lists, min, dims, top)).collect()
+	};
+	let mut through = Vec::new();
+	for (&voxel, transmission) in voxels.iter().zip(transmissions) {
+		let old = &mut own.transmission[voxel as usize];
+		if old.to_bits() != transmission.to_bits() {
+			*old = transmission;
+			through.push(voxel);
+		}
+	}
+	through
 }
 
 /// The light entering voxel column (x, z) of a layer from the one above it (its entering light and
@@ -965,18 +1127,10 @@ const SUN_SHEET: f32 = 1.0;
 /// (0.021); a numpy model of it with the weights' power 1 0.037, 2 0.042, with the light leaving each voxel stored instead
 /// of the light entering it 0.051. The `sunfield` floors 0.058 -> 0.017 and the faces turned from the sun 0.226 -> 0.043
 /// of their light without the grid.
-fn propagate_sun(transmission: &[f32], dims: [usize; 3], sun: Vec3) -> Vec<u8> {
+fn propagate_sun(transmission: &[f32], dims: [usize; 3], sun: Vec3, mut kept: Option<&mut [f32]>) -> Vec<u8> {
 	let [nx, ny, nz] = dims;
 	let mut values = vec![255u8; nx * ny * nz];
-	let power = tune().sun_power;
-	let weights = sun.abs().powf(power);
-	let total = weights.element_sum();
-	let w = if total > 0.0 { weights / total } else { Vec3::Y };
-	// the neighbour towards the sun along X and Z, as a step through the indices (the layers from the sun's side too)
-	let (step_x, step_z) = (if sun.x > 0.0 { 1isize } else { -1 }, if sun.z > 0.0 { 1isize } else { -1 });
-	let xs: Vec<usize> = if step_x > 0 { (0..nx).rev().collect() } else { (0..nx).collect() };
-	let zs: Vec<usize> = if step_z > 0 { (0..nz).rev().collect() } else { (0..nz).collect() };
-	let ys: Vec<usize> = if sun.y >= 0.0 { (0..ny).rev().collect() } else { (0..ny).collect() };
+	let Sweep { w, step_z, xs, zs, ys, .. } = sweep(dims, sun);
 	// the light the layer before passed on (its light times its transmission), 1 before the first; this layer's light
 	let mut passed = vec![1.0f32; nx * nz];
 	let mut light = vec![1.0f32; nx * nz];
@@ -1003,12 +1157,140 @@ fn propagate_sun(transmission: &[f32], dims: [usize; 3], sun: Vec3) -> Vec<u8> {
 		for z in 0..nz {
 			for x in 0..nx {
 				let index = x + nx * z;
-				values[x + nx * (y + ny * z)] = (light[index].clamp(0.0, 1.0) * 255.0).round() as u8;
+				values[x + nx * (y + ny * z)] = sun_value(light[index]);
 				passed[index] = light[index] * layer[index];
 			}
 		}
+		if let Some(kept) = kept.as_deref_mut() {
+			kept[nx * nz * y..nx * nz * (y + 1)].copy_from_slice(&light);
+		}
 	}
 	values
+}
+
+/// A voxel's stored sun light, of 255.
+#[inline]
+fn sun_value(light: f32) -> u8 {
+	(light.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// How [`propagate_sun`] sweeps the grid under a sun: each axis's weight, the step towards the sun along X and Z
+/// (+1 or -1), and the order it takes the columns, rows and layers in (from the sun's side).
+struct Sweep {
+	w: Vec3,
+	step_x: isize,
+	step_z: isize,
+	xs: Vec<usize>,
+	zs: Vec<usize>,
+	ys: Vec<usize>,
+}
+
+fn sweep([nx, ny, nz]: [usize; 3], sun: Vec3) -> Sweep {
+	let power = tune().sun_power;
+	let weights = sun.abs().powf(power);
+	let total = weights.element_sum();
+	let w = if total > 0.0 { weights / total } else { Vec3::Y };
+	// the neighbour towards the sun along X and Z, as a step through the indices (the layers from the sun's side too)
+	let (step_x, step_z) = (if sun.x > 0.0 { 1isize } else { -1 }, if sun.z > 0.0 { 1isize } else { -1 });
+	let xs: Vec<usize> = if step_x > 0 { (0..nx).rev().collect() } else { (0..nx).collect() };
+	let zs: Vec<usize> = if step_z > 0 { (0..nz).rev().collect() } else { (0..nz).collect() };
+	let ys: Vec<usize> = if sun.y >= 0.0 { (0..ny).rev().collect() } else { (0..ny).collect() };
+	Sweep { w, step_x, step_z, xs, zs, ys }
+}
+
+/// [`propagate_sun`]'s light again after the transmissions of the voxels `through` names changed (`transmission`
+/// holds the new ones), from `light`, each voxel's light it gave before (as the transmissions' layout), which takes the
+/// new light, and `values` the new values. A voxel's light reads only its three neighbours towards the sun (their light
+/// and transmission), so only the voxels one of whose neighbours changed are computed again, as [`propagate_sun`]
+/// computes them, and a change goes no further than where the light it reaches comes out the same: the values are
+/// those of the grid propagated anew, bit for bit. `change` takes the voxels whose value changed.
+fn propagate_sun_again(transmission: &[f32], through: &[u32], light: &mut [f32], values: &mut [u8], dims: [usize; 3], sun: Vec3, change: &mut Change) {
+	let [nx, ny, nz] = dims;
+	let size = nx * nz;
+	let Sweep { w, step_x, step_z, xs, zs, ys } = sweep(dims, sun);
+	// the changed transmissions by layer, as voxels in the layer
+	let mut by_layer: Vec<Vec<u32>> = vec![Vec::new(); ny];
+	for &voxel in through {
+		by_layer[voxel as usize / size].push(voxel % size as u32);
+	}
+	let mut remaining = through.len();
+	// the voxels of this layer and of the one before (in the sweep's order) whose light or transmission changed, as
+	// flags with their list (to clear them) and their rows; this layer's changed transmissions
+	let (mut before, mut before_list, mut before_rows) = (vec![false; size], Vec::<u32>::new(), vec![false; nz]);
+	let (mut now, mut now_list, mut now_rows) = (vec![false; size], Vec::<u32>::new(), vec![false; nz]);
+	let (mut moved, mut moved_rows) = (vec![false; size], vec![false; nz]);
+	for (order, &y) in ys.iter().enumerate() {
+		if before_list.is_empty() && remaining == 0 {
+			break;
+		}
+		for &voxel in &by_layer[y] {
+			moved[voxel as usize] = true;
+			moved_rows[voxel as usize / nx] = true;
+		}
+		remaining -= by_layer[y].len();
+		let base = size * y;
+		let previous = (order > 0).then(|| size * ys[order - 1]);
+		for &z in &zs {
+			let from_z = z as isize + step_z;
+			let inside_z = from_z >= 0 && from_z < nz as isize;
+			if !(before_rows[z] || moved_rows[z] || inside_z && now_rows[from_z as usize]) {
+				continue;
+			}
+			// whether the voxel before along X changed
+			let mut from_changed = false;
+			for (k, &x) in xs.iter().enumerate() {
+				let index = x + nx * z;
+				let neighbour = inside_z.then(|| x + nx * from_z as usize);
+				if !(from_changed || before[index] || moved[index] || neighbour.is_some_and(|neighbour| now[neighbour])) {
+					from_changed = false;
+					continue;
+				}
+				let (from_x_light, from_x_through) = if k == 0 {
+					(1.0f32, 1.0f32)
+				} else {
+					let from = (x as isize + step_x) as usize + nx * z;
+					(light[base + from], transmission[base + from])
+				};
+				let along_z = match neighbour {
+					Some(neighbour) => light[base + neighbour] * transmission[base + neighbour],
+					None => 1.0,
+				};
+				let passed = match previous {
+					Some(previous) => light[previous + index] * transmission[previous + index],
+					None => 1.0,
+				};
+				let here = w.x * from_x_light * from_x_through + w.y * passed + w.z * along_z;
+				let differs = here.to_bits() != light[base + index].to_bits();
+				if differs {
+					light[base + index] = here;
+					let value = sun_value(here);
+					let at = &mut values[x + nx * (y + ny * z)];
+					if *at != value {
+						*at = value;
+						change.add(x, y, z);
+					}
+				}
+				from_changed = differs || moved[index];
+				if from_changed && !now[index] {
+					now[index] = true;
+					now_list.push(index as u32);
+					now_rows[z] = true;
+				}
+			}
+		}
+		for &voxel in &by_layer[y] {
+			moved[voxel as usize] = false;
+			moved_rows[voxel as usize / nx] = false;
+		}
+		for &index in &before_list {
+			before[index as usize] = false;
+			before_rows[index as usize / nx] = false;
+		}
+		before_list.clear();
+		std::mem::swap(&mut before, &mut now);
+		std::mem::swap(&mut before_list, &mut now_list);
+		std::mem::swap(&mut before_rows, &mut now_rows);
+	}
 }
 
 #[cfg(test)]
@@ -1433,7 +1715,7 @@ mod tests {
 		assert!(sun.is_some(), "the sun is up");
 		let mut state = build_from(&scene, None, true, sun).unwrap();
 		let before = UPDATES.load(std::sync::atomic::Ordering::Relaxed);
-		let mut kept = 0;
+		let (mut kept, mut changed_steps) = (0, 0);
 		for step in 0..60 {
 			let moved = 1 + (random() * 5.0) as usize;
 			for _ in 0..moved {
@@ -1458,21 +1740,122 @@ mod tests {
 			}
 			let anew = build_from(&scene, None, false, sun).unwrap();
 			let fillers = filler_count(&scene);
+			let (values_before, sun_before) = (state.values.clone(), state.sun.clone());
 			let previous = Some(state).filter(|state| state.fillers() == fillers && state.origin == anew.origin && state.dims == anew.dims);
 			kept += usize::from(previous.is_some());
+			let updating = previous.is_some();
 			state = build_from(&scene, previous, true, sun).unwrap();
 			assert_eq!((state.origin, state.dims), (anew.origin, anew.dims), "step {step}");
 			assert!(state.values == anew.values, "step {step}: the sky's light differs in {} voxels", state.values.iter().zip(&anew.values).filter(|(a, b)| a != b).count());
 			assert!(state.sun == anew.sun, "step {step}: the sun's light differs");
+			// every voxel whose values changed lies in the change it reports
+			if updating {
+				changed_steps += usize::from(!state.change.none());
+				within(&state, &values_before, sun_before.as_deref(), step);
+			}
 			// and what it keeps for the next update is what a grid built anew keeps
 			let whole = build_from(&scene, None, true, sun).unwrap();
 			let (kept_detail, whole_detail) = (state.detail.as_ref().unwrap(), whole.detail.as_ref().unwrap());
 			assert!(kept_detail.transmission.iter().map(|value| value.to_bits()).eq(whole_detail.transmission.iter().map(|value| value.to_bits())), "step {step}: the kept transmissions differ");
 			assert!(kept_detail.entering.iter().map(|value| value.to_bits()).eq(whole_detail.entering.iter().map(|value| value.to_bits())), "step {step}: the kept entering light differs");
 			assert!(kept_detail.filled == whole_detail.filled, "step {step}: the kept voxel lists differ");
+			let (kept_sun, whole_sun) = (kept_detail.sun.as_ref().unwrap(), whole_detail.sun.as_ref().unwrap());
+			assert!(kept_sun.light.iter().map(|value| value.to_bits()).eq(whole_sun.light.iter().map(|value| value.to_bits())), "step {step}: the kept sun light differs");
+			let (kept_own, whole_own) = (kept_sun.own.as_ref().expect("sheets: the sun's own transmissions"), whole_sun.own.as_ref().unwrap());
+			assert!(kept_own.transmission.iter().map(|value| value.to_bits()).eq(whole_own.transmission.iter().map(|value| value.to_bits())), "step {step}: the sun's kept transmissions differ");
+			assert!(kept_own.sheets == whole_own.sheets, "step {step}: the sheets' kept voxel lists for the sun differ");
 		}
 		let updates = UPDATES.load(std::sync::atomic::Ordering::Relaxed) - before;
 		assert!(kept >= 40 && updates >= 30, "{kept} steps had a grid to update, {updates} updates ran");
+		assert!(changed_steps >= 20, "only {changed_steps} updates changed a voxel");
+	}
+
+	/// Every voxel whose sky or sun value differs from the grid's before an update lies in the change it reports.
+	fn within(state: &GridState, values: &[u8], sun: Option<&[u8]>, step: usize) {
+		let [nx, ny, _] = state.dims;
+		let differs = |index: usize| values[index] != state.values[index] || sun.zip(state.sun.as_deref()).is_some_and(|(before, now)| before[index] != now[index]) || sun.is_some() != state.sun.is_some();
+		for index in (0..values.len()).filter(|&index| differs(index)) {
+			let (x, y, z) = (index % nx, index / nx % ny, index / (nx * ny));
+			match state.change {
+				Change::Anew => {}
+				Change::Within { min, max } => assert!((0..3).all(|axis| (min[axis]..max[axis]).contains(&[x, y, z][axis])), "step {step}: voxel {:?} changed outside {:?}..{:?}", [x, y, z], min, max),
+			}
+		}
+	}
+
+	/// The sun's light propagated again where transmissions changed ([`propagate_sun_again`]) is the light propagated
+	/// anew, bit for bit, under suns from every side, whatever changed: a voxel, many, none, a transmission set to what
+	/// it was.
+	#[test]
+	fn the_sun_propagated_again_is_the_sun_propagated_anew() {
+		let mut seed = 0x9e37_79b9u32;
+		let mut random = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed as f32 / u32::MAX as f32
+		};
+		let dims = [9, 6, 7];
+		let count = dims[0] * dims[1] * dims[2];
+		let mut transmission: Vec<f32> = (0..count).map(|_| if random() < 0.6 { 1.0 } else { random() }).collect();
+		let suns = [Vec3::new(0.4, 0.8, 0.3), Vec3::new(-0.5, 0.7, 0.2), Vec3::new(0.3, 0.9, -0.6), Vec3::new(-0.2, 0.5, -0.8), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.6, -0.3, 0.1)];
+		for (round, sun) in suns.into_iter().enumerate() {
+			let sun = sun.normalize();
+			let mut light = vec![0.0f32; count];
+			let mut values = propagate_sun(&transmission, dims, sun, Some(&mut light));
+			for step in 0..40 {
+				let changes = [0, 1, 1, 2, 5, 30][(random() * 6.0) as usize % 6];
+				let mut through = Vec::new();
+				for _ in 0..changes {
+					let voxel = (random() * count as f32) as usize % count;
+					let old = transmission[voxel];
+					transmission[voxel] = match (random() * 4.0) as u32 {
+						0 => 1.0,
+						1 => 0.0,
+						2 => old,
+						_ => random(),
+					};
+					if transmission[voxel].to_bits() != old.to_bits() && !through.contains(&(voxel as u32)) {
+						through.push(voxel as u32);
+					}
+				}
+				let before = values.clone();
+				let mut change = Change::NONE;
+				propagate_sun_again(&transmission, &through, &mut light, &mut values, dims, sun, &mut change);
+				let mut fresh = vec![0.0f32; count];
+				let anew = propagate_sun(&transmission, dims, sun, Some(&mut fresh));
+				assert!(values == anew, "sun {round} step {step}: {} values differ", values.iter().zip(&anew).filter(|(a, b)| a != b).count());
+				assert!(light.iter().map(|value| value.to_bits()).eq(fresh.iter().map(|value| value.to_bits())), "sun {round} step {step}: the kept light differs");
+				let state = GridState { origin: Vec3::ZERO, dims, values: values.clone(), sun: None, change, fillers: 0, detail: None };
+				within(&state, &before, None, step);
+				assert_eq!(change.none(), before == values, "sun {round} step {step}");
+			}
+		}
+	}
+
+	/// A part moved within the voxels it fills (a block shifted inside its layer) leaves every voxel as it was: the
+	/// update says nothing changed, and the grid is the one built anew.
+	#[test]
+	fn a_move_that_fills_the_same_voxels_changes_nothing() {
+		let mut scene = Scene { parts: vec![Arc::new(block(Vec3::new(-40.0, -1.0, -40.0), Vec3::new(40.0, 0.0, 40.0))), Arc::new(block(Vec3::new(0.0, 9.0, 0.0), Vec3::new(8.0, 10.0, 8.0))), Arc::new(block(Vec3::new(30.0, 0.0, 30.0), Vec3::new(32.0, 40.0, 32.0)))], ..Default::default() };
+		(scene.environment.clock_time, scene.environment.geographic_latitude) = (15.0, 30.0);
+		let sun = grid_sun(&scene);
+		assert!(sun.is_some(), "the sun is up");
+		let first = build_from(&scene, None, true, sun).unwrap();
+		assert_eq!(first.change, Change::Anew);
+		Arc::make_mut(&mut scene.parts[1]).cframe.translation.y += 1.5;
+		let updated = build_from(&scene, Some(first), true, sun).unwrap();
+		assert!(updated.change.none(), "{:?}", updated.change);
+		let anew = build_from(&scene, None, false, sun).unwrap();
+		assert!(updated.values == anew.values && updated.sun == anew.sun);
+		// then moved into the next layer: those voxels change
+		Arc::make_mut(&mut scene.parts[1]).cframe.translation.y += 4.0;
+		let (values, before_sun) = (updated.values.clone(), updated.sun.clone());
+		let moved = build_from(&scene, Some(updated), true, sun).unwrap();
+		assert!(!moved.change.none() && moved.change != Change::Anew, "{:?}", moved.change);
+		within(&moved, &values, before_sun.as_deref(), 0);
+		let anew = build_from(&scene, None, false, sun).unwrap();
+		assert!(moved.values == anew.values && moved.sun == anew.sun);
 	}
 
 	/// The volume shapes' whole voxels ([`Filler::whole`]) are what the points count ([`Filler::sampled`]):

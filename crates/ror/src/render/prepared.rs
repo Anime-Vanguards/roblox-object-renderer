@@ -94,7 +94,15 @@ struct KeptGrid {
 
 struct KeptState {
 	state: super::lightgrid::GridState,
+	/// The grid drawn from it, whose texture holds its values
+	drawn: Option<Arc<PreparedGrid>>,
 	used: Instant,
+}
+
+impl KeptState {
+	fn bytes(&self) -> u64 {
+		self.state.bytes() + self.drawn.as_ref().map_or(0, |drawn| drawn.bytes)
+	}
 }
 
 pub(super) struct PreparedGeometry {
@@ -273,27 +281,36 @@ impl Preparations {
 		false
 	}
 
-	/// Takes the most recently kept grid state with `fillers` fillers, to update for another scene.
-	pub fn take_grid_state(&self, fillers: usize) -> Option<super::lightgrid::GridState> {
+	/// Takes the most recently kept grid state with `fillers` fillers, to update for another scene, and the grid drawn
+	/// from it.
+	pub fn take_grid_state(&self, fillers: usize) -> Option<(super::lightgrid::GridState, Option<Arc<PreparedGrid>>)> {
 		let mut states = self.states.lock();
 		states.retain(|entry| entry.used.elapsed() < KEPT_FOR);
 		let index = states.iter().enumerate().filter(|(_, entry)| entry.state.fillers() == fillers).max_by_key(|(_, entry)| entry.used).map(|(index, _)| index)?;
-		Some(states.swap_remove(index).state)
+		let entry = states.swap_remove(index);
+		Some((entry.state, entry.drawn))
 	}
 
-	/// Keeps a grid state for the next scene's update, within the budget (the least recently used
-	/// go first).
-	pub fn keep_grid_state(&self, state: super::lightgrid::GridState) {
+	/// Keeps a grid state for the next scene's update, and the grid drawn from it (whose texture the next grid
+	/// starts from), within the budget (the least recently used go first): over it, without the grid drawn, then
+	/// without what propagates the sun's light again where it changed (lightgrid::GridState::forget_sun).
+	pub fn keep_grid_state(&self, mut state: super::lightgrid::GridState, mut drawn: Option<Arc<PreparedGrid>>) {
+		if state.bytes() + drawn.as_ref().map_or(0, |drawn| drawn.bytes) > self.budget {
+			drawn = None;
+		}
+		if state.bytes() > self.budget {
+			state.forget_sun();
+		}
 		if state.bytes() > self.budget {
 			return;
 		}
 		let mut states = self.states.lock();
 		states.retain(|entry| entry.used.elapsed() < KEPT_FOR);
-		states.push(KeptState { state, used: Instant::now() });
-		let mut total: u64 = states.iter().map(|entry| entry.state.bytes()).sum();
+		states.push(KeptState { state, drawn, used: Instant::now() });
+		let mut total: u64 = states.iter().map(KeptState::bytes).sum();
 		while total > self.budget || states.len() > KEPT_SCENES {
 			let oldest = states.iter().enumerate().min_by_key(|(_, entry)| entry.used).map(|(index, _)| index).unwrap();
-			total -= states.swap_remove(oldest).state.bytes();
+			total -= states.swap_remove(oldest).bytes();
 		}
 	}
 

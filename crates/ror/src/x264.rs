@@ -70,11 +70,12 @@ impl Encoder {
 		}
 		let preset = CString::new(preset.as_str())?;
 		let mut error = [0 as c_char; 512];
-		// below the draws, as ffmpeg's process was: eight clips at once otherwise took the cores the
-		// draws' threads needed (video.rs `below_normal`)
+		// Keep x264 workers at normal priority: on Windows, THREAD_PRIORITY_BELOW_NORMAL starves
+		// x264 completely whenever another normal-priority process (builds, games, IDE) uses CPU,
+		// causing priority inversion when the draw thread blocks on the bounded encoder channel.
 		#[cfg(windows)]
 		unsafe {
-			ror_x264_thread_priority(windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
+			ror_x264_thread_priority(windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL);
 		}
 		// SAFETY: plain values and buffers that outlive the call
 		let handle = unsafe { ror_x264_open(width as i32, height as i32, fps_num as i32, fps_den as i32, fps_den as i32, fps_num as i32, preset.as_ptr(), crf, threads as i32, error.as_mut_ptr(), error.len() as i32) };

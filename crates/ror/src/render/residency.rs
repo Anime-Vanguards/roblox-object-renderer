@@ -352,14 +352,14 @@ impl Renderer {
 				maps.push(map);
 			}
 		}
-		// the maps a view's own passes sample
-		let sampled: std::collections::HashSet<u32> = plans.iter().flat_map(|plan| plan.rasters.iter().flat_map(|raster| &raster.draws)).flat_map(|draw| draw.material.maps.iter().flatten()).map(|map| map.id).collect();
-		// at most the shadows' level of a map they cut casters by
-		let with_shadow = |map: &Arc<GpuTexture>, base: u32| shadow_bases.get(&map.id).map_or(base, |&shadow| base.min(shadow));
-		// where the views' maps go up whole: a map only the shadows read still from their level (unless
-		// residency is off)
-		let whole_but_shadows = |maps: &[&Arc<GpuTexture>]| -> Vec<u32> { maps.iter().map(|map| if enabled() && !sampled.contains(&map.id) { with_shadow(map, map.max_base()) } else { 0 }).collect() };
 		if !maps.is_empty() {
+			// the maps a view's own passes sample
+			let sampled: std::collections::HashSet<u32> = plans.iter().flat_map(|plan| plan.rasters.iter().flat_map(|raster| &raster.draws)).flat_map(|draw| draw.material.maps.iter().flatten()).map(|map| map.id).collect();
+			// at most the shadows' level of a map they cut casters by
+			let with_shadow = |map: &Arc<GpuTexture>, base: u32| shadow_bases.get(&map.id).map_or(base, |&shadow| base.min(shadow));
+			// where the views' maps go up whole: a map only the shadows read still from their level (unless
+			// residency is off)
+			let whole_but_shadows = |maps: &[&Arc<GpuTexture>]| -> Vec<u32> { maps.iter().map(|map| if enabled() && !sampled.contains(&map.id) { with_shadow(map, map.max_base()) } else { 0 }).collect() };
 			let from = self.residency_from.load(std::sync::atomic::Ordering::Relaxed);
 			let open: u64 = maps.iter().map(|map| map.full_bytes.saturating_sub(map.bytes())).sum();
 			// a clip's frame under the view of an earlier one's feedback: the parts it saw need nothing more

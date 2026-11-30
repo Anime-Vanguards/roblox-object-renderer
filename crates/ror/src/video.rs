@@ -454,10 +454,10 @@ fn build_frame_stats(brightness: &[Brightness], times: &[f32], frame_timings: &[
 
 /// A frame's pixels measured ([`FrameStats`] without its moment).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Brightness {
-	near_white: u64,
-	bright: u64,
-	luma: f64,
+pub(crate) struct Brightness {
+	pub(crate) near_white: u64,
+	pub(crate) bright: u64,
+	pub(crate) luma: f64,
 }
 
 /// A near-white pixel's red, green and blue are all at least this (8-bit display values).
@@ -500,7 +500,7 @@ fn rgba_brightness(rgba: &[u8]) -> Brightness {
 
 /// A limited-range BT.709 NV12 frame's brightness (`width` x `height`, even): luma from Y, near white
 /// decoded with the chroma of each pixel's 2 x 2 block.
-fn nv12_brightness(nv12: &[u8], width: usize, height: usize) -> Brightness {
+pub(crate) fn nv12_brightness(nv12: &[u8], width: usize, height: usize) -> Brightness {
 	let pixels = width * height;
 	if width == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) || nv12.len() < pixels + pixels / 2 {
 		return Brightness::default();
@@ -1587,17 +1587,17 @@ fn same_scene(a: &Scene, b: &Scene) -> bool {
 /// The most frames whose GUIs are found together ([`find_guis`]), and how many found wait for their
 /// upload: their images are in memory meanwhile (13 telegraphs: 34 MB a frame).
 const GUI_FRAMES: usize = 16;
-const FOUND_FRAMES: usize = 4;
+const FOUND_FRAMES: usize = 8;
 /// Scenes made ahead of the GUI stage: as many as it finds together for a clip with GUIs, a few
 /// otherwise (each cosmetic's 2-3 MB; the producer outpaces the draws).
-const SCENES_AHEAD: usize = 4;
+const SCENES_AHEAD: usize = 8;
 /// A clip's second and third frames both taking longer than this to make start a helper for every such
 /// stretch of the quicker one's time, up to [`EARLY_HELPERS`] ([`Builder::produce`]): a cosmetic's take 2-4 ms and start none.
 /// Only with more than [`EARLY_HELPERS_FREE`] of memory free and no other clip making scenes in this
 /// process: their documents sooner cost a map sim ~200 MB more at its peak.
-const EARLY_HELPERS_FROM_MS: f64 = 8.0;
+const EARLY_HELPERS_FROM_MS: f64 = 5.0;
 const EARLY_HELPERS: usize = 6;
-const EARLY_HELPERS_FREE: u64 = 16 << 30;
+const EARLY_HELPERS_FREE: u64 = 8 << 30;
 /// Minimum frames still left after frame 2 before spawning early helper threads (avoids re-parsing
 /// and re-resolving large playbacks on short sparse `--times` sheets).
 const EARLY_HELPERS_MIN_REMAINING: usize = 16;
@@ -2280,7 +2280,7 @@ impl Encoder {
 			};
 			let mut stats = RenderStats::default();
 			let earlier = held.take();
-			let mut consume_pixels = |pixels: &[u8], rgba: Option<&[u8]>| -> Result<()> {
+			let mut consume_pixels = |pixels: &[u8], rgba: Option<&[u8]>, gpu_stats: Option<crate::render::nv12::Nv12Stats>| -> Result<()> {
 				if compare
 					&& let Some(earlier) = &earlier
 					&& !earlier.with(|kept| kept == pixels)?
@@ -2291,14 +2291,24 @@ impl Encoder {
 					Some(_) => Some(rgba.context("sheet RGBA readback")?),
 					None => None,
 				};
+				let gpu_measured = gpu_stats.map(|s| {
+					let count = (width as u64 * height as u64).max(1) as f64;
+					let mean = s.sum as f64 / count;
+					Brightness { near_white: s.near_white as u64, bright: s.bright as u64, luma: ((mean - 16.0) / 219.0).clamp(0.0, 1.0) }
+				});
 				// the frame's brightness and its sheet thumbnail made on the thread pool while the encoder
 				// takes it: on this thread they held up the next frame (a 1440p clip's brightness took
-				// 0.93 ms a frame, 234 of its 564 ms, with a free encoder no less)
-				let (mut measured, mut thumbnail, mut measure_ms, mut thumbnail_ms) = (Brightness::default(), None, 0.0, 0.0);
-				let written = if inline {
-					let started = Instant::now();
-					measured = nv12_brightness(pixels, width as usize, height as usize);
-					measure_ms = started.elapsed().as_secs_f64() * 1000.0;
+				// 0.93 ms a frame, 234 of its 564 ms, with a free encoder no less). When the GPU NV12 pass
+				// already computed exact brightness stats, skip the full-frame CPU read completely.
+				let (mut measured, mut thumbnail, mut measure_ms, mut thumbnail_ms) = (gpu_measured.unwrap_or_default(), None, 0.0, 0.0);
+				let written = if gpu_measured.is_some() && sheet.is_none() && copies.is_empty() {
+					write(pixels, &mut profile)
+				} else if inline {
+					if gpu_measured.is_none() {
+						let started = Instant::now();
+						measured = nv12_brightness(pixels, width as usize, height as usize);
+						measure_ms = started.elapsed().as_secs_f64() * 1000.0;
+					}
 					if let Some(rgba) = sheet {
 						let started = Instant::now();
 						thumbnail = Some(downscale(rgba, width, height, tile_width, tile_height));
@@ -2307,11 +2317,13 @@ impl Encoder {
 					write(pixels, &mut profile)
 				} else {
 					rayon::in_place_scope(|scope| {
-						scope.spawn(|_| {
-							let started = Instant::now();
-							measured = if nv12 { nv12_brightness(pixels, width as usize, height as usize) } else { rgba_brightness(pixels) };
-							measure_ms = started.elapsed().as_secs_f64() * 1000.0;
-						});
+						if gpu_measured.is_none() {
+							scope.spawn(|_| {
+								let started = Instant::now();
+								measured = if nv12 { nv12_brightness(pixels, width as usize, height as usize) } else { rgba_brightness(pixels) };
+								measure_ms = started.elapsed().as_secs_f64() * 1000.0;
+							});
+						}
 						if let Some(rgba) = sheet {
 							scope.spawn(|_| {
 								let started = Instant::now();
@@ -2335,12 +2347,12 @@ impl Encoder {
 			};
 			let result = match (keep, nv12) {
 				(false, true) => view.with_nv12(&mut stats, consume_pixels),
-				(false, false) => view.with_rgba(&mut stats, |_, rgba| consume_pixels(rgba, Some(rgba))),
+				(false, false) => view.with_rgba(&mut stats, |_, rgba| consume_pixels(rgba, Some(rgba), None)),
 				(true, true) => view.with_nv12_held(&mut stats, consume_pixels).map(|(result, kept)| {
 					held = Some(kept);
 					result
 				}),
-				(true, false) => view.with_rgba_held(&mut stats, |_, rgba| consume_pixels(rgba, Some(rgba))).map(|(result, kept)| {
+				(true, false) => view.with_rgba_held(&mut stats, |_, rgba| consume_pixels(rgba, Some(rgba), None)).map(|(result, kept)| {
 					held = Some(kept);
 					result
 				}),
@@ -2535,7 +2547,7 @@ pub(crate) fn below_normal(command: &mut Command) {
 #[cfg(not(windows))]
 pub(crate) fn below_normal(_: &mut Command) {}
 
-/// The calling thread below the draws (the encoder's: measuring, thumbnails, the pipe).
+/// The calling thread below the draws (background audio mixing; the video encoder stays at normal priority).
 pub(crate) fn thread_below_normal() {
 	#[cfg(windows)]
 	// SAFETY: the calling thread's own pseudo-handle
@@ -2544,7 +2556,6 @@ pub(crate) fn thread_below_normal() {
 		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 	}
 }
-
 /// Draws `job`: every frame on `renderer` (each admitted within the GPU's free memory by `gpu`), the
 /// video, the contact sheet and `summary.json` into its folder.
 pub fn run(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: Option<&GpuGate>) -> Result<VideoResult> {
@@ -2854,8 +2865,8 @@ fn run_admitted(
 	let (EncodedVideo { name: encoded, profile: encoder_profile, thumbnails: kept, brightness, readback_ms: encoder_readbacks, copies, pending_mp4 }, (motion, census, effects)) = std::thread::scope(|scope| -> Result<_> {
 		let (batch_sender, batch_receiver) = sync_channel::<Result<(Scene, PreparedSky, FrameTiming)>>(if builder.guis { GUI_FRAMES } else { SCENES_AHEAD });
 		let (found_sender, found_receiver) = sync_channel::<Result<(Scene, PreparedSky, FrameTiming, FrameGuis)>>(FOUND_FRAMES);
-		let (scene_sender, scene_receiver) = sync_channel::<Result<(ReadyFrame, f64)>>(4);
-		let (frame_sender, frame_receiver) = sync_channel::<OutputFrame<'_>>(4);
+		let (scene_sender, scene_receiver) = sync_channel::<Result<(ReadyFrame, f64)>>(8);
+		let (frame_sender, frame_receiver) = sync_channel::<OutputFrame<'_>>(8);
 		let (builder, held) = (&builder, &held);
 		let times_ref = &times;
 		let (view_ref, cameras_ref) = (&view, &cameras);
@@ -2873,7 +2884,6 @@ fn run_admitted(
 		});
 		let size = (view.width, view.height);
 		let encoding = scope.spawn(move || {
-			thread_below_normal();
 			let _clip = crate::par::ClipThread::enter();
 			encoder.consume(frame_receiver, size, copies)
 		});
@@ -3150,6 +3160,8 @@ struct SheetFirst {
 fn sheet_first<'s>(renderer: &Renderer, builder: &'s Builder, held: &Mutex<Vec<Kept<'s>>>, times: &[f32], cameras: &[CameraSpec], view: &ViewRequest, frames: &[usize], gpu: Option<&GpuGate>) -> Result<SheetFirst> {
 	let (tile_width, tile_height) = thumbnail_size(view.width, view.height);
 	let mut first = SheetFirst { thumbnails: Vec::new(), particles: Vec::new(), census: Census::default(), missing: Vec::new(), warnings: Vec::new(), guis: Default::default(), view: None };
+	let mut missing_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+	let mut warnings_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 	let parts = PartsKey::default();
 	let mut queue: std::collections::VecDeque<PendingView<'_>> = std::collections::VecDeque::new();
 	let take = |pending: PendingView<'_>, first: &mut SheetFirst| -> Result<()> {
@@ -3172,12 +3184,12 @@ fn sheet_first<'s>(renderer: &Renderer, builder: &'s Builder, held: &Mutex<Vec<K
 		}
 		first.particles.push(frame_stats.particles);
 		for missing in frame_stats.missing {
-			if !first.missing.contains(&missing) {
+			if missing_seen.insert(missing.clone()) {
 				first.missing.push(missing);
 			}
 		}
 		for warning in frame_stats.warnings.iter().chain(scene.warnings.iter()) {
-			if !first.warnings.contains(warning) {
+			if warnings_seen.insert(warning.clone()) {
 				first.warnings.push(warning.clone());
 			}
 		}

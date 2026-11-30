@@ -261,6 +261,110 @@ fn taper(partial: f32, surface: bool, u: f32) -> (f32, f32) {
 	(along, 1.0 + (partial - 1.0) * along)
 }
 
+/// Rings and segments of a Sphere shape's polygon ball.
+const SPHERE_STEPS: usize = 15;
+
+/// A Sphere shape's polygon ball in part space, scaled to the part: its vertices ring by ring from the
+/// emission direction's pole, and the running area of the one triangle each cell is drawn from.
+struct SphereMesh {
+	vertices: [[Vec3; SPHERE_STEPS + 1]; SPHERE_STEPS + 1],
+	running: [f32; SPHERE_STEPS * SPHERE_STEPS],
+}
+
+impl SphereMesh {
+	fn new(partial: f32, direction: u32, half: Vec3) -> Self {
+		let [x, y, z] = SHAPE_FRAMES[direction.min(5) as usize];
+		let mut vertices = [[Vec3::ZERO; SPHERE_STEPS + 1]; SPHERE_STEPS + 1];
+		for (ring, row) in vertices.iter_mut().enumerate() {
+			let polar = std::f32::consts::PI * partial * ring as f32 / SPHERE_STEPS as f32;
+			for (segment, vertex) in row.iter_mut().enumerate() {
+				let azimuth = (12.0 + 24.0 * segment as f32).to_radians();
+				*vertex = (x * (polar.sin() * azimuth.cos()) + y * polar.cos() + z * (polar.sin() * azimuth.sin())) * half;
+			}
+		}
+		let mut running = [0.0; SPHERE_STEPS * SPHERE_STEPS];
+		let mut total = 0.0;
+		for (cell, sum) in running.iter_mut().enumerate() {
+			let (ring, segment) = (cell / SPHERE_STEPS, cell % SPHERE_STEPS);
+			let [a, b, c] = Self::triangle(&vertices, ring, segment);
+			total += (b - a).cross(c - a).length();
+			*sum = total;
+		}
+		SphereMesh { vertices, running }
+	}
+
+	/// The triangle drawn from in a cell: its first vertex on the ring nearer the pole, the other two on
+	/// the next ring, along the azimuth.
+	fn triangle(vertices: &[[Vec3; SPHERE_STEPS + 1]; SPHERE_STEPS + 1], ring: usize, segment: usize) -> [Vec3; 3] {
+		[vertices[ring][segment], vertices[ring + 1][segment], vertices[ring + 1][segment + 1]]
+	}
+}
+
+thread_local! {
+	/// Sphere shapes' balls by ShapePartial, EmissionDirection and part size (each particle's start is
+	/// drawn again every frame), with a 1-slot hot cache so consecutive particles skip hashing.
+	static SPHERE_MESHES: std::cell::RefCell<(Option<([u32; 5], std::rc::Rc<SphereMesh>)>, HashMap<[u32; 5], std::rc::Rc<SphereMesh>>)> = Default::default();
+}
+
+/// Where a Sphere shape starts a particle in its part (scaled by `half`, the part's half size) and how
+/// far out along it the Volume style puts it.
+///
+/// A Roblox client's Sphere is not a smooth ball but a polygon one (a Roblox client, 0.748,
+/// quality 21: single zero-speed particles from 144 emitters at once, each found in two views at 0.02
+/// studs, 25,000 of them over every EmissionDirection, ShapePartial 1, 0.5 and 0.25, both styles and a 40
+/// x 20 x 10 part): 15 rings from the emission direction's pole to ShapePartial's cap (a ring every 12
+/// degrees at 1, 6 at 0.5), each of 15 vertices at 12 + 24·k degrees round the direction's frame
+/// ([`SHAPE_FRAMES`], its first axis at 0, its second at 90), and of each cell's two triangles only the
+/// one with a vertex on the nearer ring and two on the farther, picked by its area in the part (a flat
+/// part's ball crowds its broad faces). The point in it is A + u (B - A) + v (C - A) for even u and v,
+/// u cut to 1 - v where they sum past 1: half the particles even over the triangle, half on its edge
+/// along the farther ring, thicker towards C, so that the client's spheres show rows of particles along
+/// 15 rings, 0.972 of the radius between their vertices. One that would lie on the cap's own rim is
+/// drawn again (none there at 0.5 and 0.25). The Volume style takes the point 1 - (1 - u)³ of the way
+/// out, not ∛u as an even ball would: a quarter of them within 0.47 of the radius but a third beyond
+/// 0.95, a bright centre and a bright rim (Kolmogorov-Smirnov 0.011 over 5,184 particles, an even
+/// ball's 0.20). Box, Cylinder and Disc are smooth (no rim polygon in the same probe).
+fn sphere_point(partial: f32, direction: u32, half: Vec3, surface: bool, rng: &mut Rng) -> (Vec3, f32) {
+	let partial = partial.clamp(0.0, 1.0);
+	let key = [partial.to_bits(), direction.min(5), half.x.to_bits(), half.y.to_bits(), half.z.to_bits()];
+	SPHERE_MESHES.with(|cell| {
+		let mut cache = cell.borrow_mut();
+		let mesh = if let Some((last_key, ref last_mesh)) = cache.0
+			&& last_key == key
+		{
+			last_mesh.clone()
+		} else {
+			if cache.1.len() > 256 {
+				cache.1.clear();
+			}
+			let entry = cache.1.entry(key).or_insert_with(|| std::rc::Rc::new(SphereMesh::new(partial, direction, half))).clone();
+			cache.0 = Some((key, entry.clone()));
+			entry
+		};
+		drop(cache);
+		let total = mesh.running[SPHERE_STEPS * SPHERE_STEPS - 1];
+		let mut point = mesh.vertices[0][0];
+		if total > 0.0 {
+			for _ in 0..64 {
+				let pick = rng.unit() * total;
+				let cell = mesh.running.partition_point(|&sum| sum <= pick).min(SPHERE_STEPS * SPHERE_STEPS - 1);
+				let (ring, segment) = (cell / SPHERE_STEPS, cell % SPHERE_STEPS);
+				let [a, b, c] = SphereMesh::triangle(&mesh.vertices, ring, segment);
+				let (mut u, v) = (rng.unit(), rng.unit());
+				if u + v > 1.0 {
+					if ring == SPHERE_STEPS - 1 {
+						continue;
+					}
+					u = 1.0 - v;
+				}
+				point = a + (b - a) * u + (c - a) * v;
+				break;
+			}
+		}
+		(point, if surface { 1.0 } else { 1.0 - (1.0 - rng.unit()).powi(3) })
+	})
+}
+
 /// Where a particle starts (emitter space) and the direction it leaves in, before the spread.
 fn spawn(emitter: &ParticleEmitter, size: Vec3, rng: &mut Rng) -> (Vec3, Vec3) {
 	let normal = NORMALS[emitter.emission_direction.min(5) as usize];
@@ -275,19 +379,12 @@ fn spawn(emitter: &ParticleEmitter, size: Vec3, rng: &mut Rng) -> (Vec3, Vec3) {
 	}
 	let surface = emitter.shape_style == 1;
 	match emitter.shape {
-		// Sphere: radial from the centre; ShapePartial keeps a cap about the emission direction
-		// (particle-shapes: 0.5 is the upper dome). In a part that is not a cube the ball stretches with
-		// it and its particles leave along the stretched radius (particle-shape-ellipse leaving-sphere:
-		// a 2 x 1 x 8 part's ball sends them mostly along its 8-stud axis)
+		// Sphere: a point on the client's polygon ball ([`sphere_point`]), the Volume style's pulled
+		// towards the centre; its particles leave along the radius through it (particle-shape-ellipse
+		// leaving-sphere: a 2 x 1 x 8 part's ball sends them mostly along its 8-stud axis)
 		1 => {
-			let cap = (std::f32::consts::PI * emitter.shape_partial.clamp(0.0, 1.0)).cos();
-			let cos_polar = 1.0 - (1.0 - cap) * rng.unit();
-			let azimuth = rng.unit() * std::f32::consts::TAU;
-			let sin_polar = (1.0 - cos_polar * cos_polar).max(0.0).sqrt();
-			let (a, b) = (normal.any_orthonormal_vector(), normal.cross(normal.any_orthonormal_vector()));
-			let direction = normal * cos_polar + (a * azimuth.cos() + b * azimuth.sin()) * sin_polar;
-			let radius = if surface { 1.0 } else { rng.unit().cbrt() };
-			(direction * radius * half, (direction * half).normalize_or(direction) * sign)
+			let (point, radius) = sphere_point(emitter.shape_partial, emitter.emission_direction, half, surface, rng);
+			(point * radius, point.normalize_or(normal) * sign)
 		}
 		// Cylinder: along its frame's X axis through the part, round across it, emitting away from the
 		// axis; ShapePartial scales the radius from 1 at the axis's start to ShapePartial at its end
@@ -520,45 +617,52 @@ fn particle(emitter: &ParticleEmitter, frame: &glam::Affine3A, size: Vec3, inher
 	// its range, value ± envelope cut to the property's own range (particle-envelope: at half life the
 	// sizes spread as widely as when young, where a share per keypoint would narrow them; Size 1 ± 1.5
 	// spreads evenly over 0..2.5, none vanish)
-	let mut offsets = |keys: &[(f32, f32, f32)], low: f32, high: f32| -> Vec<f32> {
-		let share = rng.unit();
-		keys.iter()
-			.map(|&(_, value, envelope)| {
-				let envelope = envelope.abs();
-				let (from, to) = ((value - envelope).max(low), (value + envelope).min(high));
-				from + (to - from) * share - value
-			})
-			.collect()
-	};
-	let size_offsets = offsets(&emitter.size_keys, 0.0, f32::INFINITY);
-	let transparency_offsets = offsets(&emitter.transparency, 0.0, 1.0);
-	let squash_offsets = offsets(&emitter.squash, f32::NEG_INFINITY, f32::INFINITY);
+	let size_share = rng.unit();
+	let transparency_share = rng.unit();
+	let squash_share = rng.unit();
 	let life = (age / lifetime).clamp(0.0, 1.0);
 	let frames = flipbook(emitter, age, lifetime, index, rng);
 	// sequences sampled at 32 points (k / 31) and interpolated, as for beams (particle-age: a Size
-	// peak at half life shows 2.95 of 3 studs, 2.94 predicted)
-	let sampled = |at: &dyn Fn(f32) -> f32| {
-		let position = life * (SEQUENCE_SAMPLES - 1) as f32;
-		let index = (position.floor() as usize).min(SEQUENCE_SAMPLES - 2);
-		let (a, b) = (at(index as f32 / (SEQUENCE_SAMPLES - 1) as f32), at((index + 1) as f32 / (SEQUENCE_SAMPLES - 1) as f32));
-		a + (b - a) * (position - index as f32)
+	// peak at half life shows 2.95 of 3 studs, 2.94 predicted); stack-buffered for <= 24 keypoints
+	// so particle simulation does zero heap allocations per particle
+	let position_seq = life * (SEQUENCE_SAMPLES - 1) as f32;
+	let seq_index = (position_seq.floor() as usize).min(SEQUENCE_SAMPLES - 2);
+	let seq_frac = position_seq - seq_index as f32;
+	let t0 = seq_index as f32 / (SEQUENCE_SAMPLES - 1) as f32;
+	let t1 = (seq_index + 1) as f32 / (SEQUENCE_SAMPLES - 1) as f32;
+	let sample_seq = |keys: &[(f32, f32, f32)], low: f32, high: f32, share: f32| -> f32 {
+		let mut stack = [0.0f32; 24];
+		let mut heap = Vec::new();
+		let offsets: &[f32] = if keys.len() <= stack.len() {
+			for (dst, &(_, value, envelope)) in stack.iter_mut().zip(keys.iter()) {
+				let envelope = envelope.abs();
+				let (from, to) = ((value - envelope).max(low), (value + envelope).min(high));
+				*dst = from + (to - from) * share - value;
+			}
+			&stack[..keys.len()]
+		} else {
+			heap.extend(keys.iter().map(|&(_, value, envelope)| {
+				let envelope = envelope.abs();
+				let (from, to) = ((value - envelope).max(low), (value + envelope).min(high));
+				from + (to - from) * share - value
+			}));
+			&heap
+		};
+		let a = number_at(keys, t0, offsets);
+		let b = number_at(keys, t1, offsets);
+		a + (b - a) * seq_frac
 	};
-	let color = {
-		let position = life * (SEQUENCE_SAMPLES - 1) as f32;
-		let index = (position.floor() as usize).min(SEQUENCE_SAMPLES - 2);
-		let (a, b) = (color_at(&emitter.color, index as f32 / (SEQUENCE_SAMPLES - 1) as f32), color_at(&emitter.color, (index + 1) as f32 / (SEQUENCE_SAMPLES - 1) as f32));
-		a.lerp(b, position - index as f32)
-	};
+	let color = color_at(&emitter.color, t0).lerp(color_at(&emitter.color, t1), seq_frac);
 	Some(Particle {
 		position,
 		moved: position - start,
 		velocity,
 		age,
-		size: sampled(&|t| number_at(&emitter.size_keys, t, &size_offsets)).max(0.0),
-		squash: sampled(&|t| number_at(&emitter.squash, t, &squash_offsets)),
+		size: sample_seq(&emitter.size_keys, 0.0, f32::INFINITY, size_share).max(0.0),
+		squash: sample_seq(&emitter.squash, f32::NEG_INFINITY, f32::INFINITY, squash_share),
 		rotation: spin,
 		color,
-		opacity: whole_255ths(emitter, 1.0 - sampled(&|t| number_at(&emitter.transparency, t, &transparency_offsets)).clamp(0.0, 1.0)),
+		opacity: whole_255ths(emitter, 1.0 - sample_seq(&emitter.transparency, 0.0, 1.0, transparency_share).clamp(0.0, 1.0)),
 		frames,
 		rate: false,
 		stream: 0,
@@ -678,6 +782,9 @@ pub struct ParticlePipelines {
 	composite_pipeline_layout: wgpu::PipelineLayout,
 	/// `fs_legacy_composite`, `fs_blended_over`
 	composites: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
+	/// `fs_target_cap` (the frame's group alone) for each sample count
+	cap_layout: wgpu::PipelineLayout,
+	caps: [std::sync::OnceLock<wgpu::RenderPipeline>; SAMPLE_COUNTS.len()],
 }
 
 impl ParticlePipelines {
@@ -704,7 +811,8 @@ impl ParticlePipelines {
 			mipmap_filter: wgpu::FilterMode::Linear,
 			..Default::default()
 		});
-		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particle"), source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{PARTICLE}\n{}", super::pipelines::VOXEL_READ).into()) });
+		let particle_source = format!("{}\n{}\n{}", super::pipelines::shader_source("common.wgsl", COMMON), super::pipelines::shader_source("particle.wgsl", PARTICLE), super::pipelines::shader_source("voxel_read.wgsl", super::pipelines::VOXEL_READ));
+		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particle"), source: wgpu::ShaderSource::Wgsl(particle_source.into()) });
 		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("particle"), bind_group_layouts: &[frame_layout, &layout], push_constant_ranges: &[] });
 		let texture = |binding: u32| wgpu::BindGroupLayoutEntry {
 			binding,
@@ -713,9 +821,36 @@ impl ParticlePipelines {
 			count: None,
 		};
 		let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("legacy composite"), entries: &[texture(0), texture(1)] });
-		let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("legacy composite"), source: wgpu::ShaderSource::Wgsl(format!("{}\n{LEGACY}", super::pipelines::FULLSCREEN).into()) });
+		let composite_source = format!("{}\n{}", super::pipelines::shader_source("fullscreen.wgsl", super::pipelines::FULLSCREEN), super::pipelines::shader_source("legacy.wgsl", LEGACY));
+		let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("legacy composite"), source: wgpu::ShaderSource::Wgsl(composite_source.into()) });
 		let composite_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("legacy composite"), bind_group_layouts: &[&composite_layout], push_constant_ranges: &[] });
-		Self { layout, sampler, module, pipeline_layout, pipelines: Default::default(), composite_layout, composite_module, composite_pipeline_layout, composites: Default::default(), maker }
+		let cap_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("target cap"), bind_group_layouts: &[frame_layout], push_constant_ranges: &[] });
+		Self { layout, sampler, module, pipeline_layout, pipelines: Default::default(), composite_layout, composite_module, composite_pipeline_layout, composites: Default::default(), cap_layout, caps: Default::default(), maker }
+	}
+
+	/// The scene target's cap (particle.wgsl `fs_target_cap`): the target's colour down to it, the Min of the
+	/// two, over the whole view (the pass's scissor bounds it), what is below it and the depth kept.
+	pub fn target_cap(&self, samples: u32) -> &wgpu::RenderPipeline {
+		let index = SAMPLE_COUNTS.iter().position(|&count| count == samples).unwrap_or(0);
+		self.maker.once(&self.caps[index], &"fs_target_cap", || {
+			let min = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Min };
+			self.maker.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+				label: Some("fs_target_cap"),
+				layout: Some(&self.cap_layout),
+				vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_target_cap"), buffers: &[], compilation_options: Default::default() },
+				primitive: Default::default(),
+				depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::Always, stencil: Default::default(), bias: Default::default() }),
+				multisample: wgpu::MultisampleState { count: SAMPLE_COUNTS[index], mask: !0, alpha_to_coverage_enabled: false },
+				fragment: Some(wgpu::FragmentState {
+					module: &self.module,
+					entry_point: Some("fs_target_cap"),
+					targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: Some(wgpu::BlendState { color: min, alpha: min }), write_mask: wgpu::ColorWrites::COLOR })],
+					compilation_options: Default::default(),
+				}),
+				multiview: None,
+				cache: self.maker.cache.as_ref(),
+			})
+		})
 	}
 
 	pub fn pipeline(&self, samples: u32, cross_fade: bool) -> &wgpu::RenderPipeline {
@@ -839,6 +974,26 @@ pub struct ParticleDraw {
 	/// How far its particles moved along the view since they spawned, on average (away from the
 	/// camera positive): what orders emitters at one place before their sizes.
 	pub moved: f32,
+	/// Whether it adds light (LightEmission above 0: what it leaves of the target and adds may pass the
+	/// target's cap) and whether it blends over what is there (below 1), and the box its quads cover in
+	/// clip space (x and y from, x and y to; the whole view where a corner is behind the eye): where the
+	/// target's cap goes before what blends over it (`Renderer` transparent draws, particle.wgsl
+	/// `fs_target_cap`)
+	pub adds: bool,
+	pub over: bool,
+	pub screen: [f32; 4],
+}
+
+/// The box `positions` cover in clip space (x and y from, x and y to), the whole view where one is behind
+/// the eye: where what adds light takes the target down to its cap (`ParticleDraw::screen`).
+pub(super) fn clip_box(positions: impl Iterator<Item = Vec3>, view_proj: &glam::Mat4) -> [f32; 4] {
+	positions
+		.into_iter()
+		.try_fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |[x0, y0, x1, y1], position| {
+			let clip = *view_proj * position.extend(1.0);
+			(clip.w > 1e-4).then(|| [x0.min(clip.x / clip.w), y0.min(clip.y / clip.w), x1.max(clip.x / clip.w), y1.max(clip.y / clip.w)])
+		})
+		.unwrap_or([-1.0, -1.0, 1.0, 1.0])
 }
 
 impl super::Renderer {
@@ -855,10 +1010,9 @@ impl super::Renderer {
 			.iter()
 			.map(|emitter| {
 				cache
-					.entry(emitter.texture.clone())
+					.entry(super::transcode::emitter_key(emitter))
 					.or_insert_with(|| {
-						let texture = emitter.texture.as_ref().map(|uri| {
-							let key = super::transcode::image_key(uri);
+						let texture = super::transcode::emitter_key(emitter).map(|key| {
 							let loaded = match preloaded.get(&key) {
 								Some(tex) => Ok(tex.clone()),
 								None => self.load_whole(&key, TextureUse::Color),
@@ -939,7 +1093,18 @@ impl super::Renderer {
 			if vertices.len() as u32 > start {
 				let moved = particles.iter().map(|particle| particle.moved.dot(forward)).sum::<f32>() / particles.len().max(1) as f32;
 				let cross_fades = vertices[start as usize..].iter().any(|vertex| vertex.params[3] != 0.0);
-				draws.push(ParticleDraw { emitter: index, vertices: start..vertices.len() as u32, cross_fades, center: Vec3::from(emitter.cframe.translation), moved });
+				let screen = clip_box(vertices[start as usize..].iter().map(|vertex| Vec3::from(vertex.position)), &view_proj);
+				let light_emission = emitter.light_emission;
+				draws.push(ParticleDraw {
+					emitter: index,
+					vertices: start..vertices.len() as u32,
+					cross_fades,
+					center: Vec3::from(emitter.cframe.translation),
+					moved,
+					adds: light_emission > 0.0,
+					over: light_emission < 1.0,
+					screen,
+				});
 			}
 		}
 		let buffer = (!vertices.is_empty()).then(|| lease.buffer("particles", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&vertices)));
@@ -1339,6 +1504,7 @@ mod tests {
 			premultiplied: false,
 			alpha_ramp: (0.0, 0.0),
 			spin_texture: false,
+			first_pack: false,
 			wind: Vec3::ZERO,
 		}
 	}
@@ -1402,6 +1568,45 @@ mod tests {
 			})
 			.count();
 		assert!(along_wide > 340, "{along_wide}");
+	}
+
+	#[test]
+	fn spheres_spawn_on_the_clients_polygon_ball() {
+		let ball = |style: u32, partial: f32, direction: u32| ParticleEmitter { attachment: false, shape: 1, shape_style: style, shape_partial: partial, emission_direction: direction, ..emitter() };
+		let mut rng = Rng::new(5, 1);
+		let rings: Vec<f32> = (0..=SPHERE_STEPS).map(|ring| (std::f32::consts::PI * ring as f32 / SPHERE_STEPS as f32).cos()).collect();
+		// the Surface style: between 0.972 and 1 of the radius, half of it on the 15 rings about the
+		// emission direction (Front: the part's -Z), leaving along the radius
+		let (mut on_ring, mut nearest) = (0, 1.0f32);
+		for _ in 0..4000 {
+			let (point, direction) = spawn(&ball(1, 1.0, 5), Vec3::splat(2.0), &mut rng);
+			assert!((0.9725..=1.0 + 1e-5).contains(&point.length()), "{point}");
+			assert!((direction - point.normalize()).length() < 1e-5);
+			on_ring += rings.iter().any(|&ring| (-point.z - ring).abs() < 1e-5) as u32;
+			nearest = nearest.min(point.length());
+		}
+		assert!((1900..2250).contains(&on_ring), "{on_ring}");
+		assert!(nearest < 0.98, "{nearest}");
+		// the Volume style: 1 - (1 - u)³ of the way out, the client's quantiles 0.136 / 0.261 / 0.466 / 0.86 /
+		// 0.988 of the radius at 0.05 / 0.1 / 0.2 / 0.5 / 0.9 (an even ball's 0.37 / 0.46 / 0.58 / 0.79 / 0.97)
+		let mut radii: Vec<f32> = (0..8000).map(|_| spawn(&ball(0, 1.0, 1), Vec3::splat(2.0), &mut rng).0.length()).collect();
+		radii.sort_by(f32::total_cmp);
+		for (share, client) in [(0.05, 0.136), (0.1, 0.261), (0.2, 0.466), (0.5, 0.86), (0.9, 0.988)] {
+			let ror = radii[(share * radii.len() as f32) as usize];
+			assert!((ror - client).abs() < 0.03, "{share}: {ror} against {client}");
+		}
+		// ShapePartial 0.5: the upper dome with its rings 6 degrees apart, none on its rim
+		let half: Vec<Vec3> = (0..4000).map(|_| spawn(&ball(1, 0.5, 1), Vec3::splat(2.0), &mut rng).0).collect();
+		assert!(half.iter().all(|point| point.y > 1e-4), "{:?}", half.iter().map(|point| point.y).fold(1.0, f32::min));
+		let eighth = (48.0f32).to_radians().cos();
+		let on_eighth = half.iter().filter(|point| (point.y - eighth).abs() < 1e-5).count();
+		assert!((110..210).contains(&on_eighth), "{on_eighth}");
+		// a flat part's ball is drawn by its faces' area there: a 40 x 20 x 10 part's crowds its broad
+		// faces (the client: |z| over the radius 0.63 at the median, an even spread's 0.5)
+		let size = Vec3::new(40.0, 20.0, 10.0);
+		let mut across: Vec<f32> = (0..4000).map(|_| (spawn(&ball(1, 1.0, 1), size, &mut rng).0 / (size * 0.5)).normalize().z.abs()).collect();
+		across.sort_by(f32::total_cmp);
+		assert!((0.58..0.68).contains(&across[2000]), "{}", across[2000]);
 	}
 
 	#[test]
@@ -1522,6 +1727,193 @@ mod tests {
 				}
 			}
 		}
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// The scene target stops what blends at its cap each time (particle.wgsl `fs_target_cap`; a Roblox
+	/// client, 0.748, quality 21): 4 and 16 additive white squares at Brightness 4 under a black one of
+	/// Transparency 0.2 read 97 of 255, the black square over the cap (ror's float target drew 254), and a
+	/// lone white square at Brightness 1 under a black one of 0.5, below the cap, 132 as before.
+	#[test]
+	fn what_blends_stops_at_the_target_cap() {
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint, ContentId, NumberRange, NumberSequence, NumberSequenceKeypoint};
+		let state = std::env::temp_dir().join(format!("ror-particle-cap-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let white = state.join("white.png");
+		crate::output::write_png(&white, 8, 8, &[255u8; 4].repeat(64), false).unwrap();
+		let white = format!("file:///{}", white.display().to_string().replace('\\', "/"));
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = super::super::Renderer::new(gpu, assets).expect("a renderer");
+		let constant = |value: f32| NumberSequence { keypoints: vec![NumberSequenceKeypoint::new(0.0, value, 0.0), NumberSequenceKeypoint::new(1.0, value, 0.0)] };
+		// (where, squares under, their Brightness, the black square's opacity, the client's level)
+		let cases = [(Vec3::new(-3.5, 0.0, 0.0), 4u32, 4.0f32, 0.8f32, 97.0f32), (Vec3::new(0.0, 0.0, 0.0), 16, 4.0, 0.8, 97.0), (Vec3::new(3.5, 0.0, 0.0), 1, 1.0, 0.5, 132.0)];
+		let mut model = ModelBuilder::new("TargetCap");
+		model.part(&PartSpec { name: "Wall".into(), cframe: glam::Affine3A::from_translation(Vec3::new(0.0, 0.0, 10.0)), size: Vec3::new(200.0, 100.0, 1.0), color: [0, 0, 0], cast_shadow: false, ..Default::default() });
+		let emitter = |color: Color3, size: f32, opacity: f32, light_emission: f32, brightness: f32, z_offset: f32| {
+			InstanceBuilder::new("ParticleEmitter")
+				.with_property("Texture", ContentId::from(white.clone()))
+				.with_property("Color", ColorSequence { keypoints: vec![ColorSequenceKeypoint::new(0.0, color), ColorSequenceKeypoint::new(1.0, color)] })
+				.with_property("Size", constant(size))
+				.with_property("Transparency", constant(1.0 - opacity))
+				.with_property("Lifetime", NumberRange::new(10.0, 10.0))
+				.with_property("Speed", NumberRange::new(0.0, 0.0))
+				.with_property("Rate", 0.0f32)
+				.with_property("LightEmission", light_emission)
+				.with_property("ZOffset", z_offset)
+				.with_property("Brightness", brightness)
+		};
+		for &(at, _, brightness, opacity, _) in &cases {
+			let holder = model.part(&PartSpec { name: "Holder".into(), cframe: glam::Affine3A::from_translation(at), size: Vec3::splat(0.05), transparency: 1.0, cast_shadow: false, ..Default::default() });
+			model.child(holder, emitter(Color3::new(1.0, 1.0, 1.0), 2.0, 1.0, 1.0, brightness, 0.0));
+			model.child(holder, emitter(Color3::new(0.0, 0.0, 0.0), 1.2, opacity, 0.0, 1.0, 1.0));
+		}
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		for (index, emitter) in scene.particles.iter_mut().enumerate() {
+			emitter.bursts = vec![(0.0, if index % 2 == 0 { cases[index / 2].1 } else { 1 })];
+		}
+		scene.environment = crate::scene::Environment { brightness: 0.0, ambient: Vec3::ZERO, outdoor_ambient: Vec3::ZERO, environment_diffuse_scale: 0.0, environment_specular_scale: 0.0, global_shadows: false, ..Default::default() };
+		let spec = super::super::CameraSpec::LookAt { eye: [0.0, 0.0, -15.0], target: [0.0, 0.0, 0.0], fov: 30.0 };
+		let (width, height) = (640u32, 360u32);
+		let project = spec.place(None, width, height).view_projection(width as f32 / height as f32);
+		let view = super::super::ViewRequest { width, height, camera: spec, background: super::super::Background::Sky, bloom: false, ..Default::default() };
+		let (images, _) = renderer.render(&scene, &[view]).unwrap();
+		for (at, count, _, opacity, level) in cases {
+			let clip = project * at.extend(1.0);
+			let (x, y) = (((clip.x / clip.w * 0.5 + 0.5) * width as f32) as usize, ((0.5 - clip.y / clip.w * 0.5) * height as f32) as usize);
+			let index = (y * width as usize + x) * 4;
+			let read = images[0].rgba[index] as f32;
+			assert!((read - level).abs() <= 2.0, "{count} squares under a black one of opacity {opacity}: {read} where the client shows {level}");
+		}
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// Beams that add light stop at the scene target's cap as particles do (a Roblox client, 0.748, quality
+	/// 21): 4 and 16 solid white beams of LightEmission 1 stacked under a black square of Transparency 0.5
+	/// read 224 of 255, as a lone one does (ror drew 255 where no cap came before the square), and a lone
+	/// beam at Brightness 1 under one of 0.5, below the cap, 132.
+	#[test]
+	fn beams_that_add_light_stop_at_the_target_cap() {
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint, ContentId, NumberRange, NumberSequence, NumberSequenceKeypoint, Variant};
+		let state = std::env::temp_dir().join(format!("ror-beam-cap-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let white = state.join("white.png");
+		crate::output::write_png(&white, 8, 8, &[255u8; 4].repeat(64), false).unwrap();
+		let white = format!("file:///{}", white.display().to_string().replace('\\', "/"));
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = super::super::Renderer::new(gpu, assets).expect("a renderer");
+		let constant = |value: f32| NumberSequence { keypoints: vec![NumberSequenceKeypoint::new(0.0, value, 0.0), NumberSequenceKeypoint::new(1.0, value, 0.0)] };
+		let white_color = ColorSequence { keypoints: vec![ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)), ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0))] };
+		let black = ColorSequence { keypoints: vec![ColorSequenceKeypoint::new(0.0, Color3::new(0.0, 0.0, 0.0)), ColorSequenceKeypoint::new(1.0, Color3::new(0.0, 0.0, 0.0))] };
+		// (where, beams stacked, the client's level)
+		let cases = [(Vec3::new(-4.0, 0.0, 0.0), 4usize, 224.0f32), (Vec3::new(0.0, 0.0, 0.0), 16, 224.0), (Vec3::new(4.0, 0.0, 0.0), 1, 132.0)];
+		let mut model = ModelBuilder::new("BeamCap");
+		model.part(&PartSpec { name: "Wall".into(), cframe: glam::Affine3A::from_translation(Vec3::new(0.0, 0.0, 10.0)), size: Vec3::new(200.0, 100.0, 1.0), color: [0, 0, 0], cast_shadow: false, ..Default::default() });
+		for &(at, beams, _) in &cases {
+			let holder = model.part(&PartSpec { name: "Holder".into(), cframe: glam::Affine3A::from_translation(at), size: Vec3::splat(0.2), transparency: 1.0, cast_shadow: false, ..Default::default() });
+			let end = |y: f32| InstanceBuilder::new("Attachment").with_property("CFrame", crate::scene::build::cframe(glam::Affine3A::from_translation(Vec3::new(0.0, y, 0.0))));
+			let (a0, a1) = (model.child(holder, end(1.0)), model.child(holder, end(-1.0)));
+			for _ in 0..beams {
+				model.child(
+					holder,
+					InstanceBuilder::new("Beam")
+						.with_property("Attachment0", Variant::Ref(a0))
+						.with_property("Attachment1", Variant::Ref(a1))
+						.with_property("Color", white_color.clone())
+						.with_property("Transparency", constant(0.0))
+						.with_property("Width0", 2.0f32)
+						.with_property("Width1", 2.0f32)
+						.with_property("FaceCamera", true)
+						.with_property("LightEmission", 1.0f32)
+						.with_property("LightInfluence", 0.0f32),
+				);
+			}
+			model.child(
+				holder,
+				InstanceBuilder::new("ParticleEmitter")
+					.with_property("Texture", ContentId::from(white.clone()))
+					.with_property("Color", black.clone())
+					.with_property("Size", constant(1.2))
+					.with_property("Transparency", constant(0.5))
+					.with_property("Lifetime", NumberRange::new(10.0, 10.0))
+					.with_property("Speed", NumberRange::new(0.0, 0.0))
+					.with_property("Rate", 0.0f32)
+					.with_property("LightEmission", 0.0f32)
+					.with_property("ZOffset", 1.0f32),
+			);
+		}
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		for emitter in scene.particles.iter_mut() {
+			emitter.bursts = vec![(0.0, 1)];
+		}
+		scene.environment = crate::scene::Environment { brightness: 0.0, ambient: Vec3::ZERO, outdoor_ambient: Vec3::ZERO, environment_diffuse_scale: 0.0, environment_specular_scale: 0.0, global_shadows: false, ..Default::default() };
+		let spec = super::super::CameraSpec::LookAt { eye: [0.0, 0.0, -15.0], target: [0.0, 0.0, 0.0], fov: 30.0 };
+		let (width, height) = (640u32, 360u32);
+		let project = spec.place(None, width, height).view_projection(width as f32 / height as f32);
+		let view = super::super::ViewRequest { width, height, camera: spec, background: super::super::Background::Sky, bloom: false, ..Default::default() };
+		let (images, _) = renderer.render(&scene, &[view]).unwrap();
+		for (at, beams, level) in cases {
+			let clip = project * at.extend(1.0);
+			let (x, y) = (((clip.x / clip.w * 0.5 + 0.5) * width as f32) as usize, ((0.5 - clip.y / clip.w * 0.5) * height as f32) as usize);
+			let read = images[0].rgba[(y * width as usize + x) * 4] as f32;
+			assert!((read - level).abs() <= 2.0, "{beams} beams under a black square of Transparency 0.5: {read} where the client shows {level}");
+		}
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	#[test]
+	fn lit_particles_take_the_stronger_ambient_per_channel() {
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::{ContentId, NumberRange, NumberSequence, NumberSequenceKeypoint};
+
+		let state = std::env::temp_dir().join(format!("ror-particle-ambient-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let white = state.join("white.png");
+		crate::output::write_png(&white, 8, 8, &[255u8; 4].repeat(64), false).unwrap();
+		let texture = format!("file:///{}", white.display().to_string().replace('\\', "/"));
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = super::super::Renderer::new(crate::render::test_gpu(), assets).expect("a renderer");
+		let mut model = ModelBuilder::new("Ambient");
+		let anchor = model.part(&PartSpec { name: "Anchor".into(), transparency: 1.0, cast_shadow: false, ..Default::default() });
+		model.child(
+			anchor,
+			InstanceBuilder::new("ParticleEmitter")
+				.with_property("Texture", ContentId::from(texture))
+				.with_property("Size", NumberSequence { keypoints: vec![NumberSequenceKeypoint::new(0.0, 8.0, 0.0), NumberSequenceKeypoint::new(1.0, 8.0, 0.0)] })
+				.with_property("Speed", NumberRange::new(0.0, 0.0))
+				.with_property("Rate", 0.0f32)
+				.with_property("LightInfluence", 1.0f32),
+		);
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		scene.particles[0].bursts = vec![(0.0, 1)];
+		scene.environment = crate::scene::Environment {
+			brightness: 0.0,
+			ambient: Vec3::new(0.6, 0.0, 0.8),
+			outdoor_ambient: Vec3::new(0.0, 0.8, 0.6),
+			environment_diffuse_scale: 0.0,
+			environment_specular_scale: 0.0,
+			..Default::default()
+		};
+		let view = super::super::ViewRequest {
+			width: 64,
+			height: 64,
+			camera: super::super::CameraSpec::LookAt { eye: [0.0, 0.0, 45.0], target: [0.0; 3], fov: 45.0 },
+			background: super::super::Background::Color([0.0; 3]),
+			bloom: false,
+			..Default::default()
+		};
+		let (images, _) = renderer.render(&scene, &[view]).unwrap();
+		let center = (32 * 64 + 32) * 4;
+		for (&actual, expected) in images[0].rgba[center..center + 3].iter().zip([158, 199, 199]) {
+			assert!(actual.abs_diff(expected) <= 1, "particle level {actual}, Roblox {expected}");
+		}
+		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}
 

@@ -94,6 +94,15 @@ pub struct Gui {
 	/// Its ViewportFrames that draw a world (render::guis draws them with rur's image of the rest):
 	/// windows first, then the framed ones in the order the GUI draws them.
 	pub viewports: Vec<Viewport>,
+	/// When the GUI's 2D content (after stripping ViewportFrame worlds) is guaranteed to rasterise
+	/// to one uniform straight-alpha RGBA pixel across the whole canvas (e.g. a ViewportFrame-only
+	/// portal with `BackgroundTransparency = 1`, or a full-screen solid fade `Frame`), avoiding rur,
+	/// disk I/O and multi-megabyte GPU staging uploads.
+	pub solid: Option<[u8; 4]>,
+	/// Whether a clipping `BillboardGui`'s 2D subtree is pure scale-only (no pixel offsets, text,
+	/// borders, strokes or rotations) so its texture is scale-invariant and can be bucketed in
+	/// resolution instead of re-rasterised on every single camera step.
+	pub scale_invariant: bool,
 }
 
 /// A GUI's ViewportFrame that draws a world.
@@ -748,6 +757,8 @@ pub fn name_tag(document: &Document, referent: Ref, instance: &Instance, warning
 		clips: true,
 		z_index_behavior: 1,
 		viewports: Vec::new(),
+		solid: None,
+		scale_invariant: false,
 	})
 }
 
@@ -770,6 +781,8 @@ pub fn chrome(chrome: super::chrome::Chrome) -> Gui {
 		clips: true,
 		z_index_behavior: 1,
 		viewports: Vec::new(),
+		solid: None,
+		scale_invariant: false,
 	}
 }
 
@@ -1033,17 +1046,130 @@ fn is_gui(instance: &Instance) -> bool {
 	props::class_is_a(instance.class.as_str(), "GuiBase") || props::class_is_a(instance.class.as_str(), "UIComponent")
 }
 
+/// Inspects a stripped 2D GUI subtree (`subtree_gui_only`, where ViewportFrames are plain Frames
+/// without their 3D worlds) for two exact fast paths:
+/// 1. `solid`: the entire canvas is guaranteed to rasterise to one uniform straight-alpha RGBA
+///    colour (either fully transparent `[0,0,0,0]` or a single full-canvas solid `Frame`).
+/// 2. `scale_invariant`: every visible descendant is a pure scale-sized, non-rotated `Frame` or
+///    `ImageLabel` with no pixel offsets, borders, strokes, text or layout modifiers.
+fn analyze_gui_2d(dom: &WeakDom, root: Ref, allow_solid_fill: bool, allow_scale_invariant: bool) -> (Option<[u8; 4]>, bool) {
+	fn has_ui_component(dom: &WeakDom, id: Ref) -> bool {
+		dom.get_by_ref(id)
+			.is_some_and(|inst| inst.children().iter().any(|&c| dom.get_by_ref(c).is_some_and(|ci| props::class_is_a(ci.class.as_str(), "UIComponent"))))
+	}
+	// Collect all visible GuiObjects in the subtree (skipping branches with Visible == false).
+	let mut visible = Vec::new();
+	let mut stack = Vec::new();
+	if let Some(root_inst) = dom.get_by_ref(root) {
+		stack.extend(root_inst.children().iter().copied());
+	}
+	let mut root_has_component = false;
+	while let Some(id) = stack.pop() {
+		let Some(inst) = dom.get_by_ref(id) else {
+			continue;
+		};
+		if props::class_is_a(inst.class.as_str(), "UIComponent") {
+			root_has_component = true;
+			continue;
+		}
+		if props::class_is_a(inst.class.as_str(), "GuiObject") {
+			if !props::bool(inst, "Visible", true) {
+				continue;
+			}
+			visible.push(id);
+			stack.extend(inst.children().iter().copied());
+		} else if inst.class == "Folder" {
+			stack.extend(inst.children().iter().copied());
+		}
+	}
+	if root_has_component {
+		return (None, false);
+	}
+	// Check if every visible GuiObject draws nothing at all (transparent plain Frame, no border/stroke).
+	let all_transparent = visible.iter().all(|&id| {
+		let Some(inst) = dom.get_by_ref(id) else {
+			return false;
+		};
+		inst.class == "Frame"
+			&& props::f32(inst, "BackgroundTransparency", 0.0) >= 1.0
+			&& !has_ui_component(dom, id)
+	});
+	if all_transparent {
+		return (Some([0, 0, 0, 0]), false);
+	}
+	// Check for a single full-canvas solid-fill Frame (e.g. fullscreen fade Transition.LOADING).
+	if allow_solid_fill && visible.len() == 1 {
+		if let Some(inst) = dom.get_by_ref(visible[0]) {
+			let bg_t = props::f32(inst, "BackgroundTransparency", 0.0);
+			let size = props::udim2(inst, "Size").unwrap_or([0.0, 100.0, 0.0, 100.0]);
+			let pos = props::udim2(inst, "Position").unwrap_or([0.0; 4]);
+			let anchor = props::vec2(inst, "AnchorPoint", [0.0, 0.0]);
+			let rot = props::f32(inst, "Rotation", 0.0);
+			let border = props::i32(inst, "BorderSizePixel", 1);
+			let style = props::enum_value(inst, "Style", 0);
+			let auto_size = props::enum_value(inst, "AutomaticSize", 0);
+			if inst.class == "Frame"
+				&& (0.0..1.0).contains(&bg_t)
+				&& size == [1.0, 0.0, 1.0, 0.0]
+				&& pos == [0.0, 0.0, 0.0, 0.0]
+				&& anchor == [0.0, 0.0]
+				&& rot == 0.0
+				&& border == 0
+				&& style == 0
+				&& auto_size == 0
+				&& !has_ui_component(dom, visible[0])
+			{
+				let c = props::color(inst, "BackgroundColor3", glam::Vec3::new(163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0));
+				let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+				return (Some([byte(c.x), byte(c.y), byte(c.z), byte(1.0 - bg_t)]), false);
+			}
+		}
+	}
+	// Check if a clipping BillboardGui is pure scale-only (Frame / Stretch ImageLabel, zero pixel offsets).
+	let scale_invariant = allow_scale_invariant
+		&& !visible.is_empty()
+		&& visible.iter().all(|&id| {
+			let Some(inst) = dom.get_by_ref(id) else {
+				return false;
+			};
+			if !matches!(inst.class.as_str(), "Frame" | "ImageLabel") {
+				return false;
+			}
+			let size = props::udim2(inst, "Size").unwrap_or([0.0, 100.0, 0.0, 100.0]);
+			let pos = props::udim2(inst, "Position").unwrap_or([0.0; 4]);
+			let rot = props::f32(inst, "Rotation", 0.0);
+			let border = props::i32(inst, "BorderSizePixel", 1);
+			let bg_t = props::f32(inst, "BackgroundTransparency", 0.0);
+			let auto_size = props::enum_value(inst, "AutomaticSize", 0);
+			let size_constraint = props::enum_value(inst, "SizeConstraint", 0);
+			let scale_type_ok = inst.class != "ImageLabel" || props::enum_value(inst, "ScaleType", 0) == 0;
+			let border_ok = border == 0 || bg_t >= 1.0;
+			size[1] == 0.0
+				&& size[3] == 0.0
+				&& pos[1] == 0.0
+				&& pos[3] == 0.0
+				&& rot == 0.0
+				&& border_ok
+				&& auto_size == 0
+				&& size_constraint == 0
+				&& scale_type_ok
+				&& !has_ui_component(dom, id)
+		});
+	(None, scale_invariant)
+}
+
 /// The GUI's subtree as a binary model of its own (references to instances outside it cleared) and
 /// the local files referenced inside it: what rur draws. A ViewportFrame's world is left out: rur
 /// draws a ViewportFrame's background alone (render::guis draws the world), and a world that moves
 /// would otherwise make a new image (a new rur call) every frame. Fails as rbx_binary does on a
 /// property holding a value of another type than its class gives it.
-fn content(document: &Document, referent: Ref) -> Result<(Vec<u8>, Vec<PathBuf>), rbx_binary::EncodeError> {
+fn content(document: &Document, referent: Ref, allow_solid_fill: bool, allow_scale_invariant: bool) -> Result<(Vec<u8>, Vec<PathBuf>, Option<[u8; 4]>, bool), rbx_binary::EncodeError> {
 	let (dom, clone) = subtree_gui_only(document, referent);
+	let (solid, scale_invariant) = analyze_gui_2d(&dom, clone, allow_solid_fill, allow_scale_invariant);
 	let local_files = collect_local_files(&dom, clone);
 	let mut bytes = Vec::new();
 	rbx_binary::to_writer(&mut bytes, &dom, &[clone])?;
-	Ok((bytes, local_files))
+	Ok((bytes, local_files, solid, scale_invariant))
 }
 
 /// Copies a GUI subtree directly without ViewportFrame worlds and with ViewportFrames rewritten to
@@ -1511,7 +1637,19 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &
 			})
 		}
 	};
-	let (content, local_files) = match content(document, referent) {
+	let clips = props::bool(instance, "ClipsDescendants", false);
+	let allow_solid_fill = match &kind {
+		GuiKind::Screen(screen) => screen.area == ScreenArea::Whole,
+		GuiKind::Surface(_) | GuiKind::Billboard(_) => clips,
+		_ => false,
+	};
+	let z_index_behavior = props::enum_value(instance, "ZIndexBehavior", 0);
+	// windows are a SurfaceGui's alone; a ScreenGui's frames are framed as a billboard's are, its world
+	// through the frame's own camera (a portal arm drawn over the screen by a camera that follows the
+	// player's)
+	let viewports = viewports(document, referent, matches!(kind, GuiKind::Surface(_)), z_index_behavior == 0, warnings);
+	let allow_scale_invariant = viewports.is_empty() && clips && matches!(&kind, GuiKind::Billboard(bb) if bb.size[1] == 0.0 && bb.size[3] == 0.0);
+	let (content, local_files, solid, scale_invariant) = match content(document, referent, allow_solid_fill, allow_scale_invariant) {
 		Ok(result) => result,
 		Err(error) => {
 			warnings.push(format!("{path}: could not serialise the GUI (not drawn): {error}"));
@@ -1519,11 +1657,6 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &
 			return None;
 		}
 	};
-	let z_index_behavior = props::enum_value(instance, "ZIndexBehavior", 0);
-	// windows are a SurfaceGui's alone; a ScreenGui's frames are framed as a billboard's are, its world
-	// through the frame's own camera (a portal arm drawn over the screen by a camera that follows the
-	// player's)
-	let viewports = viewports(document, referent, matches!(kind, GuiKind::Surface(_)), z_index_behavior == 0, warnings);
 	let base_content_hash = fnv1a(&content);
 	let (content_hash, _) = stamp_gui_hash(base_content_hash, &local_files);
 	Some(Gui {
@@ -1538,8 +1671,10 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &
 		brightness: props::f32(instance, "Brightness", 1.0).max(0.0),
 		always_on_top: props::bool(instance, "AlwaysOnTop", false),
 		max_distance: props::f32(instance, "MaxDistance", 0.0),
-		clips: props::bool(instance, "ClipsDescendants", false),
+		clips,
 		z_index_behavior,
+		solid,
+		scale_invariant,
 	})
 }
 

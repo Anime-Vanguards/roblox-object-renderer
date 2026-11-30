@@ -149,7 +149,8 @@ struct Light {
 	// what its voxels give (`voxel_light`): rgb 1.98 · Brightness · Color², w how far they reach
 	voxel_color: vec4<f32>,
 	// x 1 when far surfaces take its voxels, 0 for a light placed with a playback; y the Range its
-	// shadow's grazing darkening goes by (the longest of the shadowed lights at its position)
+	// shadow's grazing darkening goes by (the longest of the shadowed lights at its position); z tan(half-angle)
+	// of an aimed SurfaceLight; w first dense layer in light_shadow_moments (-1 if none)
 	extra: vec4<f32>,
 }
 

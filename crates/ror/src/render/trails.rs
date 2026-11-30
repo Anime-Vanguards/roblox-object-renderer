@@ -30,6 +30,11 @@ pub struct TrailDraw {
 	pub trail: usize,
 	pub vertices: Range<u32>,
 	pub center: Vec3,
+	/// As `ParticleDraw`'s: whether it adds light (LightEmission above 0), whether it blends over what is there
+	/// (below 1), and the box it covers in clip space, for the scene target's cap
+	pub adds: bool,
+	pub over: bool,
+	pub screen: [f32; 4],
 }
 
 impl super::Renderer {
@@ -75,7 +80,8 @@ impl super::Renderer {
 	}
 
 	/// The trails' triangles seen from `camera`.
-	pub(super) fn trail_geometry(&self, scene: &Scene, camera: &Camera, lease: &super::reuse::Lease) -> ViewTrails {
+	pub(super) fn trail_geometry(&self, scene: &Scene, camera: &Camera, aspect: f32, lease: &super::reuse::Lease) -> ViewTrails {
+		let view_proj = camera.view_projection(aspect);
 		let mut vertices = Vec::new();
 		let mut draws = Vec::new();
 		for (index, trail) in scene.trails.iter().enumerate() {
@@ -83,7 +89,8 @@ impl super::Renderer {
 			if let Some(center) = triangles(trail, camera.eye, &mut vertices)
 				&& vertices.len() as u32 > start
 			{
-				draws.push(TrailDraw { trail: index, vertices: start..vertices.len() as u32, center });
+				let screen = super::particles::clip_box(vertices[start as usize..].iter().map(|vertex| Vec3::from(vertex.position)), &view_proj);
+				draws.push(TrailDraw { trail: index, vertices: start..vertices.len() as u32, center, adds: trail.light_emission > 0.0, over: trail.light_emission < 1.0, screen });
 			}
 		}
 		let buffer = (!vertices.is_empty()).then(|| lease.buffer("trails", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&vertices)));
