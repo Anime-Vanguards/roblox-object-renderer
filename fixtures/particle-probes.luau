@@ -36,6 +36,12 @@
 --   bright as each case's densest column allows, for the share of particles along the axis; 0, 0.5 and 1
 --   check the reading against the known spread.
 --
+-- "vp" (x 12000, seen from (12000, 4, -12.9)): VelocityParallel white squares (Size 0.4), one per attachment in a
+--   4 x 4 grid about (12000, 4, 0), each leaving along its attachment's up: rows 1-2 in the horizontal plane at 0, 10,
+--   20, 30, 45, 60, 75 and 90 degrees from the view axis (from -Z turning to +X), rows 3-4 the same in the vertical
+--   plane (turning to +Y), Speed 1 (`vp-<n>`) and 1.5e-4 (`vps-<n>`, the same places behind them, a job shows one
+--   set at a time). Measured with the group at the world's origin.
+--
 -- Measured in a Roblox client (0.747, quality level 21, 1644 x 1116) against ror's render of the same
 -- place: the job returns the camera; ror's side emits the same counts (`--emit <path>=<count>@0`) and
 -- draws them at the client's age (`--time`).
@@ -347,6 +353,30 @@ return function(Context)
 			Smoke.Parent = Holder
 			local At = Anchor(Model, `black-{if Backed then "panel" else "open"}-anchor`, CFrame.new(Center + Vector3.new(X, 4, 0)))
 			Emitter(At, `black-{if Backed then "panel" else "open"}`, 1, { Size = Constant(1), Color = ColorSequence.new(Color3.new(0, 0, 0)) })
+		end
+	end
+
+	-- vp: VelocityParallel quads across the motion and the view axis
+	do
+		local Center = Vector3.new(12000, 4, 0)
+		local Model = Group("vp", Center, { eye = { 12000, 4, -12.9 }, target = { 12000, 4, 0 }, fov = 50 })
+		Block(Model, "Backdrop", CFrame.new(Center + Vector3.new(0, 0, 30)), Vector3.new(200, 120, 1), Color3.new(0, 0, 0), Enum.Material.Neon)
+		local Angles = { 0, 10, 20, 30, 45, 60, 75, 90 }
+		for Index = 1, 16 do
+			local Column, Row = (Index - 1) % 4, (Index - 1) // 4
+			local Angle = math.rad(Angles[(Index - 1) % 8 + 1])
+			local Direction = if Index <= 8 then Vector3.new(math.sin(Angle), 0, -math.cos(Angle)) else Vector3.new(0, math.sin(Angle), -math.cos(Angle))
+			local Other = if math.abs(Direction.Y) < 0.9 then Vector3.new(0, 1, 0) else Vector3.new(1, 0, 0)
+			local Right = Direction:Cross(Other).Unit
+			local Turned = CFrame.fromMatrix(Center + Vector3.new((Column - 1.5) * 4.4, (1.5 - Row) * 3, 0), Right, Direction, Right:Cross(Direction).Unit)
+			for _, Set in { { "vp", 1 }, { "vps", 0.00015 } } do
+				Emitter(Anchor(Model, `{Set[1]}-{Index}-anchor`, Turned), `{Set[1]}-{Index}`, 1, {
+					Size = Constant(0.4),
+					Lifetime = NumberRange.new(10, 10),
+					Speed = NumberRange.new(Set[2], Set[2]),
+					Orientation = Enum.ParticleOrientation.VelocityParallel,
+				})
+			end
 		end
 	end
 

@@ -1164,14 +1164,17 @@ pub fn quads_at(emitter: &ParticleEmitter, particles: &[Particle], camera: &Came
 				(right, Vec3::Y)
 			}
 			// the image's u along the motion itself (particle-basic: parallel shows the arrow's right
-			// edge pointing up the motion), the quad turned about it to face the camera, as a FaceCamera
-			// beam (particle-locked-orient side: particles moving half towards the camera show
-			// foreshortened, turned 7-16 degrees from their motion's projection on the screen)
+			// edge pointing up the motion), its v across the motion and the camera's view axis: a flat quad
+			// seen in perspective, edge-on where the motion and the view axis share a plane with the eye,
+			// not turned to face the ray to the particle; moving along the view axis, it lies across the
+			// camera's right (fixtures/particle-probes.luau "vp" in a 0.747 client on its exact frame
+			// clock: 16 squares 2.7-8.0 studs off the screen's middle, leaving in the horizontal and the
+			// vertical plane at 0-90 degrees from the view axis, at 1 and 1.5e-4 studs a second; their
+			// areas 3 / 116 / 234 / 459 / 688 / 989 px where facing the ray drew 688 / 358 / 1034 / 569 /
+			// 1218 / 1202, and within 1 % of the client's at every angle so)
 			2 => {
-				let ray = (camera.eye - center).normalize_or(camera_back);
-				let along = if velocity.cross(ray).length_squared() > 1e-8 { velocity } else { camera_up };
-				let up = along.cross(ray).normalize_or(camera_up);
-				(along, up)
+				let up = velocity.cross(camera_back);
+				(velocity, if up.length_squared() > 1e-8 { up.normalize() } else { camera_right })
 			}
 			// facing along the motion, up as near the world's up as it can be (particle-basic:
 			// perpendicular, moving at the camera, shows the image mirrored). Moving straight up or down
@@ -2079,5 +2082,36 @@ mod tests {
 		for (star, core) in a.iter().zip(&b) {
 			assert!(star.position.distance(core.position) < 1e-5 && star.rotation == core.rotation && (core.size - 0.35 * star.size).abs() < 1e-5);
 		}
+	}
+
+	/// A VelocityParallel quad lies across its motion and the camera's view axis, not turned to face the ray to it:
+	/// a square 8 studs off the screen's middle moving 10 degrees off the view axis lies in the vertical plane of
+	/// its motion, which the eye nearly shares (a client draws it 3 px wide); one moving along the view axis lies
+	/// across the camera's right (fixtures/particle-probes.luau "vp").
+	#[test]
+	fn velocity_parallel_quads_lie_across_the_view_axis() {
+		let camera = super::super::camera::CameraSpec::LookAt { eye: [0.0, 4.0, -12.9], target: [0.0, 4.0, 0.0], fov: 50.0 }.place(None, 1644, 1116);
+		let view_axis = Vec3::from(camera.world.matrix3.z_axis);
+		// the quad's edges along its image's u and v
+		let edges = |at: Vec3, direction: Vec3| -> (Vec3, Vec3) {
+			let up = direction.normalize();
+			let right = up.cross(if up.y.abs() < 0.9 { Vec3::Y } else { Vec3::X }).normalize();
+			let frame = glam::Affine3A::from_mat3_translation(glam::Mat3::from_cols(right, up, right.cross(up)), at);
+			let emitter = ParticleEmitter { cframe: frame, orientation: 2, speed: (1.0, 1.0), bursts: vec![(0.0, 1)], ..emitter() };
+			let mut vertices = Vec::new();
+			quads(&emitter, &simulate(&emitter), &camera, 1.0, None, &mut vertices);
+			assert_eq!(vertices.len(), 6);
+			let corner = |index: usize| Vec3::from(vertices[index].position);
+			// top left, bottom left, bottom right, top left, bottom right, top right
+			(corner(5) - corner(0), corner(0) - corner(1))
+		};
+		let angle = 10f32.to_radians();
+		let motion = Vec3::new(angle.sin(), 0.0, -angle.cos());
+		let (u, v) = edges(Vec3::new(-2.2, 8.5, 0.0), motion);
+		assert!(u.normalize().dot(motion) > 0.9999, "u along the motion: {u}");
+		assert!(v.normalize().dot(view_axis).abs() < 1e-5 && v.normalize().dot(motion).abs() < 1e-5, "v across the motion and the view axis: {v}");
+		let (u, v) = edges(Vec3::new(-6.6, 8.5, 0.0), -view_axis);
+		assert!(u.normalize().dot(-view_axis) > 0.9999, "u along the motion: {u}");
+		assert!(v.normalize().dot(Vec3::from(camera.world.matrix3.x_axis)).abs() > 0.9999, "v along the camera's right: {v}");
 	}
 }
