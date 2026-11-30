@@ -284,6 +284,38 @@ fn the_tones_decode_to_the_frames_a_client_plays() {
 	}
 }
 
+/// Own MP3 tones (ree's tests/data/sounds: ffmpeg 7.1's libmp3lame, 440 Hz) decode to the frames a 0.747
+/// client plays of them (ree's sound_length.rs), every frame from the first: an Info or VBRI first frame as
+/// silence, a Xing one not at all, no gapless trims.
+#[test]
+fn an_mp3_decodes_to_every_frame_a_client_plays() {
+	let Some(ffmpeg) = crate::video::find_ffmpeg() else {
+		eprintln!("skipped: no ffmpeg");
+		return;
+	};
+	for (name, bytes, rate, channels, frames, silent) in [
+		// (12 frames after an Info frame: 13 x 1,152, where ffmpeg's own trims give the 12,345 encoded)
+		("lame_cbr_44k_stereo", &include_bytes!("../../../fixtures/sounds/lame_cbr_44k_stereo.mp3")[..], 44_100, 2, 14_976, 1_152),
+		("vbri_44k_stereo", &include_bytes!("../../../fixtures/sounds/vbri_44k_stereo.mp3")[..], 44_100, 2, 14_976, 1_152),
+		("lame_vbr_44k_mono", &include_bytes!("../../../fixtures/sounds/lame_vbr_44k_mono.mp3")[..], 44_100, 1, 51_840, 0),
+		("noxing_cbr_22k_mono", &include_bytes!("../../../fixtures/sounds/noxing_cbr_22k_mono.mp3")[..], 22_050, 1, 9_216, 0),
+	] {
+		let source = decode(&ffmpeg, bytes).unwrap();
+		assert_eq!((source.rate, source.channels, source.frames()), (rate, channels, frames), "{name}");
+		assert!(source.samples[..silent * channels].iter().all(|&sample| sample == 0.0), "{name}");
+	}
+	// a tone after 1 s of silence starts where a client's PlaybackLoudness heard it (1.05136 s and 1.02501 s): 1,105
+	// frames late (LAME's delay and the decoder's lag), 2,257 behind an Info frame
+	for (name, bytes, late) in [
+		("onset_info_44k_mono", &include_bytes!("../../../fixtures/sounds/onset_info_44k_mono.mp3")[..], 2_257),
+		("onset_xing_44k_mono", &include_bytes!("../../../fixtures/sounds/onset_xing_44k_mono.mp3")[..], 1_105),
+	] {
+		let source = decode(&ffmpeg, bytes).unwrap();
+		let first = source.samples.iter().position(|sample| sample.abs() > 0.05).unwrap();
+		assert!((44_100 + late..44_100 + late + 8).contains(&first), "{name}: the tone starts at {first}");
+	}
+}
+
 /// The shared log's sound through the whole path (assets from the cache, decoded, mixed, encoded, put
 /// into a video file), decoded from the file: no lag against the tones' known samples, each change where
 /// ree's playhead has it, each voice at its gain, silence after the last.

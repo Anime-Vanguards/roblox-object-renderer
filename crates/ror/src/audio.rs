@@ -25,6 +25,15 @@
 //! 0; so the first decoded frame is dropped (`aselect`) and the rest cut at the last granule: every one of
 //! the 124 then matched ffmpeg's own decode where it started and the client's frame count where it ended,
 //! bit for bit.
+//!
+//! An MP3 (an older upload Roblox delivers as uploaded: one of a game's 1,229 sounds, 2026-11-30) plays in
+//! a client with no gapless trims: every frame from the first, the encoder's delay and padding and the
+//! decoder's lag kept, and a first frame holding an Info or VBRI tag played as a frame of silence (one
+//! holding a Xing tag is not played; ree's sound_length.rs has the measurements). ffmpeg's own decode
+//! trims the delay and padding a LAME tag gives (the emote's song 2,970 frames short, its sound 51 ms
+//! early); with its trims off it decodes what the client plays, less that Info or VBRI frame, which it
+//! reads as its tag. So an MP3 is decoded with `-flags2 skip_manual`, given that frame's silence first and
+//! cut or padded to the client's frame count: 31 MP3s then matched the client's count frame for frame.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -535,14 +544,86 @@ fn last_granule(bytes: &[u8]) -> Option<u64> {
 	last
 }
 
-/// Decodes an asset's bytes with ffmpeg: an Ogg Vorbis stream from its first played frame to its last
-/// (module notes), anything else as ffmpeg trims it; more than two channels mixed down to two.
+/// An MPEG audio Layer III frame header: its version bits (3 MPEG-1, 2 MPEG-2, 0 MPEG-2.5), rate, size in
+/// bytes and side information's size.
+#[derive(Clone, Copy)]
+struct Mp3Frame {
+	version: u8,
+	rate: u32,
+	size: usize,
+	side: usize,
+}
+
+impl Mp3Frame {
+	fn at(bytes: &[u8], at: usize) -> Option<Mp3Frame> {
+		const KBPS: [[u16; 15]; 2] = [[0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320], [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]];
+		let &[sync, flags, rates, mode] = bytes.get(at..at.checked_add(4)?)? else { return None };
+		let version = (flags >> 3) & 3;
+		let (bitrate, rate_index) = (usize::from(rates >> 4), usize::from((rates >> 2) & 3));
+		if sync != 0xFF || flags & 0xE0 != 0xE0 || version == 1 || (flags >> 1) & 3 != 1 || bitrate == 0 || bitrate == 15 || rate_index == 3 {
+			return None;
+		}
+		let mpeg1 = version == 3;
+		let rate: u32 = [44_100, 48_000, 32_000][rate_index] >> [2, 0, 1, 0][usize::from(version)];
+		let size = if mpeg1 { 144_000 } else { 72_000 } * usize::from(KBPS[usize::from(!mpeg1)][bitrate]) / rate as usize + usize::from((rates >> 1) & 1);
+		let side = match (mpeg1, mode >> 6 == 3) {
+			(true, false) => 32,
+			(true, true) | (false, false) => 17,
+			(false, true) => 9,
+		};
+		Some(Mp3Frame { version, rate, size, side })
+	}
+
+	fn same_stream(self, next: Mp3Frame) -> bool {
+		next.version == self.version && next.rate == self.rate
+	}
+}
+
+/// What a client plays of an MP3 (ree's sound_length.rs `read_mp3`, measured on a 0.747 client): every
+/// frame after the ID3v2 tags and any junk, with no gapless trims, a first frame that holds a Xing tag
+/// left out and one holding an Info or VBRI tag played as silence. The frames it plays, and those of
+/// silence a decode by ffmpeg lacks at its start (ffmpeg reads an Info or VBRI frame as its tag). None for
+/// bytes that are no MP3 ree reads.
+fn mp3_layout(bytes: &[u8]) -> Option<(usize, usize)> {
+	let mut at = 0usize;
+	while let Some(&[b'I', b'D', b'3', _, _, flags, a, b, c, d]) = bytes.get(at..at + 10) {
+		if (a | b | c | d) & 0x80 != 0 {
+			return None;
+		}
+		at += 10 + ((usize::from(a) << 21) | (usize::from(b) << 14) | (usize::from(c) << 7) | usize::from(d)) + if flags & 0x10 != 0 { 10 } else { 0 };
+	}
+	// (junk before the first frame: the first of two frames of one stream, within 64 KB)
+	let (start, first) = Mp3Frame::at(bytes, at).map(|frame| (at, frame)).or_else(|| {
+		(at + 1..bytes.len().min(at.saturating_add(64 * 1024))).find_map(|at| {
+			let frame = Mp3Frame::at(bytes, at)?;
+			frame.same_stream(Mp3Frame::at(bytes, at + frame.size)?).then_some((at, frame))
+		})
+	})?;
+	let mut frames = 0usize;
+	at = start;
+	while let Some(frame) = Mp3Frame::at(bytes, at).filter(|frame| first.same_stream(*frame)) {
+		frames += 1;
+		at = at.saturating_add(frame.size);
+	}
+	let per_frame = if first.version == 3 { 1152 } else { 576 };
+	let (tag, vbri) = (bytes.get(start + 4 + first.side..start + 8 + first.side), bytes.get(start + 36..start + 40));
+	if tag == Some(b"Xing") {
+		frames -= 1;
+	}
+	let silent = if tag == Some(b"Info") || vbri == Some(b"VBRI") { per_frame } else { 0 };
+	(frames > 0).then_some((frames * per_frame, silent))
+}
+
+/// Decodes an asset's bytes with ffmpeg: an Ogg Vorbis stream from its first played frame to its last, an
+/// MP3 as a client plays every frame of it (module notes), anything else as ffmpeg trims it; more than two
+/// channels mixed down to two.
 pub(crate) fn decode(ffmpeg: &Path, bytes: &[u8]) -> Result<Source> {
 	let vorbis = is_vorbis(bytes);
+	let mp3 = if vorbis || bytes.starts_with(b"OggS") { None } else { mp3_layout(bytes) };
 	let mut command = Command::new(ffmpeg);
 	ror_assets::hide_api_key(&mut command);
 	command.args(["-hide_banner", "-nostats", "-loglevel", "error"]);
-	if vorbis {
+	if vorbis || mp3.is_some() {
 		command.args(["-flags2", "skip_manual"]);
 	}
 	command.args(["-i", "pipe:0", "-map", "0:a:0", "-af"]);
@@ -572,11 +653,16 @@ pub(crate) fn decode(ffmpeg: &Path, bytes: &[u8]) -> Result<Source> {
 	if !status.success() {
 		bail!("ffmpeg could not decode it: {}", said.trim().lines().last().unwrap_or("no reason given"));
 	}
-	let (rate, channels, samples) = wav_samples(&wav)?;
+	// (the tag frame a client plays and ffmpeg leaves out, as silence before ffmpeg's frames)
+	let (rate, channels, samples) = wav_samples(&wav, mp3.map_or(0, |(_, silent)| silent))?;
 	let mut source = Source { rate, channels, samples };
 	if vorbis && let Some(granule) = last_granule(bytes) {
 		let frames = (granule as usize).min(source.frames());
 		source.samples.truncate(frames * channels);
+	}
+	if let Some((frames, _)) = mp3 {
+		// (ending where the client's frames do)
+		source.samples.resize(frames * channels, 0.0);
 	}
 	if source.frames() == 0 {
 		bail!("no audio in it");
@@ -586,7 +672,7 @@ pub(crate) fn decode(ffmpeg: &Path, bytes: &[u8]) -> Result<Source> {
 
 /// A WAV of 32-bit float frames (ffmpeg's to a pipe: its data chunk's size not known, so read to the end):
 /// its rate, channels and samples.
-fn wav_samples(wav: &[u8]) -> Result<(u32, usize, Vec<f32>)> {
+fn wav_samples(wav: &[u8], silence: usize) -> Result<(u32, usize, Vec<f32>)> {
 	if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
 		bail!("ffmpeg gave no WAV");
 	}
@@ -607,7 +693,9 @@ fn wav_samples(wav: &[u8]) -> Result<(u32, usize, Vec<f32>)> {
 			}
 			let data = &wav[at + 8..];
 			let data = &data[..data.len() / (4 * channels) * 4 * channels];
-			let samples = data.chunks_exact(4).map(|bytes| f32::from_le_bytes(bytes.try_into().expect("4 bytes"))).collect();
+			let mut samples = Vec::with_capacity(silence * channels + data.len() / 4);
+			samples.resize(silence * channels, 0.0);
+			samples.extend(data.chunks_exact(4).map(|bytes| f32::from_le_bytes(bytes.try_into().expect("4 bytes"))));
 			return Ok((rate, channels, samples));
 		}
 		at += 8 + size + (size & 1);
