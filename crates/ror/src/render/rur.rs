@@ -1148,7 +1148,7 @@ fn through_node(rur: &Path, atlas: &Atlas) -> Result<serde_json::Value> {
 /// engine goes back through Node, which replaces the service).
 mod direct {
 	use super::*;
-	use crate::service::http;
+	use crate::service::{http, token};
 
 	/// Environment variables rur's engine reads (cli/client.mjs ENGINE_ENV): sent as they are in this
 	/// process, as Node sends its own.
@@ -1175,11 +1175,42 @@ mod direct {
 		"RUR_VERBOSE",
 	];
 
-	/// The service found for a checkout: its port and the native app build it runs.
+	/// The service found for a checkout: its port, the native app build it runs, and its nonce (what a
+	/// request's proof is made for, learned from its first refusal; none from a service before tokens).
 	#[derive(Clone)]
 	struct Found {
 		port: u16,
 		build: String,
+		nonce: Option<String>,
+	}
+
+	/// The header rur's render service wants a proof in (native/src/serve.rs, as ror's, service::token).
+	const TOKEN_HEADER: &str = "X-RUR-Token";
+
+	/// The header lines of a request to rur's service at `port`: `X-RUR: 1`, and with the service's
+	/// `nonce` the proof made from rur's token (`<rur state dir>/services/service.token`, readable by this
+	/// account alone): the token itself never leaves its file.
+	pub(super) fn rur_header(rur: &Path, port: u16, nonce: Option<&str>) -> String {
+		let proof = nonce.and_then(|nonce| token::read(&state_dir(rur).join("services")).map(|token| token::proof(&token, port, nonce)));
+		match proof {
+			Some(proof) => format!("X-RUR: 1\r\n{TOKEN_HEADER}: {proof}"),
+			None => "X-RUR: 1".into(),
+		}
+	}
+
+	/// A request to rur's service at `port`, with the proof for `nonce`. A service that refuses it for
+	/// want of a good proof names its nonce (a service before tokens never does): the request is sent
+	/// once more with the proof for that one, and `nonce` keeps it for the requests after.
+	pub(super) fn ask(rur: &Path, port: u16, nonce: &mut Option<String>, method: &str, target: &str, body: &[u8], timeout: Duration) -> Result<(u16, Option<String>, Vec<u8>)> {
+		let answer = http::request_typed(port, method, target, &rur_header(rur, port, nonce.as_deref()), body, timeout)?;
+		let named = (answer.0 == 403).then(|| serde_json::from_slice::<serde_json::Value>(&answer.2).ok()).flatten().and_then(|json| json["nonce"].as_str().map(str::to_string));
+		match named {
+			Some(named) if nonce.as_deref() != Some(named.as_str()) => {
+				*nonce = Some(named);
+				http::request_typed(port, method, target, &rur_header(rur, port, nonce.as_deref()), body, timeout)
+			}
+			_ => Ok(answer),
+		}
 	}
 
 	static FOUND: Mutex<Option<HashMap<PathBuf, Found>>> = Mutex::new(None);
@@ -1239,7 +1270,7 @@ mod direct {
 		if let Some(port) = std::env::var("RUR_SERVE_PORT").ok().and_then(|value| value.trim().parse::<u16>().ok()).filter(|port| *port > 0) {
 			return vec![port];
 		}
-		let digest = sha256(format!("{}\0{}", normalized(rur), normalized(&state_dir(rur))).as_bytes());
+		let digest = crate::service::token::sha256(format!("{}\0{}", normalized(rur), normalized(&state_dir(rur))).as_bytes());
 		let hash = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) as u64;
 		(0..4).map(|index| (4180 + (hash + index * 97) % 400) as u16).collect()
 	}
@@ -1263,13 +1294,14 @@ mod direct {
 		let (executable, build) = current_build(rur)?;
 		let candidates = ports(rur);
 		let probe = |port: u16| -> Option<Found> {
-			let (200, body) = http::request_as(port, "GET", "/health", "X-RUR: 1", b"", Duration::from_millis(1500)).ok()? else {
+			let mut nonce = None;
+			let (200, _, body) = ask(rur, port, &mut nonce, "GET", "/health", b"", Duration::from_millis(1500)).ok()? else {
 				return None;
 			};
 			let json = serde_json::from_slice::<serde_json::Value>(&body).ok()?;
 			let runs = json["executable"].as_str().and_then(|path| Path::new(path).file_name().map(|name| name.to_string_lossy().to_string()));
 			if json["service"] == "rur-serve" && owns(&json, rur) && runs.is_some_and(|name| name.eq_ignore_ascii_case(&executable)) {
-				Some(Found { port, build: build.clone() })
+				Some(Found { port, build: build.clone(), nonce })
 			} else {
 				None
 			}
@@ -1305,9 +1337,9 @@ mod direct {
 	/// Asks the services found so far how they are, which keeps them from going idle (rur's exits
 	/// after 15 minutes without a request, and a new one takes 4-5 s to start).
 	pub(super) fn keep_alive() {
-		let found: Vec<Found> = FOUND.lock().as_ref().map(|known| known.values().cloned().collect()).unwrap_or_default();
-		for service in found {
-			let _ = http::request_as(service.port, "GET", "/health", "X-RUR: 1", b"", Duration::from_millis(1500));
+		let found: Vec<(PathBuf, Found)> = FOUND.lock().as_ref().map(|known| known.iter().map(|(rur, found)| (rur.clone(), found.clone())).collect()).unwrap_or_default();
+		for (rur, mut service) in found {
+			let _ = ask(&rur, service.port, &mut service.nonce, "GET", "/health", b"", Duration::from_millis(1500));
 		}
 	}
 
@@ -1393,8 +1425,17 @@ mod direct {
 			forget(rur);
 			return None;
 		}
-		match http::request_typed(found.port, "POST", target, "X-RUR: 1", body.to_string().as_bytes(), Duration::from_secs(600)) {
-			Ok(answer) => Some(answer),
+		let mut nonce = found.nonce.clone();
+		match ask(rur, found.port, &mut nonce, "POST", target, body.to_string().as_bytes(), Duration::from_secs(600)) {
+			Ok(answer) => {
+				// a service started since on the same port: its nonce for the requests after
+				if nonce != found.nonce
+					&& let Some(known) = FOUND.lock().as_mut().and_then(|known| known.get_mut(rur))
+				{
+					known.nonce = nonce;
+				}
+				Some(answer)
+			}
 			Err(_) => {
 				// gone (idle for 15 minutes): Node starts it again
 				forget(rur);
@@ -1480,52 +1521,6 @@ mod direct {
 			"seconds": (seconds * 1000.0).round() / 1000.0,
 			"phases": result["phases"],
 		}))
-	}
-
-	/// SHA-256 (FIPS 180-4), for the ports rur's client derives.
-	pub(super) fn sha256(message: &[u8]) -> [u8; 32] {
-		const K: [u32; 64] = [
-			0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
-			0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-			0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-			0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-		];
-		let mut state: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-		let mut data = message.to_vec();
-		data.push(0x80);
-		while data.len() % 64 != 56 {
-			data.push(0);
-		}
-		data.extend_from_slice(&((message.len() as u64) * 8).to_be_bytes());
-		for block in data.chunks_exact(64) {
-			let mut w = [0u32; 64];
-			for (index, word) in block.chunks_exact(4).enumerate() {
-				w[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-			}
-			for index in 16..64 {
-				let s0 = w[index - 15].rotate_right(7) ^ w[index - 15].rotate_right(18) ^ (w[index - 15] >> 3);
-				let s1 = w[index - 2].rotate_right(17) ^ w[index - 2].rotate_right(19) ^ (w[index - 2] >> 10);
-				w[index] = w[index - 16].wrapping_add(s0).wrapping_add(w[index - 7]).wrapping_add(s1);
-			}
-			let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-			for index in 0..64 {
-				let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-				let choose = (e & f) ^ (!e & g);
-				let t1 = h.wrapping_add(s1).wrapping_add(choose).wrapping_add(K[index]).wrapping_add(w[index]);
-				let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-				let majority = (a & b) ^ (a & c) ^ (b & c);
-				let t2 = s0.wrapping_add(majority);
-				(h, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
-			}
-			for (value, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-				*value = value.wrapping_add(add);
-			}
-		}
-		let mut digest = [0u8; 32];
-		for (index, value) in state.iter().enumerate() {
-			digest[index * 4..index * 4 + 4].copy_from_slice(&value.to_be_bytes());
-		}
-		digest
 	}
 }
 
@@ -1655,13 +1650,58 @@ mod tests {
 		assert!(!laid_out_at_glyph_scale(b"not json"));
 	}
 
+	/// ror's client of rur's render service makes its proof as rur's service checks it (native/src/serve.rs:
+	/// HMAC-SHA256 of `<port>/<nonce>` keyed with rur's token, in `X-RUR-Token`). Without a nonce it asks
+	/// once without one and learns the service's from the refusal; a service started since on the same
+	/// port refuses the old nonce's proof and names its own, which is then used. The token itself is never
+	/// sent.
+	#[test]
+	fn ror_proves_rurs_token_to_rurs_service() {
+		let rur = std::env::temp_dir().join(format!("ror-rur-token-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&rur);
+		if state_dir(&rur) != plain(&rur.join(".cache")) {
+			eprintln!("RUR_STATE_DIR or RUR_CACHE_DIR is set: skipped");
+			return;
+		}
+		let secret = crate::service::token::ensure(&rur.join(".cache").join("services")).unwrap();
+		let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server = std::thread::spawn(move || {
+			let mut seen = Vec::new();
+			for index in 0..5 {
+				// the service at the port is started again after the third request: another nonce
+				let nonce = if index < 3 { "first" } else { "second" };
+				let (stream, _) = listener.accept().unwrap();
+				let request = crate::service::http::read_request(&stream).unwrap();
+				let proof = request.header("X-RUR-Token").map(str::to_string);
+				let good = request.header("X-RUR") == Some("1") && proof.as_deref() == Some(crate::service::token::proof(&secret, port, nonce).as_str());
+				let (status, body) = if good { (200, serde_json::json!({ "service": "rur-serve" })) } else { (403, serde_json::json!({ "error": "no proof", "nonce": nonce })) };
+				let _ = crate::service::http::write_response(&stream, status, "application/json", body.to_string().as_bytes());
+				seen.push((proof.is_some(), good));
+			}
+			(seen, secret)
+		});
+		let mut nonce = None;
+		let (status, _, _) = direct::ask(&rur, port, &mut nonce, "GET", "/health", b"", Duration::from_secs(10)).unwrap();
+		assert_eq!((status, nonce.as_deref()), (200, Some("first")));
+		let (status, _, _) = direct::ask(&rur, port, &mut nonce, "POST", "/render", b"{}", Duration::from_secs(10)).unwrap();
+		assert_eq!(status, 200);
+		let (status, _, _) = direct::ask(&rur, port, &mut nonce, "POST", "/render", b"{}", Duration::from_secs(10)).unwrap();
+		assert_eq!((status, nonce.as_deref()), (200, Some("second")));
+		let (seen, secret) = server.join().unwrap();
+		assert_eq!(seen, [(false, false), (true, true), (true, true), (true, false), (true, true)]);
+		let header = direct::rur_header(&rur, port, Some("second"));
+		assert!(header.starts_with("X-RUR: 1\r\nX-RUR-Token: ") && !header.contains(&secret), "{header}");
+		let _ = std::fs::remove_dir_all(&rur);
+	}
+
 	#[test]
 	fn sha256_matches_the_standard() {
 		let hex = |digest: [u8; 32]| digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-		assert_eq!(hex(direct::sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-		assert_eq!(hex(direct::sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+		assert_eq!(hex(crate::service::token::sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+		assert_eq!(hex(crate::service::token::sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 		// two blocks
-		assert_eq!(hex(direct::sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+		assert_eq!(hex(crate::service::token::sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
 	}
 
 	#[test]

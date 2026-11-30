@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use super::{GENERATION, ServiceInfo, UNASKED, build_id, build_info_path, build_of, generation_of, http, service_id, services_dir};
+use super::{GENERATION, ServiceInfo, UNASKED, build_id, build_info_path, build_of, generation_of, http, service_id, services_dir, token};
 use crate::job::Job;
 
 const START_TIMEOUT: Duration = Duration::from_secs(90);
@@ -191,7 +191,7 @@ fn prune_if_same(path: &Path, expected: &ServiceInfo) -> bool {
 /// Whether `build` currently has a live, ready (non-shutting-down) service recorded in `state_dir`.
 pub(super) fn is_live_ready(state_dir: &Path, build: &str) -> bool {
 	let record = build_info_path(state_dir, build);
-	read_info(&record).is_some_and(|info| !process_dead(&info) && ready(&info, build))
+	read_info(&record).is_some_and(|info| !process_dead(&info) && ready(state_dir, &info, build))
 }
 
 /// Every recorded service of the state dir whose process is still alive (or cannot be proved dead);
@@ -218,16 +218,28 @@ fn recorded(state_dir: &Path) -> Vec<ServiceInfo> {
 		.collect()
 }
 
-fn health(port: u16) -> Option<serde_json::Value> {
-	let (status, body) = http::request(port, "GET", "/health", b"", Duration::from_secs(3)).ok()?;
+/// The header lines of a request to the service `info` records: `X-ROR: 1` and its proof made from
+/// the state dir's token ([`token`]); none for a service from before tokens (its record has no
+/// nonce), or when the state dir holds no token this account can read. The proof is good for that
+/// one service: whatever listens at a stale record's port learns nothing it could use.
+fn header(state_dir: &Path, info: &ServiceInfo) -> String {
+	let proof = (!info.nonce.is_empty()).then(|| token::read(&services_dir(state_dir))).flatten().map(|token| token::proof(&token, info.port, &info.nonce));
+	match proof {
+		Some(proof) => format!("X-ROR: 1\r\n{}: {proof}", token::HEADER),
+		None => "X-ROR: 1".into(),
+	}
+}
+
+fn health(state_dir: &Path, info: &ServiceInfo) -> Option<serde_json::Value> {
+	let (status, body) = http::request_as(info.port, "GET", "/health", &header(state_dir, info), b"", Duration::from_secs(3)).ok()?;
 	(status == 200).then(|| serde_json::from_slice(&body).ok()).flatten()
 }
 
 /// Up and taking jobs: the service recorded, of `build`, answers at its port as itself. A port is
 /// the next listener's once its service is gone: what answers there under another build or process id
 /// is another service (another build's, another state dir's), not this record's.
-fn ready(info: &ServiceInfo, build: &str) -> bool {
-	info.build == build && health(info.port).is_some_and(|health| answers_as(&health, info) && !health.get("shuttingDown").and_then(|value| value.as_bool()).unwrap_or(false))
+fn ready(state_dir: &Path, info: &ServiceInfo, build: &str) -> bool {
+	info.build == build && health(state_dir, info).is_some_and(|health| answers_as(&health, info) && !health.get("shuttingDown").and_then(|value| value.as_bool()).unwrap_or(false))
 }
 
 /// Whether a `/health` answer is the recorded service's: its build and process id, where the answer
@@ -249,7 +261,7 @@ pub fn status(state_dir: &Path) -> Vec<(ServiceInfo, serde_json::Value)> {
 	recorded(state_dir)
 		.into_iter()
 		.filter_map(|info| {
-			let health = health(info.port)?;
+			let health = health(state_dir, &info)?;
 			Some((info, health))
 		})
 		.collect()
@@ -260,7 +272,7 @@ pub fn stop(state_dir: &Path) -> Result<usize> {
 	Ok(recorded(state_dir)
 		.iter()
 		.filter(|info| {
-			let header = format!("X-ROR: 1\r\n{GENERATION}: {}", generation_of(&info.build, info.pid, info.started));
+			let header = format!("{}\r\n{GENERATION}: {}", header(state_dir, info), generation_of(&info.build, info.pid, info.started));
 			http::request_as(info.port, "POST", "/shutdown", &header, b"{}", Duration::from_secs(3)).is_ok_and(|(status, _)| status == 200)
 		})
 		.count())
@@ -282,11 +294,11 @@ fn ensure_service(state_dir: &Path, _offline: bool) -> Result<ServiceInfo> {
 			if !prune_if_same(&record, &info)
 				&& let Some(fresh) = read_info(&record)
 				&& !process_dead(&fresh)
-				&& ready(&fresh, &build)
+				&& ready(state_dir, &fresh, &build)
 			{
 				return Ok(fresh);
 			}
-		} else if ready(&info, &build) {
+		} else if ready(state_dir, &info, &build) {
 			return Ok(info);
 		}
 	}
@@ -304,7 +316,7 @@ fn ensure_service(state_dir: &Path, _offline: bool) -> Result<ServiceInfo> {
 				// and is asked who answers at its port)
 				if let Some(info) = read_info(&record)
 					&& !process_dead(&info)
-					&& ((other.up && info.build == build && started_under(&info, &lock)) || ready(&info, &build))
+					&& ((other.up && info.build == build && started_under(&info, &lock)) || ready(state_dir, &info, &build))
 				{
 					return Ok(info);
 				}
@@ -323,7 +335,7 @@ fn ensure_service(state_dir: &Path, _offline: bool) -> Result<ServiceInfo> {
 	// the previous holder may have started one just before releasing the lock
 	if let Some(info) = read_info(&record)
 		&& !process_dead(&info)
-		&& ready(&info, &build)
+		&& ready(state_dir, &info, &build)
 	{
 		let _ = std::fs::remove_file(&lock);
 		return Ok(info);
@@ -634,13 +646,13 @@ fn start_from(state_dir: &Path, offline: bool, build: &str, exe: PathBuf, source
 		}
 		if let Some(info) = read_info(&record)
 			&& info.pid == pid
-			&& (up || health(info.port).is_some())
+			&& (up || health(state_dir, &info).is_some())
 		{
 			// earlier builds (and legacy `+offline` splits) of the same executable are superseded: let them finish and exit
 			for old in recorded(state_dir) {
 				let legacy_offline = old.build != build && old.build.split('+').any(|part| part == "offline");
 				if (build_of(&old.build) != build_of(build) || legacy_offline) && old.source.is_some() && old.source == source {
-					let header = format!("X-ROR: 1\r\n{GENERATION}: {}", generation_of(&old.build, old.pid, old.started));
+					let header = format!("{}\r\n{GENERATION}: {}", header(state_dir, &old), generation_of(&old.build, old.pid, old.started));
 					let _ = http::request_as(old.port, "POST", "/shutdown", &header, b"{}", Duration::from_secs(3));
 				}
 			}
@@ -764,10 +776,10 @@ pub fn render(state_dir: &Path, job: &Job, offline: bool) -> Result<serde_json::
 /// Starts this build's service if it is not running and asks it to bring the GPU up to its working
 /// clocks for a job about to come ([`super::warm`]); returns its port and whether a burst began.
 pub fn warm(state_dir: &Path, offline: bool) -> Result<(u16, bool)> {
-	let port = ensure(state_dir, offline)?;
-	let (_, response) = http::request(port, "POST", "/warm", b"{}", Duration::from_secs(3))?;
+	let info = ensure_service(state_dir, offline)?;
+	let (_, response) = http::request_as(info.port, "POST", "/warm", &header(state_dir, &info), b"{}", Duration::from_secs(3))?;
 	let value: serde_json::Value = serde_json::from_slice(&response).map_err(|error| anyhow!("service reply: {error}"))?;
-	Ok((port, value.get("warming").and_then(|warming| warming.as_bool()).unwrap_or(false)))
+	Ok((info.port, value.get("warming").and_then(|warming| warming.as_bool()).unwrap_or(false)))
 }
 
 /// Sends a video job to the service (starting it if needed) and returns its result JSON.
@@ -786,11 +798,11 @@ pub fn video(state_dir: &Path, job: &crate::video::VideoJob, offline: bool) -> R
 	post(state_dir, "/video", &serde_json::to_vec(&job)?, offline, Duration::from_secs(3600))
 }
 
-/// The request's header lines: ror's, notes wanted (what the job says while it waits is printed on
-/// stderr as it comes, service::Reply), per-request offline mode (`X-ROR-Offline: 1`), and this
-/// command's settings for its job ([`crate::CALLER_SETTINGS`]).
+/// The job's own header lines (after the service's, [`header`]): notes wanted (what the job says while
+/// it waits is printed on stderr as it comes, service::Reply), per-request offline mode
+/// (`X-ROR-Offline: 1`), and this command's settings for its job ([`crate::CALLER_SETTINGS`]).
 fn job_header(offline: bool) -> String {
-	let mut header = "X-ROR: 1\r\nX-ROR-Notes: 1".to_string();
+	let mut header = "X-ROR-Notes: 1".to_string();
 	if offline {
 		header.push_str("\r\nX-ROR-Offline: 1");
 	}
@@ -835,7 +847,7 @@ fn post(state_dir: &Path, route: &str, body: &[u8], offline: bool, timeout: Dura
 	check_body_size(body.len(), http::MAX_BODY)?;
 	let log = state_dir.join("serve.log");
 	let header = job_header(offline);
-	let sent_for = |info: &ServiceInfo| format!("{header}\r\n{GENERATION}: {}", generation_of(&info.build, info.pid, info.started));
+	let sent_for = |info: &ServiceInfo| format!("{}\r\n{header}\r\n{GENERATION}: {}", self::header(state_dir, info), generation_of(&info.build, info.pid, info.started));
 	// how often the job went out and may have reached a service
 	let mut attempt = 0;
 	if let Some(info) = recorded_running(state_dir, &service_id(&build_id(), false)) {
@@ -900,6 +912,12 @@ fn post_once(port: u16, route: &str, header: &str, expect_generation: Option<&st
 				}
 				if status == 409 && value.get("stale").and_then(|stale| stale.as_bool()) == Some(true) {
 					return PostAttempt::Stale(format!("the render service recorded on port {port} is gone and another answers there ({message})"));
+				}
+				// the proof is not that service's (a service started since on the record's port, or a token
+				// file that changed since it started): none of the job ran there, and the service is found or
+				// started as when nothing answers
+				if status == 403 && value.get("nonce").is_some() {
+					return PostAttempt::Stale(format!("the render service on port {port} refused the job's proof ({message})"));
 				}
 				// Only real service refusals (payload too large, throttled, unavailable) trigger
 				// in-process fallback. HTTP 400 job failures, 500 panics/internal errors, and other
@@ -1029,7 +1047,7 @@ mod tests {
 		}
 		std::fs::create_dir_all(services_dir(&state)).unwrap();
 		let started = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-		let record = ServiceInfo { port: 9, pid: std::process::id(), build: "0.1.0-5-5+tuned".into(), started, source: None };
+		let record = ServiceInfo { port: 9, pid: std::process::id(), build: "0.1.0-5-5+tuned".into(), started, source: None, nonce: String::new() };
 		std::fs::write(build_info_path(&state, &record.build), serde_json::to_string(&record).unwrap()).unwrap();
 
 		let mine = service_binary_staged(&exe, &state, "0.1.0-7-7", Staging::Copy).unwrap();
@@ -1101,14 +1119,14 @@ mod tests {
 		server.join().unwrap();
 
 		// who answers at the recorded port: the record's build and process, or a service that names neither
-		let record = ServiceInfo { port: 1, pid: 77, build: "0.1.0-1-1".into(), started: 5, source: None };
+		let record = ServiceInfo { port: 1, pid: 77, build: "0.1.0-1-1".into(), started: 5, source: None, nonce: String::new() };
 		assert!(answers_as(&serde_json::json!({ "build": "0.1.0-1-1", "pid": 77 }), &record));
 		assert!(answers_as(&serde_json::json!({ "shuttingDown": false }), &record), "an answer that names no service is taken as before");
 		assert!(!answers_as(&serde_json::json!({ "build": "0.1.0-1-2", "pid": 77 }), &record), "another build's service");
 		assert!(!answers_as(&serde_json::json!({ "build": "0.1.0-1-1", "pid": 78 }), &record), "another process's service");
 		let (port, server) = fake_service(2, |_| (200, r#"{"build":"0.1.0-1-1","pid":78,"shuttingDown":false}"#));
-		assert!(!ready(&ServiceInfo { port, ..record.clone() }, "0.1.0-1-1"), "another process answers at the record's port");
-		assert!(ready(&ServiceInfo { port, pid: 78, ..record.clone() }, "0.1.0-1-1"));
+		assert!(!ready(Path::new("unused"), &ServiceInfo { port, ..record.clone() }, "0.1.0-1-1"), "another process answers at the record's port");
+		assert!(ready(Path::new("unused"), &ServiceInfo { port, pid: 78, ..record.clone() }, "0.1.0-1-1"));
 		server.join().unwrap();
 
 		// a waiter at another's start believes a record no older than that start's lock
@@ -1128,7 +1146,7 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn a_recorded_process_that_ended_is_dead() {
-		let record = |pid: u32| ServiceInfo { port: 1, pid, build: "0.1.0-1-1".into(), started: 1, source: None };
+		let record = |pid: u32| ServiceInfo { port: 1, pid, build: "0.1.0-1-1".into(), started: 1, source: None, nonce: String::new() };
 		assert!(!process_dead(&record(std::process::id())), "this process runs");
 		let mut child = std::process::Command::new("true").spawn().unwrap();
 		let pid = child.id();
@@ -1173,10 +1191,10 @@ mod tests {
 		let dir = services_dir(&state);
 		std::fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("0.1.0-1-1.json");
-		let stale = ServiceInfo { port: 10001, pid: 999996, build: "0.1.0-1-1".into(), started: 100, source: None };
+		let stale = ServiceInfo { port: 10001, pid: 999996, build: "0.1.0-1-1".into(), started: 100, source: None, nonce: String::new() };
 		std::fs::write(&path, serde_json::to_string(&stale).unwrap()).unwrap();
 		// A freshly started service replaces the record at the same path before the stale reader unlinks.
-		let fresh = ServiceInfo { port: 10002, pid: std::process::id(), build: "0.1.0-1-1".into(), started: 200, source: None };
+		let fresh = ServiceInfo { port: 10002, pid: std::process::id(), build: "0.1.0-1-1".into(), started: 200, source: None, nonce: String::new() };
 		std::fs::write(&path, serde_json::to_string(&fresh).unwrap()).unwrap();
 		assert!(!prune_if_same(&path, &stale), "must not delete a record replaced by a newer service");
 		assert_eq!(read_info(&path).map(|info| (info.pid, info.port)), Some((fresh.pid, fresh.port)));
@@ -1221,7 +1239,7 @@ mod tests {
 		let record = build_info_path(&state, &build);
 		std::fs::create_dir_all(record.parent().unwrap()).unwrap();
 		let started = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-		std::fs::write(&record, serde_json::to_string(&ServiceInfo { port, pid: std::process::id(), build, started, source: None }).unwrap()).unwrap();
+		std::fs::write(&record, serde_json::to_string(&ServiceInfo { port, pid: std::process::id(), build, started, source: None, nonce: String::new() }).unwrap()).unwrap();
 		state
 	}
 
@@ -1233,6 +1251,74 @@ mod tests {
 		let answer = post(&state, "/render", b"{}", false, Duration::from_secs(10)).unwrap();
 		assert_eq!(answer, serde_json::json!({ "ok": true }));
 		assert_eq!(server.join().unwrap(), [("POST /render".to_string(), true)], "the job alone, marked as sent unasked");
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A service that checks proofs as the render service does: `nonce` is its own, and a request without
+	/// the proof made from the state dir's token for its port and nonce is refused with 403 and the nonce.
+	/// Each request's proof (or none) is noted.
+	fn proving_service(state: &Path, count: usize, nonce: &'static str) -> (u16, std::thread::JoinHandle<Vec<Option<String>>>) {
+		let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let expected = token::proof(&token::ensure(&services_dir(state)).unwrap(), port, nonce);
+		let server = std::thread::spawn(move || {
+			let mut seen = Vec::new();
+			for _ in 0..count {
+				let (stream, _) = listener.accept().unwrap();
+				let request = http::read_request(&stream).unwrap();
+				let proof = request.header(token::HEADER).map(str::to_string);
+				let header = request.header(GENERATION).map(|value| format!("{GENERATION}: {value}"));
+				let (status, body) = if proof.as_deref().is_some_and(|proof| token::same(proof, &expected)) {
+					(200, r#"{"ok":true}"#.to_string())
+				} else {
+					(403, serde_json::json!({ "error": "the X-ROR-Token header is not this render service's", "nonce": nonce }).to_string())
+				};
+				let _ = http::write_response_with_header(&stream, status, "application/json", header.as_deref(), body.as_bytes());
+				seen.push(proof);
+			}
+			seen
+		});
+		(port, server)
+	}
+
+	/// A job carries the proof made for the service its record names, from the state dir's token: the
+	/// token itself is never sent, and the proof is good for that service alone.
+	#[test]
+	fn a_job_carries_the_proof_made_for_its_record() {
+		let state = std::env::temp_dir().join(format!("ror-proof-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&state);
+		let (port, server) = proving_service(&state, 1, "n1");
+		let build = service_id(&build_id(), false);
+		let started = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+		let info = ServiceInfo { port, pid: std::process::id(), build: build.clone(), started, source: None, nonce: "n1".into() };
+		std::fs::write(build_info_path(&state, &build), serde_json::to_string(&info).unwrap()).unwrap();
+		assert_eq!(post(&state, "/render", b"{}", false, Duration::from_secs(10)).unwrap(), serde_json::json!({ "ok": true }));
+		let secret = token::read(&services_dir(&state)).unwrap();
+		let seen = server.join().unwrap();
+		assert_eq!(seen, [Some(token::proof(&secret, port, "n1"))]);
+		assert!(!seen[0].as_deref().unwrap().contains(&secret));
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A record left by a killed service names a port another service listens at now: the proof made for
+	/// the record is refused there before any of the job runs, which the client takes as a stale record
+	/// (it then finds or starts its own service). A record from before tokens (no nonce) is sent no
+	/// proof, and a service that checks proofs refuses it.
+	#[test]
+	fn a_stale_records_proof_is_refused_and_taken_as_stale() {
+		let state = std::env::temp_dir().join(format!("ror-proof-stale-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&state);
+		let (port, server) = proving_service(&state, 3, "fresh");
+		let stale = ServiceInfo { port, pid: 1, build: "0.1.0-1-1".into(), started: 1, source: None, nonce: "stale".into() };
+		let log = Path::new("serve.log");
+		assert!(matches!(post_once(port, "/render", &header(&state, &stale), None, b"{}", Duration::from_secs(5), log), PostAttempt::Stale(message) if message.contains("refused the job's proof")));
+		let old = ServiceInfo { nonce: String::new(), ..stale.clone() };
+		assert_eq!(header(&state, &old), "X-ROR: 1", "no proof for a service from before tokens");
+		assert!(matches!(post_once(port, "/render", &header(&state, &old), None, b"{}", Duration::from_secs(5), log), PostAttempt::Stale(_)));
+		let fresh = ServiceInfo { nonce: "fresh".into(), ..stale };
+		assert!(matches!(post_once(port, "/render", &header(&state, &fresh), None, b"{}", Duration::from_secs(5), log), PostAttempt::Ok(_)));
+		let seen = server.join().unwrap();
+		assert_eq!(seen.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, true]);
 		let _ = std::fs::remove_dir_all(&state);
 	}
 

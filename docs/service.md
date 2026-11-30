@@ -65,7 +65,17 @@ Additional guardrails:
 
 ## HTTP API
 
-The service listens on `127.0.0.1` only. Find the active port in `<state dir>/service.json` (latest) or `<state dir>/services/<build>.json` (per build). Every request must include the header `X-ROR: 1` to block cross-site browser requests ([SECURITY.md](../SECURITY.md)). A request without it, or with a `Host` other than `127.0.0.1:<port>` or `localhost:<port>`, is answered `403` from its head alone: none of its body is read. A head (request line and headers) over 64 KiB is answered `431`.
+The service listens on `127.0.0.1` only. Find the active port and the service's `nonce` in `<state dir>/service.json` (latest) or `<state dir>/services/<build>.json` (per build). Every request must include the header `X-ROR: 1` to block cross-site browser requests, and `X-ROR-Token` to keep out other programs and accounts on the machine ([SECURITY.md](../SECURITY.md)). A request without `X-ROR: 1`, or with a `Host` other than `127.0.0.1:<port>` or `localhost:<port>`, is answered `403` from its head alone: none of its body is read. So is one without a good `X-ROR-Token`; that `403` also gives the service's `nonce`. A head (request line and headers) over 64 KiB is answered `431`.
+
+**The token.** The first service of a state dir makes `<state dir>/services/service.token` (32 random bytes as hex), readable by this account alone: on Windows its owner is this account and its only access entry is this account's; elsewhere it is `0600` in a `0700` folder. A service uses an existing token file only while that holds, and replaces one that does not. `X-ROR-Token` is the hex HMAC-SHA256 of `<port>/<nonce>`, keyed with the token file's text, so the token itself is never sent and a proof works only for the one service it was made for: a program that took a stale record's port learns nothing it could use. `ror`'s own clients send it; an older `ror` gets a `403` that says to update it. A request from another HTTP client, in Python:
+
+```python
+import hashlib, hmac, json, pathlib, urllib.request
+state = pathlib.Path(".cache"); info = json.loads((state / "service.json").read_text())
+token = (state / "services" / "service.token").read_text().strip()
+proof = hmac.new(token.encode(), f"{info['port']}/{info['nonce']}".encode(), hashlib.sha256).hexdigest()
+urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{info['port']}/health", headers={"X-ROR": "1", "X-ROR-Token": proof}))
+```
 
 | Endpoint | Behavior |
 |---|---|

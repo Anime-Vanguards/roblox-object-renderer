@@ -59,7 +59,8 @@ Instead of storing a cookie locally, `ror` supports an account broker that holds
 
 ### Local HTTP listeners and Studio bridge
 
-- **Render service:** Binds to `127.0.0.1` only and requires an `X-ROR: 1` header on every request to block browser cross-site requests; a request without it is refused before any of its body is read. Because jobs can reference arbitrary local file paths, treat any local process that can reach the port as able to read your files.
+- **Render service:** Binds to `127.0.0.1` only. Every request needs an `X-ROR: 1` header and a local `Host`, which block browser cross-site requests, and an `X-ROR-Token` proof made from this account's service token (`<state dir>/services/service.token`, readable by this account alone), which keeps out other programs and accounts that can reach the port but cannot read the file. A request without them is refused before any of its body is read. The proof is an HMAC of the service's port and nonce, so it is good for that one service and the token itself is never sent ([docs/service.md](docs/service.md#http-api)). Jobs can reference arbitrary local file paths, so a program running as your own account, which can read the token, can still read your files through the service, as it can directly.
+- **rur's render service:** `ror` sends rur's service the same kind of proof, made from rur's token in rur's state dir.
 - **Studio MCP bridge:** Configured via `ROR_STUDIO_MCP`. Because the bridge can execute arbitrary Luau inside your open Roblox Studio, bind it to `localhost` only.
 
 ### Accidental leaks

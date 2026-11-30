@@ -39,6 +39,8 @@ from pathlib import Path
 import psutil
 import win32pdh
 
+from service_token import headers
+
 MAIN = Path(__file__).resolve().parents[1]
 STATE = Path(os.environ.get("ROR_STATE_DIR") or MAIN / ".cache")
 OUT = Path(os.environ.get("ROR_PERF_OUT") or MAIN / "out" / "perf")
@@ -141,7 +143,7 @@ def shutdown_service(exe):
 	if not info:
 		return
 	try:
-		req = urllib.request.Request(f"http://127.0.0.1:{info['port']}/shutdown", data=b"{}", method="POST", headers={"X-ROR": "1"})
+		req = urllib.request.Request(f"http://127.0.0.1:{info['port']}/shutdown", data=b"{}", method="POST", headers=headers(STATE, info))
 		urllib.request.urlopen(req, timeout=5).read()
 	except Exception:
 		pass

@@ -73,7 +73,7 @@ fn cli_passes_playback_by_path_and_falls_back_in_process_on_service_refusal() {
 	let binary = Path::new(env!("CARGO_BIN_EXE_ror"));
 	let build = build_id_for(binary);
 	let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-	let info = ServiceInfo { port, pid: std::process::id(), build: build.clone(), started, source: Some(binary.display().to_string()) };
+	let info = ServiceInfo { port, pid: std::process::id(), build: build.clone(), started, source: Some(binary.display().to_string()), nonce: String::new() };
 	let record = build_info_path(&state, &build);
 	std::fs::create_dir_all(record.parent().unwrap()).unwrap();
 	std::fs::write(&record, serde_json::to_vec(&info).unwrap()).unwrap();

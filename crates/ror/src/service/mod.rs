@@ -8,7 +8,8 @@
 //! `<state dir>/services/<build>.json` and, as the latest service, `<state dir>/service.json`;
 //! [`client`] finds the service of its own build, starts it when missing, and sends jobs. Builds
 //! sharing a state dir (several checkouts) keep a service each; a rebuild of the same checkout
-//! replaces its predecessor's. Requests need an `X-ROR: 1` header.
+//! replaces its predecessor's. Requests need an `X-ROR: 1` header, a local Host and an `X-ROR-Token`
+//! made for the service from this account's token ([`token`]), all told from the request's head.
 //!
 //! - `GET /health`: version, pid, uptime, job counters, cache sizes
 //! - `POST /render`: a [`Job`](crate::job::Job) → its [`JobResult`](crate::job::JobResult)
@@ -26,6 +27,7 @@
 
 pub mod client;
 pub mod http;
+pub mod token;
 mod warm;
 
 use std::collections::VecDeque;
@@ -82,6 +84,10 @@ pub struct ServiceInfo {
 	/// executable replaces this service.
 	#[serde(default)]
 	pub source: Option<String>,
+	/// What a request's [`token::proof`] is made for, with the port (none in the record of a service
+	/// from before tokens).
+	#[serde(default)]
+	pub nonce: String,
 }
 
 /// The latest service started for this state dir (for HTTP clients that just want a port).
@@ -213,6 +219,9 @@ struct State {
 	idle: Duration,
 	/// A dormant copy took over: this one exits once its last request is a moment past
 	handed_over: AtomicBool,
+	/// What a request's proof is made for, with the port ([`token`]), and the proof expected
+	nonce: String,
+	proof: String,
 }
 
 /// What lives on one device: dropped whole when the service goes dormant.
@@ -426,6 +435,11 @@ fn remember_gpu(state_dir: &Path, adapter: &wgpu::AdapterInfo) {
 pub fn serve(options: ServeOptions) -> Result<()> {
 	let listener = TcpListener::bind(("127.0.0.1", 0)).context("binding the service port")?;
 	let port = listener.local_addr()?.port();
+	// (a service whose token cannot be kept private does not start: its clients draw in their own process)
+	let secret = token::ensure(&services_dir(&options.state_dir)).map_err(anyhow::Error::msg)?;
+	let nonce = token::nonce().map_err(anyhow::Error::msg)?;
+	let proof = token::proof(&secret, port, &nonce);
+	drop(secret);
 	let starting = Instant::now();
 	let adapter = GpuAdapter::find()?;
 	let adapter_info = adapter.adapter.get_info();
@@ -464,6 +478,8 @@ pub fn serve(options: ServeOptions) -> Result<()> {
 		source: options.source.clone(),
 		idle: options.idle,
 		handed_over: AtomicBool::new(false),
+		nonce: nonce.clone(),
+		proof,
 	});
 	// the device the client's first job draws on (a dormant copy makes it for its first job), on a thread
 	// of its own: memory a thread allocated and another freed goes back only when the allocating thread
@@ -471,7 +487,7 @@ pub fn serve(options: ServeOptions) -> Result<()> {
 	if !options.dormant {
 		std::thread::scope(|scope| scope.spawn(|| state.awake().map(drop)).join()).map_err(|_| anyhow::anyhow!("making the GPU device panicked"))??;
 	}
-	let info = ServiceInfo { port, pid: std::process::id(), build: state.build.clone(), started: started_at(), source: options.source.clone() };
+	let info = ServiceInfo { port, pid: std::process::id(), build: state.build.clone(), started: started_at(), source: options.source.clone(), nonce };
 	let mut successor = Successor::watching(options.source.clone(), &options.state_dir);
 	let mut info_files = vec![build_info_path(&options.state_dir, &info.build)];
 	// Avoid clobbering `service.json` when a legacy `+offline` successor is already superseded by a live unified service.
@@ -1050,6 +1066,24 @@ fn handle(state: &State, stream: &TcpStream) -> Result<()> {
 	handle_with_limit(state, stream, http::MAX_BODY)
 }
 
+/// Why a request is refused from its head, if it is: a web page's (no `X-ROR: 1`, which a page cannot
+/// send unasked, or a Host that is not this machine's), or one without this service's proof of the
+/// account's token ([`token`]: another program's or account's, which can reach the port but not read
+/// the token). That refusal gives the service's nonce, so that a client that has none from a record
+/// can make its proof.
+fn refusal(state: &State, head: &http::Head) -> Option<serde_json::Value> {
+	let local_host = head.header("host").is_some_and(|host| host.starts_with("127.0.0.1:") || host.starts_with("localhost:"));
+	if head.header("x-ror") != Some("1") || !local_host {
+		return Some(serde_json::json!({ "error": "requests need the X-ROR: 1 header and a local Host" }));
+	}
+	let error = match head.header(token::HEADER) {
+		Some(proof) if token::same(proof, &state.proof) => return None,
+		Some(_) => "the X-ROR-Token header is not this render service's: it was made with another token, or for another service",
+		None => "requests need an X-ROR-Token header made from this account's service token (docs/service.md): a ror older than its render service sends none, so update it",
+	};
+	Some(serde_json::json!({ "error": error, "nonce": state.nonce }))
+}
+
 fn handle_with_limit(state: &State, stream: &TcpStream, limit: usize) -> Result<()> {
 	let head = match http::read_head(stream) {
 		Ok(head) => head,
@@ -1063,10 +1097,9 @@ fn handle_with_limit(state: &State, stream: &TcpStream, limit: usize) -> Result<
 	};
 	// who sent it is told from the head: the body of a request refused here is never read (a web page's
 	// plain POST, which cannot carry X-ROR, had the service take in up to MAX_BODY before its refusal)
-	let local_host = head.header("host").is_some_and(|host| host.starts_with("127.0.0.1:") || host.starts_with("localhost:"));
-	if head.header("x-ror") != Some("1") || !local_host {
-		eprintln!("ror: refused {} {} (403): requests need the X-ROR: 1 header and a local Host", head.method, head.path);
-		return http::write_response_and_close(stream, 403, "application/json", br#"{"error":"requests need the X-ROR: 1 header and a local Host"}"#);
+	if let Some(refusal) = refusal(state, &head) {
+		eprintln!("ror: refused {} {} (403): {}", head.method, head.path, refusal["error"].as_str().unwrap_or_default());
+		return http::write_response_and_close(stream, 403, "application/json", refusal.to_string().as_bytes());
 	}
 	let request = match head.read_body(limit) {
 		Ok(request) => request,
@@ -1361,6 +1394,10 @@ fn counted(state: &State, offline: bool, run: impl FnOnce(&Renderer) -> Result<s
 mod tests {
 	use super::*;
 
+	/// What every test service's requests must prove ([`token`]): its nonce and the proof expected.
+	const TEST_NONCE: &str = "test";
+	const TEST_PROOF: &str = "test-proof";
+
 	/// One request answered on a thread of its own as the service answers a job: the job says `notes`
 	/// and reads its caller's ROR_MEMORY_WAIT (the thread's result), then the answer goes.
 	fn serve_once(notes: &'static [&'static str]) -> (u16, std::thread::JoinHandle<Option<String>>) {
@@ -1454,6 +1491,8 @@ mod tests {
 			source: None,
 			idle: Duration::from_secs(60),
 			handed_over: AtomicBool::new(false),
+			nonce: TEST_NONCE.into(),
+			proof: TEST_PROOF.into(),
 		});
 
 		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1475,7 +1514,7 @@ mod tests {
 			"views": [{ "name": "front", "width": 32, "height": 32, "msaa": 1, "bloom": false, "background": { "color": [0.0, 0.0, 0.0] } }],
 			"noPng": true,
 		});
-		let (status, body) = http::request_as(port, "POST", "/render", "X-ROR: 1\r\nX-ROR-Offline: 1", missing_job.to_string().as_bytes(), client::RENDER_TIMEOUT).unwrap();
+		let (status, body) = http::request_as(port, "POST", "/render", "X-ROR: 1\r\nX-ROR-Token: test-proof\r\nX-ROR-Offline: 1", missing_job.to_string().as_bytes(), client::RENDER_TIMEOUT).unwrap();
 		assert_eq!(status, 400, "uncached asset under X-ROR-Offline must fail: {}", String::from_utf8_lossy(&body));
 		assert!(String::from_utf8_lossy(&body).to_ascii_lowercase().contains("offline"), "error should mention offline: {}", String::from_utf8_lossy(&body));
 
@@ -1485,13 +1524,13 @@ mod tests {
 			"views": [{ "name": "front", "width": 32, "height": 32, "msaa": 1, "bloom": false, "background": { "color": [0.0, 0.0, 0.0] } }],
 			"noPng": true,
 		});
-		let (status, body) = http::request_as(port, "POST", "/render", "X-ROR: 1", local_job.to_string().as_bytes(), client::RENDER_TIMEOUT).unwrap();
+		let (status, body) = http::request_as(port, "POST", "/render", "X-ROR: 1\r\nX-ROR-Token: test-proof", local_job.to_string().as_bytes(), client::RENDER_TIMEOUT).unwrap();
 		assert_eq!(status, 200, "old-client online render failed: {}", String::from_utf8_lossy(&body));
 		let first: serde_json::Value = serde_json::from_slice(&body).unwrap();
 		assert_eq!(first["timings"]["sceneCached"], false);
 
 		// 3. Offline request on the same local scene hits the exact same SceneCache and Renderer.
-		let (status, body) = http::request_as(port, "POST", "/render", "X-ROR: 1\r\nX-ROR-Offline: 1", local_job.to_string().as_bytes(), client::RENDER_TIMEOUT).unwrap();
+		let (status, body) = http::request_as(port, "POST", "/render", "X-ROR: 1\r\nX-ROR-Token: test-proof\r\nX-ROR-Offline: 1", local_job.to_string().as_bytes(), client::RENDER_TIMEOUT).unwrap();
 		assert_eq!(status, 200, "offline render failed: {}", String::from_utf8_lossy(&body));
 		let second: serde_json::Value = serde_json::from_slice(&body).unwrap();
 		assert_eq!(second["timings"]["sceneCached"], true, "online and offline must share SceneCache: {second}");
@@ -1617,6 +1656,8 @@ mod tests {
 			source: None,
 			idle: Duration::from_secs(60),
 			handed_over: AtomicBool::new(false),
+			nonce: TEST_NONCE.into(),
+			proof: TEST_PROOF.into(),
 		});
 		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
 		let port = listener.local_addr().unwrap().port();
@@ -1629,7 +1670,7 @@ mod tests {
 		});
 		// a batch of no jobs: taken or refused without a GPU device
 		let batch = br#"{"jobs":[]}"#;
-		let unasked = format!("X-ROR: 1\r\n{UNASKED}: 1");
+		let unasked = format!("X-ROR: 1\r\nX-ROR-Token: test-proof\r\n{UNASKED}: 1");
 		let send = |header: &str, route: &str, body: &[u8]| {
 			let (status, answer) = http::request_as(port, "POST", route, header, body, Duration::from_secs(20)).unwrap();
 			(status, serde_json::from_slice::<serde_json::Value>(&answer).unwrap())
@@ -1639,7 +1680,7 @@ mod tests {
 		// refused before it is read: what follows the header need not even be a job
 		let (status, refusal) = send(&unasked, "/render", b"not a job");
 		assert_eq!((status, &refusal["leaving"]), (503, &serde_json::Value::Bool(true)), "{refusal}");
-		assert_eq!(send("X-ROR: 1", "/batch", batch), (200, serde_json::json!({ "results": [] })), "a job asked for is taken by a service that is leaving");
+		assert_eq!(send("X-ROR: 1\r\nX-ROR-Token: test-proof", "/batch", batch), (200, serde_json::json!({ "results": [] })), "a job asked for is taken by a service that is leaving");
 		state.shutting_down.store(false, Ordering::SeqCst);
 		assert_eq!(send(&unasked, "/batch", batch), (200, serde_json::json!({ "results": [] })), "a service that stays takes a job sent unasked");
 		server.join().unwrap();
@@ -1725,6 +1766,8 @@ mod tests {
 			source: None,
 			idle: Duration::from_secs(60),
 			handed_over: AtomicBool::new(false),
+			nonce: TEST_NONCE.into(),
+			proof: TEST_PROOF.into(),
 		})
 	}
 
@@ -1780,7 +1823,7 @@ mod tests {
 			})
 			.collect();
 		let body = serde_json::json!({ "jobs": jobs }).to_string();
-		let (status, answer) = http::request_as(port, "POST", "/batch", "X-ROR: 1\r\nX-ROR-Offline: 1", body.as_bytes(), client::RENDER_TIMEOUT).unwrap();
+		let (status, answer) = http::request_as(port, "POST", "/batch", "X-ROR: 1\r\nX-ROR-Token: test-proof\r\nX-ROR-Offline: 1", body.as_bytes(), client::RENDER_TIMEOUT).unwrap();
 		over.store(true, Ordering::SeqCst);
 		let (most_jobs, most_threads) = watching.join().unwrap();
 		accepting.join().unwrap();
@@ -1911,7 +1954,7 @@ mod tests {
 		});
 		let body = vec![b'{'; 1 << 16];
 		for _ in 0..3 {
-			let (status, answer) = http::request_hearing(port, "POST", "/render", "X-ROR: 1", &body, Duration::from_secs(10), &mut |_| {}).expect("the refusal is read");
+			let (status, answer) = http::request_hearing(port, "POST", "/render", "X-ROR: 1\r\nX-ROR-Token: test-proof", &body, Duration::from_secs(10), &mut |_| {}).expect("the refusal is read");
 			let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
 			assert_eq!((status, &answer["busy"]), (503, &serde_json::Value::Bool(true)), "{answer}");
 		}
@@ -1938,8 +1981,8 @@ mod tests {
 		});
 		let send = |generation: Option<String>, route: &str, body: &[u8]| {
 			let header = match generation {
-				Some(generation) => format!("X-ROR: 1\r\n{GENERATION}: {generation}"),
-				None => "X-ROR: 1".to_string(),
+				Some(generation) => format!("X-ROR: 1\r\nX-ROR-Token: test-proof\r\n{GENERATION}: {generation}"),
+				None => "X-ROR: 1\r\nX-ROR-Token: test-proof".to_string(),
 			};
 			let (status, answer) = http::request_as(port, "POST", route, &header, body, Duration::from_secs(20)).unwrap();
 			(status, serde_json::from_slice::<serde_json::Value>(&answer).unwrap())
@@ -1955,7 +1998,7 @@ mod tests {
 		assert_eq!(send(Some(mine), "/batch", batch), (200, serde_json::json!({ "results": [] })), "the service meant takes the job");
 		assert_eq!(send(None, "/batch", batch), (200, serde_json::json!({ "results": [] })), "a job that names no service is taken");
 		// what asks about the service is answered whatever it names
-		let (status, _) = http::request_as(port, "GET", "/health", &format!("X-ROR: 1\r\n{GENERATION}: other"), b"", Duration::from_secs(20)).unwrap();
+		let (status, _) = http::request_as(port, "GET", "/health", &format!("X-ROR: 1\r\nX-ROR-Token: test-proof\r\n{GENERATION}: other"), b"", Duration::from_secs(20)).unwrap();
 		assert_eq!(status, 200);
 		server.join().unwrap();
 		assert_eq!(state.wakes.load(Ordering::SeqCst), 0);
@@ -1996,7 +2039,7 @@ mod tests {
 		};
 		let huge = 400usize << 20;
 		let page = format!("POST /render HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://page.example\r\nSec-Fetch-Site: cross-site\r\nContent-Type: text/plain\r\nContent-Length: {huge}\r\n\r\n");
-		let rebound = format!("POST /render HTTP/1.1\r\nHost: rebound.example:{port}\r\nX-ROR: 1\r\nContent-Length: {huge}\r\n\r\n");
+		let rebound = format!("POST /render HTTP/1.1\r\nHost: rebound.example:{port}\r\nX-ROR: 1\r\nX-ROR-Token: test-proof\r\nContent-Length: {huge}\r\n\r\n");
 		let over = format!("POST /video HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n", http::MAX_BODY + 1);
 		for (what, head) in [("a web page's POST", &page), ("a job for another host", &rebound), ("a stranger's body over the limit", &over)] {
 			let (status, answer) = send_head(head);
@@ -2006,15 +2049,69 @@ mod tests {
 		let (status, answer) = send_head(&format!("POST /{} HTTP/1.1", "a".repeat(http::MAX_HEAD + 1024)));
 		assert_eq!(status, 431, "{answer:?}");
 		let padding: String = (0..70).map(|index| format!("X-Pad-{index}: {}\r\n", "b".repeat(1000))).collect();
-		let (status, answer) = send_head(&format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ROR: 1\r\n{padding}\r\n"));
+		let (status, answer) = send_head(&format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ROR: 1\r\nX-ROR-Token: test-proof\r\n{padding}\r\n"));
 		assert_eq!(status, 431, "{answer:?}");
 		// a job nested past serde_json's recursion limit is an error, not a stack overflow
 		let nested = format!(r#"{{"input":"x","playback":{{"actions":[{{"at":0,"target":"x","set":{{"Transparency":{}{}}}}}]}}}}"#, "[".repeat(100_000), "]".repeat(100_000));
-		let (status, body) = http::request_as(port, "POST", "/render", "X-ROR: 1", nested.as_bytes(), Duration::from_secs(20)).unwrap();
+		let (status, body) = http::request_as(port, "POST", "/render", "X-ROR: 1\r\nX-ROR-Token: test-proof", nested.as_bytes(), Duration::from_secs(20)).unwrap();
 		assert_eq!(status, 500, "{}", String::from_utf8_lossy(&body));
 		assert!(String::from_utf8_lossy(&body).contains("recursion limit exceeded"), "{}", String::from_utf8_lossy(&body));
-		let (status, _) = http::request_as(port, "GET", "/health", "X-ROR: 1", b"", Duration::from_secs(20)).unwrap();
+		let (status, _) = http::request_as(port, "GET", "/health", "X-ROR: 1\r\nX-ROR-Token: test-proof", b"", Duration::from_secs(20)).unwrap();
 		assert_eq!(status, 200, "the service answers on");
+		server.join().unwrap();
+		assert_eq!((state.running.load(Ordering::SeqCst), state.done.load(Ordering::SeqCst), state.wakes.load(Ordering::SeqCst)), (0, 0, 0), "nothing of a refused request ran");
+		drop(state);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A request needs the service's proof of this account's token ([`token`]), told from its head: one
+	/// without it (a client older than its service) or with another (made with another token, or for
+	/// another service) is refused before any of its body is read, here a job of 400 MiB that never
+	/// comes, with the service's nonce; a web page's is refused as before, the proof notwithstanding,
+	/// and without the nonce. With the proof, it is answered.
+	#[test]
+	fn a_request_needs_the_services_proof_told_from_its_head() {
+		let dir = std::env::temp_dir().join(format!("ror-service-proof-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let state = dormant_state(&dir, "test-proof");
+		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let server_state = state.clone();
+		let server = std::thread::spawn(move || {
+			for _ in 0..5 {
+				let (stream, _) = listener.accept().unwrap();
+				answer(&server_state, &stream);
+			}
+		});
+		let send_head = |head: &str| -> (u16, serde_json::Value) {
+			let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+			stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+			let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+			let mut answer = Vec::new();
+			let _ = std::io::Read::read_to_end(&mut stream, &mut answer);
+			let answer = String::from_utf8_lossy(&answer).into_owned();
+			let status = answer.split_whitespace().nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
+			(status, answer.split_once("\r\n\r\n").and_then(|(_, body)| serde_json::from_str(body).ok()).unwrap_or_default())
+		};
+		let huge = 400usize << 20;
+		let job = |proof: &str| format!("POST /render HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ROR: 1\r\n{proof}Content-Type: application/json\r\nContent-Length: {huge}\r\n\r\n");
+		let (status, answer) = send_head(&job(""));
+		assert_eq!(status, 403, "{answer}");
+		assert!(answer["error"].as_str().unwrap().contains("so update it"), "{answer}");
+		assert_eq!(answer["nonce"], TEST_NONCE);
+		for wrong in [token::proof(&"ab".repeat(32), port, TEST_NONCE), "test-proo".to_string()] {
+			let (status, answer) = send_head(&job(&format!("{}: {wrong}\r\n", token::HEADER)));
+			assert_eq!(status, 403, "{answer}");
+			assert!(answer["error"].as_str().unwrap().contains("not this render service's"), "{answer}");
+		}
+		let page = format!("POST /render HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://page.example\r\n{}: {TEST_PROOF}\r\nContent-Type: text/plain\r\nContent-Length: {huge}\r\n\r\n", token::HEADER);
+		let (status, answer) = send_head(&page);
+		assert_eq!(status, 403, "{answer}");
+		assert!(answer.get("nonce").is_none(), "a page learns nothing: {answer}");
+		let (status, answer) = send_head(&format!("GET /health HTTP/1.1\r\nHost: localhost:{port}\r\nX-ROR: 1\r\n{}: {TEST_PROOF}\r\n\r\n", token::HEADER));
+		assert_eq!(status, 200, "{answer}");
+		assert_eq!(answer["build"], "test-proof");
 		server.join().unwrap();
 		assert_eq!((state.running.load(Ordering::SeqCst), state.done.load(Ordering::SeqCst), state.wakes.load(Ordering::SeqCst)), (0, 0, 0), "nothing of a refused request ran");
 		drop(state);
@@ -2057,13 +2154,13 @@ mod tests {
 	fn what_a_job_says_reaches_its_client_ahead_of_the_answer() {
 		// a job waiting for memory said so only to serve.log, while its caller saw nothing for minutes
 		let (port, server) = serve_once(&["render of a waits for memory: ...", "render of a starts after 3.0 s in the queue"]);
-		let (answer, heard) = send(port, "X-ROR: 1\r\nX-ROR-Notes: 1\r\nX-ROR-Setting: ROR_MEMORY_WAIT=5\r\nX-ROR-Setting: PATH=x", Duration::from_secs(10));
+		let (answer, heard) = send(port, "X-ROR: 1\r\nX-ROR-Token: test-proof\r\nX-ROR-Notes: 1\r\nX-ROR-Setting: ROR_MEMORY_WAIT=5\r\nX-ROR-Setting: PATH=x", Duration::from_secs(10));
 		assert_eq!(answer.unwrap(), (200, br#"{"ok":true}"#.to_vec()));
 		assert_eq!(heard, ["render of a waits for memory: ...", "render of a starts after 3.0 s in the queue"]);
 		// the client's settings are its job's (only those a caller may give)
 		assert_eq!(server.join().unwrap().as_deref(), Some("5"));
 		// a client that asks for no notes, or a job that says nothing, gets the plain answer
-		for (notes, header) in [(&["unheard"][..], "X-ROR: 1"), (&[][..], "X-ROR: 1\r\nX-ROR-Notes: 1")] {
+		for (notes, header) in [(&["unheard"][..], "X-ROR: 1\r\nX-ROR-Token: test-proof"), (&[][..], "X-ROR: 1\r\nX-ROR-Token: test-proof\r\nX-ROR-Notes: 1")] {
 			let (port, server) = serve_once(notes);
 			let (answer, heard) = send(port, header, Duration::from_secs(10));
 			assert_eq!(answer.unwrap(), (200, br#"{"ok":true}"#.to_vec()));
@@ -2085,11 +2182,11 @@ mod tests {
 			http::read_request(&stream).unwrap();
 			std::thread::sleep(Duration::from_millis(1500));
 		});
-		assert!(matches!(send(port, "X-ROR: 1", Duration::from_secs(10)).0, Err(http::Unanswered::Closed(_))));
-		assert!(matches!(send(port, "X-ROR: 1", Duration::from_millis(300)).0, Err(http::Unanswered::TimedOut)));
+		assert!(matches!(send(port, "X-ROR: 1\r\nX-ROR-Token: test-proof", Duration::from_secs(10)).0, Err(http::Unanswered::Closed(_))));
+		assert!(matches!(send(port, "X-ROR: 1\r\nX-ROR-Token: test-proof", Duration::from_millis(300)).0, Err(http::Unanswered::TimedOut)));
 		server.join().unwrap();
 		// nothing listening: not sent, which may be sent again
-		assert!(matches!(send(port, "X-ROR: 1", Duration::from_secs(1)).0, Err(http::Unanswered::NotSent(_))));
+		assert!(matches!(send(port, "X-ROR: 1\r\nX-ROR-Token: test-proof", Duration::from_secs(1)).0, Err(http::Unanswered::NotSent(_))));
 	}
 
 	#[test]
@@ -2098,7 +2195,7 @@ mod tests {
 		let port = listener.local_addr().unwrap().port();
 		let client = std::thread::spawn(move || {
 			let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-			std::io::Write::write_all(&mut stream, b"POST /render HTTP/1.1\r\nHost: 127.0.0.1\r\nX-ROR: 1\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+			std::io::Write::write_all(&mut stream, b"POST /render HTTP/1.1\r\nHost: 127.0.0.1\r\nX-ROR: 1\r\nX-ROR-Token: test-proof\r\nContent-Length: 2\r\n\r\n{}").unwrap();
 			std::thread::sleep(Duration::from_millis(300));
 		});
 		let (stream, _) = listener.accept().unwrap();
@@ -2148,6 +2245,8 @@ mod tests {
 			source: None,
 			idle: Duration::from_secs(60),
 			handed_over: AtomicBool::new(false),
+			nonce: TEST_NONCE.into(),
+			proof: TEST_PROOF.into(),
 		});
 		let plain_request = http::Request { method: "POST".into(), path: "/render".into(), headers: vec![("x-ror".into(), "1".into())], body: Vec::new() };
 		let offline = request_offline(&state, &plain_request);
@@ -2180,7 +2279,7 @@ mod tests {
 				let _ = http::write_response(&stream, 200, "application/json", body);
 			}
 		});
-		let info = ServiceInfo { port, pid: std::process::id(), build: "0.1.0-1-2".into(), started: unix_now(), source: None };
+		let info = ServiceInfo { port, pid: std::process::id(), build: "0.1.0-1-2".into(), started: unix_now(), source: None, nonce: String::new() };
 		std::fs::write(build_info_path(&state_dir, &info.build), serde_json::to_string(&info).unwrap()).unwrap();
 
 		assert!(legacy_offline_superseded(&state_dir, "0.1.0-1-2+offline"), "live unified service must supersede legacy +offline");
@@ -2215,12 +2314,12 @@ mod tests {
 		let mut payload = vec![b'x'; large_len];
 		payload[0] = b'a';
 		payload[large_len - 1] = b'z';
-		let (status, body) = http::request_hearing(port, "POST", "/video", "X-ROR: 1", &payload, Duration::from_secs(30), &mut |_| {}).expect("65 MiB request must succeed");
+		let (status, body) = http::request_hearing(port, "POST", "/video", "X-ROR: 1\r\nX-ROR-Token: test-proof", &payload, Duration::from_secs(30), &mut |_| {}).expect("65 MiB request must succeed");
 		assert_eq!(status, 200);
 		assert_eq!(body, br#"{"ok":true}"#);
 
 		let big_rejected = vec![b'y'; 4 << 20];
-		let (status, body) = http::request_hearing(port, "POST", "/video", "X-ROR: 1", &big_rejected, Duration::from_secs(10), &mut |_| {}).expect("client must read early refusal response");
+		let (status, body) = http::request_hearing(port, "POST", "/video", "X-ROR: 1\r\nX-ROR-Token: test-proof", &big_rejected, Duration::from_secs(10), &mut |_| {}).expect("client must read early refusal response");
 		assert_eq!(status, 413);
 		assert!(String::from_utf8_lossy(&body).contains("refused for test"), "{}", String::from_utf8_lossy(&body));
 		server.join().unwrap();
@@ -2274,6 +2373,8 @@ mod tests {
 			source: None,
 			idle: Duration::from_secs(60),
 			handed_over: AtomicBool::new(false),
+			nonce: TEST_NONCE.into(),
+			proof: TEST_PROOF.into(),
 		});
 
 		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -2299,7 +2400,7 @@ mod tests {
 			"views": [{ "name": "front", "width": 32, "height": 32, "msaa": 1, "bloom": false, "background": { "color": [0.0, 0.0, 0.0] } }],
 			"noPng": true,
 		});
-		let (status, body) = http::request_as(port, "POST", "/render", "X-ROR: 1\r\nX-ROR-Offline: 1", render_hidden.to_string().as_bytes(), client::RENDER_TIMEOUT).unwrap();
+		let (status, body) = http::request_as(port, "POST", "/render", "X-ROR: 1\r\nX-ROR-Token: test-proof\r\nX-ROR-Offline: 1", render_hidden.to_string().as_bytes(), client::RENDER_TIMEOUT).unwrap();
 		assert_eq!(status, 200, "render with playbackFile failed: {}", String::from_utf8_lossy(&body));
 		let hidden: serde_json::Value = serde_json::from_slice(&body).unwrap();
 		assert_eq!(hidden["parts"], 0, "at t=0.5 from playbackFile, block must be hidden: {hidden}");
@@ -2312,7 +2413,7 @@ mod tests {
 			"views": [{ "name": "front", "width": 32, "height": 32, "msaa": 1, "bloom": false, "background": { "color": [0.0, 0.0, 0.0] } }],
 			"noPng": true,
 		});
-		let (status, body) = http::request_as(port, "POST", "/render", "X-ROR: 1\r\nX-ROR-Offline: 1", render_visible.to_string().as_bytes(), client::RENDER_TIMEOUT).unwrap();
+		let (status, body) = http::request_as(port, "POST", "/render", "X-ROR: 1\r\nX-ROR-Token: test-proof\r\nX-ROR-Offline: 1", render_visible.to_string().as_bytes(), client::RENDER_TIMEOUT).unwrap();
 		assert_eq!(status, 200, "render with playbackTime override failed: {}", String::from_utf8_lossy(&body));
 		let visible: serde_json::Value = serde_json::from_slice(&body).unwrap();
 		assert_eq!(visible["parts"], 1, "at overridden t=0.0, block must be visible: {visible}");
@@ -2329,7 +2430,7 @@ mod tests {
 			"format": "png",
 			"sheet": 0,
 		});
-		let (status, body) = http::request_as(port, "POST", "/video", "X-ROR: 1\r\nX-ROR-Offline: 1", video_job.to_string().as_bytes(), client::RENDER_TIMEOUT).unwrap();
+		let (status, body) = http::request_as(port, "POST", "/video", "X-ROR: 1\r\nX-ROR-Token: test-proof\r\nX-ROR-Offline: 1", video_job.to_string().as_bytes(), client::RENDER_TIMEOUT).unwrap();
 		assert_eq!(status, 200, "video with playbackFile failed: {}", String::from_utf8_lossy(&body));
 		let video: serde_json::Value = serde_json::from_slice(&body).unwrap();
 		assert_eq!(video["frames"], 2);
@@ -2338,7 +2439,7 @@ mod tests {
 		// 4. An over-limit request body well above Windows' TCP socket buffers (16 MiB against a
 		//    64 KiB server limit) must still return HTTP 413 with a clear refusal naming `playbackFile`.
 		let oversized = vec![b'a'; 16 * 1024 * 1024];
-		let (status, body) = http::request_hearing(port, "POST", "/video", "X-ROR: 1", &oversized, Duration::from_secs(15), &mut |_| {}).expect("client must read 413 refusal even for 16 MiB body");
+		let (status, body) = http::request_hearing(port, "POST", "/video", "X-ROR: 1\r\nX-ROR-Token: test-proof", &oversized, Duration::from_secs(15), &mut |_| {}).expect("client must read 413 refusal even for 16 MiB body");
 		assert_eq!(status, 413, "expected 413 Payload Too Large, got {status}: {}", String::from_utf8_lossy(&body));
 		let refusal: serde_json::Value = serde_json::from_slice(&body).unwrap();
 		let error = refusal["error"].as_str().unwrap_or("");
@@ -2352,7 +2453,7 @@ mod tests {
 			let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
 			stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
 			stream.set_nodelay(true).unwrap();
-			let head = format!("POST /video HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ROR: 1\r\nContent-Type: application/json\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
+			let head = format!("POST /video HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ROR: 1\r\nX-ROR-Token: test-proof\r\nContent-Type: application/json\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
 			stream.write_all(head.as_bytes()).unwrap();
 			let chunk = vec![b'b'; 64 * 1024];
 			let chunks = total / chunk.len();
@@ -2436,6 +2537,8 @@ mod tests {
 			source: None,
 			idle: Duration::from_secs(600),
 			handed_over: AtomicBool::new(false),
+			nonce: TEST_NONCE.into(),
+			proof: TEST_PROOF.into(),
 		});
 		let awake = state.awake().unwrap();
 		assert_eq!(state.wakes.load(Ordering::SeqCst), 1);
@@ -2494,6 +2597,8 @@ mod tests {
 			source: None,
 			idle: Duration::from_secs(60),
 			handed_over: AtomicBool::new(false),
+			nonce: TEST_NONCE.into(),
+			proof: TEST_PROOF.into(),
 		});
 		let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
 		let port = listener.local_addr().unwrap().port();
@@ -2504,7 +2609,7 @@ mod tests {
 				handle(&server_state, &stream).unwrap();
 			}
 		});
-		let stale_header = format!("X-ROR: 1\r\n{GENERATION}: wrong-build-0-0");
+		let stale_header = format!("X-ROR: 1\r\nX-ROR-Token: test-proof\r\n{GENERATION}: wrong-build-0-0");
 		let (status, body) = http::request_as(port, "POST", "/shutdown", &stale_header, b"{}", Duration::from_secs(5)).unwrap();
 		assert_eq!(status, 409, "stale shutdown must be refused: {}", String::from_utf8_lossy(&body));
 		let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -2512,7 +2617,7 @@ mod tests {
 		assert!(!state.shutting_down.load(Ordering::SeqCst), "stale shutdown must not stop this service");
 
 		let mine = generation_of(&state.build, std::process::id(), started_at());
-		let good_header = format!("X-ROR: 1\r\n{GENERATION}: {mine}");
+		let good_header = format!("X-ROR: 1\r\nX-ROR-Token: test-proof\r\n{GENERATION}: {mine}");
 		let (status, _) = http::request_as(port, "POST", "/shutdown", &good_header, b"{}", Duration::from_secs(5)).unwrap();
 		assert_eq!(status, 200);
 		assert!(state.shutting_down.load(Ordering::SeqCst));

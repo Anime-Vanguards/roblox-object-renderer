@@ -304,7 +304,7 @@ pub enum Unanswered {
 
 /// A request to the local service whose answer may carry notes ([`NOTES`]): each is given to `hear` as
 /// it comes, and the answer's status and body returned. `header` is the request's own header lines
-/// (`X-ROR: 1` and what goes with it).
+/// (`X-ROR: 1`, the service's proof, and what goes with them).
 pub fn request_hearing(port: u16, method: &str, path: &str, header: &str, body: &[u8], timeout: Duration, hear: &mut dyn FnMut(&str)) -> std::result::Result<(u16, Vec<u8>), Unanswered> {
 	request_hearing_tagged(port, method, path, header, body, timeout, hear).map(|(status, _, body)| (status, body))
 }
@@ -422,12 +422,8 @@ fn answer_body(reader: &mut impl Read, length: Option<usize>) -> std::io::Result
 	}
 }
 
-/// A request to the local service; returns the status and body.
-pub fn request(port: u16, method: &str, path: &str, body: &[u8], timeout: Duration) -> Result<(u16, Vec<u8>)> {
-	request_as(port, method, path, "X-ROR: 1", body, timeout)
-}
-
-/// A request to a local service that wants `header` (`X-ROR: 1` for ror's, `X-RUR: 1` for rur's).
+/// A request to a local service that wants `header` (`X-ROR: 1` and the proof of ror's token for
+/// ror's, client::header; `X-RUR: 1` and the proof of rur's for rur's, render/rur.rs).
 pub fn request_as(port: u16, method: &str, path: &str, header: &str, body: &[u8], timeout: Duration) -> Result<(u16, Vec<u8>)> {
 	request_typed(port, method, path, header, body, timeout).map(|(status, _, body)| (status, body))
 }

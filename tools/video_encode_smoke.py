@@ -14,6 +14,8 @@ import subprocess
 import time
 import urllib.request
 
+from service_token import headers
+
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 parser = argparse.ArgumentParser(description=__doc__)
@@ -141,7 +143,7 @@ with (args.out / "service.log").open("wb") as log:
         if info is None or info["pid"] != process.pid:
             raise RuntimeError("Owned service did not start")
         def request(path, data=None):
-            request = urllib.request.Request(f"http://127.0.0.1:{info['port']}{path}", data=data, headers={"X-ROR": "1", "Content-Type": "application/json"})
+            request = urllib.request.Request(f"http://127.0.0.1:{info['port']}{path}", data=data, headers={**headers(state, info), "Content-Type": "application/json"})
             with urllib.request.urlopen(request, timeout=60) as response:
                 return json.load(response)
         assert request("/health")["pid"] == process.pid
