@@ -1920,3 +1920,361 @@ fn voice_mix_fuzz_extreme_parameters_bit_identical() {
 	println!("voice_mix_fuzz_extreme_parameters_bit_identical: {cases} cases passed");
 }
 
+#[test]
+fn fast_log_parser_and_parallel_place_match_serde_bit_for_bit() {
+	fn assert_log_bit_eq(a: &Log, b: &Log, label: &str) {
+		assert_eq!(a.warnings, b.warnings, "{label}: warnings");
+		assert_eq!(a.spans.len(), b.spans.len(), "{label}: span count");
+		for (i, (sa, sb)) in a.spans.iter().zip(&b.spans).enumerate() {
+			assert_eq!(sa.voice, sb.voice, "{label}: span {i} voice");
+			assert_eq!(sa.from.to_bits(), sb.from.to_bits(), "{label}: span {i} from");
+			assert_eq!(sa.to.to_bits(), sb.to.to_bits(), "{label}: span {i} to");
+			assert_eq!(sa.play.sound_id, sb.play.sound_id, "{label}: span {i} sound_id");
+			assert_eq!(sa.play.gain.to_bits(), sb.play.gain.to_bits(), "{label}: span {i} gain");
+			assert_eq!(sa.play.speed.to_bits(), sb.play.speed.to_bits(), "{label}: span {i} speed");
+			assert_eq!(sa.play.position.to_bits(), sb.play.position.to_bits(), "{label}: span {i} position");
+			assert_eq!(sa.play.looped, sb.play.looped, "{label}: span {i} looped");
+			assert_eq!(
+				sa.play.playback_region.map(|(x, y)| (x.to_bits(), y.to_bits())),
+				sb.play.playback_region.map(|(x, y)| (x.to_bits(), y.to_bits())),
+				"{label}: span {i} playback_region"
+			);
+			assert_eq!(
+				sa.play.loop_region.map(|(x, y)| (x.to_bits(), y.to_bits())),
+				sb.play.loop_region.map(|(x, y)| (x.to_bits(), y.to_bits())),
+				"{label}: span {i} loop_region"
+			);
+			assert_eq!(sa.play.spatial, sb.play.spatial, "{label}: span {i} spatial");
+			if let (Some(xa), Some(xb)) = (sa.play.spatial, sb.play.spatial) {
+				for k in 0..3 {
+					assert_eq!(xa.position[k].to_bits(), xb.position[k].to_bits(), "{label}: span {i} spatial.pos[{k}]");
+				}
+				assert_eq!(xa.min.to_bits(), xb.min.to_bits());
+				assert_eq!(xa.max.to_bits(), xb.max.to_bits());
+				assert_eq!(xa.scale.to_bits(), xb.scale.to_bits());
+				assert_eq!(
+					xa.doppler.map(|(x, y)| (x.to_bits(), y.to_bits())),
+					xb.doppler.map(|(x, y)| (x.to_bits(), y.to_bits()))
+				);
+			}
+		}
+		assert_eq!(a.envelopes.len(), b.envelopes.len(), "{label}: envelope count");
+		for (&voice, ea) in &a.envelopes {
+			let eb = &b.envelopes[&voice];
+			assert_eq!(ea.len(), eb.len(), "{label}: voice {voice} env len");
+			for (i, (pa, pb)) in ea.iter().zip(eb).enumerate() {
+				assert_eq!((pa.time.to_bits(), pa.left.to_bits(), pa.right.to_bits()), (pb.time.to_bits(), pb.left.to_bits(), pb.right.to_bits()), "{label}: voice {voice} env {i}");
+			}
+		}
+		assert_eq!(a.drifts.len(), b.drifts.len(), "{label}: drift count");
+		for (&voice, da) in &a.drifts {
+			let db = &b.drifts[&voice];
+			assert_eq!(da.len(), db.len(), "{label}: voice {voice} drift len");
+			for (i, (pa, pb)) in da.iter().zip(db).enumerate() {
+				assert_eq!((pa.time.to_bits(), pa.drift.to_bits(), pa.rate.to_bits()), (pb.time.to_bits(), pb.drift.to_bits(), pb.rate.to_bits()), "{label}: voice {voice} drift {i}");
+			}
+		}
+	}
+
+	// 1. Float bit-for-bit edge cases + 2,000 random decimal strings vs serde_json
+	let edge_floats = [
+		"0", "0.0", "-0", "-0.0", "-0.0000", "0.1", "0.3", "3.33", "0.016666666666666666",
+		"1e0", "1e22", "1e23", "1e-22", "1e-23", "1e-308", "5e-324", "2.2250738585072014e-308",
+		"1.7976931348623157e308", "1e-400", "-1e-400", "9007199254740991", "9007199254740992",
+		"9007199254740993", "0.000000000000000000000001", "1.0000000000000000000000001",
+		"12345678901234567890", "-1234.5678901234567", "0.000000123456789012345",
+	];
+	for s in edge_floats {
+		let ref_v: f64 = serde_json::from_str(s).unwrap();
+		let mut p = FastParser::new(s.as_bytes(), 0);
+		if let Some(got_v) = p.parse_f64() {
+			assert_eq!(p.pos, s.len(), "float {s}: unconsumed bytes");
+			assert_eq!(got_v.to_bits(), ref_v.to_bits(), "float {s}: got={got_v} ref={ref_v}");
+		}
+	}
+	let mut rng = SplitMix64(0x5a17_c0de_f00d_cafe);
+	for _ in 0..2000 {
+		let neg = if rng.bool() { "-" } else { "" };
+		let n_digits = 1 + rng.usize(20);
+		let mut digits = String::with_capacity(n_digits);
+		digits.push((b'1' + rng.usize(9) as u8) as char);
+		for _ in 1..n_digits {
+			digits.push((b'0' + rng.usize(10) as u8) as char);
+		}
+		let s = match rng.usize(4) {
+			0 => format!("{neg}{digits}"),
+			1 => {
+				let split = 1 + rng.usize(digits.len());
+				if split < digits.len() { format!("{neg}{}.{}", &digits[..split], &digits[split..]) } else { format!("{neg}0.{digits}") }
+			}
+			2 => {
+				let exp = (rng.usize(60) as i32) - 30;
+				format!("{neg}{}.{}e{exp}", &digits[..1], &digits[1..].chars().chain(std::iter::once('0')).collect::<String>())
+			}
+			_ => {
+				let exp = (rng.usize(620) as i32) - 320;
+				format!("{neg}{digits}e{exp}")
+			}
+		};
+		let ref_res: std::result::Result<f64, _> = serde_json::from_str(&s);
+		let mut p = FastParser::new(s.as_bytes(), 0);
+		let got_opt = p.parse_f64();
+		match (ref_res, got_opt) {
+			(Ok(ref_v), Some(got_v)) => {
+				assert_eq!(p.pos, s.len(), "random float {s}");
+				assert_eq!(got_v.to_bits(), ref_v.to_bits(), "random float {s}: got={got_v} ref={ref_v}");
+			}
+			(Err(_), Some(got_v)) => panic!("fast parser accepted invalid/overflow float {s} as {got_v}"),
+			_ => {}
+		}
+	}
+	for bad in ["01", ".5", "1.", "+1", "1e", "1e+", "1e400", "-1e400", "NaN", "Infinity"] {
+		let mut p = FastParser::new(bad.as_bytes(), 0);
+		if let Some(v) = p.parse_f64()
+			&& p.pos == bad.len()
+		{
+			panic!("fast parser accepted invalid JSON number {bad} as {v}");
+		}
+	}
+
+	// 2. Large (> 256 KB) multi-voice spatial + Doppler log across all 4 layouts (row-per-line LF/CRLF, pretty, compact)
+	//    plus `"sounds"` before `"listener"`, plus unknown nested object arrays across chunk boundaries.
+	let mut listener_lines = Vec::new();
+	for f in 0..200u64 {
+		let t = f as f64 / 60.0;
+		let lx = (t * 2.0).sin() * 15.0;
+		listener_lines.push(format!(r#"    {{"time":{t:.6},"cframe":[{lx:.5},5.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}}"#));
+	}
+	let mut sound_lines = Vec::new();
+	for f in 0..160u64 {
+		let t = f as f64 / 60.0;
+		for v in 1..=12u64 {
+			let ev = if f == 0 { "play" } else if f == 159 { "stop" } else { "set" };
+			let mode = match v % 5 {
+				0 => "Inverse",
+				1 => "Linear",
+				2 => "LinearSquare",
+				3 => "InverseTapered",
+				_ => "FutureMode",
+			};
+			let px = (v as f64) * 4.0 + (f as f64) * 0.25;
+			let pz = -30.0 + (f as f64) * 0.5;
+			let extra = if f == 80 && v == 6 {
+				r#","extra":[{"a":1},
+    {"b":2}]"#
+			} else {
+				""
+			};
+			sound_lines.push(format!(
+				r#"    {{"time":{t:.6},"frame":{f},"event":"{ev}","voice":{v},"sound":"Workspace.Unit{v}.Root.Sfx","soundId":"rbxassetid://1000000{v}","volume":0.75,"groupVolume":0.9,"playbackSpeed":1.05,"timePosition":{t:.6},"looped":true,"playbackRegion":[0.1,4.5],"loopRegion":[0.2,3.5],"emitter":{{"kind":"BasePart","path":"Workspace.Unit{v}.\"Quoted\"\nPath","position":[{px:.4},2.0,{pz:.4}]}},"rollOffMode":"{mode}","rollOffMinDistance":10.0,"rollOffMaxDistance":250.0,"rollOffScale":1.2,"dopplerScale":1.5,"distanceFactor":3.33{extra}}}"#
+			));
+		}
+	}
+	// Replace the raw newline inside emitter.path string above with JSON escape `\\n`
+	for line in &mut sound_lines {
+		*line = line.replace(".\nPath", ".\\nPath");
+	}
+	let row_per_line_lf = format!(
+		"{{\n  \"output\": [\"line1\\n\\t\\\"ok\\\" \\u00e9\", {{\"nested\": [1, true, false, null, -3.5e-2]}}],\n  \"soundVersion\": 2,\n  \"listener\": [\n{}\n  ],\n  \"sounds\": [\n{}\n  ]\n}}\n",
+		listener_lines.join(",\n"),
+		sound_lines.join(",\n")
+	);
+	assert!(row_per_line_lf.len() > PARALLEL_SOUNDS_MIN_BYTES, "test fixture must exceed parallel threshold: {}", row_per_line_lf.len());
+	let row_per_line_crlf = row_per_line_lf.replace('\n', "\r\n");
+	let compact_single_line = serde_json::to_string(&serde_json::from_str::<serde_json::Value>(&row_per_line_lf).unwrap()).unwrap();
+	let sounds_not_last = format!(
+		"{{\n  \"soundVersion\": 2,\n  \"sounds\": [\n{}\n  ],\n  \"listener\": [\n{}\n  ]\n}}\n",
+		sound_lines.join(",\n"),
+		listener_lines.join(",\n")
+	);
+	// Version 1 logs: UTF-8 sound path through fast path, and escaped soundId falling back to serde_json
+	let v1_utf8 = r#"{"sounds":[{"time":0.0,"event":"play","sound":"Workspace.Café.S1","soundId":"rbxassetid://12","volume":0.6,"local":true},{"time":1.0,"event":"stop","sound":"Workspace.Café.S1"}]}"#.to_string();
+	let v1_escaped = r#"{"sounds":[{"time":0.0,"event":"play","sound":"Workspace.Café.S1","soundId":"rbxassetid://1\u0032","volume":0.6,"local":true},{"time":1.0,"event":"stop","sound":"Workspace.Café.S1"}]}"#.to_string();
+
+	assert!(try_parse_log_fast(row_per_line_lf.as_bytes()).is_some(), "row_per_line_lf must take fast path");
+	assert!(try_parse_log_fast(row_per_line_crlf.as_bytes()).is_some(), "row_per_line_crlf must take fast path");
+	assert!(try_parse_log_fast(compact_single_line.as_bytes()).is_some(), "compact_single_line must take fast path");
+	assert!(try_parse_log_fast(sounds_not_last.as_bytes()).is_some(), "sounds_not_last must take fast path");
+	assert!(try_parse_log_fast(v1_utf8.as_bytes()).is_some(), "v1_utf8 must take fast path");
+	let first_row = row_per_line_lf.find("\"sounds\": [\n").unwrap() + "\"sounds\": [\n".len();
+	let first_brace = first_row + row_per_line_lf[first_row..].find('{').unwrap();
+	assert!(try_parse_sounds_parallel(row_per_line_lf.as_bytes(), first_brace, true).is_some(), "row_per_line_lf must take parallel sounds path");
+
+	let dir = scratch("fast-log-fuzz");
+	for (label, text) in [
+		("row_per_line_lf", row_per_line_lf),
+		("row_per_line_crlf", row_per_line_crlf),
+		("compact_single_line", compact_single_line),
+		("sounds_not_last", sounds_not_last),
+		("v1_utf8", v1_utf8),
+		("v1_escaped", v1_escaped),
+	] {
+		let bytes = text.as_bytes();
+		let ref_file: LogFile = serde_json::from_slice(bytes).unwrap();
+		let fast_file: LogFile = parse_log_file(bytes).unwrap();
+		assert_eq!(fast_file.sounds.len(), ref_file.sounds.len(), "{label}: sounds len");
+		assert_eq!(fast_file.listener.len(), ref_file.listener.len(), "{label}: listener len");
+		let version = if ref_file.sound_version.as_ref().and_then(|v| v.as_u64()) == Some(2) { Version::Two } else { Version::One };
+		let mut ref_log = spans(&ref_file.sounds, version);
+		place(&ref_file.sounds, &ref_file.listener, &mut ref_log);
+		// Independently verify O(N) merged + parallel envelopes against a plain sort_by reference
+		if !ref_file.listener.is_empty() && ref_log.spans.iter().any(|s| s.play.spatial.is_some()) {
+			let mut ref_listener: Vec<Listener> = ref_file.listener.iter().map(Listener::of).collect();
+			ref_listener.sort_by(|a, b| a.time.total_cmp(&b.time));
+			let by_voice = group_by_voice(&ref_file.sounds);
+			for (&voice, vrows) in &by_voice {
+				if !vrows.iter().any(|row| row.emitter.is_some_and(|e| e.position.is_some())) {
+					continue;
+				}
+				let (first, last) = (vrows[0].time, vrows.iter().rev().find(|r| matches!(r.event, EventKind::Stop | EventKind::End)).map_or(f64::INFINITY, |r| r.time));
+				let mut changes: Vec<(f64, u8, Option<Spatial>)> = Vec::new();
+				for r in vrows {
+					let kind = match r.event { EventKind::Play | EventKind::Resume => 0, EventKind::Set => 1, _ => 2 };
+					changes.push((r.time, kind, r.spatial()));
+				}
+				for e in &ref_listener {
+					if e.time > first && e.time < last {
+						changes.push((e.time, 3, None));
+					}
+				}
+				changes.sort_by(|a, b| a.0.total_cmp(&b.0).then((a.1 == 3).cmp(&(b.1 == 3))));
+				let mut expected = Envelope::new();
+				let (mut cur, mut heard, mut gains): (Option<Spatial>, bool, Option<(f32, f32)>) = (None, false, None);
+				let mut li = 0usize;
+				for (idx, (t, kind, sp)) in changes.iter().enumerate() {
+					let fresh = match kind {
+						0 => { cur = *sp; heard = true; true }
+						1 => { let f = cur.is_none(); cur = *sp; f }
+						2 => { heard = false; false }
+						_ => false,
+					};
+					let Some(sp) = cur.filter(|_| heard) else { gains = None; continue };
+					while li + 1 < ref_listener.len() && ref_listener[li + 1].time <= *t { li += 1; }
+					let target = sp.ears(&ref_listener[li]);
+					match gains.filter(|_| !fresh) {
+						Some((l, r)) => {
+							let until = changes.get(idx + 1).map_or(f64::INFINITY, |n| n.0).min(t + RAMP);
+							expected.push(Point { time: *t, left: l, right: r });
+							expected.push(Point { time: until, left: target.0, right: target.1 });
+						}
+						None => expected.push(Point { time: *t, left: target.0, right: target.1 }),
+					}
+					gains = Some(target);
+				}
+				let got = ref_log.envelopes.get(&voice).map(Vec::as_slice).unwrap_or(&[]);
+				assert_eq!(got.len(), expected.len(), "{label}: voice {voice} plain-sort env len");
+				for (i, (pa, pb)) in got.iter().zip(&expected).enumerate() {
+					assert_eq!((pa.time.to_bits(), pa.left.to_bits(), pa.right.to_bits()), (pb.time.to_bits(), pb.left.to_bits(), pb.right.to_bits()), "{label}: voice {voice} plain-sort env {i}");
+				}
+			}
+		}
+		let file = dir.join(format!("{label}.json"));
+		std::fs::write(&file, bytes).unwrap();
+		let fast_log = read_log(&file).unwrap().unwrap();
+		assert_log_bit_eq(&fast_log, &ref_log, label);
+	}
+
+	// Ignored overflow numbers in `output` succeed in serde_json's IgnoredAny and must succeed identically via fallback
+	let ignored_overflow = br#"{"soundVersion":2,"output":[1e9999],"sounds":[{"time":0.0,"event":"play"}]}"#;
+	assert_eq!(parse_log_file(ignored_overflow).unwrap().sounds.len(), serde_json::from_slice::<LogFile>(ignored_overflow).unwrap().sounds.len());
+
+	// 3. Invalid JSON inputs must all error identically to serde_json
+	let invalid_cases = [
+		r#"{"soundVersion":2,"sounds":[{"time":0.0,"event":"play","x":"raw
+    {"}]}"#,
+		r#"{"soundVersion":2,"sounds":[{"time":0.0,"event":"play"},]}"#,
+		r#"{"soundVersion":2,"sounds":[{"time":1e9999,"event":"play"}]}"#,
+		r#"{"soundVersion":2,"listener":[{"time":0.0,"time":1.0,"cframe":[0,0,0,1,0,0,0,1,0,0,0,1]}],"sounds":[]}"#,
+		r#"{"soundVersion":2,"sounds":[{"event":"play"}]}"#,
+		r#"{"soundVersion":2,"sounds":[{"time":0.0}]}trailing"#,
+	];
+	for (i, bad) in invalid_cases.iter().enumerate() {
+		assert!(serde_json::from_slice::<LogFile>(bad.as_bytes()).is_err(), "case {i} should fail serde");
+		assert!(parse_log_file(bad.as_bytes()).is_err(), "case {i} must also fail parse_log_file");
+	}
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Measures `read_log` vs the original `serde_json::from_slice` + sequential `place` path on a file
+/// named by `ROR_AUDIO_BENCH_FILE` (`ROR_AUDIO_BENCH_MODE=ref|fast`, `ROR_AUDIO_BENCH_ITERS=15`).
+#[test]
+#[ignore]
+fn audio_read_log_bench() {
+	let path = PathBuf::from(std::env::var("ROR_AUDIO_BENCH_FILE").expect("ROR_AUDIO_BENCH_FILE"));
+	let mode = std::env::var("ROR_AUDIO_BENCH_MODE").unwrap_or_else(|_| "fast".into());
+	let iters: usize = std::env::var("ROR_AUDIO_BENCH_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
+	let run_once = || -> usize {
+		if mode == "ref" {
+			let bytes = std::fs::read(&path).unwrap();
+			let log: LogFile = serde_json::from_slice(&bytes).unwrap();
+			let version = match &log.sound_version {
+				None => Version::One,
+				Some(v) if v.as_u64() == Some(1) => Version::One,
+				Some(v) if v.as_u64() == Some(2) => Version::Two,
+				_ => panic!("bad version"),
+			};
+			let mut read = spans(&log.sounds, version);
+			if read.spans.iter().any(|span| span.play.spatial.is_some()) && !log.listener.is_empty() {
+				let mut listener: Vec<Listener> = log.listener.iter().map(Listener::of).collect();
+				listener.sort_by(|a, b| a.time.total_cmp(&b.time));
+				let by_voice = group_by_voice(&log.sounds);
+				let mut env_out = HashMap::new();
+				for (&voice, rows) in &by_voice {
+					if let Some(env) = envelope_for_voice(rows, &listener) {
+						env_out.insert(voice, env);
+					}
+				}
+				read.envelopes = env_out;
+				if log.sounds.iter().any(|r| r.doppler_scale.is_some() || r.distance_factor.is_some()) {
+					let mut moving: Vec<Motion> = Vec::new();
+					if listener.len() >= 2 {
+						let mut steps: Vec<f64> = Vec::new();
+						let mut last: Option<(u64, f64)> = None;
+						for row in &log.sounds {
+							if let Some(frame) = row.frame {
+								if let Some((was, at)) = last
+									&& frame > was
+									&& row.time > at
+								{
+									steps.push((row.time - at) / (frame - was) as f64);
+								}
+								last = Some((frame, row.time));
+							}
+						}
+						let frame_length = if steps.is_empty() { 1.0 / 60.0 } else { let mid = steps.len() / 2; *steps.select_nth_unstable_by(mid, f64::total_cmp).1 };
+						for pair in listener.windows(2) {
+							let span = pair[1].time - pair[0].time;
+							if span > 0.0 && span <= frame_length * 1.5 {
+								let step = [pair[1].position[0] - pair[0].position[0], pair[1].position[1] - pair[0].position[1], pair[1].position[2] - pair[0].position[2]];
+								moving.push((pair[1].time, pair[1].time + span, [step[0] / span, step[1] / span, step[2] / span]));
+							}
+						}
+					}
+					let mut drift_out = HashMap::new();
+					for (&voice, rows) in &by_voice {
+						if let Some(pts) = drift_for_voice(rows, &listener, &moving) {
+							drift_out.insert(voice, pts);
+						}
+					}
+					read.drifts = drift_out;
+				}
+			}
+			read.spans.len() + read.envelopes.len() + read.drifts.len()
+		} else {
+			let read = read_log(&path).unwrap().unwrap();
+			read.spans.len() + read.envelopes.len() + read.drifts.len()
+		}
+	};
+	// Warmup
+	let check = run_once();
+	let mut times = Vec::with_capacity(iters);
+	for _ in 0..iters {
+		let t0 = std::time::Instant::now();
+		let n = run_once();
+		assert_eq!(n, check);
+		times.push(t0.elapsed().as_secs_f64() * 1000.0);
+	}
+	times.sort_by(f64::total_cmp);
+	println!("READ_LOG_MS={:.4} BEST_MS={:.4} COUNT={check}", times[times.len() / 2], times[0]);
+}
+

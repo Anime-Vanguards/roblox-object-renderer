@@ -49,7 +49,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -99,18 +99,40 @@ pub enum AudioStatus {
 	Silent,
 }
 
-/// An interned sound identifier or path (`Arc<str>`), avoiding per-row heap allocations and clones.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SoundId(Arc<str>);
+/// An interned sound identifier or path (`Option<Arc<str>>`, `None` for empty so default/v2 skipped
+/// rows never touch an atomic refcount across threads), avoiding per-row heap allocations and clones.
+#[derive(Clone)]
+pub(crate) struct SoundId(Option<Arc<str>>);
 
 impl SoundId {
+	#[inline(always)]
 	fn empty() -> SoundId {
-		static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
-		SoundId(Arc::clone(EMPTY.get_or_init(|| Arc::from(""))))
+		SoundId(None)
 	}
 
+	#[inline(always)]
 	pub(crate) fn as_str(&self) -> &str {
-		&self.0
+		self.0.as_deref().unwrap_or("")
+	}
+}
+
+impl std::fmt::Debug for SoundId {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_tuple("SoundId").field(&self.as_str()).finish()
+	}
+}
+
+impl PartialEq for SoundId {
+	fn eq(&self, other: &Self) -> bool {
+		self.as_str() == other.as_str()
+	}
+}
+
+impl Eq for SoundId {}
+
+impl std::hash::Hash for SoundId {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		self.as_str().hash(state);
 	}
 }
 
@@ -124,31 +146,31 @@ impl Deref for SoundId {
 	type Target = str;
 
 	fn deref(&self) -> &str {
-		&self.0
+		self.as_str()
 	}
 }
 
 impl From<&str> for SoundId {
 	fn from(value: &str) -> Self {
-		if value.is_empty() { Self::empty() } else { SoundId(Arc::from(value)) }
+		if value.is_empty() { Self::empty() } else { SoundId(Some(Arc::from(value))) }
 	}
 }
 
 impl From<String> for SoundId {
 	fn from(value: String) -> Self {
-		if value.is_empty() { Self::empty() } else { SoundId(Arc::from(value)) }
+		if value.is_empty() { Self::empty() } else { SoundId(Some(Arc::from(value))) }
 	}
 }
 
 impl PartialEq<&str> for SoundId {
 	fn eq(&self, other: &&str) -> bool {
-		&*self.0 == *other
+		self.as_str() == *other
 	}
 }
 
 impl PartialEq<str> for SoundId {
 	fn eq(&self, other: &str) -> bool {
-		&*self.0 == other
+		self.as_str() == other
 	}
 }
 
@@ -187,16 +209,16 @@ impl StringInterner {
 		if let Some(last) = &self.last
 			&& &**last == value
 		{
-			return SoundId(Arc::clone(last));
+			return SoundId(Some(Arc::clone(last)));
 		}
 		if let Some(existing) = self.set.get(value) {
 			self.last = Some(Arc::clone(existing));
-			return SoundId(Arc::clone(existing));
+			return SoundId(Some(Arc::clone(existing)));
 		}
 		let arc: Arc<str> = Arc::from(value);
 		self.set.insert(Arc::clone(&arc));
 		self.last = Some(Arc::clone(&arc));
-		SoundId(arc)
+		SoundId(Some(arc))
 	}
 }
 
@@ -973,14 +995,1059 @@ fn tail_bytes_have_no_sounds(mut tail: &[u8]) -> bool {
 	matches!(tail.last(), Some(b',' | b'{'))
 }
 
+/// Exact powers of ten representable without rounding in IEEE-754 `f64` (Clinger's fast path).
+const POW10: [f64; 23] = [
+	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+	1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// Maximum nesting depth accepted by [`FastParser::skip_value`] before falling back to `serde_json`.
+const SKIP_DEPTH: u8 = 64;
+/// Minimum `"sounds"` byte length before splitting row parsing across `rayon` workers.
+const PARALLEL_SOUNDS_MIN_BYTES: usize = 256 * 1024;
+
+struct FastInterner<'a> {
+	map: HashMap<&'a [u8], SoundId>,
+	last: Option<(&'a [u8], SoundId)>,
+}
+
+impl<'a> FastInterner<'a> {
+	fn new() -> Self {
+		Self { map: HashMap::new(), last: None }
+	}
+
+	#[inline]
+	fn intern(&mut self, raw: &'a [u8]) -> Option<SoundId> {
+		if raw.is_empty() {
+			return Some(SoundId::empty());
+		}
+		if let Some((last_raw, last_id)) = &self.last
+			&& *last_raw == raw
+		{
+			return Some(last_id.clone());
+		}
+		if let Some(existing) = self.map.get(raw) {
+			self.last = Some((raw, existing.clone()));
+			return Some(existing.clone());
+		}
+		let text = std::str::from_utf8(raw).ok()?;
+		let id = SoundId(Some(Arc::from(text)));
+		self.map.insert(raw, id.clone());
+		self.last = Some((raw, id.clone()));
+		Some(id)
+	}
+}
+
+/// Zero-copy, panic-free JSON parser specialised for `events.json`'s [`LogFile`].
+///
+/// Returns `None` on any syntax error, backslash escape in a kept string, or uncommon float/version
+/// edge case so [`parse_log_file`] falls back to `serde_json::from_slice` with identical semantics
+/// and diagnostics.
+struct FastParser<'a> {
+	bytes: &'a [u8],
+	pos: usize,
+}
+
+impl<'a> FastParser<'a> {
+	#[inline(always)]
+	fn new(bytes: &'a [u8], pos: usize) -> Self {
+		Self { bytes, pos }
+	}
+
+	#[inline(always)]
+	fn peek(&self) -> Option<u8> {
+		self.bytes.get(self.pos).copied()
+	}
+
+	#[inline(always)]
+	fn skip_ws(&mut self) {
+		let bytes = self.bytes;
+		let mut i = self.pos;
+		while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+			i += 1;
+		}
+		self.pos = i;
+	}
+
+	#[inline(always)]
+	fn expect(&mut self, ch: u8) -> Option<()> {
+		if self.peek() == Some(ch) {
+			self.pos += 1;
+			Some(())
+		} else {
+			None
+		}
+	}
+
+	#[inline(always)]
+	fn consume_lit(&mut self, lit: &[u8]) -> Option<()> {
+		if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+			self.pos += lit.len();
+			Some(())
+		} else {
+			None
+		}
+	}
+
+	/// Scans a JSON string containing no backslash escapes or unescaped control bytes `< 0x20`.
+	#[inline]
+	fn parse_raw_unescaped_str(&mut self) -> Option<&'a [u8]> {
+		self.expect(b'"')?;
+		let bytes = self.bytes;
+		let start = self.pos;
+		let mut i = start;
+		while i < bytes.len() {
+			let b = bytes[i];
+			if b == b'"' {
+				self.pos = i + 1;
+				return Some(&bytes[start..i]);
+			}
+			if b == b'\\' || b < 0x20 {
+				return None;
+			}
+			i += 1;
+		}
+		None
+	}
+
+	/// Validates and skips a JSON string (including standard escapes and UTF-8; surrogate pairs fall back).
+	fn skip_string(&mut self) -> Option<()> {
+		self.expect(b'"')?;
+		let bytes = self.bytes;
+		let start = self.pos;
+		let mut i = start;
+		let mut non_ascii = false;
+		while i < bytes.len() {
+			let b = bytes[i];
+			if b == b'"' {
+				if non_ascii && std::str::from_utf8(&bytes[start..i]).is_err() {
+					return None;
+				}
+				self.pos = i + 1;
+				return Some(());
+			}
+			if b < 0x20 {
+				return None;
+			}
+			if b == b'\\' {
+				i += 1;
+				let esc = *bytes.get(i)?;
+				match esc {
+					b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 1,
+					b'u' => {
+						let hex = bytes.get(i + 1..i + 5)?;
+						let mut code = 0u16;
+						for &h in hex {
+							let v = match h {
+								b'0'..=b'9' => h - b'0',
+								b'a'..=b'f' => h - b'a' + 10,
+								b'A'..=b'F' => h - b'A' + 10,
+								_ => return None,
+							};
+							code = (code << 4) | v as u16;
+						}
+						if (0xD800..=0xDFFF).contains(&code) {
+							return None;
+						}
+						i += 5;
+					}
+					_ => return None,
+				}
+			} else {
+				if b >= 0x80 {
+					non_ascii = true;
+				}
+				i += 1;
+			}
+		}
+		None
+	}
+
+	/// Validates and skips a JSON number (rejecting exponents that could overflow `f64` to fall back).
+	fn skip_number(&mut self) -> Option<()> {
+		let bytes = self.bytes;
+		let mut i = self.pos;
+		if bytes.get(i) == Some(&b'-') {
+			i += 1;
+		}
+		let first = *bytes.get(i)?;
+		let mut int_digits = 0u32;
+		if first == b'0' {
+			i += 1;
+			if matches!(bytes.get(i), Some(b'0'..=b'9')) {
+				return None;
+			}
+		} else if first.is_ascii_digit() {
+			while i < bytes.len() && bytes[i].is_ascii_digit() {
+				i += 1;
+				int_digits = int_digits.saturating_add(1);
+			}
+			if int_digits > 300 {
+				return None;
+			}
+		} else {
+			return None;
+		}
+		if bytes.get(i) == Some(&b'.') {
+			i += 1;
+			if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+				return None;
+			}
+			while i < bytes.len() && bytes[i].is_ascii_digit() {
+				i += 1;
+			}
+		}
+		if matches!(bytes.get(i), Some(b'e' | b'E')) {
+			i += 1;
+			if matches!(bytes.get(i), Some(b'+' | b'-')) {
+				i += 1;
+			}
+			if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+				return None;
+			}
+			let mut exp = 0u32;
+			while i < bytes.len() && bytes[i].is_ascii_digit() {
+				exp = exp.saturating_mul(10).saturating_add((bytes[i] - b'0') as u32);
+				i += 1;
+			}
+			if exp > 300 {
+				return None;
+			}
+		}
+		self.pos = i;
+		Some(())
+	}
+
+	/// Validates and skips an arbitrary JSON value up to `depth`.
+	fn skip_value(&mut self, depth: u8) -> Option<()> {
+		if depth == 0 {
+			return None;
+		}
+		self.skip_ws();
+		match self.peek()? {
+			b'"' => self.skip_string(),
+			b'{' => {
+				self.pos += 1;
+				self.skip_ws();
+				if self.peek() == Some(b'}') {
+					self.pos += 1;
+					return Some(());
+				}
+				loop {
+					self.skip_string()?;
+					self.skip_ws();
+					self.expect(b':')?;
+					self.skip_value(depth - 1)?;
+					self.skip_ws();
+					match self.peek()? {
+						b',' => {
+							self.pos += 1;
+							self.skip_ws();
+						}
+						b'}' => {
+							self.pos += 1;
+							return Some(());
+						}
+						_ => return None,
+					}
+				}
+			}
+			b'[' => {
+				self.pos += 1;
+				self.skip_ws();
+				if self.peek() == Some(b']') {
+					self.pos += 1;
+					return Some(());
+				}
+				loop {
+					self.skip_value(depth - 1)?;
+					self.skip_ws();
+					match self.peek()? {
+						b',' => {
+							self.pos += 1;
+							self.skip_ws();
+						}
+						b']' => {
+							self.pos += 1;
+							return Some(());
+						}
+						_ => return None,
+					}
+				}
+			}
+			b't' => self.consume_lit(b"true"),
+			b'f' => self.consume_lit(b"false"),
+			b'n' => self.consume_lit(b"null"),
+			b'-' | b'0'..=b'9' => self.skip_number(),
+			_ => None,
+		}
+	}
+
+	#[inline]
+	fn parse_bool(&mut self) -> Option<bool> {
+		match self.peek()? {
+			b't' => {
+				self.consume_lit(b"true")?;
+				Some(true)
+			}
+			b'f' => {
+				self.consume_lit(b"false")?;
+				Some(false)
+			}
+			_ => None,
+		}
+	}
+
+	#[inline]
+	fn parse_u64(&mut self) -> Option<u64> {
+		let bytes = self.bytes;
+		let mut i = self.pos;
+		let first = *bytes.get(i)?;
+		let val = if first == b'0' {
+			i += 1;
+			if matches!(bytes.get(i), Some(b'0'..=b'9')) {
+				return None;
+			}
+			0u64
+		} else if first.is_ascii_digit() {
+			let mut v = (first - b'0') as u64;
+			i += 1;
+			while i < bytes.len() && bytes[i].is_ascii_digit() {
+				v = v.checked_mul(10)?.checked_add((bytes[i] - b'0') as u64)?;
+				i += 1;
+			}
+			v
+		} else {
+			return None;
+		};
+		if matches!(bytes.get(i), Some(b'.' | b'e' | b'E')) {
+			return None;
+		}
+		self.pos = i;
+		Some(val)
+	}
+
+	#[inline]
+	fn parse_opt_u64(&mut self) -> Option<Option<u64>> {
+		if self.peek() == Some(b'n') {
+			self.consume_lit(b"null")?;
+			Some(None)
+		} else {
+			self.parse_u64().map(Some)
+		}
+	}
+
+	/// Parses a JSON number into `f64` bit-identically to `serde_json`: exact Clinger fast path for
+	/// significands `<= 2^53 - 1` and decimal exponents in `-22..=22`, falling back to `str::parse::<f64>`.
+	#[inline]
+	fn parse_f64(&mut self) -> Option<f64> {
+		let bytes = self.bytes;
+		let start = self.pos;
+		let mut i = start;
+		let neg = if bytes.get(i) == Some(&b'-') {
+			i += 1;
+			true
+		} else {
+			false
+		};
+		let first = *bytes.get(i)?;
+		let mut mantissa = 0u64;
+		let mut sig_digits = 0u32;
+		let mut overflow_digits = false;
+		if first == b'0' {
+			i += 1;
+			if matches!(bytes.get(i), Some(b'0'..=b'9')) {
+				return None;
+			}
+		} else if first.is_ascii_digit() {
+			mantissa = (first - b'0') as u64;
+			sig_digits = 1;
+			i += 1;
+			while i < bytes.len() {
+				let b = bytes[i];
+				if !b.is_ascii_digit() {
+					break;
+				}
+				if sig_digits < 16 {
+					mantissa = mantissa * 10 + (b - b'0') as u64;
+					sig_digits += 1;
+				} else {
+					overflow_digits = true;
+				}
+				i += 1;
+			}
+		} else {
+			return None;
+		}
+		let mut exp10 = 0i32;
+		let has_dot = if bytes.get(i) == Some(&b'.') {
+			i += 1;
+			if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+				return None;
+			}
+			while i < bytes.len() {
+				let b = bytes[i];
+				if !b.is_ascii_digit() {
+					break;
+				}
+				let d = b - b'0';
+				if mantissa == 0 && d == 0 {
+					exp10 = exp10.saturating_sub(1);
+				} else if sig_digits < 16 {
+					mantissa = mantissa * 10 + d as u64;
+					sig_digits += 1;
+					exp10 = exp10.saturating_sub(1);
+				} else {
+					overflow_digits = true;
+				}
+				i += 1;
+			}
+			true
+		} else {
+			false
+		};
+		let has_exp = if matches!(bytes.get(i), Some(b'e' | b'E')) {
+			i += 1;
+			let exp_neg = match bytes.get(i) {
+				Some(b'-') => {
+					i += 1;
+					true
+				}
+				Some(b'+') => {
+					i += 1;
+					false
+				}
+				_ => false,
+			};
+			if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+				return None;
+			}
+			let mut e = 0i32;
+			while i < bytes.len() {
+				let b = bytes[i];
+				if !b.is_ascii_digit() {
+					break;
+				}
+				e = e.saturating_mul(10).saturating_add((b - b'0') as i32);
+				i += 1;
+			}
+			exp10 = exp10.saturating_add(if exp_neg { -e } else { e });
+			true
+		} else {
+			false
+		};
+		self.pos = i;
+		if !overflow_digits && mantissa == 0 {
+			if neg && !has_dot && !has_exp {
+				return None;
+			}
+			return Some(if neg { -0.0 } else { 0.0 });
+		}
+		if !overflow_digits && mantissa <= ((1u64 << 53) - 1) && (-22..=22).contains(&exp10) {
+			let mut v = mantissa as f64;
+			if exp10 > 0 {
+				v *= POW10[exp10 as usize];
+			} else if exp10 < 0 {
+				v /= POW10[(-exp10) as usize];
+			}
+			return Some(if neg { -v } else { v });
+		}
+		let s = std::str::from_utf8(&bytes[start..i]).ok()?;
+		let v: f64 = s.parse().ok()?;
+		v.is_finite().then_some(v)
+	}
+
+	#[inline]
+	fn parse_opt_f64(&mut self) -> Option<Option<f64>> {
+		if self.peek() == Some(b'n') {
+			self.consume_lit(b"null")?;
+			Some(None)
+		} else {
+			self.parse_f64().map(Some)
+		}
+	}
+
+	#[inline]
+	fn parse_f64_array<const N: usize>(&mut self) -> Option<[f64; N]> {
+		self.expect(b'[')?;
+		let mut out = [0.0f64; N];
+		for (idx, slot) in out.iter_mut().enumerate() {
+			self.skip_ws();
+			*slot = self.parse_f64()?;
+			self.skip_ws();
+			if idx + 1 < N {
+				self.expect(b',')?;
+			}
+		}
+		self.expect(b']')?;
+		Some(out)
+	}
+
+	#[inline]
+	fn parse_opt_f64_array<const N: usize>(&mut self) -> Option<Option<[f64; N]>> {
+		if self.peek() == Some(b'n') {
+			self.consume_lit(b"null")?;
+			Some(None)
+		} else {
+			self.parse_f64_array::<N>().map(Some)
+		}
+	}
+
+	#[inline]
+	fn parse_event(&mut self) -> Option<EventKind> {
+		let raw = self.parse_raw_unescaped_str()?;
+		Some(match raw {
+			b"play" => EventKind::Play,
+			b"resume" => EventKind::Resume,
+			b"pause" => EventKind::Pause,
+			b"stop" => EventKind::Stop,
+			b"end" => EventKind::End,
+			b"set" => EventKind::Set,
+			other => EventKind::Other(std::str::from_utf8(other).ok()?.into()),
+		})
+	}
+
+	#[inline]
+	fn parse_opt_roll_off(&mut self) -> Option<Option<RollOffRaw>> {
+		if self.peek() == Some(b'n') {
+			self.consume_lit(b"null")?;
+			return Some(None);
+		}
+		let raw = self.parse_raw_unescaped_str()?;
+		let value = match raw {
+			b"Inverse" => RollOffRaw::Known(RollOff::Inverse),
+			b"Linear" => RollOffRaw::Known(RollOff::Linear),
+			b"LinearSquare" => RollOffRaw::Known(RollOff::LinearSquare),
+			b"InverseTapered" => RollOffRaw::Known(RollOff::InverseTapered),
+			other => {
+				if other.iter().any(|&b| b >= 0x80) && std::str::from_utf8(other).is_err() {
+					return None;
+				}
+				RollOffRaw::Unknown
+			}
+		};
+		Some(Some(value))
+	}
+
+	#[inline]
+	fn parse_opt_emitter(&mut self) -> Option<Option<EmitterRow>> {
+		if self.peek() == Some(b'n') {
+			self.consume_lit(b"null")?;
+			return Some(None);
+		}
+		self.expect(b'{')?;
+		self.skip_ws();
+		let mut position = None;
+		if self.peek() == Some(b'}') {
+			self.pos += 1;
+			return Some(Some(EmitterRow { position }));
+		}
+		loop {
+			let key = self.parse_raw_unescaped_str()?;
+			self.skip_ws();
+			self.expect(b':')?;
+			self.skip_ws();
+			if key == b"position" {
+				position = self.parse_opt_f64_array::<3>()?;
+			} else {
+				if key.iter().any(|&b| b >= 0x80) && std::str::from_utf8(key).is_err() {
+					return None;
+				}
+				self.skip_value(SKIP_DEPTH)?;
+			}
+			self.skip_ws();
+			match self.peek()? {
+				b',' => {
+					self.pos += 1;
+					self.skip_ws();
+				}
+				b'}' => {
+					self.pos += 1;
+					return Some(Some(EmitterRow { position }));
+				}
+				_ => return None,
+			}
+		}
+	}
+
+	fn parse_listener_row(&mut self) -> Option<ListenerRow> {
+		self.expect(b'{')?;
+		self.skip_ws();
+		let mut time: Option<f64> = None;
+		let mut cframe: Option<[f64; 12]> = None;
+		if self.peek() == Some(b'}') {
+			return None;
+		}
+		loop {
+			let key = self.parse_raw_unescaped_str()?;
+			self.skip_ws();
+			self.expect(b':')?;
+			self.skip_ws();
+			match key {
+				b"time" => {
+					if time.is_some() {
+						return None;
+					}
+					time = Some(self.parse_f64()?);
+				}
+				b"cframe" => {
+					if cframe.is_some() {
+						return None;
+					}
+					cframe = Some(self.parse_f64_array::<12>()?);
+				}
+				other => {
+					if other.iter().any(|&b| b >= 0x80) && std::str::from_utf8(other).is_err() {
+						return None;
+					}
+					self.skip_value(SKIP_DEPTH)?;
+				}
+			}
+			self.skip_ws();
+			match self.peek()? {
+				b',' => {
+					self.pos += 1;
+					self.skip_ws();
+				}
+				b'}' => {
+					self.pos += 1;
+					return Some(ListenerRow { time: time?, cframe: cframe? });
+				}
+				_ => return None,
+			}
+		}
+	}
+
+	fn parse_listener_array(&mut self) -> Option<Vec<ListenerRow>> {
+		self.expect(b'[')?;
+		self.skip_ws();
+		let mut out = Vec::new();
+		if self.peek() == Some(b']') {
+			self.pos += 1;
+			return Some(out);
+		}
+		loop {
+			out.push(self.parse_listener_row()?);
+			self.skip_ws();
+			match self.peek()? {
+				b',' => {
+					self.pos += 1;
+					self.skip_ws();
+				}
+				b']' => {
+					self.pos += 1;
+					return Some(out);
+				}
+				_ => return None,
+			}
+		}
+	}
+
+	fn parse_row(&mut self, skip_sound: bool, interner: &mut FastInterner<'a>) -> Option<Row> {
+		self.expect(b'{')?;
+		self.skip_ws();
+		let mut time: Option<f64> = None;
+		let mut frame: Option<u64> = None;
+		let mut event: Option<EventKind> = None;
+		let mut voice: Option<u64> = None;
+		let mut is_local = false;
+		let mut sound: Option<SoundId> = None;
+		let mut sound_id: Option<SoundId> = None;
+		let mut volume = 0.5;
+		let mut group_volume = 1.0;
+		let mut playback_speed = 1.0;
+		let mut time_position = 0.0;
+		let mut looped = false;
+		let mut playback_region: Option<[f64; 2]> = None;
+		let mut loop_region: Option<[f64; 2]> = None;
+		let mut emitter: Option<EmitterRow> = None;
+		let mut roll_off_mode: Option<RollOffRaw> = None;
+		let mut roll_off_min_distance: Option<f64> = None;
+		let mut roll_off_max_distance: Option<f64> = None;
+		let mut roll_off_scale: Option<f64> = None;
+		let mut doppler_scale: Option<f64> = None;
+		let mut distance_factor: Option<f64> = None;
+
+		if self.peek() == Some(b'}') {
+			return None;
+		}
+		loop {
+			let key = self.parse_raw_unescaped_str()?;
+			self.skip_ws();
+			self.expect(b':')?;
+			self.skip_ws();
+			match key.len() {
+				4 if key == b"time" => time = Some(self.parse_f64()?),
+				5 => match key[0] {
+					b'f' if key == b"frame" => frame = self.parse_opt_u64()?,
+					b'e' if key == b"event" => event = Some(self.parse_event()?),
+					b'v' if key == b"voice" => voice = self.parse_opt_u64()?,
+					b'l' if key == b"local" => is_local = self.parse_bool()?,
+					b's' if key == b"sound" => {
+						if skip_sound {
+							self.skip_value(SKIP_DEPTH)?;
+						} else {
+							let raw = self.parse_raw_unescaped_str()?;
+							sound = Some(interner.intern(raw)?);
+						}
+					}
+					_ => {
+						if key.iter().any(|&b| b >= 0x80) && std::str::from_utf8(key).is_err() {
+							return None;
+						}
+						self.skip_value(SKIP_DEPTH)?;
+					}
+				},
+				6 => match key[0] {
+					b'v' if key == b"volume" => volume = self.parse_f64()?,
+					b'l' if key == b"looped" => looped = self.parse_bool()?,
+					_ => {
+						if key.iter().any(|&b| b >= 0x80) && std::str::from_utf8(key).is_err() {
+							return None;
+						}
+						self.skip_value(SKIP_DEPTH)?;
+					}
+				},
+				7 => match key[0] {
+					b's' if key == b"soundId" => {
+						let raw = self.parse_raw_unescaped_str()?;
+						sound_id = Some(interner.intern(raw)?);
+					}
+					b'e' if key == b"emitter" => emitter = self.parse_opt_emitter()?,
+					_ => {
+						if key.iter().any(|&b| b >= 0x80) && std::str::from_utf8(key).is_err() {
+							return None;
+						}
+						self.skip_value(SKIP_DEPTH)?;
+					}
+				},
+				10 if key == b"loopRegion" => loop_region = self.parse_opt_f64_array::<2>()?,
+				11 => match key[0] {
+					b'g' if key == b"groupVolume" => group_volume = self.parse_f64()?,
+					b'r' if key == b"rollOffMode" => roll_off_mode = self.parse_opt_roll_off()?,
+					_ => {
+						if key.iter().any(|&b| b >= 0x80) && std::str::from_utf8(key).is_err() {
+							return None;
+						}
+						self.skip_value(SKIP_DEPTH)?;
+					}
+				},
+				12 => match key[0] {
+					b't' if key == b"timePosition" => time_position = self.parse_f64()?,
+					b'r' if key == b"rollOffScale" => roll_off_scale = self.parse_opt_f64()?,
+					b'd' if key == b"dopplerScale" => doppler_scale = self.parse_opt_f64()?,
+					_ => {
+						if key.iter().any(|&b| b >= 0x80) && std::str::from_utf8(key).is_err() {
+							return None;
+						}
+						self.skip_value(SKIP_DEPTH)?;
+					}
+				},
+				13 if key == b"playbackSpeed" => playback_speed = self.parse_f64()?,
+				14 => match key[0] {
+					b'p' if key == b"playbackRegion" => playback_region = self.parse_opt_f64_array::<2>()?,
+					b'd' if key == b"distanceFactor" => distance_factor = self.parse_opt_f64()?,
+					_ => {
+						if key.iter().any(|&b| b >= 0x80) && std::str::from_utf8(key).is_err() {
+							return None;
+						}
+						self.skip_value(SKIP_DEPTH)?;
+					}
+				},
+				18 => match key {
+					b"rollOffMinDistance" => roll_off_min_distance = self.parse_opt_f64()?,
+					b"rollOffMaxDistance" => roll_off_max_distance = self.parse_opt_f64()?,
+					_ => {
+						if key.iter().any(|&b| b >= 0x80) && std::str::from_utf8(key).is_err() {
+							return None;
+						}
+						self.skip_value(SKIP_DEPTH)?;
+					}
+				},
+				_ => {
+					if key.iter().any(|&b| b >= 0x80) && std::str::from_utf8(key).is_err() {
+						return None;
+					}
+					self.skip_value(SKIP_DEPTH)?;
+				}
+			}
+			self.skip_ws();
+			match self.peek()? {
+				b',' => {
+					self.pos += 1;
+					self.skip_ws();
+				}
+				b'}' => {
+					self.pos += 1;
+					return Some(Row {
+						time: time?,
+						frame,
+						event: event?,
+						voice,
+						is_local,
+						sound: sound.unwrap_or_default(),
+						sound_id: sound_id.unwrap_or_default(),
+						volume,
+						group_volume,
+						playback_speed,
+						time_position,
+						looped,
+						playback_region,
+						loop_region,
+						emitter,
+						roll_off_mode,
+						roll_off_min_distance,
+						roll_off_max_distance,
+						roll_off_scale,
+						doppler_scale,
+						distance_factor,
+					});
+				}
+				_ => return None,
+			}
+		}
+	}
+
+	fn parse_sounds_seq(&mut self, skip_sound: bool, interner: &mut FastInterner<'a>) -> Option<Vec<Row>> {
+		let mut out = Vec::with_capacity((self.bytes.len().saturating_sub(self.pos) / 400).min(65_536));
+		loop {
+			out.push(self.parse_row(skip_sound, interner)?);
+			self.skip_ws();
+			match self.peek()? {
+				b',' => {
+					self.pos += 1;
+					self.skip_ws();
+				}
+				b']' => {
+					self.pos += 1;
+					return Some(out);
+				}
+				_ => return None,
+			}
+		}
+	}
+}
+
+/// Attempts to parse a large `"sounds"` array in parallel across `rayon` workers.
+///
+/// Candidate split points are placed only after a raw `\n` byte (which RFC 8259 forbids inside JSON
+/// strings) preceded by `},` and followed by `{`. Each worker strictly parses complete [`Row`] objects
+/// from its start to the next cut; by induction from `first_row` at depth 0, every cut is proven to
+/// lie at top-level depth inside `"sounds"` if and only if every worker terminates cleanly at its end.
+/// Any mismatch (compact single-line JSON, `"sounds"` not last, nested unknown arrays, or malformed
+/// input) returns `None` and falls back to sequential parsing.
+fn try_parse_sounds_parallel(bytes: &[u8], first_row: usize, skip_sound: bool) -> Option<(Vec<Row>, usize)> {
+	use rayon::prelude::*;
+	// Candidate closing `]` of `"sounds"` when it is the final top-level key (`]}`).
+	let mut tail = bytes.len();
+	while tail > first_row && matches!(bytes[tail - 1], b' ' | b'\t' | b'\r' | b'\n') {
+		tail -= 1;
+	}
+	if tail <= first_row || bytes[tail - 1] != b'}' {
+		return None;
+	}
+	tail -= 1;
+	while tail > first_row && matches!(bytes[tail - 1], b' ' | b'\t' | b'\r' | b'\n') {
+		tail -= 1;
+	}
+	if tail <= first_row || bytes[tail - 1] != b']' {
+		return None;
+	}
+	let end = tail - 1;
+	let span = end.checked_sub(first_row)?;
+	if span < PARALLEL_SOUNDS_MIN_BYTES {
+		return None;
+	}
+	let max_chunks = rayon::current_num_threads().clamp(2, 16).min(span / (128 * 1024));
+	if max_chunks < 2 {
+		return None;
+	}
+	let mut cuts = Vec::with_capacity(max_chunks + 1);
+	cuts.push(first_row);
+	for k in 1..max_chunks {
+		let target = first_row + span * k / max_chunks;
+		let limit = (target + 65_536).min(end);
+		let mut i = target;
+		while i < limit {
+			if bytes[i] == b'\n' {
+				let mut back = i;
+				while back > first_row && matches!(bytes[back - 1], b' ' | b'\t' | b'\r' | b'\n') {
+					back -= 1;
+				}
+				if back > first_row && bytes[back - 1] == b',' {
+					back -= 1;
+					while back > first_row && matches!(bytes[back - 1], b' ' | b'\t' | b'\r' | b'\n') {
+						back -= 1;
+					}
+					if back > first_row && bytes[back - 1] == b'}' {
+						let mut fwd = i + 1;
+						while fwd < end && matches!(bytes[fwd], b' ' | b'\t' | b'\r' | b'\n') {
+							fwd += 1;
+						}
+						if fwd < end && bytes[fwd] == b'{' && fwd > *cuts.last().unwrap() {
+							cuts.push(fwd);
+							break;
+						}
+					}
+				}
+			}
+			i += 1;
+		}
+	}
+	if cuts.len() < 2 {
+		return None;
+	}
+	cuts.push(end);
+	let chunk_count = cuts.len() - 1;
+	let parsed: Option<Vec<Vec<Row>>> = (0..chunk_count)
+		.into_par_iter()
+		.map(|idx| {
+			let c_start = cuts[idx];
+			let c_end = cuts[idx + 1];
+			let is_last = idx + 1 == chunk_count;
+			let mut p = FastParser::new(bytes, c_start);
+			let mut interner = FastInterner::new();
+			let mut rows = Vec::with_capacity((c_end - c_start) / 380 + 1);
+			loop {
+				rows.push(p.parse_row(skip_sound, &mut interner)?);
+				p.skip_ws();
+				if !is_last {
+					p.expect(b',')?;
+					p.skip_ws();
+					if p.pos == c_end {
+						break;
+					}
+					if p.pos > c_end {
+						return None;
+					}
+				} else {
+					if p.pos == c_end {
+						break;
+					}
+					if p.pos > c_end {
+						return None;
+					}
+					p.expect(b',')?;
+					p.skip_ws();
+					if p.pos >= c_end {
+						return None;
+					}
+				}
+			}
+			Some(rows)
+		})
+		.collect();
+	let chunks = parsed?;
+	let total: usize = chunks.iter().map(Vec::len).sum();
+	let mut out = Vec::with_capacity(total);
+	for chunk in chunks {
+		out.extend(chunk);
+	}
+	Some((out, end + 1))
+}
+
+fn try_parse_log_fast(bytes: &[u8]) -> Option<LogFile> {
+	let mut p = FastParser::new(bytes, 0);
+	p.skip_ws();
+	p.expect(b'{')?;
+	p.skip_ws();
+	let mut sound_version: Option<serde_json::Value> = None;
+	let mut sounds: Vec<Row> = Vec::new();
+	let mut listener: Vec<ListenerRow> = Vec::new();
+	let mut interner = FastInterner::new();
+	if p.peek() == Some(b'}') {
+		p.pos += 1;
+		p.skip_ws();
+		return (p.pos == bytes.len()).then_some(LogFile { sound_version, sounds, listener });
+	}
+	loop {
+		let key = p.parse_raw_unescaped_str()?;
+		p.skip_ws();
+		p.expect(b':')?;
+		p.skip_ws();
+		match key {
+			b"soundVersion" => {
+				let v = p.parse_u64()?;
+				if v != 1 && v != 2 {
+					return None;
+				}
+				sound_version = Some(serde_json::Value::Number(v.into()));
+			}
+			b"sounds" => {
+				let skip_sound = sound_version.as_ref().and_then(|v| v.as_u64()) == Some(2);
+				p.expect(b'[')?;
+				p.skip_ws();
+				if p.peek() == Some(b']') {
+					p.pos += 1;
+					sounds = Vec::new();
+				} else if bytes.len().saturating_sub(p.pos) >= PARALLEL_SOUNDS_MIN_BYTES
+					&& let Some((rows, next_pos)) = try_parse_sounds_parallel(bytes, p.pos, skip_sound)
+				{
+					sounds = rows;
+					p.pos = next_pos;
+				} else {
+					sounds = p.parse_sounds_seq(skip_sound, &mut interner)?;
+				}
+			}
+			b"listener" => listener = p.parse_listener_array()?,
+			other => {
+				if other.iter().any(|&b| b >= 0x80) && std::str::from_utf8(other).is_err() {
+					return None;
+				}
+				p.skip_value(SKIP_DEPTH)?;
+			}
+		}
+		p.skip_ws();
+		match p.peek()? {
+			b',' => {
+				p.pos += 1;
+				p.skip_ws();
+			}
+			b'}' => {
+				p.pos += 1;
+				p.skip_ws();
+				return (p.pos == bytes.len()).then_some(LogFile { sound_version, sounds, listener });
+			}
+			_ => return None,
+		}
+	}
+}
+
+fn parse_log_file(bytes: &[u8]) -> std::result::Result<LogFile, serde_json::Error> {
+	if let Some(log) = try_parse_log_fast(bytes) {
+		return Ok(log);
+	}
+	serde_json::from_slice(bytes)
+}
+
 /// The log at `path` (an `events.json`): None when it has no sound rows; Err when it cannot be read or its
 /// version is not one this reads.
 pub(crate) fn read_log(path: &Path) -> Result<Option<Log>> {
-	if tail_has_no_sounds(path) {
-		return Ok(None);
+	let mut file = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+	let len = file.seek(SeekFrom::End(0)).with_context(|| format!("reading {}", path.display()))?;
+	if len >= 12 {
+		let start = len.saturating_sub(128);
+		if file.seek(SeekFrom::Start(start)).is_ok() {
+			let mut buf = [0u8; 128];
+			let mut read = 0usize;
+			while read < buf.len() {
+				match file.read(&mut buf[read..]) {
+					Ok(0) => break,
+					Ok(n) => read += n,
+					Err(_) => break,
+				}
+			}
+			if tail_bytes_have_no_sounds(&buf[..read]) {
+				return Ok(None);
+			}
+		}
 	}
-	let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-	let log: LogFile = serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?;
+	file.seek(SeekFrom::Start(0)).with_context(|| format!("reading {}", path.display()))?;
+	let mut bytes = Vec::with_capacity(len.try_into().unwrap_or(0));
+	file.read_to_end(&mut bytes).with_context(|| format!("reading {}", path.display()))?;
+	drop(file);
+	let log: LogFile = parse_log_file(&bytes).with_context(|| format!("reading {}", path.display()))?;
+	drop(bytes);
 	if log.sounds.is_empty() {
 		return Ok(None);
 	}
@@ -1087,6 +2154,114 @@ pub(crate) fn drifts(rows: &[Row], listener: &[Listener]) -> HashMap<u64, Vec<Dr
 	drifts_by_voice(rows, &by_voice, listener)
 }
 
+fn drift_for_voice(rows: &[&Row], listener: &[Listener], moving: &[Motion]) -> Option<Vec<DriftPoint>> {
+	// the emitter's motion: a place a frame after another (streamed without building an intermediate `places` Vec)
+	let mut emitter: Vec<Motion> = Vec::new();
+	let mut prev: Option<(f64, u64, [f64; 3])> = None;
+	let mut has_doppler = false;
+	let mut all_finite = true;
+	for row in rows {
+		if !row.playback_speed.is_finite() {
+			all_finite = false;
+		}
+		let Some(frame) = row.frame else { continue };
+		let Some(position) = row.emitter.and_then(|e| e.position) else { continue };
+		if row.doppler_scale.is_some() || row.distance_factor.is_some() {
+			has_doppler = true;
+			if row.doppler_scale.is_some_and(|v| !v.is_finite()) || row.distance_factor.is_some_and(|v| !v.is_finite()) {
+				all_finite = false;
+			}
+		}
+		if let Some((t0, f0, p0)) = prev
+			&& frame == f0 + 1
+			&& row.time > t0
+			&& p0 != position
+		{
+			let span = row.time - t0;
+			let step = [position[0] - p0[0], position[1] - p0[1], position[2] - p0[2]];
+			emitter.push((row.time, row.time + span, [step[0] / span, step[1] / span, step[2] / span]));
+		}
+		prev = Some((row.time, frame, position));
+	}
+	if !has_doppler {
+		return None;
+	}
+	// When neither emitter nor listener ever moves, pitch is 1 everywhere so rate is 0 everywhere.
+	if emitter.is_empty() && moving.is_empty() && all_finite {
+		return None;
+	}
+	let (first, last) = (rows[0].time, rows.iter().rev().find(|row| matches!(row.event, EventKind::Stop | EventKind::End)).map_or(f64::INFINITY, |row| row.time));
+	let mut times: Vec<f64> = Vec::with_capacity(rows.len() + emitter.len() * 2);
+	for row in rows {
+		if row.time.is_finite() && row.time >= first {
+			times.push(row.time);
+		}
+	}
+	for motion in &emitter {
+		if motion.0.is_finite() && motion.0 >= first {
+			times.push(motion.0);
+		}
+		if motion.1.is_finite() && motion.1 >= first {
+			times.push(motion.1);
+		}
+	}
+	if !moving.is_empty() {
+		let m_end = moving.partition_point(|motion| motion.0 < last);
+		for motion in &moving[..m_end] {
+			if motion.1 > first {
+				if motion.0.is_finite() && motion.0 >= first {
+					times.push(motion.0);
+				}
+				if motion.1.is_finite() && motion.1 >= first {
+					times.push(motion.1);
+				}
+			}
+		}
+	}
+	times.sort_by(f64::total_cmp);
+	times.dedup();
+	let emitter_sorted = emitter.windows(2).all(|w| w[0].0 <= w[1].0);
+	let mut points: Vec<DriftPoint> = Vec::with_capacity(times.len());
+	let (mut next_row, mut place, mut heard, mut speed, mut drift, mut at) = (0usize, None::<Spatial>, false, 1.0f64, 0.0f64, first);
+	let mut rate = 0.0f64;
+	let (mut l_idx, mut e_idx, mut m_idx) = (0usize, 0usize, 0usize);
+	let mut any_nonzero = false;
+	for &time in &times {
+		drift += rate * (time - at);
+		at = time;
+		while next_row < rows.len() && rows[next_row].time <= time {
+			let row = rows[next_row];
+			match row.event {
+				EventKind::Play | EventKind::Resume => {
+					heard = true;
+					drift = 0.0;
+				}
+				EventKind::Pause | EventKind::Stop | EventKind::End => heard = false,
+				_ => {}
+			}
+			place = row.spatial();
+			speed = row.playback_speed;
+			next_row += 1;
+		}
+		rate = match place.filter(|_| heard) {
+			Some(spatial) => {
+				while l_idx + 1 < listener.len() && listener[l_idx + 1].time <= time {
+					l_idx += 1;
+				}
+				let ev = if emitter_sorted { velocity_at_cursor(&emitter, &mut e_idx, time) } else { velocity_at(&emitter, time) };
+				let mv = if moving.is_empty() { [0.0; 3] } else { velocity_at_cursor(moving, &mut m_idx, time) };
+				speed * (spatial.pitch(&listener[l_idx], ev, mv) - 1.0)
+			}
+			None => 0.0,
+		};
+		if rate != 0.0 {
+			any_nonzero = true;
+		}
+		points.push(DriftPoint { time, drift, rate });
+	}
+	any_nonzero.then_some(points)
+}
+
 fn drifts_by_voice(rows: &[Row], by_voice: &HashMap<u64, Vec<&Row>>, listener: &[Listener]) -> HashMap<u64, Vec<DriftPoint>> {
 	let mut moving: Vec<Motion> = Vec::new();
 	if listener.len() >= 2 {
@@ -1118,113 +2293,19 @@ fn drifts_by_voice(rows: &[Row], by_voice: &HashMap<u64, Vec<&Row>>, listener: &
 			}
 		}
 	}
+	if by_voice.len() >= 4 && rows.len() >= 1024 {
+		use rayon::prelude::*;
+		let voices: Vec<(u64, &[&Row])> = by_voice.iter().map(|(&voice, rows)| (voice, rows.as_slice())).collect();
+		let pairs: Vec<(u64, Vec<DriftPoint>)> = voices.into_par_iter().filter_map(|(voice, rows)| drift_for_voice(rows, listener, &moving).map(|points| (voice, points))).collect();
+		let mut out = HashMap::with_capacity(pairs.len());
+		for (voice, points) in pairs {
+			out.insert(voice, points);
+		}
+		return out;
+	}
 	let mut out = HashMap::new();
 	for (&voice, rows) in by_voice {
-		// the emitter's motion: a place a frame after another (streamed without building an intermediate `places` Vec)
-		let mut emitter: Vec<Motion> = Vec::new();
-		let mut prev: Option<(f64, u64, [f64; 3])> = None;
-		let mut has_doppler = false;
-		let mut all_finite = true;
-		for row in rows {
-			if !row.playback_speed.is_finite() {
-				all_finite = false;
-			}
-			let Some(frame) = row.frame else { continue };
-			let Some(position) = row.emitter.and_then(|e| e.position) else { continue };
-			if row.doppler_scale.is_some() || row.distance_factor.is_some() {
-				has_doppler = true;
-				if row.doppler_scale.is_some_and(|v| !v.is_finite()) || row.distance_factor.is_some_and(|v| !v.is_finite()) {
-					all_finite = false;
-				}
-			}
-			if let Some((t0, f0, p0)) = prev
-				&& frame == f0 + 1
-				&& row.time > t0
-				&& p0 != position
-			{
-				let span = row.time - t0;
-				let step = [position[0] - p0[0], position[1] - p0[1], position[2] - p0[2]];
-				emitter.push((row.time, row.time + span, [step[0] / span, step[1] / span, step[2] / span]));
-			}
-			prev = Some((row.time, frame, position));
-		}
-		if !has_doppler {
-			continue;
-		}
-		// When neither emitter nor listener ever moves, pitch is 1 everywhere so rate is 0 everywhere.
-		if emitter.is_empty() && moving.is_empty() && all_finite {
-			continue;
-		}
-		let (first, last) = (rows[0].time, rows.iter().rev().find(|row| matches!(row.event, EventKind::Stop | EventKind::End)).map_or(f64::INFINITY, |row| row.time));
-		let mut times: Vec<f64> = Vec::with_capacity(rows.len() + emitter.len() * 2);
-		for row in rows {
-			if row.time.is_finite() && row.time >= first {
-				times.push(row.time);
-			}
-		}
-		for motion in &emitter {
-			if motion.0.is_finite() && motion.0 >= first {
-				times.push(motion.0);
-			}
-			if motion.1.is_finite() && motion.1 >= first {
-				times.push(motion.1);
-			}
-		}
-		if !moving.is_empty() {
-			let m_end = moving.partition_point(|motion| motion.0 < last);
-			for motion in &moving[..m_end] {
-				if motion.1 > first {
-					if motion.0.is_finite() && motion.0 >= first {
-						times.push(motion.0);
-					}
-					if motion.1.is_finite() && motion.1 >= first {
-						times.push(motion.1);
-					}
-				}
-			}
-		}
-		times.sort_by(f64::total_cmp);
-		times.dedup();
-		let emitter_sorted = emitter.windows(2).all(|w| w[0].0 <= w[1].0);
-		let mut points: Vec<DriftPoint> = Vec::with_capacity(times.len());
-		let (mut next_row, mut place, mut heard, mut speed, mut drift, mut at) = (0usize, None::<Spatial>, false, 1.0f64, 0.0f64, first);
-		let mut rate = 0.0f64;
-		let (mut l_idx, mut e_idx, mut m_idx) = (0usize, 0usize, 0usize);
-		let mut any_nonzero = false;
-		for &time in &times {
-			drift += rate * (time - at);
-			at = time;
-			while next_row < rows.len() && rows[next_row].time <= time {
-				let row = rows[next_row];
-				match row.event {
-					EventKind::Play | EventKind::Resume => {
-						heard = true;
-						drift = 0.0;
-					}
-					EventKind::Pause | EventKind::Stop | EventKind::End => heard = false,
-					_ => {}
-				}
-				place = row.spatial();
-				speed = row.playback_speed;
-				next_row += 1;
-			}
-			rate = match place.filter(|_| heard) {
-				Some(spatial) => {
-					while l_idx + 1 < listener.len() && listener[l_idx + 1].time <= time {
-						l_idx += 1;
-					}
-					let ev = if emitter_sorted { velocity_at_cursor(&emitter, &mut e_idx, time) } else { velocity_at(&emitter, time) };
-					let mv = if moving.is_empty() { [0.0; 3] } else { velocity_at_cursor(&moving, &mut m_idx, time) };
-					speed * (spatial.pitch(&listener[l_idx], ev, mv) - 1.0)
-				}
-				None => 0.0,
-			};
-			if rate != 0.0 {
-				any_nonzero = true;
-			}
-			points.push(DriftPoint { time, drift, rate });
-		}
-		if any_nonzero {
+		if let Some(points) = drift_for_voice(rows, listener, &moving) {
 			out.insert(voice, points);
 		}
 	}
@@ -1242,93 +2323,125 @@ pub(crate) fn envelopes(rows: &[Row], listener: &[Listener]) -> HashMap<u64, Env
 	envelopes_by_voice(&by_voice, listener)
 }
 
-fn envelopes_by_voice(by_voice: &HashMap<u64, Vec<&Row>>, listener: &[Listener]) -> HashMap<u64, Envelope> {
+fn envelope_for_voice(rows: &[&Row], listener: &[Listener]) -> Option<Envelope> {
 	enum Change {
 		Start(Option<Spatial>),
 		Set(Option<Spatial>),
 		Halt,
 		Listen,
 	}
-	let mut out = HashMap::new();
-	for (&voice, rows) in by_voice {
-		if !rows.iter().any(|row| row.emitter.is_some_and(|emitter| emitter.position.is_some())) {
-			continue;
-		}
-		let (first, last) = (rows[0].time, rows.iter().rev().find(|row| matches!(row.event, EventKind::Stop | EventKind::End)).map_or(f64::INFINITY, |row| row.time));
-		let (l_start, l_end) = if first.is_nan() || last.is_nan() {
-			(0, 0)
-		} else {
-			let s = listener.partition_point(|entry| entry.time <= first);
-			let e = listener.partition_point(|entry| entry.time < last);
-			if s < e { (s, e) } else { (0, 0) }
-		};
-		let mut changes: Vec<(f64, Change)> = Vec::with_capacity(rows.len() + (l_end - l_start));
-		let mut rows_sorted = true;
-		let mut prev_time: Option<f64> = None;
-		for row in rows {
-			if let Some(prev) = prev_time
-				&& prev.total_cmp(&row.time).is_gt()
-			{
-				rows_sorted = false;
+	if !rows.iter().any(|row| row.emitter.is_some_and(|emitter| emitter.position.is_some())) {
+		return None;
+	}
+	let (first, last) = (rows[0].time, rows.iter().rev().find(|row| matches!(row.event, EventKind::Stop | EventKind::End)).map_or(f64::INFINITY, |row| row.time));
+	let (l_start, l_end) = if first.is_nan() || last.is_nan() {
+		(0, 0)
+	} else {
+		let s = listener.partition_point(|entry| entry.time <= first);
+		let e = listener.partition_point(|entry| entry.time < last);
+		if s < e { (s, e) } else { (0, 0) }
+	};
+	let l_slice = &listener[l_start..l_end];
+	let rows_sorted = rows.windows(2).all(|w| w[0].time.total_cmp(&w[1].time).is_le());
+	let mut changes: Vec<(f64, Change)> = Vec::with_capacity(rows.len() + l_slice.len());
+	let row_change = |row: &Row| -> (f64, Change) {
+		let spatial = row.spatial();
+		(
+			row.time,
+			match row.event {
+				EventKind::Play | EventKind::Resume => Change::Start(spatial),
+				EventKind::Set => Change::Set(spatial),
+				_ => Change::Halt,
+			},
+		)
+	};
+	if rows_sorted && !l_slice.is_empty() {
+		// Both slices are sorted by `time`; merge in O(N) placing rows before listener entries at equal times.
+		let (mut ri, mut li) = (0usize, 0usize);
+		while ri < rows.len() && li < l_slice.len() {
+			if rows[ri].time.total_cmp(&l_slice[li].time).is_le() {
+				changes.push(row_change(rows[ri]));
+				ri += 1;
+			} else {
+				changes.push((l_slice[li].time, Change::Listen));
+				li += 1;
 			}
-			prev_time = Some(row.time);
-			let spatial = row.spatial();
-			changes.push((
-				row.time,
-				match row.event {
-					EventKind::Play | EventKind::Resume => Change::Start(spatial),
-					EventKind::Set => Change::Set(spatial),
-					_ => Change::Halt,
-				},
-			));
 		}
-		for entry in &listener[l_start..l_end] {
+		for row in &rows[ri..] {
+			changes.push(row_change(row));
+		}
+		for entry in &l_slice[li..] {
+			changes.push((entry.time, Change::Listen));
+		}
+	} else {
+		for row in rows {
+			changes.push(row_change(row));
+		}
+		for entry in l_slice {
 			changes.push((entry.time, Change::Listen));
 		}
 		// (rows before listener entries at one moment; each kind in its own order)
-		if l_start < l_end || !rows_sorted {
+		if !rows_sorted {
 			changes.sort_by(|a, b| a.0.total_cmp(&b.0).then((matches!(a.1, Change::Listen)).cmp(&matches!(b.1, Change::Listen))));
 		}
-		let mut envelope: Envelope = Vec::with_capacity(if changes.len() > 1 { changes.len() * 2 } else { 1 });
-		let (mut place, mut heard, mut gains): (Option<Spatial>, bool, Option<(f32, f32)>) = (None, false, None);
-		let mut l_idx = 0usize;
-		for (index, (time, change)) in changes.iter().enumerate() {
-			let fresh = match change {
-				Change::Start(spatial) => {
-					place = *spatial;
-					heard = true;
-					true
-				}
-				Change::Set(spatial) => {
-					let fresh = place.is_none();
-					place = *spatial;
-					fresh
-				}
-				Change::Halt => {
-					heard = false;
-					false
-				}
-				Change::Listen => false,
-			};
-			let Some(spatial) = place.filter(|_| heard) else {
-				gains = None;
-				continue;
-			};
-			while l_idx + 1 < listener.len() && listener[l_idx + 1].time <= *time {
-				l_idx += 1;
+	}
+	let mut envelope: Envelope = Vec::with_capacity(if changes.len() > 1 { changes.len() * 2 } else { 1 });
+	let (mut place, mut heard, mut gains): (Option<Spatial>, bool, Option<(f32, f32)>) = (None, false, None);
+	let mut l_idx = 0usize;
+	for (index, (time, change)) in changes.iter().enumerate() {
+		let fresh = match change {
+			Change::Start(spatial) => {
+				place = *spatial;
+				heard = true;
+				true
 			}
-			let target = spatial.ears(&listener[l_idx]);
-			match gains.filter(|_| !fresh) {
-				Some((left, right)) => {
-					let until = changes.get(index + 1).map_or(f64::INFINITY, |next| next.0).min(time + RAMP);
-					envelope.push(Point { time: *time, left, right });
-					envelope.push(Point { time: until, left: target.0, right: target.1 });
-				}
-				None => envelope.push(Point { time: *time, left: target.0, right: target.1 }),
+			Change::Set(spatial) => {
+				let fresh = place.is_none();
+				place = *spatial;
+				fresh
 			}
-			gains = Some(target);
+			Change::Halt => {
+				heard = false;
+				false
+			}
+			Change::Listen => false,
+		};
+		let Some(spatial) = place.filter(|_| heard) else {
+			gains = None;
+			continue;
+		};
+		while l_idx + 1 < listener.len() && listener[l_idx + 1].time <= *time {
+			l_idx += 1;
 		}
-		if !envelope.is_empty() {
+		let target = spatial.ears(&listener[l_idx]);
+		match gains.filter(|_| !fresh) {
+			Some((left, right)) => {
+				let until = changes.get(index + 1).map_or(f64::INFINITY, |next| next.0).min(time + RAMP);
+				envelope.push(Point { time: *time, left, right });
+				envelope.push(Point { time: until, left: target.0, right: target.1 });
+			}
+			None => envelope.push(Point { time: *time, left: target.0, right: target.1 }),
+		}
+		gains = Some(target);
+	}
+	(!envelope.is_empty()).then_some(envelope)
+}
+
+fn envelopes_by_voice(by_voice: &HashMap<u64, Vec<&Row>>, listener: &[Listener]) -> HashMap<u64, Envelope> {
+	let total_rows: usize = by_voice.values().map(Vec::len).sum();
+	if by_voice.len() >= 4 && total_rows >= 1024 {
+		use rayon::prelude::*;
+		let voices: Vec<(u64, &[&Row])> = by_voice.iter().map(|(&voice, rows)| (voice, rows.as_slice())).collect();
+		let pairs: Vec<(u64, Envelope)> = voices.into_par_iter().filter_map(|(voice, rows)| envelope_for_voice(rows, listener).map(|env| (voice, env))).collect();
+		let mut out = HashMap::with_capacity(pairs.len());
+		for (voice, env) in pairs {
+			out.insert(voice, env);
+		}
+		return out;
+	}
+	let mut out = HashMap::new();
+	for (&voice, rows) in by_voice {
+		if let Some(envelope) = envelope_for_voice(rows, listener) {
 			out.insert(voice, envelope);
 		}
 	}
