@@ -1687,6 +1687,17 @@ fn find_guis(renderer: &Renderer, view: &ViewRequest, cameras: &[CameraSpec], ti
 	}
 }
 
+/// The frame after the one drawing, taken from the queue while that one's commands were recorded (video::run_admitted):
+/// as it came, or with its preparation under way on a thread of its own (render::Renderer::prepare_frame), its scene
+/// moved there and back.
+enum NextFrame<'scope, 'r> {
+	Taken(Box<Result<(ReadyFrame, f64)>>),
+	Preparing {
+		rest: (FrameTiming, crate::render::guis::GuiTextures, HashMap<crate::render::guis::GuiKey, String>, Vec<String>, f64),
+		handle: std::thread::ScopedJoinHandle<'scope, (Scene, Result<crate::render::FrameAhead<'r>>)>,
+	},
+}
+
 /// A frame ready to draw: its scene, its sky's maps, its build timings, its GUI textures on the GPU,
 /// any per-key GUI failures, and what went wrong finding them.
 type ReadyFrame = (Scene, PreparedSky, FrameTiming, crate::render::guis::GuiTextures, HashMap<crate::render::guis::GuiKey, String>, Vec<String>);
@@ -2914,120 +2925,182 @@ fn run_admitted(
 			let mut last: Option<(Scene, bool)> = None;
 			let mut missing_seen: std::collections::HashSet<String, foldhash::fast::RandomState> = Default::default();
 			let mut warnings_seen: std::collections::HashSet<String, foldhash::fast::RandomState> = warnings.iter().cloned().collect();
-			for (index, built) in scene_receiver.iter().enumerate() {
-				profile.scene_wait_ms += scene_start.elapsed().as_secs_f64() * 1000.0;
-				let ((scene, sky, mut timing, guis, gui_skipped, gui_warnings), upload_ms) = built?;
-				profile.gui_upload_ms += upload_ms;
-				let mut request = view.clone();
-				request.camera = cameras[index].clone();
-				for warning in gui_warnings {
-					if !warnings_seen.contains(&warning) {
-						warnings_seen.insert(warning.clone());
-						warnings.push(warning);
+			// the next frame, taken from the queue while this one's commands were recorded, and its preparation made
+			// meanwhile on a thread of its own (Renderer::prepare_frame); none for a frame that may repeat this one
+			let mut frames = 0;
+			let stopped = std::thread::scope(|ahead| -> Result<bool> {
+				let mut next: Option<NextFrame<'_, '_>> = None;
+				loop {
+					let index = frames;
+					let (built, prepared_ahead) = match next.take() {
+						Some(NextFrame::Taken(built)) => ((*built).map(|((scene, sky, timing, guis, skipped, warnings), upload_ms)| ((scene, Some(sky), timing, guis, skipped, warnings), upload_ms)), None),
+						Some(NextFrame::Preparing { rest: (timing, guis, skipped, warnings, upload_ms), handle }) => {
+							let (scene, prepared) = handle.join().map_err(|_| anyhow!("a frame's preparation panicked"))?;
+							(Ok(((scene, None, timing, guis, skipped, warnings), upload_ms)), Some(prepared))
+						}
+						None => match scene_receiver.recv() {
+							Ok(built) => (built.map(|((scene, sky, timing, guis, skipped, warnings), upload_ms)| ((scene, Some(sky), timing, guis, skipped, warnings), upload_ms)), None),
+							Err(_) => break,
+						},
+					};
+					frames += 1;
+					profile.scene_wait_ms += scene_start.elapsed().as_secs_f64() * 1000.0;
+					let ((scene, sky, mut timing, guis, gui_skipped, gui_warnings), upload_ms) = built?;
+					profile.gui_upload_ms += upload_ms;
+					let mut request = view.clone();
+					request.camera = cameras[index].clone();
+					for warning in gui_warnings {
+						if !warnings_seen.contains(&warning) {
+							warnings_seen.insert(warning.clone());
+							warnings.push(warning);
+						}
 					}
-				}
-				// the frame before's image again: the same scene under the same camera (a sheet frame drawn
-				// for its thumbnail)
-				let sheet = sheet_frames.contains(&index);
-				let repeats = reuse != FrameReuse::Off && !sheet && index > 0 && same_camera(&cameras[index], &cameras[index - 1]) && last.as_ref().is_some_and(|(last, kept)| *kept && same_scene(last, &scene));
-				if let Some((earlier, _)) = last.take()
-					&& lint_sender.send(earlier).is_err()
-				{
-					bail!("the lint thread stopped");
-				}
-				profile.repeated += usize::from(repeats);
-				if repeats && reuse == FrameReuse::On {
-					drop((sky, guis, gui_skipped));
-					particles_per_frame[index] = particles_per_frame[index - 1];
-					timing.prepare_ms = 0.0;
-					timing.draw_ms = 0.0;
-					timing.readback_ms = 0.0;
-					timing.repeated = true;
+					// the frame before's image again: the same scene under the same camera (a sheet frame drawn
+					// for its thumbnail)
+					let sheet = sheet_frames.contains(&index);
+					let repeats = reuse != FrameReuse::Off && !sheet && index > 0 && same_camera(&cameras[index], &cameras[index - 1]) && last.as_ref().is_some_and(|(last, kept)| *kept && same_scene(last, &scene));
+					if let Some((earlier, _)) = last.take()
+						&& lint_sender.send(earlier).is_err()
+					{
+						bail!("the lint thread stopped");
+					}
+					profile.repeated += usize::from(repeats);
+					if repeats && reuse == FrameReuse::On {
+						drop((sky, guis, gui_skipped));
+						particles_per_frame[index] = particles_per_frame[index - 1];
+						timing.prepare_ms = 0.0;
+						timing.draw_ms = 0.0;
+						timing.readback_ms = 0.0;
+						timing.repeated = true;
+						frame_timings.push(timing);
+						for warning in &scene.warnings {
+							if !warnings_seen.contains(warning) {
+								warnings_seen.insert(warning.clone());
+								warnings.push(warning.clone());
+							}
+						}
+						last = Some((scene, true));
+						let encoder_start = Instant::now();
+						let sent = frame_sender.send(OutputFrame::Repeat);
+						profile.encoder_wait_ms += encoder_start.elapsed().as_secs_f64() * 1000.0;
+						if sent.is_err() {
+							return Ok(true);
+						}
+						scene_start = Instant::now();
+						continue;
+					}
+					let readback = (format == VideoFormat::Mp4).then(|| VideoReadback { rgba: sheet, flatten });
+					// admitted within the GPU's free memory until submitted (a count of draws at once made clips
+					// wait: four slots held through eight clips' CPU work cost each ~1 s)
+					// what the clip keeps from frame to frame while the camera holds still (render::ClipKept)
+					let keep = cameras.get(index + 1).is_some_and(|next| same_camera(next, &cameras[index]));
+					// prepared apart (the next frame's preparation beside this one's commands): drawn in this process
+					// without a GPU gate, a scene drawn as it is (not a ViewportFrame's copy, not a live one)
+					let apart = |scene: &Scene| gpu.is_none() && !crate::render::Renderer::draws_apart(scene) && !scene.live;
+					let (mut images, frame_stats) = if apart(&scene) {
+						let prepared = match (prepared_ahead, sky) {
+							(Some(prepared), _) => prepared?,
+							(None, Some(sky)) => renderer.prepare_frame(&scene, std::slice::from_ref(&request), sky, &clip_kept)?,
+							(None, None) => bail!("a frame prepared ahead lost its preparation"),
+						};
+						let next_camera = cameras.get(index + 1);
+						renderer.finish_frame(prepared, &scene, std::slice::from_ref(&request), readback, (guis, gui_skipped), (&clip_kept, keep), &mut || {
+							let Some(next_camera) = next_camera else { return };
+							if next.is_some() {
+								return;
+							}
+							let Ok(built) = scene_receiver.try_recv() else { return };
+							// a frame that may be this one again is left to the draws' repeat (same scene, same camera)
+							let ready = match &built {
+								Ok(((next_scene, ..), _)) => apart(next_scene) && !(reuse != FrameReuse::Off && same_camera(next_camera, &cameras[index]) && same_scene(&scene, next_scene)),
+								Err(_) => false,
+							};
+							if !ready {
+								next = Some(NextFrame::Taken(Box::new(built)));
+								return;
+							}
+							let Ok(((next_scene, next_sky, timing, guis, skipped, warnings), upload_ms)) = built else { return };
+							let mut next_request = view.clone();
+							next_request.camera = next_camera.clone();
+							let clip_kept = &clip_kept;
+							let handle = ahead.spawn(move || {
+								let _clip = crate::par::ClipThread::enter();
+								let prepared = renderer.prepare_frame(&next_scene, std::slice::from_ref(&next_request), next_sky, clip_kept);
+								(next_scene, prepared)
+							});
+							next = Some(NextFrame::Preparing { rest: (timing, guis, skipped, warnings, upload_ms), handle });
+						})?
+					} else {
+						let Some(sky) = sky else { bail!("a frame prepared ahead lost its preparation") };
+						renderer.submit_frame(&scene, std::slice::from_ref(&request), sky, readback, (guis, gui_skipped), gpu, Some((&clip_kept, keep)))?
+					};
+					crate::render::guis::warn_invalid_rur_once(&mut warned_rur, &frame_stats.gui_report);
+					gui_report.merge(&frame_stats.gui_report);
+					profile.gpu_wait_ms += frame_stats.gpu_wait_ms;
+					let pending = images.pop().context("the render gave no image")?;
+					let image = pending.image();
+					profile.prepare_ms += frame_stats.prepare_ms;
+					profile.draw_ms += frame_stats.draw_ms;
+					profile.readback_ms += frame_stats.readback_ms;
+					timing.prepare_ms += frame_stats.prepare_ms;
+					timing.draw_ms = frame_stats.draw_ms;
+					timing.readback_ms = frame_stats.readback_ms;
 					frame_timings.push(timing);
-					for warning in &scene.warnings {
+					particles_per_frame[index] = frame_stats.particles;
+					stats.untrusted_stamp_hashes = stats.untrusted_stamp_hashes.max(frame_stats.untrusted_stamp_hashes);
+					if frame_stats.particles > stats.particles_max {
+						stats.particles_max = frame_stats.particles;
+						stats.particles_max_at = times[index];
+					}
+					let complete = frame_stats.missing.is_empty() && !frame_stats.any_missing;
+					for missing in frame_stats.missing {
+						if !missing_seen.contains(&missing) {
+							missing_seen.insert(missing.clone());
+							stats.missing.push(missing);
+						}
+					}
+					for warning in frame_stats.warnings.iter().chain(scene.warnings.iter()) {
 						if !warnings_seen.contains(warning) {
 							warnings_seen.insert(warning.clone());
 							warnings.push(warning.clone());
 						}
 					}
-					last = Some((scene, true));
+					// a frame drawn with an asset missing is not repeated: the asset may be there for the next
+					let keep = reuse != FrameReuse::Off && complete;
+					if reuse == FrameReuse::Off {
+						if lint_sender.send(scene).is_err() {
+							bail!("the lint thread stopped");
+						}
+					} else {
+						last = Some((scene, keep));
+					}
+					if index == 0 {
+						first_view = Some(ViewResult {
+							name: job.name.clone(),
+							file: None,
+							ids_file: None,
+							width: image.width,
+							height: image.height,
+							camera: image.camera.cframe_components(),
+							fov: image.camera.fov,
+							near: image.camera.near,
+							lod: image.lod.clone(),
+							alone: None,
+						});
+					}
 					let encoder_start = Instant::now();
-					let sent = frame_sender.send(OutputFrame::Repeat);
+					let sent = frame_sender.send(OutputFrame::Drawn { view: pending, sheet: sheet.then_some(index), keep, compare: repeats });
 					profile.encoder_wait_ms += encoder_start.elapsed().as_secs_f64() * 1000.0;
 					if sent.is_err() {
-						return Ok(());
+						// the encoder stopped: its error says why
+						return Ok(true);
 					}
 					scene_start = Instant::now();
-					continue;
 				}
-				let readback = (format == VideoFormat::Mp4).then(|| VideoReadback { rgba: sheet, flatten });
-				// admitted within the GPU's free memory until submitted (a count of draws at once made clips
-				// wait: four slots held through eight clips' CPU work cost each ~1 s)
-				// what the clip keeps from frame to frame while the camera holds still (render::ClipKept)
-				let keep = cameras.get(index + 1).is_some_and(|next| same_camera(next, &cameras[index]));
-				let (mut images, frame_stats) = renderer.submit_frame(&scene, std::slice::from_ref(&request), sky, readback, (guis, gui_skipped), gpu, Some((&clip_kept, keep)))?;
-				crate::render::guis::warn_invalid_rur_once(&mut warned_rur, &frame_stats.gui_report);
-				gui_report.merge(&frame_stats.gui_report);
-				profile.gpu_wait_ms += frame_stats.gpu_wait_ms;
-				let pending = images.pop().context("the render gave no image")?;
-				let image = pending.image();
-				profile.prepare_ms += frame_stats.prepare_ms;
-				profile.draw_ms += frame_stats.draw_ms;
-				profile.readback_ms += frame_stats.readback_ms;
-				timing.prepare_ms += frame_stats.prepare_ms;
-				timing.draw_ms = frame_stats.draw_ms;
-				timing.readback_ms = frame_stats.readback_ms;
-				frame_timings.push(timing);
-				particles_per_frame[index] = frame_stats.particles;
-				stats.untrusted_stamp_hashes = stats.untrusted_stamp_hashes.max(frame_stats.untrusted_stamp_hashes);
-				if frame_stats.particles > stats.particles_max {
-					stats.particles_max = frame_stats.particles;
-					stats.particles_max_at = times[index];
-				}
-				let complete = frame_stats.missing.is_empty() && !frame_stats.any_missing;
-				for missing in frame_stats.missing {
-					if !missing_seen.contains(&missing) {
-						missing_seen.insert(missing.clone());
-						stats.missing.push(missing);
-					}
-				}
-				for warning in frame_stats.warnings.iter().chain(scene.warnings.iter()) {
-					if !warnings_seen.contains(warning) {
-						warnings_seen.insert(warning.clone());
-						warnings.push(warning.clone());
-					}
-				}
-				// a frame drawn with an asset missing is not repeated: the asset may be there for the next
-				let keep = reuse != FrameReuse::Off && complete;
-				if reuse == FrameReuse::Off {
-					if lint_sender.send(scene).is_err() {
-						bail!("the lint thread stopped");
-					}
-				} else {
-					last = Some((scene, keep));
-				}
-				if index == 0 {
-					first_view = Some(ViewResult {
-						name: job.name.clone(),
-						file: None,
-						ids_file: None,
-						width: image.width,
-						height: image.height,
-						camera: image.camera.cframe_components(),
-						fov: image.camera.fov,
-						near: image.camera.near,
-						lod: image.lod.clone(),
-						alone: None,
-					});
-				}
-				let encoder_start = Instant::now();
-				let sent = frame_sender.send(OutputFrame::Drawn { view: pending, sheet: sheet.then_some(index), keep, compare: repeats });
-				profile.encoder_wait_ms += encoder_start.elapsed().as_secs_f64() * 1000.0;
-				if sent.is_err() {
-					// the encoder stopped: its error says why
-					return Ok(());
-				}
-				scene_start = Instant::now();
+				Ok(false)
+			})?;
+			if stopped {
+				return Ok(());
 			}
 			if let Some((earlier, _)) = last.take()
 				&& lint_sender.send(earlier).is_err()

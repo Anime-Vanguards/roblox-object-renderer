@@ -8,6 +8,14 @@
 mod ao;
 pub use ao::AoHistory;
 
+/// A frame's preparation and what it holds until its views are submitted ([`Renderer::prepare_frame`]).
+pub(crate) struct FrameAhead<'r> {
+	admission: Option<crate::budget::GpuAdmission>,
+	lease: reuse::Lease<'r>,
+	prepared: Prepared,
+	stats: RenderStats,
+}
+
 /// What a clip keeps from frame to frame while its camera holds still: its occlusion
 /// ([`AoHistory`]), the parts its residency feedback has seen (`residency::ClipResidency`), its
 /// last frame's part preparation, its last effect bindings and any offline stand-in textures
@@ -3188,11 +3196,6 @@ impl Renderer {
 		gate: Option<&crate::budget::GpuGate>,
 		kept: Option<(&ClipKept, bool)>,
 	) -> Result<(Vec<PendingView<'_>>, RenderStats)> {
-		// within the GPU's free memory, until its views are submitted (what they took shows in its use then)
-		let relieve = |_| self.release_unheld_targets();
-		let admission = gate.map(|gate| gate.admit(&self.target_sets(views), &|| self.gpu.free_memory(), &relieve)).transpose()?;
-		let ao = kept.map(|(kept, keep)| ao::HistoryUse { history: &kept.ao, keep });
-		let residency = kept.map(|(kept, keep)| (&kept.residency, keep));
 		// a ViewportFrame draws its parts alone: no local lights, Highlights, GUIs, particles, beams or
 		// trails (notes/render.md "ViewportFrames"; Scene::in_viewport_frame leaves them out once, a
 		// scene given its lighting otherwise is copied without them here)
@@ -3205,6 +3208,45 @@ impl Renderer {
 		} else {
 			scene
 		};
+		let ahead = self.prepare_views(scene, views, sky, gate, kept.map(|(kept, _)| kept))?;
+		self.finish_views(ahead, scene, views, video, guis, kept, &mut || {})
+	}
+
+	/// A clip frame's preparation made apart from its drawing ([`Renderer::finish_frame`]): the next frame's while
+	/// this one's commands are recorded (video::run). Not for a ViewportFrame's scene, which [`Renderer::submit_views`]
+	/// draws a copy of.
+	pub(crate) fn prepare_frame(&self, scene: &Scene, views: &[ViewRequest], sky: PreparedSky, kept: &ClipKept) -> Result<FrameAhead<'_>> {
+		debug_assert!(!Self::draws_apart(scene), "a ViewportFrame's scene is prepared through submit_views");
+		self.prepare_views(scene, views, Some(sky), None, Some(kept))
+	}
+
+	/// Whether a scene's views draw a copy of it ([`Renderer::submit_views`]): a ViewportFrame's with more than parts.
+	pub(crate) fn draws_apart(scene: &Scene) -> bool {
+		scene.environment.viewport.is_some() && scene.has_more_than_parts()
+	}
+
+	/// The frame [`Renderer::prepare_frame`] prepared, drawn as [`Renderer::submit_frame`] draws it: `before_draw` is
+	/// called once its views' maps are read (render::residency), before its commands are recorded.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn finish_frame(
+		&self,
+		ahead: FrameAhead<'_>,
+		scene: &Scene,
+		views: &[ViewRequest],
+		readback: Option<VideoReadback>,
+		guis: (guis::GuiTextures, HashMap<guis::GuiKey, String>),
+		kept: (&ClipKept, bool),
+		before_draw: &mut dyn FnMut(),
+	) -> Result<(Vec<PendingView<'_>>, RenderStats)> {
+		self.finish_views(ahead, scene, views, readback, Some(guis), Some(kept), before_draw)
+	}
+
+	/// What [`Renderer::submit_views`] does before the GUIs and the views: the GPU's admission, the lease and the
+	/// scene's preparation.
+	fn prepare_views(&self, scene: &Scene, views: &[ViewRequest], sky: Option<PreparedSky>, gate: Option<&crate::budget::GpuGate>, kept: Option<&ClipKept>) -> Result<FrameAhead<'_>> {
+		// within the GPU's free memory, until its views are submitted (what they took shows in its use then)
+		let relieve = |_| self.release_unheld_targets();
+		let admission = gate.map(|gate| gate.admit(&self.target_sets(views), &|| self.gpu.free_memory(), &relieve)).transpose()?;
 		let mut stats = RenderStats { parts: scene.parts.len(), gpu_wait_ms: admission.as_ref().map_or(0.0, |admission| admission.waited.as_secs_f64() * 1000.0), ..Default::default() };
 		let start = Instant::now();
 		// what the render draws with, given back when it returns (after its submissions)
@@ -3212,8 +3254,8 @@ impl Renderer {
 		let skins_before = self.skins.totals();
 		// a clip frame under a view its residency has seen: the views decide its maps' levels
 		// (residency::ClipResidency), no estimate here
-		let defer_maps = residency.is_some_and(|(clip, _)| clip.has_seen());
-		let mut prepared = self.prepare(scene, &mut stats, &lease, sky, views, defer_maps, kept.map(|(kept, _)| kept))?;
+		let defer_maps = kept.is_some_and(|clip| clip.residency.has_seen());
+		let prepared = self.prepare(scene, &mut stats, &lease, sky, views, defer_maps, kept)?;
 		stats.prepare_ms = start.elapsed().as_secs_f64() * 1000.0;
 		let skins = self.skins.totals();
 		stats.skinned = (skins[0] - skins_before[0]) as usize;
@@ -3222,6 +3264,26 @@ impl Renderer {
 		stats.skin_upload_bytes = skins[3] - skins_before[3];
 		stats.draws = prepared.draws.len();
 		stats.triangles = prepared.draws.iter().map(|draw| (draw.indices.len() / 3) as u64).sum();
+		Ok(FrameAhead { admission, lease, prepared, stats })
+	}
+
+	/// What [`Renderer::submit_views`] does after [`Renderer::prepare_views`]: the GUIs, the maps' levels, the views'
+	/// commands and their submission. `before_draw`: as [`Renderer::finish_frame`].
+	#[allow(clippy::too_many_arguments)]
+	fn finish_views(
+		&self,
+		ahead: FrameAhead<'_>,
+		scene: &Scene,
+		views: &[ViewRequest],
+		video: Option<VideoReadback>,
+		guis: Option<(guis::GuiTextures, HashMap<guis::GuiKey, String>)>,
+		kept: Option<(&ClipKept, bool)>,
+		before_draw: &mut dyn FnMut(),
+	) -> Result<(Vec<PendingView<'_>>, RenderStats)> {
+		let FrameAhead { admission, lease: _lease, mut prepared, mut stats } = ahead;
+		let ao = kept.map(|(kept, keep)| ao::HistoryUse { history: &kept.ao, keep });
+		let residency = kept.map(|(kept, keep)| (&kept.residency, keep));
+		let mut before_draw = Some(before_draw);
 		// every view's GUIs first: one batch of textures for all of them
 		let gui_start = Instant::now();
 		for skip in &scene.skipped_guis {
@@ -3334,6 +3396,9 @@ impl Renderer {
 				}
 				report
 			});
+			if let Some(before_draw) = before_draw.take() {
+				before_draw();
+			}
 			let pending = self.render_view(scene, &prepared, view, &view_guis, &groups, &mut stats, (&view_lease, video, ao));
 			if let Some(shared) = prepared.casters.take() {
 				prepared.geometry = shared;

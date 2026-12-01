@@ -1290,6 +1290,63 @@ mod clip_tests {
 	use super::super::camera::CameraSpec;
 	use super::super::{ClipKept, Renderer, ViewRequest};
 
+	/// A clip's frames each prepared while the frame before records its commands (Renderer::prepare_frame on a thread
+	/// of its own, from finish_frame's `before_draw`) draw what the frames drawn one after another do, pixel for pixel:
+	/// parts moving, one turning see-through, one more part, and back.
+	#[test]
+	fn a_clip_frame_prepared_beside_the_last_ones_draw_is_the_frame_drawn_after_it() {
+		let state = std::env::temp_dir().join(format!("ror-clip-ahead-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let renderer = |gpu| Renderer::new(gpu, ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) })).expect("a renderer");
+		let (one_by_one, ahead) = (renderer(gpu.clone()), renderer(gpu));
+		let scene_at = |x: f32, see_through: bool, extra: bool| {
+			let mut model = crate::scene::build::ModelBuilder::new("Row");
+			let part = |name: &str, at: Vec3, size: Vec3| crate::scene::build::PartSpec { name: name.into(), cframe: Affine3A::from_translation(at), size, ..Default::default() };
+			model.part(&part("Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(40.0, 1.0, 40.0)));
+			for index in 0..12 {
+				model.part(&part(&format!("Post{index}"), Vec3::new(index as f32 * 3.0 - 16.0, 2.0, 6.0), Vec3::new(1.0, 4.0, 1.0)));
+			}
+			model.part(&crate::scene::build::PartSpec { transparency: if see_through { 0.5 } else { 0.0 }, ..part("Block", Vec3::new(x, 1.0, 2.0), Vec3::new(2.0, 2.0, 2.0)) });
+			model.part(&part("Ball", Vec3::new(-x, 3.0, 0.0), Vec3::new(1.5, 1.5, 1.5)));
+			if extra {
+				model.part(&part("Extra", Vec3::new(3.0, 1.0, -2.0), Vec3::new(1.0, 1.0, 1.0)));
+			}
+			crate::scene::extract::extract(&model.into_document())
+		};
+		let scenes: Vec<crate::scene::Scene> = [(-6.0, false, false), (-4.0, false, false), (-2.0, true, false), (0.0, true, false), (1.0, false, true), (2.0, false, true), (3.0, false, false), (3.0, false, false)].into_iter().map(|(x, see_through, extra)| scene_at(x, see_through, extra)).collect();
+		let request = ViewRequest { width: 256, height: 144, camera: CameraSpec::LookAt { eye: [0.0, 8.0, -16.0], target: [0.0, 1.0, 2.0], fov: 70.0 }, ..Default::default() };
+		let views = std::slice::from_ref(&request);
+		let kept = ClipKept::new();
+		let expected: Vec<Vec<u8>> = scenes
+			.iter()
+			.map(|scene| {
+				let sky = one_by_one.prepare_environment(scene);
+				let (mut pending, mut stats) = one_by_one.submit_frame(scene, views, sky, None, Default::default(), None, Some((&kept, false))).unwrap();
+				pending.pop().unwrap().finish(&mut stats).unwrap().rgba
+			})
+			.collect();
+		let kept = ClipKept::new();
+		let mut prepared = Some(ahead.prepare_frame(&scenes[0], views, ahead.prepare_environment(&scenes[0]), &kept).unwrap());
+		for (index, scene) in scenes.iter().enumerate() {
+			std::thread::scope(|scope| {
+				let mut next = None;
+				let (mut pending, mut stats) = ahead
+					.finish_frame(prepared.take().unwrap(), scene, views, None, Default::default(), (&kept, false), &mut || {
+						if let Some(scene) = scenes.get(index + 1) {
+							let (ahead, kept) = (&ahead, &kept);
+							next = Some(scope.spawn(move || ahead.prepare_frame(scene, views, ahead.prepare_environment(scene), kept).unwrap()));
+						}
+					})
+					.unwrap();
+				let rgba = pending.pop().unwrap().finish(&mut stats).unwrap().rgba;
+				assert!(rgba == expected[index], "frame {index} prepared beside the last one's draw differs from the frame drawn after it");
+				prepared = next.map(|next| next.join().unwrap());
+			});
+		}
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
 	/// A clip's frames prepared from its last frame (its unchanged parts taken by their bytes, the
 	/// layout patched) draw what each frame drawn alone does: parts moving, one turning see-through,
 	/// one more part (laid out anew), and back.
