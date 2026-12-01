@@ -8,7 +8,9 @@
 -- the sun with plates, a pole, balls of several materials, a roof and shadowed PointLights, for whatever
 -- else the style changes. Context.Phase "visibility": the "voxels" light with one block in a voxel round
 -- it, read at four heights by floors that cast nothing, and parts filling part of a voxel; Context.Phase
--- "faces": sideways SurfaceLights of several Angles, for their voxels in front of and behind the face.
+-- "faces": sideways SurfaceLights of several Angles, for their voxels in front of and behind the face; Context.Phase
+-- "meshes": the "visibility" light with MeshParts of the install's meshes round it, beside Parts of the same box, at
+-- several CollisionFidelity values.
 --
 -- Measured in a Roblox client (0.747, quality level 21) in the dark (Brightness, Ambient, OutdoorAmbient
 -- and the environment scales 0) and under a lit Lighting, every case seen straight down from 40 studs
@@ -233,6 +235,116 @@ return function(Context)
 			Lamp(Case.Name, At, { Kind = Case.Kind, Angle = 120, Brightness = 0.5, Range = Case.Range, Shadows = not Case.Off, Color = Case.Color })
 			local Height = if Case.Range then 80 else 48
 			table.insert(Layout, { name = Case.Name, x = At.X, y = Origin.Y + Case.Floor, z = At.Z, lx = At.X, ly = At.Y, lz = At.Z, height = Origin.Y + Case.Floor + Height, fov = 40 })
+		end
+		Root.Parent = workspace
+		return Layout
+	end
+
+	-- Context.Phase "meshes": the "visibility" light with MeshParts of the install's meshes round it, each beside a
+	-- solid Part of the same box, so their box, their triangles and their collision shapes cast different
+	-- shadows: a sphere's shell 28 studs across round the light (seen from inside it: a mesh draws its front
+	-- faces only) at several CollisionFidelity and RenderFidelity values and without CanCollide; a pyramid
+	-- 4 x 24 x 4 (its apex up) and one 1 x 24 x 1 standing in the column of voxels along -X of the light's; the
+	-- quad flat and upright in the voxel along -X of the light's. The engine emulator loads the meshes from
+	-- file:// paths (Context.Mesh, Context.Sphere, Context.Pyramid, Context.Torso).
+	if Phase == "meshes" then
+		local SPHERE = Context and Context.Sphere or "rbxasset://models/MaterialManager/sphere.mesh"
+		local PYRAMID = Context and Context.Pyramid or "rbxasset://models/AssetImporter/bonePreviewMesh.mesh"
+		local TORSO = Context and Context.Torso or "rbxasset://avatar/meshes/torso.mesh"
+		local function Mesh(Name, Uri, Size, At, Options)
+			Options = Options or {}
+			local Part = AssetService:CreateMeshPartAsync(Content.fromUri(Uri), { CollisionFidelity = Options.Collision, RenderFidelity = Options.Render })
+			Part.Name = Name
+			Part.Anchored = true
+			Part.Material = Enum.Material.SmoothPlastic
+			Part.Color = Color3.new(1, 1, 1)
+			Part.Size = Size
+			Part.CFrame = At
+			if Options.CanCollide == false then
+				Part.CanCollide = false
+			end
+			Part.Transparency = Options.Transparency or 0
+			Part.Parent = Root
+			return Part
+		end
+		-- (the quad draws from its mesh's origin: its middle on `Position`, facing `Facing`'s +Z)
+		local function Square(Name, Position, Facing, Collision)
+			local Part = AssetService:CreateMeshPartAsync(Content.fromUri(QUAD), { CollisionFidelity = Collision })
+			Part.Name = Name
+			Part.Anchored = true
+			Part.Material = Enum.Material.SmoothPlastic
+			Part.Color = Color3.new(1, 1, 1)
+			Part.Size = Vector3.new(4, 4, 0.001)
+			Part.CFrame = CFrame.new(Position) * Facing * CFrame.new(-2, -2, 0)
+			Part.Parent = Root
+			return Part
+		end
+		local LIGHT = Vector3.new(2, 10, 2)
+		local BALL = Vector3.new(28, 28, 28)
+		local INSIDE = { height = 22, fov = 80 }
+		local MESH_CASES: { any } = {
+			{ Name = "m-ball-none-h4", Floor = 4, View = INSIDE },
+			{ Name = "m-ball-mesh-h4", Floor = 4, View = INSIDE, Sphere = {} },
+			{ Name = "m-ball-mesh-box-h4", Floor = 4, View = INSIDE, Sphere = { Collision = Enum.CollisionFidelity.Box } },
+			{ Name = "m-ball-mesh-hull-h4", Floor = 4, View = INSIDE, Sphere = { Collision = Enum.CollisionFidelity.Hull } },
+			{ Name = "m-ball-mesh-precise-h4", Floor = 4, View = INSIDE, Sphere = { Collision = Enum.CollisionFidelity.PreciseConvexDecomposition } },
+			{ Name = "m-ball-mesh-perf-h4", Floor = 4, View = INSIDE, Sphere = { Render = Enum.RenderFidelity.Performance } },
+			{ Name = "m-ball-mesh-nocollide-h4", Floor = 4, View = INSIDE, Sphere = { CanCollide = false } },
+			{ Name = "m-ball-block-h4", Floor = 4, View = INSIDE, Part = { LIGHT, BALL } },
+			{ Name = "m-ball-part-h4", Floor = 4, View = INSIDE, Part = { LIGHT, BALL, Shape = Enum.PartType.Ball } },
+			{ Name = "m-ball-none-h0", Floor = 0, View = INSIDE },
+			{ Name = "m-ball-mesh-h0", Floor = 0, View = INSIDE, Sphere = {} },
+		}
+		for _, Floor in { 0, 4, 8 } do
+			table.insert(MESH_CASES, { Name = `m-none-h{Floor}`, Floor = Floor })
+			table.insert(MESH_CASES, { Name = `m-spike-h{Floor}`, Floor = Floor, Pyramid = { Size = Vector3.new(4, 24, 4) } })
+			table.insert(MESH_CASES, { Name = `m-column-h{Floor}`, Floor = Floor, Part = { Vector3.new(-2, 12, 2), Vector3.new(4, 24, 4) } })
+		end
+		table.insert(MESH_CASES, { Name = "m-spike-box-h4", Floor = 4, Pyramid = { Size = Vector3.new(4, 24, 4), Collision = Enum.CollisionFidelity.Box } })
+		table.insert(MESH_CASES, { Name = "m-needle-h4", Floor = 4, Pyramid = { Size = Vector3.new(1, 24, 1) } })
+		table.insert(MESH_CASES, { Name = "m-rod-h4", Floor = 4, Part = { Vector3.new(-2, 12, 2), Vector3.new(1, 24, 1) } })
+		table.insert(MESH_CASES, { Name = "m-quad-flat-h4", Floor = 4, Square = CFrame.Angles(-math.pi / 2, 0, 0) })
+		table.insert(MESH_CASES, { Name = "m-quad-upright-h4", Floor = 4, Square = CFrame.Angles(0, math.pi / 2, 0) })
+		table.insert(MESH_CASES, { Name = "m-block-h4", Floor = 4, Part = { Vector3.new(-2, 10, 2), Vector3.new(4, 4, 4) } })
+		-- the R6 torso (a bevelled block) and the sphere 4 studs across in that voxel, the pyramid at Hull, at
+		-- Transparency 0.5 and two of them in one column, the quad at Box fidelity, a sphere 48 across round the light
+		local LEVEL = CFrame.new(-2, 10, 2)
+		table.insert(MESH_CASES, { Name = "m-cube-h4", Floor = 4, Solid = { TORSO, {} } })
+		table.insert(MESH_CASES, { Name = "m-cube-hull-h4", Floor = 4, Solid = { TORSO, { Collision = Enum.CollisionFidelity.Hull } } })
+		table.insert(MESH_CASES, { Name = "m-cube-box-h4", Floor = 4, Solid = { TORSO, { Collision = Enum.CollisionFidelity.Box } } })
+		table.insert(MESH_CASES, { Name = "m-orb-h4", Floor = 4, Solid = { SPHERE, {} } })
+		table.insert(MESH_CASES, { Name = "m-spike-hull-h4", Floor = 4, Pyramid = { Size = Vector3.new(4, 24, 4), Collision = Enum.CollisionFidelity.Hull } })
+		table.insert(MESH_CASES, { Name = "m-spike-t05-h4", Floor = 4, Pyramid = { Size = Vector3.new(4, 24, 4), Transparency = 0.5 } })
+		table.insert(MESH_CASES, { Name = "m-spike2-h4", Floor = 4, Pyramid = { Size = Vector3.new(4, 24, 4), Twice = true } })
+		table.insert(MESH_CASES, { Name = "m-quad-box-h4", Floor = 4, Square = CFrame.Angles(-math.pi / 2, 0, 0), Collision = Enum.CollisionFidelity.Box })
+		table.insert(MESH_CASES, { Name = "m-big-mesh-h4", Floor = 4, View = INSIDE, Sphere = {}, Across = 48 })
+		table.insert(MESH_CASES, { Name = "m-big-mesh-hull-h4", Floor = 4, View = INSIDE, Sphere = { Collision = Enum.CollisionFidelity.Hull }, Across = 48 })
+		for Index, Case in MESH_CASES do
+			local Origin = Vector3.new(((Index - 1) % 12) * 128, 0, 4096 + ((Index - 1) // 12) * 128)
+			Block(`Floor-{Case.Name}`, Origin + Vector3.new(0, Case.Floor - 0.5, 0), Vector3.new(80, 1, 80), { CastShadow = false })
+			if Case.Sphere then
+				Mesh(`Occluder-{Case.Name}`, SPHERE, if Case.Across then Vector3.one * Case.Across else BALL, CFrame.new(Origin + LIGHT), Case.Sphere)
+			end
+			if Case.Pyramid then
+				-- the pyramid's base 0 studs up, its apex 24, round the column (-4..0, 0..4) along X and Z
+				Mesh(`Occluder-{Case.Name}`, PYRAMID, Case.Pyramid.Size, CFrame.new(Origin + Vector3.new(-2, 12, 2)), Case.Pyramid)
+				if Case.Pyramid.Twice then
+					Mesh(`Occluder2-{Case.Name}`, PYRAMID, Case.Pyramid.Size, CFrame.new(Origin + Vector3.new(-2, 12, 2)), Case.Pyramid)
+				end
+			end
+			if Case.Square then
+				Square(`Occluder-{Case.Name}`, Origin + Vector3.new(-2, 10, 2), Case.Square, Case.Collision)
+			end
+			if Case.Solid then
+				Mesh(`Occluder-{Case.Name}`, Case.Solid[1], Vector3.new(4, 4, 4), CFrame.new(Origin) * LEVEL, Case.Solid[2])
+			end
+			if Case.Part then
+				Block(`Occluder-{Case.Name}`, Origin + Case.Part[1], Case.Part[2], { Shape = Case.Part.Shape })
+			end
+			local At = Origin + LIGHT
+			Lamp(Case.Name, At, { Brightness = 0.5, Shadows = true })
+			local View = Case.View or { height = 48, fov = 40 }
+			table.insert(Layout, { name = Case.Name, x = At.X, y = Origin.Y + Case.Floor, z = At.Z, lx = At.X, ly = At.Y, lz = At.Z, height = Origin.Y + Case.Floor + (if Case.View then View.height - Case.Floor else View.height), fov = View.fov })
 		end
 		Root.Parent = workspace
 		return Layout
