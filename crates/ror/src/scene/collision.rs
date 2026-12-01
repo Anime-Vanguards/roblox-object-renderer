@@ -43,7 +43,16 @@ pub struct PartCollision {
 	pub can_collide: bool,
 	pub can_query: bool,
 	pub can_touch: bool,
+	/// A MeshPart that collides as its box at CollisionFidelity Box: its saved data is [`BOX_DATA`], or, without saved
+	/// data (made by a script, a model written without it), its CollisionFidelity is Box
+	pub box_fidelity: bool,
 }
+
+/// The collision data Studio saves for every MeshPart or union at CollisionFidelity Box (one shared string)
+pub const BOX_DATA: &[u8] = b"CSGPHS\0\0\0\0BLOCK";
+
+/// `Enum.CollisionFidelity.Box`
+const FIDELITY_BOX: u32 = 2;
 
 /// A part's collision properties from its instance; `shape` is its geometry before mesh modifiers
 pub fn of(instance: &Instance, shape: Option<Geometry>) -> PartCollision {
@@ -52,12 +61,14 @@ pub fn of(instance: &Instance, shape: Option<Geometry>) -> PartCollision {
 		Variant::BinaryString(bytes) if !AsRef::<[u8]>::as_ref(bytes).is_empty() => Some(Data::Owned(Arc::new(AsRef::<[u8]>::as_ref(bytes).to_vec()))),
 		_ => None,
 	});
+	let box_fidelity = instance.class == "MeshPart" && data.as_ref().map_or_else(|| props::enum_value(instance, "CollisionFidelity", 0) == FIDELITY_BOX, |data| data.bytes() == BOX_DATA);
 	PartCollision {
 		data,
 		shape,
 		can_collide: props::bool(instance, "CanCollide", true),
 		can_query: props::bool(instance, "CanQuery", true),
 		can_touch: props::bool(instance, "CanTouch", true),
+		box_fidelity,
 	}
 }
 
@@ -247,7 +258,7 @@ mod tests {
 	fn special_meshes_collide_as_their_part() {
 		let special = part(
 			Geometry::Special { mesh_type: 5, mesh: Some("rbxassetid://1".into()), scale: Vec3::ONE, offset: Vec3::ZERO },
-			PartCollision { data: None, shape: Some(Geometry::Cylinder), can_collide: true, can_query: true, can_touch: true },
+			PartCollision { data: None, shape: Some(Geometry::Cylinder), can_collide: true, can_query: true, can_touch: true, box_fidelity: false },
 		);
 		let (view, _) = view(&Scene { parts: vec![Arc::new(special)], ..Default::default() }, Filter::Collide);
 		assert!(matches!(view.parts[0].geometry, Geometry::Cylinder));

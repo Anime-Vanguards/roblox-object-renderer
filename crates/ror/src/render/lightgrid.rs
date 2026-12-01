@@ -468,7 +468,11 @@ pub fn filler_count(scene: &Scene) -> usize {
 }
 
 /// The parts as a shadowed local light's voxels see them under LightingStyle Soft (render::voxel_field::visibility): every
-/// part that casts shadows by its box, MeshParts, unions and balls too. A voxel the parts cover half or more of across
+/// part that casts shadows by its box, MeshParts, unions and balls too, but for MeshParts that collide as their box
+/// (CollisionFidelity Box), which hold nothing back (fixtures/lighting-style.luau "meshes" in a Roblox client: a sphere's
+/// shell round the light, a pyramid beside it and a bevelled block in the voxel next to it leave the light whole at Box
+/// fidelity; at Default or Hull the block darkens as a Part of its box does, so the client goes by what the MeshPart
+/// collides with: the lobby's foliage, all Box, holds nothing back). A voxel the parts cover half or more of across
 /// (the grid's per-stud cells, any depth in its layer; an upright sheet the layers it rises through, not the one its
 /// top edge stands in) lets through what each of them leaves, its opacity times how deep it reaches into the layer, in
 /// full from LOCAL_DEPTH; a voxel covered less lets all of it through (fixtures/lighting-style.luau "visibility",
@@ -502,6 +506,8 @@ impl LocalFillers {
 			.iter()
 			.filter(|part| part.cast_shadow && part.transparency < 1.0 && part.cframe.is_finite() && part.size.is_finite())
 			.filter(|part| !matches!(&part.geometry, Geometry::Special { scale, offset, .. } if !scale.is_finite() || !offset.is_finite()))
+			// a MeshPart that collides as its box (CollisionFidelity Box) holds nothing back
+			.filter(|part| !(matches!(part.geometry, Geometry::MeshPart { .. }) && part.collision.as_ref().is_some_and(|collision| collision.box_fidelity)))
 			.map(|part| {
 				let filler = Filler { depth: LOCAL_DEPTH, ..Filler::new(part, Fill::Box) };
 				for value in [filler.center.to_array(), filler.half.to_array(), filler.inverse.x_axis.to_array(), filler.inverse.y_axis.to_array(), filler.inverse.z_axis.to_array()].iter().flatten().chain([&filler.opacity]) {
@@ -1591,6 +1597,37 @@ mod tests {
 			collision: None,
 			referent: None,
 		}
+	}
+
+	/// fixtures/lighting-style.luau "meshes" in a Roblox client: a MeshPart that collides as its box (the collision data
+	/// Studio saves at CollisionFidelity Box, or the property on a part without saved data) leaves a shadowed light's
+	/// voxel open where a Part, or a MeshPart at Default fidelity, of the same box closes it.
+	#[test]
+	fn mesh_parts_colliding_as_their_box_hold_a_local_lights_voxels_back_nowhere() {
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use rbx_dom_weak::types::{Enum, SharedString};
+		let through = |class: &'static str, data: Option<&[u8]>, fidelity: Option<u32>| {
+			let mut model = ModelBuilder::new("Meshes");
+			let part = model.part(&PartSpec { class, cframe: Affine3A::from_translation(Vec3::new(2.0, 10.0, 2.0)), size: Vec3::splat(4.0), ..Default::default() });
+			if class == "MeshPart" {
+				// (a MeshPart without a mesh draws as a block)
+				model.set(part, "MeshId", rbx_dom_weak::types::ContentId::from("rbxassetid://1"));
+			}
+			if let Some(data) = data {
+				model.set(part, "PhysicalConfigData", SharedString::new(data.to_vec()));
+			}
+			if let Some(fidelity) = fidelity {
+				model.set(part, "CollisionFidelity", Enum::from_u32(fidelity));
+			}
+			let scene = crate::scene::extract::extract(&model.into_document());
+			LocalFillers::new(&scene).transmission(Vec3::new(0.0, 8.0, 0.0), [1, 1, 1], Vec3::new(2.0, 10.0, 2.0), 100.0)[0]
+		};
+		assert_eq!(through("Part", None, None), 0.0);
+		assert_eq!(through("MeshPart", None, None), 0.0, "Default fidelity: as its box");
+		assert_eq!(through("MeshPart", Some(b"CSGPHS\x08hulls"), None), 0.0, "saved hulls: as its box");
+		assert_eq!(through("MeshPart", Some(crate::scene::collision::BOX_DATA), None), 1.0, "saved at Box fidelity");
+		assert_eq!(through("MeshPart", None, Some(2)), 1.0, "CollisionFidelity Box, no saved data");
+		assert_eq!(through("MeshPart", None, Some(1)), 0.0, "Hull");
 	}
 
 	/// The stored visibility at a world point's voxel.
