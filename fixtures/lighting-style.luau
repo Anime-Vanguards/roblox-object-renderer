@@ -6,7 +6,9 @@
 -- occluders round it. Context.Phase "shapes": unshadowed Spot- and SurfaceLights of several Angles and
 -- faces and PointLights off a voxel's centre, for their voxels' shape. Context.Phase "day": one floor in
 -- the sun with plates, a pole, balls of several materials, a roof and shadowed PointLights, for whatever
--- else the style changes.
+-- else the style changes. Context.Phase "visibility": the "voxels" light with one block in a voxel round
+-- it, read at four heights by floors that cast nothing, and parts filling part of a voxel; Context.Phase
+-- "faces": sideways SurfaceLights of several Angles, for their voxels in front of and behind the face.
 --
 -- Measured in a Roblox client (0.747, quality level 21) in the dark (Brightness, Ambient, OutdoorAmbient
 -- and the environment scales 0) and under a lit Lighting, every case seen straight down from 40 studs
@@ -132,6 +134,147 @@ return function(Context)
 			local At = Origin + (Case.Light or Vector3.new(2, 10, 2))
 			Lamp(Case.Name, At, { Brightness = 0.5, Range = Case.Range, Shadows = true })
 			table.insert(Layout, { name = Case.Name, x = Origin.X, y = Origin.Y, z = Origin.Z, lx = At.X, ly = At.Y, lz = At.Z, height = if Case.Range then 70 else 40 })
+		end
+		Root.Parent = workspace
+		return Layout
+	end
+
+	-- Context.Phase "visibility": what a shadowed light's voxels lose to the parts round it, layer by layer.
+	-- Phase "voxels"' light (Brightness 0.5, Range 16, Shadows, at the centre of the voxel (0..4, 8..12,
+	-- 0..4) of its case) with one 4-stud block filling a voxel round it (`At`: the voxel's offset from
+	-- the light's), over a floor that casts nothing, its top at -4, 0, 4 or 8 studs, so that it reads
+	-- the voxels' layers 0 to 3 at their centres (6 studs over the floor); then the same cases moved by
+	-- a voxel and by 64 studs, a floor that casts, parts filling part of a voxel, walls and slabs, the
+	-- light off a voxel's centre, Range 32, a SpotLight, a metal floor and a blue light. The cases stand
+	-- 128 studs apart in a grid along X and Z, each seen straight down from 48 studs over its floor.
+	if Phase == "visibility" then
+		local SINGLE: { any } = {
+			{ "none" },
+			{ "none-off", Off = true },
+			{ "u", At = Vector3.new(0, -1, 0) },
+			{ "uu", At = Vector3.new(0, -2, 0) },
+			{ "uux", At = Vector3.new(1, -2, 0) },
+			{ "sx", At = Vector3.new(1, -1, 0) },
+			{ "snx", At = Vector3.new(-1, -1, 0) },
+			{ "sz", At = Vector3.new(0, -1, 1) },
+			{ "snz", At = Vector3.new(0, -1, -1) },
+			{ "sx2", At = Vector3.new(2, -1, 0) },
+			{ "dxz", At = Vector3.new(1, -1, 1) },
+			{ "dnn", At = Vector3.new(-1, -1, -1) },
+			{ "dxnz", At = Vector3.new(1, -1, -1) },
+			{ "lx", At = Vector3.new(1, 0, 0) },
+			{ "lnx", At = Vector3.new(-1, 0, 0) },
+			{ "lz", At = Vector3.new(0, 0, 1) },
+			{ "lnz", At = Vector3.new(0, 0, -1) },
+			{ "ld", At = Vector3.new(1, 0, 1) },
+			{ "lx2", At = Vector3.new(2, 0, 0) },
+			{ "a", At = Vector3.new(0, 1, 0) },
+			{ "ax", At = Vector3.new(1, 1, 0) },
+		}
+		local Cases: { any } = {}
+		for _, Floor in { -4, 0, 4, 8 } do
+			for _, Case in SINGLE do
+				table.insert(Cases, { Name = `i-{Case[1]}-h{if Floor < 0 then "m" .. -Floor else Floor}`, Floor = Floor, At = Case.At, Off = Case.Off })
+			end
+		end
+		-- the light's voxel at another place in the grid: a voxel along X, along Z, up, and 64 studs along both
+		for _, Shift in { { "px", Vector3.new(4, 0, 0) }, { "pz", Vector3.new(0, 0, 4) }, { "py", Vector3.new(0, 4, 0) }, { "p64", Vector3.new(64, 0, 64) } } do
+			for _, Name in { "none", "sx", "lx" } do
+				table.insert(Cases, { Name = `i-{Name}-{Shift[1]}`, Floor = 0, Shift = Shift[2], At = if Name == "sx" then Vector3.new(1, -1, 0) elseif Name == "lx" then Vector3.new(1, 0, 0) else nil })
+			end
+		end
+		-- a floor that casts
+		for _, Case in { { "none" }, { "u", Vector3.new(0, -1, 0) }, { "sx", Vector3.new(1, -1, 0) } } do
+			table.insert(Cases, { Name = `i-{Case[1]}-cast`, Floor = 0, At = Case[2], FloorCasts = true })
+		end
+		-- parts filling part of the voxel (8..12, 4..8, 0..4) beside and under the light (its offset (1, -1, 0)):
+		-- centre and size in studs
+		local PARTIAL: { any } = {
+			{ "plate-low", Vector3.new(10, 4.2, 2), Vector3.new(4, 0.4, 4) },
+			{ "plate-mid", Vector3.new(10, 6, 2), Vector3.new(4, 0.4, 4) },
+			{ "plate-top", Vector3.new(10, 7.8, 2), Vector3.new(4, 0.4, 4) },
+			{ "sheet-near", Vector3.new(8.2, 6, 2), Vector3.new(0.4, 4, 4) },
+			{ "sheet-far", Vector3.new(11.8, 6, 2), Vector3.new(0.4, 4, 4) },
+			{ "half-near", Vector3.new(9, 6, 2), Vector3.new(2, 4, 4) },
+			{ "half-far", Vector3.new(11, 6, 2), Vector3.new(2, 4, 4) },
+			{ "cube1", Vector3.new(10, 6, 2), Vector3.new(1, 1, 1) },
+			{ "t05", Vector3.new(10, 6, 2), Vector3.new(4, 4, 4), Transparency = 0.5 },
+			{ "ball", Vector3.new(10, 6, 2), Vector3.new(4, 4, 4), Shape = Enum.PartType.Ball },
+			{ "wall4", Vector3.new(10, 8, 2), Vector3.new(4, 16, 40) },
+			{ "wall1", Vector3.new(8.5, 8, 2), Vector3.new(1, 16, 40) },
+			{ "slab", Vector3.new(2, 6.5, 2), Vector3.new(12, 1, 12) },
+			{ "pair", Vector3.new(10, 8, 2), Vector3.new(4, 8, 4) },
+		}
+		for _, Case in PARTIAL do
+			table.insert(Cases, { Name = `i-{Case[1]}`, Floor = 0, Part = Case })
+		end
+		-- the light off a voxel's centre (on its corner, a quarter voxel along X), at Range 32, a SpotLight
+		-- facing down, over a metal floor, a blue light
+		table.insert(Cases, { Name = "i-corner-none", Floor = 0, Light = Vector3.new(4, 8, 4) })
+		table.insert(Cases, { Name = "i-corner-sx", Floor = 0, Light = Vector3.new(4, 8, 4), At = Vector3.new(1, -1, 0) })
+		table.insert(Cases, { Name = "i-quarter-none", Floor = 0, Light = Vector3.new(3, 10, 2) })
+		table.insert(Cases, { Name = "i-quarter-sx", Floor = 0, Light = Vector3.new(3, 10, 2), At = Vector3.new(1, -1, 0) })
+		table.insert(Cases, { Name = "i-r32-none", Floor = 0, Range = 32 })
+		table.insert(Cases, { Name = "i-r32-sx", Floor = 0, Range = 32, At = Vector3.new(1, -1, 0) })
+		table.insert(Cases, { Name = "i-spot-none", Floor = 0, Kind = "SpotLight" })
+		table.insert(Cases, { Name = "i-spot-sx", Floor = 0, Kind = "SpotLight", At = Vector3.new(1, -1, 0) })
+		table.insert(Cases, { Name = "i-metal-off", Floor = 0, Off = true, Material = Enum.Material.Metal })
+		table.insert(Cases, { Name = "i-blue-off", Floor = 0, Off = true, Color = Color3.new(0.2, 0.4, 1) })
+		for Index, Case in Cases do
+			local Origin = Vector3.new(((Index - 1) % 12) * 128, 0, ((Index - 1) // 12) * 128) + (Case.Shift or Vector3.zero)
+			Block(`Floor-{Case.Name}`, Origin + Vector3.new(0, Case.Floor - 0.5, 0), Vector3.new(80, 1, 80), { CastShadow = Case.FloorCasts == true, Material = Case.Material })
+			if Case.At then
+				Block(`Occluder-{Case.Name}`, Origin + Case.At * 4 + Vector3.new(2, 10, 2), Vector3.new(4, 4, 4))
+			end
+			if Case.Part then
+				Block(`Occluder-{Case.Name}`, Origin + Case.Part[2], Case.Part[3], { Transparency = Case.Part.Transparency, Shape = Case.Part.Shape })
+			end
+			local At = Origin + (Case.Light or Vector3.new(2, 10, 2))
+			Lamp(Case.Name, At, { Kind = Case.Kind, Angle = 120, Brightness = 0.5, Range = Case.Range, Shadows = not Case.Off, Color = Case.Color })
+			local Height = if Case.Range then 80 else 48
+			table.insert(Layout, { name = Case.Name, x = At.X, y = Origin.Y + Case.Floor, z = At.Z, lx = At.X, ly = At.Y, lz = At.Z, height = Origin.Y + Case.Floor + Height, fov = 40 })
+		end
+		Root.Parent = workspace
+		return Layout
+	end
+
+	-- Context.Phase "faces": unshadowed SurfaceLights facing sideways from an invisible carrier 1 x 4 x 4, for
+	-- their voxels in front of and behind the face: Angles 0 to 180 with the face on a voxel's boundary
+	-- (x 0, its middle on a boundary along Z: the case "shapes" measured), Angle 90 with the face through
+	-- voxels' centres and between, facing -X and -Z, with Shadows, on an opaque carrier, and Angle 180 on
+	-- an opaque carrier. A wall that casts nothing stands 8 studs along +Z (it reads the voxels at z 2): each
+	-- case is seen straight down from 48 studs and at the wall from 40 studs along -Z.
+	if Phase == "faces" then
+		local FACES: { any } = {}
+		for _, Angle in { 0, 30, 60, 75, 90, 105, 120, 150, 180 } do
+			table.insert(FACES, { Name = `f{Angle}`, Angle = Angle, At = Vector3.zero })
+		end
+		table.insert(FACES, { Name = "f90-centre", Angle = 90, At = Vector3.new(2, 0, 2) })
+		table.insert(FACES, { Name = "f90-quarter", Angle = 90, At = Vector3.new(1, 0, 1) })
+		table.insert(FACES, { Name = "f90-high", Angle = 90, At = Vector3.new(0, 2, 0) })
+		table.insert(FACES, { Name = "f90-left", Angle = 90, At = Vector3.zero, Face = Enum.NormalId.Left })
+		table.insert(FACES, { Name = "f90-front", Angle = 90, At = Vector3.zero, Face = Enum.NormalId.Front })
+		table.insert(FACES, { Name = "f90-shadows", Angle = 90, At = Vector3.zero, Shadows = true })
+		table.insert(FACES, { Name = "f90-opaque", Angle = 90, At = Vector3.zero, Shadows = true, Opaque = true })
+		table.insert(FACES, { Name = "f180-opaque", Angle = 180, At = Vector3.zero, Shadows = true, Opaque = true })
+		local AWAY = {
+			[Enum.NormalId.Right] = Vector3.new(-0.5, 0, 0),
+			[Enum.NormalId.Left] = Vector3.new(0.5, 0, 0),
+			[Enum.NormalId.Front] = Vector3.new(0, 0, 0.5),
+		}
+		local SIZE = {
+			[Enum.NormalId.Right] = Vector3.new(1, 4, 4),
+			[Enum.NormalId.Left] = Vector3.new(1, 4, 4),
+			[Enum.NormalId.Front] = Vector3.new(4, 4, 1),
+		}
+		for Index, Case in FACES do
+			local Origin = Vector3.new(((Index - 1) % 12) * 128, 0, 2048 + ((Index - 1) // 12) * 128)
+			local Face = Case.Face or Enum.NormalId.Right
+			Block(`Floor-{Case.Name}`, Origin + Vector3.new(0, -0.5, 0), Vector3.new(80, 1, 80), { CastShadow = false })
+			Block(`Wall-{Case.Name}`, Origin + Vector3.new(0, 8, 8.5), Vector3.new(60, 16, 1), { CastShadow = false })
+			local At = Origin + Vector3.new(0, 4, 0) + Case.At
+			Fixture(Case.Name, At + AWAY[Face], SIZE[Face], { Kind = "SurfaceLight", Face = Face, Angle = Case.Angle, Shadows = Case.Shadows, Opaque = Case.Opaque })
+			table.insert(Layout, { name = Case.Name, x = At.X, y = Origin.Y, z = At.Z, lx = At.X, ly = At.Y, lz = At.Z, height = 48, fov = 40, side = { eye = { At.X, 4, At.Z - 40 }, target = { At.X, 4, At.Z } } })
 		end
 		Root.Parent = workspace
 		return Layout
