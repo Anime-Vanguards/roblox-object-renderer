@@ -5669,8 +5669,8 @@ impl Renderer {
 			view_formats: &[],
 		};
 		// maps the cache keeps are its alone; the rest are this frame's scratch. Point and spot lights read
-		// their moments alone (point_light_moments): without a SurfaceLight the cache keeps no depth (36 MB
-		// for 3 lights at 1024 where it kept 96)
+		// their moments alone (point_light_moments): without a SurfaceLight the cache keeps no depth (48 MB
+		// of moments for 3 or 4 lights at 1024 where it kept 96 of depth)
 		let keep_depth = keep && lights.iter().any(|light| light.face > 0.0);
 		let texture = if keep_depth { lease.kept(&desc) } else { lease.scratch(&desc) };
 		let faces: Vec<(wgpu::TextureView, wgpu::BindGroup)> = matrices
@@ -5906,9 +5906,9 @@ impl Renderer {
 		LightShadowMaps { depth: view, moments: moments_view, point_moments: point_view }
 	}
 
-	/// Point and spot lights' shadow moments (lights.wgsl `point_light_shadow`): six layers each at half
-	/// their faces' texels (a Roblox client's warped moments fit a face of 512 texels, where these maps hold
-	/// 1024 while there are 4 lights at most: 12.6 MB a light then), from their depth `maps` in two box
+	/// Point and spot lights' shadow moments (lights.wgsl `point_light_shadow`): six layers each, for a power
+	/// of two of lights, at half their faces' texels (a Roblox client's warped moments fit a face of 512 texels,
+	/// where these maps hold 1024 while there are 4 lights at most: 12.6 MB a light then), from their depth `maps` in two box
 	/// passes (shadow_blur.wgsl `fs_point_shadow_rows`, `fs_point_shadow_cols`); a face no caster was `drawn`
 	/// into takes the empty map's moments in one pass (`fs_point_shadow_empty`)
 	#[allow(clippy::too_many_arguments)]
