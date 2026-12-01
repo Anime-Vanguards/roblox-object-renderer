@@ -132,6 +132,7 @@ fn inside(shape: Shape, u: Vec3A, size: Vec3) -> bool {
 }
 
 /// A part as the grid sees it.
+#[derive(Clone)]
 struct Filler {
 	fill: Fill,
 	opacity: f32,
@@ -147,6 +148,9 @@ struct Filler {
 	/// A box standing as an upright sheet: thinner than a voxel across one horizontal axis and taller than it is
 	/// thick (its height's world span, its middle line's ends in X and Z).
 	sheet: Option<Sheet>,
+	/// How deep inside a voxel's layer a block counts in full: 0 at any depth (the sky's and the sun's grid), else
+	/// that share of its depth there (a shadowed local light's voxels: [`LocalFillers`]).
+	depth: f32,
 }
 
 /// An upright sheet as the grid sees it ([`Filler::sheet_share`]).
@@ -194,6 +198,7 @@ impl Filler {
 		Filler {
 			fill,
 			sheet,
+			depth: 0.0,
 			opacity: 1.0 - part.transparency.clamp(0.0, 1.0),
 			size,
 			center,
@@ -213,9 +218,11 @@ impl Filler {
 			Fill::Box if self.aligned => {
 				let (lo, hi) = (self.center - self.extent, self.center + self.extent);
 				// any thickness inside the layer counts in full (lg-occupancy t0.2-t4)
-				if hi.y.min(corner.y + VOXEL) - lo.y.max(corner.y) <= 1e-3 {
+				let inside = hi.y.min(corner.y + VOXEL) - lo.y.max(corner.y);
+				if inside <= 1e-3 {
 					return cells;
 				}
+				let deep = self.deep(inside);
 				let overlap = |lo: f32, hi: f32, start: f32| (hi.min(start + cell) - lo.max(start)).clamp(0.0, cell) / cell;
 				for k in 0..CELLS {
 					let z = overlap(lo.z, hi.z, corner.z + k as f32 * cell);
@@ -223,7 +230,7 @@ impl Filler {
 						continue;
 					}
 					for i in 0..CELLS {
-						cells[i + CELLS * k] = overlap(lo.x, hi.x, corner.x + i as f32 * cell) * z;
+						cells[i + CELLS * k] = overlap(lo.x, hi.x, corner.x + i as f32 * cell) * z * deep;
 					}
 				}
 			}
@@ -247,7 +254,7 @@ impl Filler {
 							}
 						}
 						if t1 > t0 {
-							cells[i + CELLS * k] = 1.0;
+							cells[i + CELLS * k] = self.deep(t1 - t0);
 						}
 					}
 				}
@@ -290,6 +297,11 @@ impl Filler {
 			cells = [sheet; CELLS * CELLS];
 		}
 		cells
+	}
+
+	/// What a block `inside` studs deep in a voxel's layer covers of the cells it stands over.
+	fn deep(&self, inside: f32) -> f32 {
+		if self.depth > 0.0 { (inside / self.depth).min(1.0) } else { 1.0 }
 	}
 
 	/// A volume shape's share of each cell of the voxel at `corner`, counted on points half a stud apart
@@ -453,6 +465,131 @@ pub fn key(scene: &Scene, sun: Option<Vec3>) -> Vec<u8> {
 /// How many parts fill the grid.
 pub fn filler_count(scene: &Scene) -> usize {
 	scene.parts.iter().filter(|part| fill(part).is_some()).count()
+}
+
+/// The parts as a shadowed local light's voxels see them under LightingStyle Soft (render::voxel_field::visibility): every
+/// part that casts shadows by its box, MeshParts, unions and balls too. A voxel the parts cover half or more of across
+/// (the grid's per-stud cells, any depth in its layer; an upright sheet the layers it rises through, not the one its
+/// top edge stands in) lets through what each of them leaves, its opacity times how deep it reaches into the layer, in
+/// full from LOCAL_DEPTH; a voxel covered less lets all of it through (fixtures/lighting-style.luau "visibility",
+/// "lights", "voxels" in a Roblox client: plates 0.4 thick and a 4-stud ball in one voxel close it as a block does, a
+/// 1-stud wall the voxels it rises through; a ball over four voxels' corners, a 1-stud cube, 1- and 2-stud plates and a
+/// sheet 0.4 thick and one layer tall leave them about open; a plate 0.4 thick across two layers darkens about half as
+/// much as within one, a MeshPart quad 0.001 thick on a layer's boundary nothing; plates of Transparency 0.25 to 0.9
+/// 0.72 / 0.47 / 0.29 / 0.23 / 0.08 of an opaque one's darkening).
+pub(super) struct LocalFillers {
+	fillers: Vec<Filler>,
+	/// What the fillers were made from, hashed (render::voxel_field keeps a light's visibility by it)
+	pub(super) key: u64,
+}
+
+/// How deep inside a voxel's layer a part closes it in full for a local light's voxels ([`LocalFillers`]).
+const LOCAL_DEPTH: f32 = 0.4;
+
+/// What a block `inside` studs deep in a voxel's layer covers of it for a local light's voxels ([`LocalFillers`]).
+fn deep(inside: f32) -> f32 {
+	(inside / LOCAL_DEPTH).min(1.0)
+}
+/// The share of a voxel's cross-section parts cover from which they close it for a local light's voxels.
+const LOCAL_COVER: f32 = 0.5;
+
+impl LocalFillers {
+	pub(super) fn new(scene: &Scene) -> Self {
+		use std::hash::{Hash, Hasher};
+		let mut hasher = std::collections::hash_map::DefaultHasher::new();
+		let fillers = scene
+			.parts
+			.iter()
+			.filter(|part| part.cast_shadow && part.transparency < 1.0 && part.cframe.is_finite() && part.size.is_finite())
+			.filter(|part| !matches!(&part.geometry, Geometry::Special { scale, offset, .. } if !scale.is_finite() || !offset.is_finite()))
+			.map(|part| {
+				let filler = Filler { depth: LOCAL_DEPTH, ..Filler::new(part, Fill::Box) };
+				for value in [filler.center.to_array(), filler.half.to_array(), filler.inverse.x_axis.to_array(), filler.inverse.y_axis.to_array(), filler.inverse.z_axis.to_array()].iter().flatten().chain([&filler.opacity]) {
+					value.to_bits().hash(&mut hasher);
+				}
+				filler
+			})
+			.collect();
+		LocalFillers { fillers, key: hasher.finish() }
+	}
+
+	pub(super) fn is_empty(&self) -> bool {
+		self.fillers.is_empty()
+	}
+
+	/// Each voxel's transmission (1 open) of the voxels from `min` (a multiple of the voxel), `dims` along X, Y and Z,
+	/// index x + nx (z + nz y), for those whose middle lies within `radius` of `centre` (the others 1).
+	pub(super) fn transmission(&self, min: Vec3, dims: [usize; 3], centre: Vec3, radius: f32) -> Vec<f32> {
+		let [nx, ny, nz] = dims;
+		let count = nx * ny * nz;
+		// per voxel: what the parts covering it let through, whether one covers all of its cross-section, else the
+		// cells' union cover (any depth) of those covering some
+		let mut through = vec![1.0f32; count];
+		let mut full = vec![false; count];
+		let mut open: std::collections::HashMap<usize, [f32; CELLS * CELLS]> = std::collections::HashMap::new();
+		let reach_sq = radius * radius;
+		for filler in &self.fillers {
+			let Some((first, last)) = reach(filler, min, dims) else {
+				continue;
+			};
+			// (a block whose sides lie along the world's, not a sheet: its cover and depth in a voxel from its box)
+			let plain = filler.aligned && filler.sheet.is_none();
+			let (lo, hi) = (filler.center - filler.extent, filler.center + filler.extent);
+			let anywhere = Filler { depth: 0.0, ..filler.clone() };
+			for y in first[1]..=last[1] {
+				for z in first[2]..=last[2] {
+					for x in first[0]..=last[0] {
+						let voxel = x + nx * (z + nz * y);
+						let at = corner(voxel, min, dims);
+						if (Vec3::from(at) + VOXEL * 0.5 - centre).length_squared() > reach_sq {
+							continue;
+						}
+						let deep = if plain {
+							let inside = hi.y.min(at.y + VOXEL) - lo.y.max(at.y);
+							if inside <= 1e-3 {
+								continue;
+							}
+							let across = |axis: usize| (hi[axis].min(at[axis] + VOXEL) - lo[axis].max(at[axis])).clamp(0.0, VOXEL) / VOXEL;
+							if across(0) >= 1.0 && across(2) >= 1.0 {
+								full[voxel] = true;
+								through[voxel] *= 1.0 - filler.opacity * self::deep(inside);
+								continue;
+							}
+							if across(0) <= 0.0 || across(2) <= 0.0 {
+								continue;
+							}
+							self::deep(inside)
+						} else {
+							0.0
+						};
+						// (a turned block covers a cell at any depth where it covers any of it: one look at its cells)
+						let deep_cells = (!plain).then(|| filler.cells(at, 0.0));
+						let cover = match deep_cells {
+							Some(cells) if filler.sheet.is_none() => cells.map(|share| if share > 0.0 { 1.0 } else { 0.0 }),
+							_ => anywhere.cells(at, 0.0),
+						};
+						let covered: f32 = cover.iter().sum();
+						if covered <= 0.0 {
+							continue;
+						}
+						if !full[voxel] {
+							for (cell, share) in open.entry(voxel).or_insert([1.0; CELLS * CELLS]).iter_mut().zip(cover) {
+								*cell *= 1.0 - share.min(1.0);
+							}
+						}
+						let deep = deep_cells.map_or(deep, |cells| (cells.iter().sum::<f32>() / covered).min(1.0));
+						through[voxel] *= 1.0 - filler.opacity * deep;
+					}
+				}
+			}
+		}
+		for (voxel, cells) in open {
+			if !full[voxel] && 1.0 - cells.iter().sum::<f32>() / ((CELLS * CELLS) as f32) < LOCAL_COVER {
+				through[voxel] = 1.0;
+			}
+		}
+		through
+	}
 }
 
 /// The scene's grid, carrying the sun while it is up ([`grid_sun`]).

@@ -222,8 +222,9 @@ fn voxel_weight(k: i32, t: f32) -> f32 {
 	return select(select(1.0, t, k == 3), 1.0 - t, k == 0);
 }
 
-// The light a local light's voxels give at `position` (scaled by the reader: VOXEL_LIGHT_*)
-fn voxel_light(light: Light, position: vec3<f32>) -> vec3<f32> {
+// The light a local light's voxels give at `position` (scaled by the reader: VOXEL_LIGHT_*); `faces`: a
+// SurfaceLight's voxels behind its face's plane hold none of it (LightingStyle Soft: voxel_field.wgsl)
+fn voxel_light(light: Light, position: vec3<f32>, faces: bool) -> vec3<f32> {
 	let kind = u32(light.position.w);
 	var nearest = light.position.xyz;
 	if (kind == 2u) {
@@ -237,6 +238,20 @@ fn voxel_light(light: Light, position: vec3<f32>) -> vec3<f32> {
 	let grid = (position - 2.0) * 0.25;
 	let base = floor(grid);
 	let t = grid - base;
+	// under Soft (`faces`) a SurfaceLight's blurred voxels behind its face's plane hold none of it
+	// (voxel_field.wgsl): of the eight read, bit c of `kept` the c-th (x, then y, then z)
+	var kept = 255u;
+	if (kind == 2u && faces) {
+		for (var c = 0u; c < 8u; c++) {
+			let corner = vec3<f32>(f32(c & 1u), f32((c >> 1u) & 1u), f32(c >> 2u));
+			if (dot((base + corner) * 4.0 + 2.0 - light.position.xyz, light.direction.xyz) < 0.0) {
+				kept &= ~(1u << c);
+			}
+		}
+		if (kept == 0u) {
+			return vec3<f32>(0.0);
+		}
+	}
 	var sum = 0.0;
 	for (var k = 0; k < 4; k++) {
 		let wk = voxel_weight(k, t.z);
@@ -244,11 +259,29 @@ fn voxel_light(light: Light, position: vec3<f32>) -> vec3<f32> {
 			let wjk = voxel_weight(j, t.y) * wk;
 			for (var i = 0; i < 4; i++) {
 				let centre = (base + vec3<f32>(f32(i - 1), f32(j - 1), f32(k - 1))) * 4.0 + 2.0;
-				sum += voxel_weight(i, t.x) * wjk * voxel_inject(light, kind, centre);
+				var w = voxel_weight(i, t.x) * wjk;
+				if (kept != 255u) {
+					w = kept_weight(kept, vec3<i32>(i, j, k), t);
+				}
+				sum += w * voxel_inject(light, kind, centre);
 			}
 		}
 	}
 	return light.voxel_color.rgb * (sum / 27.0);
+}
+
+// The trilinear weight of the k-th of four voxels along each axis (`at`) from the blurred voxels `kept` names
+// (`voxel_light`): with all eight, voxel_weight's product
+fn kept_weight(kept: u32, at: vec3<i32>, t: vec3<f32>) -> f32 {
+	var w = 0.0;
+	for (var c = 0u; c < 8u; c++) {
+		let corner = vec3<i32>(i32(c & 1u), i32((c >> 1u) & 1u), i32(c >> 2u));
+		if ((kept & (1u << c)) != 0u && all(at >= corner) && all(at <= corner + 2)) {
+			let f = select(1.0 - t, t, corner == vec3<i32>(1));
+			w += f.x * f.y * f.z;
+		}
+	}
+	return w;
 }
 
 const SHADING_STANDARD: u32 = 0u;

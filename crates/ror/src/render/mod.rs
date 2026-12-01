@@ -6623,7 +6623,17 @@ impl Renderer {
 			});
 			frame.voxel_field = [extent.origin.x as f32, extent.origin.y as f32, extent.origin.z as f32, 1.0];
 			frame.voxel_field_size = [extent.size.x as f32, extent.size.y as f32, extent.size.z as f32, 0.0];
-			baker.bake(&mut encoder, lease, lights_buffer, lights.len() as u32, extent, &profile)
+			// under LightingStyle Soft a shadowed Point- or SpotLight's voxels keep what the parts round it let past
+			// (voxel_field::visibility: the local lights' shadows there, in their time)
+			let shadowed = |light: &LightData| light.shadow[1] > 0.0 && light.position[3] < 1.5;
+			let seen = (environment.soft_lighting() && lights.iter().any(shadowed)).then(|| {
+				let start = Instant::now();
+				let fillers = lightgrid::LocalFillers::new(scene);
+				let seen = voxel_field::visibility(&fillers, lights.iter().map(|light| shadowed(light).then(|| (Vec3::new(light.position[0], light.position[1], light.position[2]), light.color[3]))));
+				stats.light_shadow_ms += start.elapsed().as_secs_f64() * 1000.0;
+				seen
+			});
+			baker.bake(&mut encoder, lease, lights_buffer, lights.len() as u32, seen.flatten().as_ref(), environment.soft_lighting(), extent, &profile)
 		});
 		let light_bindings = LightBindings {
 			lights: lights_buffer.as_ref().unwrap_or(&prepared.no_lights),
@@ -9384,13 +9394,72 @@ mod lighting_style_tests {
 		let [shade, open, past] = draw(false, true, false);
 		assert!(open > 150.0 && shade < 0.15 * open, "Realistic: the plate shadows the floor ({shade} in its shadow, {open} on the other side)");
 		assert!(past < 3.0, "Realistic: nothing lit past the Range ({past})");
-		let [shade, open, past] = draw(true, true, false);
+		let [shade, open, past] = draw(true, false, false);
 		assert!(open > 150.0 && shade > 0.9 * open, "Soft: the plate's shadow is lit like the other side ({shade} and {open})");
 		assert!(past > 40.0, "Soft: the voxels light the floor past the Range ({past})");
-		for (shadows, placed) in [(false, false), (true, true)] {
-			let other = draw(true, shadows, placed);
-			assert!(other.iter().zip([shade, open, past]).all(|(a, b)| (a - b).abs() < 1.0), "Soft, Shadows {shadows}, placed with a playback {placed}: {other:?} as {:?}", [shade, open, past]);
-		}
+		// with Shadows the plate takes some of the light off the voxels round it (voxel_field::visibility), no
+		// shadow map's
+		let [dimmed, other, far] = draw(true, true, false);
+		assert!(dimmed < shade - 2.0 && dimmed > 0.6 * open, "Soft, Shadows: the plate's voxels a little darker ({dimmed} against {shade})");
+		assert!((other - open).abs() < 3.0 && (far - past).abs() < 3.0, "Soft, Shadows: the other side and past the Range as without ({other}, {far})");
+		let placed = draw(true, true, true);
+		assert!(placed.iter().zip([dimmed, other, far]).all(|(a, b)| (a - b).abs() < 1.0), "Soft, placed with a playback: {placed:?} as {:?}", [dimmed, other, far]);
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// Under Soft, a shadowed PointLight (Brightness 0.5, Range 16) at the centre of the voxel (0..4, 8..12, 0..4), a
+	/// 4-stud block filling the next voxel along -X or +X, a floor that casts nothing; and an unshadowed SurfaceLight
+	/// facing +X from a face on the voxels' boundary x = 0. fixtures/lighting-style.luau "visibility" and "faces" in a
+	/// Roblox client: the floor behind the -X block keeps about half the light (0.50-0.59), behind the +X block all of
+	/// it; behind the face's plane the floor is dark (0 of 255 4 studs behind it, where the voxels' blur gave 92).
+	#[test]
+	fn soft_lighting_style_dims_shadowed_voxels_and_cuts_them_at_a_face() {
+		let state = std::env::temp_dir().join(format!("ror-soft-visibility-test-{}", std::process::id()));
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let floor = |model: &mut ModelBuilder| {
+			model.part(&PartSpec { name: "Floor".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)), size: Vec3::new(80.0, 1.0, 80.0), color: [255; 3], material: 272, cast_shadow: false, ..Default::default() });
+		};
+		let soft = |model: ModelBuilder| {
+			let mut scene = crate::scene::extract::extract(&model.into_document());
+			let environment = &mut scene.environment;
+			(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale, environment.brightness) = (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0, 0.0);
+			environment.lighting_style = crate::scene::environment::LIGHTING_STYLE_SOFT;
+			scene
+		};
+		let point = |block: Option<f32>| {
+			let mut model = ModelBuilder::new("Visibility");
+			floor(&mut model);
+			if let Some(x) = block {
+				model.part(&PartSpec { name: "Block".into(), cframe: Affine3A::from_translation(Vec3::new(x, 10.0, 2.0)), size: Vec3::splat(4.0), color: [255; 3], ..Default::default() });
+			}
+			let carrier = model.part(&PartSpec { name: "Lamp".into(), cframe: Affine3A::from_translation(Vec3::new(2.0, 10.0, 2.0)), size: Vec3::splat(0.2), transparency: 1.0, cast_shadow: false, ..Default::default() });
+			model.child(carrier, rbx_dom_weak::InstanceBuilder::new("PointLight").with_property("Shadows", true).with_property("Range", 16.0f32).with_property("Brightness", 0.5f32));
+			soft(model)
+		};
+		let view = |x: f32, z: f32| ViewRequest { width: 16, height: 16, camera: CameraSpec::LookAt { eye: [x, 40.0, z - 0.05], target: [x, 0.0, z], fov: 4.0 }, background: Background::Color([0.0, 0.0, 1.0]), bloom: false, ..Default::default() };
+		let level = |image: &ViewImage| image.rgba.chunks(4).map(|pixel| pixel[..3].iter().map(|&channel| channel as f32).sum::<f32>() / 3.0).sum::<f32>() / (image.rgba.len() / 4) as f32;
+		// the floor behind each block (8 and 12 studs out from the light)
+		let draw = |scene: &crate::scene::Scene| -> [f32; 2] {
+			let (images, _) = renderer.render(scene, &[view(-8.0, 2.0), view(12.0, 2.0)]).unwrap();
+			[level(&images[0]), level(&images[1])]
+		};
+		let [minus, plus] = draw(&point(None));
+		assert!(minus > 100.0 && (minus - plus).abs() < 2.0, "the open floor either side ({minus}, {plus})");
+		let behind = draw(&point(Some(-2.0)))[0];
+		assert!(behind < 0.85 * minus, "a block along -X darkens the floor behind it ({behind} against {minus})");
+		let beyond = draw(&point(Some(6.0)))[1];
+		assert!((beyond - plus).abs() < 1.0, "a block along +X, beside the light's own voxel, darkens nothing ({beyond} against {plus})");
+		// the SurfaceLight: its carrier 1 x 4 x 4 behind the face, the floor 4 studs behind the plane and 2 in front
+		let mut model = ModelBuilder::new("Face");
+		floor(&mut model);
+		let carrier = model.part(&PartSpec { name: "Lamp".into(), cframe: Affine3A::from_translation(Vec3::new(-0.5, 4.0, 0.0)), size: Vec3::new(1.0, 4.0, 4.0), transparency: 1.0, cast_shadow: false, ..Default::default() });
+		model.child(carrier, rbx_dom_weak::InstanceBuilder::new("SurfaceLight").with_property("Face", rbx_dom_weak::types::Enum::from_u32(0)).with_property("Angle", 90.0f32).with_property("Range", 16.0f32).with_property("Brightness", 2.0f32));
+		let (images, _) = renderer.render(&soft(model), &[view(-4.0, 0.0), view(2.0, 0.0)]).unwrap();
+		let (back, front) = (level(&images[0]), level(&images[1]));
+		assert!(front > 150.0 && back < 3.0, "behind the face's plane dark ({back}), in front lit ({front})");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}

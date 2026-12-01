@@ -11,10 +11,12 @@
 //! lights' voxels as before. Under LightingStyle Soft every surface reads them too (64 voxels for each
 //! light a pixel made a large place's opaque pass 2.3-5.9 ms slower than under Realistic): the field
 //! then also covers the surfaces the view draws, out from the camera as far as it holds them
-//! ([`view_extent`]), the farther ones reading the lights' voxels.
+//! ([`view_extent`]), the farther ones reading the lights' voxels. Under Soft a shadowed Point- or SpotLight's voxels
+//! also lose what the parts round it hold back ([`visibility`]).
 
 use glam::{IVec3, Vec3};
 
+use super::lightgrid::LocalFillers;
 use super::profile::Profile;
 use super::reuse::Lease;
 
@@ -76,6 +78,133 @@ impl Extent {
 	}
 }
 
+/// Under LightingStyle Soft, what a shadowed Point- or SpotLight's voxels keep of it past the parts round it, before
+/// they are blurred (notes/render.md "Lighting style"; fixtures/lighting-style.luau "visibility" in a Roblox client,
+/// 2026-12-01): the light starts whole in the voxel holding it and the seven next to that one along +X, +Y and +Z (a
+/// block in one of those shadows nothing, one on the other side of the light a long way), and every other voxel takes
+/// it from its neighbours one voxel nearer to those along each axis it lies outside them on, each by how far the
+/// voxel is from their middle along that axis, times what the voxel's parts let through ([`LocalFillers`]). Per light
+/// a box of voxels round it, one byte each.
+pub(super) struct Visibility {
+	/// Per light: its box's first voxel and the first byte of its values in `bytes` (-1: the light keeps all of it),
+	/// then its voxels along X, Y and Z.
+	table: Vec<[i32; 8]>,
+	bytes: Vec<u8>,
+}
+
+/// One light's visibility: its box's first voxel, its voxels along X, Y and Z, a byte each.
+struct Seen {
+	first: IVec3,
+	size: IVec3,
+	bytes: Vec<u8>,
+}
+
+/// The lights' visibilities kept between views and frames, by the fillers', the light's position's and its Range's
+/// bits (a still's views, a clip's frames whose parts stand still); the latest used last, at most KEPT of them.
+static KEPT_SEEN: std::sync::Mutex<Vec<(u64, std::sync::Arc<Seen>)>> = std::sync::Mutex::new(Vec::new());
+const KEPT: usize = 64;
+
+/// The visibility of each light that takes one (`lights`: its position and Range, None for one that keeps all of it),
+/// None when no light does; the lights' own in parallel, those already worked out kept ([`KEPT_SEEN`]).
+pub(super) fn visibility(fillers: &LocalFillers, lights: impl Iterator<Item = Option<(Vec3, f32)>>) -> Option<Visibility> {
+	use rayon::prelude::*;
+	use std::hash::{Hash, Hasher};
+	let lights: Vec<Option<(u64, Vec3, f32)>> = lights
+		.map(|light| {
+			light.filter(|_| !fillers.is_empty()).map(|(position, range)| {
+				let mut hasher = std::collections::hash_map::DefaultHasher::new();
+				(fillers.key, position.to_array().map(f32::to_bits), range.to_bits()).hash(&mut hasher);
+				(hasher.finish(), position, range)
+			})
+		})
+		.collect();
+	let kept: Vec<Option<std::sync::Arc<Seen>>> = {
+		let kept = KEPT_SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		lights.iter().map(|light| light.and_then(|(key, _, _)| kept.iter().find(|(at, _)| *at == key).map(|(_, seen)| seen.clone()))).collect()
+	};
+	let seen: Vec<Option<std::sync::Arc<Seen>>> = lights
+		.par_iter()
+		.zip(kept)
+		.map(|(light, kept)| {
+			let (_, position, range) = (*light)?;
+			kept.or_else(|| {
+				// the voxels the light's injection reaches (the bake's 1.007 R), and one round them
+				let reach = 1.007 * range.max(0.0) + 4.0;
+				let first = ((position - reach) * 0.25).floor().as_ivec3();
+				let size = ((position + reach) * 0.25).floor().as_ivec3() - first + 1;
+				let dims = [size.x as usize, size.y as usize, size.z as usize];
+				// (a voxel past the injection's reach takes no light, and the voxels nearer the light take nothing from it)
+				let through = fillers.transmission(first.as_vec3() * 4.0, dims, position, 1.007 * range.max(0.0) + 2.0 * 3f32.sqrt());
+				Some(std::sync::Arc::new(Seen { first, size, bytes: propagate(&through, first, dims, (position * 0.25).floor().as_ivec3()) }))
+			})
+		})
+		.collect();
+	{
+		let mut kept = KEPT_SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		for (light, seen) in lights.iter().zip(&seen) {
+			if let (Some((key, _, _)), Some(seen)) = (light, seen) {
+				kept.retain(|(at, _)| at != key);
+				kept.push((*key, seen.clone()));
+			}
+		}
+		let over = kept.len().saturating_sub(KEPT);
+		kept.drain(..over);
+	}
+	let mut table = Vec::with_capacity(seen.len());
+	let mut bytes = Vec::new();
+	for seen in &seen {
+		match seen {
+			Some(seen) => {
+				table.push([seen.first.x, seen.first.y, seen.first.z, bytes.len() as i32, seen.size.x, seen.size.y, seen.size.z, 0]);
+				bytes.extend_from_slice(&seen.bytes);
+			}
+			None => table.push([0, 0, 0, -1, 0, 0, 0, 0]),
+		}
+	}
+	table.iter().any(|entry| entry[3] >= 0).then_some(Visibility { table, bytes })
+}
+
+/// A light's visibility through the voxels from `first` (`dims` along X, Y, Z, index x + nx (z + nz y)) whose parts let
+/// `through` of it pass, from the voxel at `source` and its seven neighbours along +X, +Y and +Z, in bytes.
+fn propagate(through: &[f32], first: IVec3, [nx, ny, nz]: [usize; 3], source: IVec3) -> Vec<u8> {
+	let index = |p: IVec3| (p.x - first.x) as usize + nx * ((p.z - first.z) as usize + nz * (p.y - first.y) as usize);
+	let middle = source.as_vec3() + 0.5;
+	let outside = |p: IVec3| (source - p).max(IVec3::ZERO) + (p - source - 1).max(IVec3::ZERO);
+	// each voxel after those one step nearer the source along an axis: by how many steps it lies outside it
+	let mut order: Vec<(u32, u32)> = Vec::with_capacity(nx * ny * nz);
+	for y in 0..ny {
+		for z in 0..nz {
+			for x in 0..nx {
+				let p = first + IVec3::new(x as i32, y as i32, z as i32);
+				let o = outside(p);
+				order.push(((o.x + o.y + o.z) as u32, index(p) as u32));
+			}
+		}
+	}
+	order.sort_unstable();
+	let mut seen = vec![1.0f32; nx * ny * nz];
+	for &(steps, voxel) in &order {
+		if steps == 0 {
+			continue;
+		}
+		let voxel = voxel as usize;
+		let p = first + IVec3::new((voxel % nx) as i32, (voxel / (nx * nz)) as i32, ((voxel / nx) % nz) as i32);
+		let step = IVec3::select(p.cmpgt(source + 1), IVec3::splat(-1), IVec3::select(p.cmplt(source), IVec3::ONE, IVec3::ZERO));
+		let (mut sum, mut total) = (0.0f32, 0.0f32);
+		for axis in 0..3 {
+			if step[axis] != 0 {
+				let weight = (p[axis] as f32 - middle[axis]).abs();
+				let mut nearer = p;
+				nearer[axis] += step[axis];
+				sum += weight * seen[index(nearer)];
+				total += weight;
+			}
+		}
+		seen[voxel] = through[voxel] * sum / total;
+	}
+	seen.iter().map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8).collect()
+}
+
 /// The bake's pipeline.
 pub(super) struct Baker {
 	layout: wgpu::BindGroupLayout,
@@ -92,6 +221,8 @@ impl Baker {
 				entry(0, buffer(wgpu::BufferBindingType::Uniform)),
 				entry(1, buffer(wgpu::BufferBindingType::Storage { read_only: true })),
 				entry(2, wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: FORMAT, view_dimension: wgpu::TextureViewDimension::D3 }),
+				entry(3, buffer(wgpu::BufferBindingType::Storage { read_only: true })),
+				entry(4, buffer(wgpu::BufferBindingType::Storage { read_only: true })),
 			],
 		});
 		let source = format!("{}\n{}", super::pipelines::shader_source("common.wgsl", super::pipelines::COMMON), super::pipelines::shader_source("voxel_field.wgsl", include_str!("../../shaders/voxel_field.wgsl")));
@@ -101,9 +232,11 @@ impl Baker {
 		Baker { layout, pipeline }
 	}
 
-	/// Records the bake of `extent` from the view's `lights` (`count` of them) into a texture of this
+	/// Records the bake of `extent` from the view's `lights` (`count` of them; what of each its voxels keep:
+	/// [`visibility`]; `soft`: LightingStyle Soft, a SurfaceLight's voxels end at its face) into a texture of this
 	/// render's.
-	pub fn bake(&self, encoder: &mut wgpu::CommandEncoder, lease: &Lease, lights: &wgpu::Buffer, count: u32, extent: Extent, profile: &Profile) -> wgpu::TextureView {
+	#[allow(clippy::too_many_arguments)]
+	pub fn bake(&self, encoder: &mut wgpu::CommandEncoder, lease: &Lease, lights: &wgpu::Buffer, count: u32, visibility: Option<&Visibility>, soft: bool, extent: Extent, profile: &Profile) -> wgpu::TextureView {
 		let voxels = extent.voxels();
 		let field = lease
 			.texture(&wgpu::TextureDescriptor {
@@ -118,8 +251,14 @@ impl Baker {
 			})
 			.create_view(&Default::default());
 		let origin = extent.origin.to_array();
-		let info: [u32; 8] = [origin[0] as u32, origin[1] as u32, origin[2] as u32, 0, extent.size.x as u32, extent.size.y as u32, extent.size.z as u32, count];
+		let info: [u32; 8] = [origin[0] as u32, origin[1] as u32, origin[2] as u32, u32::from(visibility.is_some()) | u32::from(soft) << 1, extent.size.x as u32, extent.size.y as u32, extent.size.z as u32, count];
 		let info = lease.buffer("voxel field info", wgpu::BufferUsages::UNIFORM, bytemuck::cast_slice(&info));
+		// (a word at least either way: a binding is never empty)
+		let (table, bytes): (&[[i32; 8]], &[u8]) = visibility.map_or((&[[0, 0, 0, -1, 0, 0, 0, 0]], &[]), |seen| (&seen.table, &seen.bytes));
+		let mut words = vec![0u32; bytes.len().div_ceil(4).max(1)];
+		bytemuck::cast_slice_mut::<u32, u8>(&mut words)[..bytes.len()].copy_from_slice(bytes);
+		let table = lease.buffer("voxel field visibility table", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(table));
+		let words = lease.buffer("voxel field visibility", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&words));
 		let group = lease.device().create_bind_group(&wgpu::BindGroupDescriptor {
 			label: Some("voxel field"),
 			layout: &self.layout,
@@ -127,6 +266,8 @@ impl Baker {
 				wgpu::BindGroupEntry { binding: 0, resource: info.as_entire_binding() },
 				wgpu::BindGroupEntry { binding: 1, resource: lights.as_entire_binding() },
 				wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&field) },
+				wgpu::BindGroupEntry { binding: 3, resource: table.as_entire_binding() },
+				wgpu::BindGroupEntry { binding: 4, resource: words.as_entire_binding() },
 			],
 		});
 		let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("voxel field"), timestamp_writes: profile.compute_pass("voxel field") });
@@ -273,6 +414,40 @@ mod tests {
 		let spread = Some((Vec3::splat(-600.0), Vec3::splat(600.0)));
 		assert_eq!(view_extent(spread, None, frustum, lights), None);
 		assert_eq!(view_extent(spread, visible, frustum, lights), Some(extent));
+	}
+
+	/// A shadowed light at the centre of the voxel (0..4, 8..12, 0..4) with one part round it (fixtures/lighting-style.luau
+	/// "visibility" in a Roblox client): a block in the next voxel along -X takes the light off the voxels behind it, one
+	/// along +X (with the light's voxel the light's source) nothing; a voxel stays as open as the parts covering less than
+	/// half its cross-section leave it, a thin plate across it closes it, Transparency lets its share through.
+	#[test]
+	fn a_shadowed_lights_voxels_keep_what_the_parts_let_past() {
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		let light = Vec3::new(2.0, 10.0, 2.0);
+		// what the voxel at `at` keeps with one part of `size` centred at `centre`
+		let kept = |centre: Vec3, size: Vec3, transparency: f32, at: IVec3| -> f32 {
+			let mut model = ModelBuilder::new("Visibility");
+			model.part(&PartSpec { cframe: glam::Affine3A::from_translation(centre), size, transparency, ..Default::default() });
+			let scene = crate::scene::extract::extract(&model.into_document());
+			let seen = visibility(&LocalFillers::new(&scene), std::iter::once(Some((light, 16.0)))).expect("one light");
+			let [x, y, z, first, nx, _, nz, _] = seen.table[0];
+			let p = at - IVec3::new(x, y, z);
+			seen.bytes[first as usize + (p.x + nx * (p.z + nz * p.y)) as usize] as f32 / 255.0
+		};
+		let block = Vec3::splat(4.0);
+		// the block level with the light along -X darkens the voxels behind it, along +X none
+		assert!(kept(Vec3::new(-2.0, 10.0, 2.0), block, 0.0, IVec3::new(-2, 2, 0)) < 0.05);
+		assert!(kept(Vec3::new(6.0, 10.0, 2.0), block, 0.0, IVec3::new(3, 2, 0)) > 0.99);
+		// under it: the voxel below the block dark, one beside it lit in part
+		let under = |at| kept(Vec3::new(2.0, 6.0, 2.0), block, 0.0, at);
+		assert!(under(IVec3::new(0, 0, 0)) < 0.05);
+		let beside = under(IVec3::new(-1, 0, 0));
+		assert!(beside > 0.2 && beside < 0.8, "{beside}");
+		// a plate 0.4 thick across the voxel closes it; a 1-stud cube leaves it open; Transparency 0.5 half of it
+		assert!(kept(Vec3::new(2.0, 6.0, 2.0), Vec3::new(4.0, 0.4, 4.0), 0.0, IVec3::new(0, 0, 0)) < 0.05);
+		assert!(kept(Vec3::new(2.0, 6.0, 2.0), Vec3::ONE, 0.0, IVec3::new(0, 0, 0)) > 0.99);
+		let half = kept(Vec3::new(2.0, 6.0, 2.0), block, 0.5, IVec3::new(0, 0, 0));
+		assert!((half - 0.5).abs() < 0.01, "{half}");
 	}
 
 	#[test]

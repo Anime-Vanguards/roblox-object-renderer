@@ -280,6 +280,12 @@ fn lights_from_voxels() -> bool {
 	return (frame.counts.w & 1u) != 0u;
 }
 
+// Whether the view's LightingStyle is Soft (frame.counts.w bit 2): a SurfaceLight's voxels behind its face's plane hold
+// none of it (`voxel_light`)
+fn soft_style() -> bool {
+	return (frame.counts.w & 2u) != 0u;
+}
+
 // What one light brings to a surface point before the surface's own shading: `voxels`, what its voxels give the
 // far surfaces (the reader scales it, VOXEL_LIGHT_SURFACES); per pixel the direction `l` to it, its colour times its
 // strength (`radiance`: fade, cone, shadow and grazing darkening; 0 beyond its Range, or where its voxels alone light
@@ -299,16 +305,16 @@ fn local_light_share(index: u32, world_position: vec3<f32>, geometric_normal: ve
 		// LightingStyle Soft, a level lighting none per pixel: the voxels alone, near and far; a light
 		// placed with a playback lights the near surfaces only, as it lights particles near the camera at
 		// once (light-latency)
-		share.voxels = voxel_light(light, read_at) * select(1.0 - distant, 1.0, light.extra.x > 0.0);
+		share.voxels = voxel_light(light, read_at, soft_style()) * select(1.0 - distant, 1.0, light.extra.x > 0.0);
 		return share;
 	}
 	if (far > 0.0) {
 		if (light.extra.x > 0.0) {
-			share.voxels = voxel_light(light, read_at);
+			share.voxels = voxel_light(light, read_at, soft_style());
 		} else if (frame.local_light_far.y > 0.0 && distant < 1.0) {
 			// past a lower level's per-pixel reach a placed light's voxels light what is short of 580-600
 			// studs (the client's `lightline` at levels 13-18: a script's lamps lit along the whole rail)
-			share.voxels = voxel_light(light, read_at) * (1.0 - distant);
+			share.voxels = voxel_light(light, read_at, soft_style()) * (1.0 - distant);
 		}
 	}
 	if (far >= 1.0) {
