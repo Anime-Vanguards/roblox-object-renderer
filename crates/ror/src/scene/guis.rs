@@ -566,11 +566,12 @@ fn name_canvas(name: &str, size: f32) -> [f32; 2] {
 	[(width / 2.0).ceil() * 2.0, 2.0 * (2.0 * size + 10.0)]
 }
 
-/// The name's edge: a text stroke, part transparent (fixtures/name-tags.luau), fitted to the client's pixels on a black
-/// and on a white wall for a white, a blue and a red name at 18 pixels: 0.45 and grey 49 of 255 leave 1.5-1.6 of 255
-/// rms, 0.27 (read off the edge's extremes before) 6.9. A 24-pixel name on white, not fitted on, goes from 22.0 to 4.3
-/// rms; 12 pixels not measured.
-const NAME_STROKE_TRANSPARENCY: f32 = 0.45;
+/// The name's edge: a text stroke at half transparency (fixtures/name-tags.luau). In a 0.747 client one stroke copy
+/// over a white wall reads 152 and two overlapping ones 100 (grey 49 at alpha 0.5: 152.0 and 100.5), the light edge
+/// over black 114 and 171 (227 at 0.5: 113.5 and 170.3). A joined player's name at 24, 18 and 12 pixels, white and
+/// in five TeamColors, before black, white and grey walls (54 cases, two sessions alike to the byte): every pixel of
+/// the name within 2 of 255 (0.45, fitted on 18-pixel names before, left up to 12 where the edge meets a wall unlike it).
+const NAME_STROKE_TRANSPARENCY: f32 = 0.5;
 const NAME_STROKE_GREY: f32 = 49.0 / 255.0;
 
 /// A name's edge: a dark grey one ([`NAME_STROKE_GREY`]), or a light one (227 of 255) under a dark text, its team's
@@ -1821,6 +1822,33 @@ mod tests {
 		assert!(viewer(Occlusion::Enemies, side(false, 23)).occludes(rig) && !viewer(Occlusion::Enemies, side(false, 21)).occludes(rig));
 		assert!(!viewer(Occlusion::None, side(false, 23)).occludes(rig) && viewer(Occlusion::All, side(false, 21)).occludes(rig));
 		assert!(!viewer(Occlusion::Enemies, side(false, 23)).occludes(rbx_dom_weak::types::Ref::none()), "a rig no player has is no enemy's");
+	}
+
+	/// The name's edge as rur gets it, composited one and two copies deep over a wall in display values, reads what a
+	/// 0.747 client draws within a level: the dark edge over white 152 and 100, the light one over black 114 and 171
+	/// (24, 18 and 12 pixels alike; notes/render.md "Names over heads").
+	#[test]
+	fn a_names_edge_is_as_strong_as_a_clients() {
+		use rbx_dom_weak::types::Variant;
+		for (color, wall, one, two) in [([1.0f32; 3], 255.0f32, 152.0f32, 100.0f32), ([13.0 / 255.0, 105.0 / 255.0, 172.0 / 255.0], 0.0, 114.0, 171.0)] {
+			for size in super::NAME_SIZES {
+				let bytes = super::name_content("Alpha", size, None, true, color).unwrap();
+				let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+				let label = dom.descendants().find(|instance| instance.class == "TextLabel").expect("the name");
+				let transparency = match label.properties.get(&rbx_dom_weak::ustr("TextStrokeTransparency")) {
+					Some(Variant::Float32(value)) => *value,
+					other => panic!("{other:?}"),
+				};
+				let edge = match label.properties.get(&rbx_dom_weak::ustr("TextStrokeColor3")) {
+					Some(Variant::Color3(value)) => value.r * 255.0,
+					other => panic!("{other:?}"),
+				};
+				let alpha = 1.0 - transparency;
+				let over = |coverage: f32| wall + coverage * (edge - wall);
+				let (read_one, read_two) = (over(alpha), over(1.0 - (1.0 - alpha) * (1.0 - alpha)));
+				assert!((read_one - one).abs() <= 1.0 && (read_two - two).abs() <= 1.0, "{size} px over {wall}: {read_one}, {read_two} against {one}, {two}");
+			}
+		}
 	}
 
 	#[test]
