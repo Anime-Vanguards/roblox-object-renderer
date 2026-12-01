@@ -7862,17 +7862,28 @@ impl Renderer {
 	/// A part's textures (SurfaceAppearance, MeshPart.TextureID, else its MaterialVariant or the
 	/// built-in material's pack), how they apply, and its shading parameters.
 	/// In a recording of play (Scene::play), a part whose SurfaceAppearance has a map that cannot be
-	/// loaded, as Studio's running game draws it: without the appearance at all (a playtest
-	/// 2026-10-16 logs "Unable to generate ... due to some of the textures being unavailable" and draws
-	/// the bare MeshPart, where edit mode hides the part). The part to draw instead and why.
+	/// loaded, as a running game draws it: without the appearance's maps, in one flat grey under the
+	/// appearance's Color, whatever the part's own Color and material (a playtest 2026-10-16 logs
+	/// "Unable to generate ... due to some of the textures being unavailable"; edit mode hides the part).
+	/// Measured in a Roblox client (0.747, quality 21): a missing or refused ColorMap or MetalnessMap
+	/// alike, grey, red, white and dark parts all at a Color of 0.49 under flat light and the sun, a
+	/// green-tinted appearance at 0.49 times its tint, Plastic, SmoothPlastic, Brick and Wood within a
+	/// few levels, Neon without its glow, Transparency kept. The part to draw instead and why.
 	fn playable(&self, part: &Part, material: &PartMaterial, play: bool, stand_ins: Option<&ClipStandIns>) -> Option<(Part, String)> {
-		if !play || part.surface_appearance.is_none() {
+		const UNGENERATED_GREY: f32 = 0.49;
+		// Enum.Material.SmoothPlastic: lit as a part with an appearance is, with no material texture
+		const SMOOTH_PLASTIC: u32 = 272;
+		if !play {
 			return None;
 		}
+		let appearance = part.surface_appearance.as_ref()?;
 		let error = material.key.textures().find_map(|(uri, usage)| self.load_texture_in(uri, usage, stand_ins).err())?;
 		let mut plain = part.clone();
+		plain.color = UNGENERATED_GREY * appearance.color;
+		plain.material = SMOOTH_PLASTIC;
+		plain.material_variant.clear();
 		plain.surface_appearance = None;
-		Some((plain, format!("{}: {error:#} (its SurfaceAppearance cannot be generated: drawn without it, as a running game does)", part.path)))
+		Some((plain, format!("{}: {error:#} (its SurfaceAppearance cannot be generated: drawn in flat grey under its tint, as a running game does)", part.path)))
 	}
 
 	fn part_material(&self, part: &Part, materials: &Materials, missing: &mut Vec<String>, stand_ins: Option<&ClipStandIns>) -> PartMaterial {
@@ -9975,6 +9986,80 @@ mod shadow_cutout_tests {
 		assert!(held.base > 0 && held.base <= texture.max_base(), "held from level {} of {}", held.base, texture.max_base());
 		assert!((0.35..0.65).contains(&dark) && (0.35..0.65).contains(&lit), "out of view: {dark} of the card's shadow dark, {lit} lit; half of it each expected");
 		drop(texture);
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+}
+
+#[cfg(test)]
+mod ungenerated_appearance_tests {
+	use super::*;
+	use crate::scene::build::{ModelBuilder, PartSpec};
+	use rbx_dom_weak::types::{Content, Vector3};
+
+	/// A 4 x 4 stud card (the quad of vertex_colour_tests) facing up in a recording of play, of `color` and
+	/// `material`, under a SurfaceAppearance (its ColorMap, its Color) or none; flat Ambient light alone.
+	fn scene(mesh: &str, color: [u8; 3], material: u32, appearance: Option<(String, Vec3)>) -> Scene {
+		let mut model = ModelBuilder::new("Card");
+		let cframe = Affine3A::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+		let part = model.part(&PartSpec { class: "MeshPart", name: "Card".into(), cframe, size: Vec3::new(4.0, 4.0, 0.05), color, material, cast_shadow: false, ..Default::default() });
+		model.set(part, "MeshContent", Content::from_uri(mesh));
+		model.set(part, "InitialSize", Vector3::new(4.0, 4.0, 0.05));
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		scene.play = true;
+		if let Some((map, tint)) = appearance {
+			let part = scene.parts.iter_mut().find(|part| matches!(part.geometry, crate::scene::Geometry::MeshPart { .. })).unwrap();
+			Arc::make_mut(part).surface_appearance = Some(crate::scene::SurfaceAppearance {
+				color_map: Some(map),
+				normal_map: None,
+				metalness_map: None,
+				roughness_map: None,
+				texture_pack: None,
+				alpha_mode: 1,
+				color: tint,
+				emissive_mask: None,
+				emissive_strength: 1.0,
+				emissive_tint: Vec3::ONE,
+			});
+		}
+		let environment = &mut scene.environment;
+		(environment.ambient, environment.outdoor_ambient, environment.brightness) = (Vec3::splat(0.7), Vec3::ZERO, 0.0);
+		(environment.environment_diffuse_scale, environment.environment_specular_scale) = (0.0, 0.0);
+		scene
+	}
+
+	/// The middle of the card, seen from above, and what could not be loaded.
+	fn middle(renderer: &Renderer, scene: &Scene) -> ([u8; 3], Vec<String>) {
+		let view = ViewRequest { width: 32, height: 32, camera: CameraSpec::LookAt { eye: [0.0, 6.0, -0.5], target: [0.0, 0.0, 0.0], fov: 30.0 }, background: Background::Color([0.0, 0.0, 1.0]), bloom: false, ..Default::default() };
+		let (images, stats) = renderer.render(scene, &[view]).unwrap();
+		let at = (16 * 32 + 16) * 4;
+		let rgba = &images[0].rgba;
+		([rgba[at], rgba[at + 1], rgba[at + 2]], stats.missing)
+	}
+
+	/// A running game draws a part whose SurfaceAppearance has a map it cannot load in one flat grey, a
+	/// Color of 0.49, times the appearance's Color, whatever the part's own Color and material, Neon's glow
+	/// included (cards of the game's foliage mesh in a Roblox 0.747 client: grey, red, white and dark parts
+	/// alike under flat light and the sun, a green tint, Plastic, SmoothPlastic, Brick, Wood and Neon; a
+	/// refused MetalnessMap or a missing ColorMap). ror drew the part's own Color and material, a red Neon
+	/// card glowing red where the client's is a dim grey.
+	#[test]
+	fn a_part_whose_appearance_cannot_be_generated_draws_flat_grey_under_its_tint() {
+		let state = std::env::temp_dir().join(format!("ror-ungenerated-appearance-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let renderer = Renderer::new(crate::render::test_gpu(), ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) })).expect("a renderer");
+		let uri = |path: &std::path::Path| format!("file:///{}", path.display().to_string().replace('\\', "/"));
+		let mesh_path = state.join("card.mesh");
+		std::fs::write(&mesh_path, super::vertex_colour_tests::quad_mesh([255; 4])).unwrap();
+		let mesh = uri(&mesh_path);
+		let missing = uri(&state.join("not-there.png"));
+		for (label, color, material, tint) in [("a red Neon card", [255, 0, 0], 288, Vec3::ONE), ("a dark Plastic card under a green tint", [40, 40, 40], 256, Vec3::new(0.5, 1.0, 0.5))] {
+			let (drawn, reasons) = middle(&renderer, &scene(&mesh, color, material, Some((missing.clone(), tint))));
+			assert!(reasons.iter().any(|reason| reason.contains("cannot be generated")), "{label}: its appearance's failure not reported: {reasons:?}");
+			let grey = (0.49 * tint * 255.0).round();
+			let (plain, _) = middle(&renderer, &scene(&mesh, [grey.x as u8, grey.y as u8, grey.z as u8], 272, None));
+			assert!(drawn.iter().zip(plain).all(|(&a, b)| a.abs_diff(b) <= 1), "{label}: {drawn:?}, where a SmoothPlastic card of Color {grey} draws {plain:?}");
+		}
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}
