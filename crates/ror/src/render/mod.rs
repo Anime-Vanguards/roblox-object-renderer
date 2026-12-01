@@ -4944,6 +4944,8 @@ impl Renderer {
 		// (the grid drawn from the state this one was updated from holds its values outside the change)
 		let drawn = drawn.flatten().filter(|drawn| drawn.sun == carried && state.change != lightgrid::Change::Anew);
 		let prepared = match drawn {
+			// (the grid drawn from a kept one of its size elsewhere: its texture at this grid's place)
+			Some(drawn) if state.change.none() && drawn.origin != state.origin => Arc::new(prepared::PreparedGrid { texture: drawn.texture.clone(), view: drawn.view.clone(), origin: state.origin, size, sun: carried, bytes: drawn.bytes }),
 			Some(drawn) if state.change.none() => drawn,
 			drawn => {
 				let from = match (&drawn, state.change) {

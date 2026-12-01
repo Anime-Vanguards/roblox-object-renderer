@@ -602,15 +602,20 @@ pub fn build_from(scene: &Scene, previous: Option<GridState>, keep: bool, sun: O
 		return None;
 	}
 	let (min, dims) = frame(&fillers);
+	// (a kept grid of the same size moved elsewhere: what it propagated is this one's where its transmissions are)
+	let mut same_size = None;
 	if let Some(GridState { origin, dims: kept_dims, values, sun: kept_sun, detail: Some(detail), .. }) = previous
-		&& origin == min
 		&& kept_dims == dims
-		&& detail.ranges.len() == ranges.len()
-		&& let Some(state) = update(&fillers, (&keys, &ranges), (min, dims), (values, kept_sun), detail, keep, sun)
 	{
-		return Some(state);
+		if origin == min && detail.ranges.len() == ranges.len() {
+			if let Some(state) = update(&fillers, (&keys, &ranges), (min, dims), (values, kept_sun), detail, keep, sun) {
+				return Some(state);
+			}
+		} else {
+			same_size = Some(Propagated { values, sun: kept_sun, detail });
+		}
 	}
-	Some(full(&fillers, (keys, ranges), (min, dims), keep, sun))
+	Some(full(&fillers, (keys, ranges), (min, dims), keep, sun, same_size))
 }
 
 /// The grid's minimum corner and its voxels along X, Y and Z around `fillers`.
@@ -753,14 +758,34 @@ fn partial_cover(voxel: usize, group: impl Iterator<Item = usize>, fillers: &[Fi
 	cells.iter().sum::<f32>() / (CELLS * CELLS) as f32
 }
 
-fn full(fillers: &[Filler], (keys, ranges): (Vec<u8>, Vec<std::ops::Range<usize>>), (min, dims): (Vec3, [usize; 3]), keep: bool, sun: Option<Vec3>) -> GridState {
+/// A kept grid's propagated values and what made them, for a grid of its size built anew ([`full`]).
+struct Propagated {
+	values: Vec<u8>,
+	sun: Option<Vec<u8>>,
+	detail: Detail,
+}
+
+fn full(fillers: &[Filler], (keys, ranges): (Vec<u8>, Vec<std::ops::Range<usize>>), (min, dims): (Vec3, [usize; 3]), keep: bool, sun: Option<Vec3>, earlier: Option<Propagated>) -> GridState {
 	let [nx, ny, nz] = dims;
 	let top = tune().sheet;
 	let filled: Vec<Vec<(u32, f32)>> = fillers.par_iter().map(|filler| voxels(filler, min, dims, top)).collect();
 	let transmission = combine(fillers, &filled, (min, dims), top);
+	// the visibility and the sun's light are the propagation of the transmissions alone: a grid of this size whose
+	// transmissions are these, bit for bit, propagated them already (a clip's grid moving with its fillers over open voxels)
+	let differs = sun_differs(fillers);
+	let sun_from = sun.map(|sun| (sun, differs));
+	if keep
+		&& let Some(Propagated { values, sun: kept_sun, detail }) = earlier
+		&& !differs
+		&& detail.sun_from == sun_from
+		&& (sun.is_none() || (kept_sun.is_some() && detail.sun.as_ref().is_some_and(|kept| kept.own.is_none())))
+		&& same_bits(&detail.transmission, &transmission)
+	{
+		let detail = Detail { keys, ranges, filled, transmission, entering: detail.entering, sun_from, sun: detail.sun };
+		return GridState { origin: min, dims, values, sun: kept_sun, change: Change::NONE, fillers: fillers.len(), detail: Some(detail) };
+	}
 	let mut entering = keep.then(|| vec![0.0f32; nx * ny * nz]);
 	let values = propagate(&transmission, dims, entering.as_deref_mut());
-	let differs = sun_differs(fillers);
 	let (sun_values, sun_detail) = match sun {
 		Some(sun) => {
 			let (values, detail) = sun_anew(fillers, &filled, &transmission, (min, dims), sun, keep);
@@ -769,7 +794,6 @@ fn full(fillers: &[Filler], (keys, ranges): (Vec<u8>, Vec<std::ops::Range<usize>
 		None => (None, None),
 	};
 	let filled = keep.then_some(filled);
-	let sun_from = sun.map(|sun| (sun, differs));
 	let detail = filled.zip(entering).map(|(filled, entering)| Detail { keys, ranges, filled, transmission, entering, sun_from, sun: sun_detail });
 	GridState { origin: min, dims, values, sun: sun_values, change: Change::Anew, fillers: fillers.len(), detail }
 }
@@ -861,6 +885,11 @@ fn voxel_transmission<V: AsRef<[(u32, f32)]>>(voxel: u32, near: &[u32], fillers:
 		group => transmission *= partial_cover(voxel as usize, group.iter().map(|&(number, _)| number), fillers, min, dims, top),
 	}
 	transmission
+}
+
+/// Whether two grids' transmissions are the same, bit for bit.
+fn same_bits(a: &[f32], b: &[f32]) -> bool {
+	a.len() == b.len() && a.par_chunks(1 << 16).zip(b.par_chunks(1 << 16)).all(|(a, b)| bytemuck::cast_slice::<f32, u32>(a) == bytemuck::cast_slice::<f32, u32>(b))
 }
 
 /// A rectangle of voxel columns, x0..x1 by z0..z1.
@@ -1070,7 +1099,16 @@ fn propagate(transmission: &[f32], dims: [usize; 3], mut kept: Option<&mut [f32]
 	let px = nx + 2;
 	let mut passed = vec![1.0f32; px * (nz + 2)];
 	let mut rows = vec![3.0f32; nx * (nz + 2)];
+	// while every voxel above let all the light through, each layer's entering light is exactly 1 (8 / 8): stored 255
+	let mut open = true;
 	for y in (0..ny).rev() {
+		if open && (y + 1 == ny || transmission[nx * nz * (y + 1)..nx * nz * (y + 2)].par_iter().all(|&through| through == 1.0)) {
+			if let Some(kept) = kept.as_deref_mut() {
+				kept[nx * nz * y..nx * nz * (y + 1)].fill(1.0);
+			}
+			continue;
+		}
+		open = false;
 		if y + 1 < ny {
 			let layer = &transmission[nx * nz * (y + 1)..nx * nz * (y + 2)];
 			passed[px..px * (nz + 1)].par_chunks_mut(px).enumerate().for_each(|(z, row)| {
@@ -1129,6 +1167,12 @@ const SUN_SHEET: f32 = 1.0;
 /// of their light without the grid.
 fn propagate_sun(transmission: &[f32], dims: [usize; 3], sun: Vec3, mut kept: Option<&mut [f32]>) -> Vec<u8> {
 	let [nx, ny, nz] = dims;
+	if let Some(light) = kept.as_deref_mut()
+		&& nx * ny * nz >= SUN_LAYERS_FROM
+		&& ny > 1
+	{
+		return propagate_sun_layers(transmission, dims, sun, light);
+	}
 	let mut values = vec![255u8; nx * ny * nz];
 	let Sweep { w, step_z, xs, zs, ys, .. } = sweep(dims, sun);
 	// the light the layer before passed on (its light times its transmission), 1 before the first; this layer's light
@@ -1165,6 +1209,87 @@ fn propagate_sun(transmission: &[f32], dims: [usize; 3], sun: Vec3, mut kept: Op
 			kept[nx * nz * y..nx * nz * (y + 1)].copy_from_slice(&light);
 		}
 	}
+	values
+}
+
+/// Grids of this many voxels or more propagate the sun's light a layer per thread ([`propagate_sun_layers`]).
+const SUN_LAYERS_FROM: usize = 1 << 20;
+
+/// A pointer threads write disjoint elements through ([`propagate_sun_layers`]).
+#[derive(Clone, Copy)]
+struct Shared<T>(*mut T);
+// SAFETY: the threads given one write disjoint elements, and read another's only after its release ([`propagate_sun_layers`])
+unsafe impl<T> Send for Shared<T> {}
+unsafe impl<T> Sync for Shared<T> {}
+
+/// [`propagate_sun`] into `light` (each voxel's light, as the transmissions' layout), its layers on several threads at once:
+/// a layer's row reads the row before it in its own layer and the same row of the layer before (towards the sun), so a
+/// thread takes each row of its layers once the thread before has published that row of the layer before. Every voxel is
+/// computed from the same values by the same operations as [`propagate_sun`]: the light and the values are its, bit for bit.
+fn propagate_sun_layers(transmission: &[f32], dims: [usize; 3], sun: Vec3, light: &mut [f32]) -> Vec<u8> {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	let [nx, ny, nz] = dims;
+	let size = nx * nz;
+	assert!(light.len() >= size * ny && transmission.len() >= size * ny);
+	let mut values = vec![255u8; nx * ny * nz];
+	let Sweep { w, step_z, xs, zs, ys, .. } = sweep(dims, sun);
+	let threads = std::thread::available_parallelism().map_or(1, |count| count.get()).clamp(1, 8).min(ny);
+	// each layer's rows done (in the sweep's order of layers and rows)
+	let done: Vec<AtomicUsize> = (0..ny).map(|_| AtomicUsize::new(0)).collect();
+	let (light_at, values_at) = (Shared(light.as_mut_ptr()), Shared(values.as_mut_ptr()));
+	let (xs, zs, ys, done) = (&xs, &zs, &ys, &done);
+	std::thread::scope(|scope| {
+		for first in 0..threads {
+			scope.spawn(move || {
+				let (light_at, values_at) = (light_at, values_at);
+				for order in (first..ny).step_by(threads) {
+					let y = ys[order];
+					let layer = &transmission[size * y..size * (y + 1)];
+					let previous = (order > 0).then(|| ys[order - 1]);
+					for (row, &z) in zs.iter().enumerate() {
+						if order > 0 {
+							let mut spins = 0u32;
+							while done[order - 1].load(Ordering::Acquire) <= row {
+								spins += 1;
+								if spins < 64 {
+									std::hint::spin_loop();
+								} else {
+									std::thread::yield_now();
+								}
+							}
+						}
+						let from_z = z as isize + step_z;
+						let inside_z = from_z >= 0 && from_z < nz as isize;
+						let mut from_x_light = 1.0f32;
+						let mut from_x_through = 1.0f32;
+						for &x in xs {
+							let index = x + nx * z;
+							// SAFETY: within the slices (asserted above); this layer's rows are this thread's alone, the row
+							// towards the sun written above, the layer before's row published (the Acquire above)
+							let here = unsafe {
+								let along_z = if inside_z {
+									let neighbour = x + nx * from_z as usize;
+									*light_at.0.add(size * y + neighbour) * layer[neighbour]
+								} else {
+									1.0
+								};
+								let passed = match previous {
+									Some(previous) => *light_at.0.add(size * previous + index) * transmission[size * previous + index],
+									None => 1.0,
+								};
+								let here = w.x * from_x_light * from_x_through + w.y * passed + w.z * along_z;
+								*light_at.0.add(size * y + index) = here;
+								*values_at.0.add(x + nx * (y + ny * z)) = sun_value(here);
+								here
+							};
+							(from_x_light, from_x_through) = (here, layer[index]);
+						}
+						done[order].store(row + 1, Ordering::Release);
+					}
+				}
+			});
+		}
+	});
 	values
 }
 
@@ -2032,6 +2157,105 @@ mod tests {
 			let neg_grid = build(&neg).expect("mirrored sphere grid");
 			assert_eq!(key(&neg, grid_sun(&neg)), pos_key, "mirrored sphere {scale:?} must share light-grid key");
 			assert_eq!((neg_grid.origin, neg_grid.dims, &neg_grid.values), (pos_grid.origin, pos_grid.dims, &pos_grid.values), "mirrored sphere {scale:?} must fill light grid identically to positive scale");
+		}
+	}
+
+	/// The sun's light propagated a layer per thread is the plain sweep's, voxel for voxel and bit for bit, under suns
+	/// from every side, with open voxels, closed ones and every share between.
+	#[test]
+	fn the_sun_propagated_by_layers_is_the_plain_sweep() {
+		let mut seed = 0x2545_f491u32;
+		let mut random = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed as f32 / u32::MAX as f32
+		};
+		for dims in [[37, 9, 23], [5, 2, 41], [64, 17, 3], [1, 6, 1]] {
+			let count = dims[0] * dims[1] * dims[2];
+			let transmission: Vec<f32> = (0..count).map(|_| match (random() * 4.0) as u32 { 0 | 1 => 1.0, 2 => 0.0, _ => random() }).collect();
+			for sun in [Vec3::new(0.4, 0.8, 0.3), Vec3::new(-0.5, 0.7, 0.2), Vec3::new(0.3, 0.9, -0.6), Vec3::new(-0.2, 0.5, -0.8), Vec3::Y, Vec3::new(0.6, -0.3, 0.1)] {
+				let sun = sun.normalize();
+				let (mut plain, mut layered) = (vec![0.0f32; count], vec![0.0f32; count]);
+				let expected = propagate_sun(&transmission, dims, sun, Some(&mut plain));
+				let values = propagate_sun_layers(&transmission, dims, sun, &mut layered);
+				assert!(values == expected, "{dims:?} {sun}: {} values differ", values.iter().zip(&expected).filter(|(a, b)| a != b).count());
+				assert!(plain.iter().map(|light| light.to_bits()).eq(layered.iter().map(|light| light.to_bits())), "{dims:?} {sun}: the kept light differs");
+			}
+		}
+	}
+
+	/// Layers under open voxels alone are passed over as the light entering them is 1: the visibility and the
+	/// light kept for every layer are those of the plain loop, open layers on top, a closed one, open ones again.
+	#[test]
+	fn open_layers_propagate_as_the_plain_loop() {
+		let mut seed = 11u32;
+		let mut random = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			(seed % 1000) as f32 / 999.0
+		};
+		let dims = [9, 8, 7];
+		let [nx, ny, nz] = dims;
+		for closed in [None, Some(ny - 1), Some(5), Some(0)] {
+			let transmission: Vec<f32> = (0..nx * ny * nz).map(|voxel| if Some(voxel / (nx * nz)) <= closed && closed.is_some() { random() } else { 1.0 }).collect();
+			let mut expected = vec![255u8; nx * ny * nz];
+			let mut expected_kept = vec![0.0f32; nx * ny * nz];
+			let mut entering = vec![1.0f32; nx * nz];
+			for y in (0..ny).rev() {
+				if y + 1 < ny {
+					let passed: Vec<f32> = (0..nx * nz).map(|i| entering[i] * transmission[i + nx * nz * (y + 1)]).collect();
+					let rows: Vec<f32> = (0..nx * nz).map(|i| {
+						let (x, z) = ((i % nx) as i32, (i / nx) as i32);
+						let at = |sx: i32, sz: i32| if sx < 0 || sz < 0 || sx >= nx as i32 || sz >= nz as i32 { 1.0 } else { passed[sx as usize + nx * sz as usize] };
+						let row = |sz: i32| if sz < 0 || sz >= nz as i32 { 3.0 } else { at(x - 1, sz) + at(x, sz) + at(x + 1, sz) };
+						(row(z - 1) + row(z) + row(z + 1) - at(x, z)) / 8.0
+					}).collect();
+					entering = rows;
+				}
+				for z in 0..nz {
+					for x in 0..nx {
+						expected[x + nx * (y + ny * z)] = visibility(entering[x + nx * z]);
+					}
+				}
+				expected_kept[nx * nz * y..nx * nz * (y + 1)].copy_from_slice(&entering);
+			}
+			let mut kept = vec![0.0f32; nx * ny * nz];
+			assert_eq!(propagate(&transmission, dims, Some(&mut kept)), expected, "closed from layer {closed:?}");
+			assert!(kept.iter().map(|light| light.to_bits()).eq(expected_kept.iter().map(|light| light.to_bits())), "closed from layer {closed:?}: the kept light differs");
+		}
+	}
+
+	/// A clip's grid moved whole voxels with its fillers fills the same voxels at its new place: built from the one
+	/// before, it keeps what that one propagated (no voxel's values change), and is the grid built anew there.
+	#[test]
+	fn a_grid_moved_with_its_fillers_keeps_what_it_propagated() {
+		let place = |offset: Vec3| {
+			let parts = [
+				block(Vec3::new(-20.0, -1.0, -20.0), Vec3::new(20.0, 0.0, 20.0)),
+				block(Vec3::new(-2.0, 0.0, -2.0), Vec3::new(2.0, 12.0, 2.0)),
+				block(Vec3::new(4.5, 3.0, -6.0), Vec3::new(9.0, 3.5, 1.5)),
+			];
+			Scene { parts: parts.into_iter().map(|mut part| {
+				part.cframe.translation += glam::Vec3A::from(offset);
+				Arc::new(part)
+			}).collect(), ..Default::default() }
+		};
+		for sun_up in [true, false] {
+			let first = place(Vec3::ZERO);
+			let sun = |scene: &Scene| if sun_up { grid_sun(scene) } else { None };
+			let mut state = build_from(&first, None, true, sun(&first)).unwrap();
+			for (step, offset) in [Vec3::new(8.0, 0.0, 0.0), Vec3::new(8.0, 4.0, -12.0), Vec3::new(-16.0, 0.0, 4.0)].into_iter().enumerate() {
+				let moved = place(offset);
+				let expected = build_from(&moved, None, true, sun(&moved)).unwrap();
+				let origin = state.origin;
+				state = build_from(&moved, Some(state), true, sun(&moved)).unwrap();
+				assert_ne!(state.origin, origin, "step {step}: the grid moved");
+				assert!(state.change.none(), "step {step}: the grid moved whole kept what it propagated");
+				assert_eq!((state.origin, state.dims), (expected.origin, expected.dims), "step {step}");
+				assert!(state.values == expected.values && state.sun == expected.sun, "step {step}: the kept propagation differs from the grid built anew");
+			}
 		}
 	}
 }
