@@ -1987,14 +1987,6 @@ fn particles_box(particles: &[particles::Particle]) -> Option<(Vec3, Vec3)> {
 	})
 }
 
-/// A beam's box for the occlusion culling: its ends, widened by half its width and half its CurveSize
-/// either way (cost::Analysis's).
-fn beam_box(beam: &crate::scene::Beam) -> (Vec3, Vec3) {
-	let (a, b) = (Vec3::from(beam.attachment0.translation), Vec3::from(beam.attachment1.translation));
-	let reach = (beam.width0.abs().max(beam.width1.abs()) + beam.curve_size0.abs().max(beam.curve_size1.abs())) * 0.5;
-	(a.min(b) - Vec3::splat(reach), a.max(b) + Vec3::splat(reach))
-}
-
 /// Of `effects` (an emitter's or a beam's index and its box), those whose box lies wholly behind what a
 /// Roblox client's occlusion culling rasterizes from `camera` (cost::occluding, of the scene's parts that
 /// stand in the view nearer than the farthest effect; `meshes` loads their meshes).
@@ -6411,7 +6403,7 @@ impl Renderer {
 			};
 			for draw in &beam_view.draws {
 				if scene.beams[draw.beam].z_offset > 0.0 {
-					combined.push((draw.beam, beam_box(&scene.beams[draw.beam])));
+					combined.push((draw.beam, beams::bounds(&scene.beams[draw.beam])));
 				}
 			}
 			if combined.is_empty() {

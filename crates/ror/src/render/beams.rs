@@ -196,13 +196,22 @@ impl super::Renderer {
 			.collect()
 	}
 
-	/// The beams' triangles seen from `camera`.
+	/// The beams' triangles seen from `camera`, of those the view holds where they stand ([`extent`]).
 	pub(super) fn beam_geometry(&self, scene: &Scene, camera: &Camera, aspect: f32, lease: &super::reuse::Lease) -> ViewBeams {
 		let view_proj = camera.view_projection(aspect);
 		let mut vertices = Vec::new();
 		let mut draws = Vec::new();
 		let back = Vec3::from(camera.world.z_axis).normalize_or(Vec3::Z);
+		let frustum = super::culling::Frustum::new(view_proj);
 		for (index, beam) in scene.beams.iter().enumerate() {
+			// a Roblox client tests a beam against the view where it stands, before its ZOffset moves it: one off the
+			// view's side or behind the eye that a negative ZOffset would bring into view is not drawn
+			// (`fixtures/draw-order.luau` "zoff", "zedge" in a client: beams 1 wide 8 studs out at ZOffset -24 whose
+			// near end lies 0.2, 0.4 and 0.6 studs past the view's side draw 32 out, one 1 past does not, as the box
+			// round its ends and half its width puts them against the view's tilted side, which it leaves at 0.84)
+			if !frustum.intersects(super::culling::Bounds::new(extent(beam), glam::Affine3A::IDENTITY)) {
+				continue;
+			}
 			let start = vertices.len() as u32;
 			let center = triangles(beam, camera.eye, back, &mut vertices);
 			if vertices.len() as u32 > start {
@@ -223,6 +232,35 @@ impl super::Renderer {
 		pass.set_vertex_buffer(0, buffer.slice(..));
 		pass.set_bind_group(1, group.as_ref(), &[]);
 		pass.draw(draw.vertices.clone(), 0..1);
+	}
+}
+
+/// A beam's box for the occlusion culling, where it stands before its ZOffset: its ends, widened by half its width
+/// and half its CurveSize either way (cost::Analysis's).
+pub(super) fn bounds(beam: &Beam) -> (Vec3, Vec3) {
+	let (a, b) = (Vec3::from(beam.attachment0.translation), Vec3::from(beam.attachment1.translation));
+	let reach = (beam.width0.abs().max(beam.width1.abs()) + beam.curve_size0.abs().max(beam.curve_size1.abs())) * 0.5;
+	(a.min(b) - Vec3::splat(reach), a.max(b) + Vec3::splat(reach))
+}
+
+/// The box holding every point of a beam where it stands, before its ZOffset: its curve's control points (the curve
+/// stays within them), widened by half its width; for a straight beam its ends and half its width.
+fn extent(beam: &Beam) -> (Vec3, Vec3) {
+	let points = control(beam);
+	let reach = Vec3::splat(beam.width0.abs().max(beam.width1.abs()) * 0.5);
+	let (low, high) = points.iter().fold((points[0], points[0]), |(low, high), point| (low.min(*point), high.max(*point)));
+	(low - reach, high + reach)
+}
+
+/// A beam's cubic Bézier: P1 CurveSize0 along Attachment0's X axis, P2 CurveSize1 against Attachment1's (beam-shape:
+/// curve); a straight beam is cut evenly (beam-color: gradient3-s10 keeps a vertex at 0.3).
+fn control(beam: &Beam) -> [Vec3; 4] {
+	let (a0, a1) = (&beam.attachment0, &beam.attachment1);
+	let (start, end) = (Vec3::from(a0.translation), Vec3::from(a1.translation));
+	if beam.curve_size0 == 0.0 && beam.curve_size1 == 0.0 {
+		[start, start.lerp(end, 1.0 / 3.0), start.lerp(end, 2.0 / 3.0), end]
+	} else {
+		[start, start + Vec3::from(a0.matrix3.x_axis).normalize_or_zero() * beam.curve_size0, end - Vec3::from(a1.matrix3.x_axis).normalize_or_zero() * beam.curve_size1, end]
 	}
 }
 
@@ -288,13 +326,7 @@ pub fn triangles(beam: &Beam, eye: Vec3, back: Vec3, out: &mut Vec<BeamVertex>) 
 	let (a0, a1) = (&beam.attachment0, &beam.attachment1);
 	let start = Vec3::from(a0.translation);
 	let end = Vec3::from(a1.translation);
-	// P1 CurveSize0 along Attachment0's X axis, P2 CurveSize1 against Attachment1's (beam-shape:
-	// curve); a straight beam is cut evenly (beam-color: gradient3-s10 keeps a vertex at 0.3)
-	let control = if beam.curve_size0 == 0.0 && beam.curve_size1 == 0.0 {
-		[start, start.lerp(end, 1.0 / 3.0), start.lerp(end, 2.0 / 3.0), end]
-	} else {
-		[start, start + Vec3::from(a0.matrix3.x_axis).normalize_or_zero() * beam.curve_size0, end - Vec3::from(a1.matrix3.x_axis).normalize_or_zero() * beam.curve_size1, end]
-	};
+	let control = control(beam);
 	let (rotation0, rotation1) = (rotation(a0), rotation(a1));
 	let y0 = rotation0 * Vec3::Y;
 	let segments = lod_segments(beam.segments, start, end, eye);
@@ -380,6 +412,61 @@ mod tests {
 		assert!((tip - 0.3226).abs() < 1e-3, "{tip}");
 		assert_eq!(resampled(&samples, 0.0, lerp), 1.0);
 		assert_eq!(resampled(&samples, 1.0, lerp), 1.0);
+	}
+
+	/// A Roblox client tests a beam against the view where it stands, before its ZOffset (`fixtures/draw-order.luau`
+	/// "zoff" in a client: of three red beams 1.5 long at ZOffset -24 and -20, the one in view 8 studs out draws 32 out,
+	/// one past the view's side 8 out and one 4 studs behind the eye, which the offset would bring into view, draw
+	/// nothing).
+	#[test]
+	fn a_beam_out_of_view_where_it_stands_is_not_drawn_for_its_zoffset() {
+		use crate::render::camera::CameraSpec;
+		use crate::render::{Background, Renderer, ViewRequest};
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint};
+		let state = std::env::temp_dir().join(format!("ror-beam-view-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(crate::render::test_gpu(), assets).expect("a renderer");
+		const SIZE: (u32, u32) = (160, 120);
+		let spec = CameraSpec::LookAt { eye: [0.0, 0.0, 0.0], target: [0.0, 0.0, 1.0], fov: 50.0 };
+		let project = spec.place(None, SIZE.0, SIZE.1).view_projection(SIZE.0 as f32 / SIZE.1 as f32);
+		// (where the beam's middle stands, its ZOffset)
+		let beams = [(Vec3::new(3.0, 1.0, 8.0), -24.0), (Vec3::new(7.25, -1.0, 8.0), -24.0), (Vec3::new(0.0, -1.0, -4.0), -20.0)];
+		let mut model = ModelBuilder::new("Beams");
+		let red = Color3::new(1.0, 0.0, 0.0);
+		for (middle, z_offset) in beams {
+			let holder = model.part(&PartSpec { name: "Holder".into(), cframe: glam::Affine3A::from_translation(middle), size: Vec3::splat(0.2), transparency: 1.0, cast_shadow: false, ..Default::default() });
+			let end = |x: f32| InstanceBuilder::new("Attachment").with_property("CFrame", crate::scene::build::cframe(glam::Affine3A::from_translation(Vec3::new(x, 0.0, 0.0))));
+			let (a, b) = (model.child(holder, end(-0.75)), model.child(holder, end(0.75)));
+			model.child(
+				holder,
+				InstanceBuilder::new("Beam")
+					.with_property("Attachment0", a)
+					.with_property("Attachment1", b)
+					.with_property("Color", ColorSequence { keypoints: vec![ColorSequenceKeypoint::new(0.0, red), ColorSequenceKeypoint::new(1.0, red)] })
+					.with_property("FaceCamera", true)
+					.with_property("Segments", 1i32)
+					.with_property("LightInfluence", 0.0f32)
+					.with_property("ZOffset", z_offset),
+			);
+		}
+		let scene = crate::scene::extract::extract(&model.into_document());
+		let view = ViewRequest { width: SIZE.0, height: SIZE.1, camera: spec.clone(), background: Background::Color([0.0, 0.0, 0.0]), bloom: false, ..Default::default() };
+		let (images, _) = renderer.render(&scene, &[view]).unwrap();
+		// each beam's middle where its offset puts it: 24 or 20 studs further along the view
+		let red_at = |(middle, z_offset): (Vec3, f32)| {
+			let clip = project * (middle - Vec3::Z * z_offset).extend(1.0);
+			let (column, row) = (((clip.x / clip.w * 0.5 + 0.5) * SIZE.0 as f32) as usize, ((0.5 - clip.y / clip.w * 0.5) * SIZE.1 as f32) as usize);
+			let pixel = &images[0].rgba[(row * SIZE.0 as usize + column) * 4..][..3];
+			pixel[0] > 120 && pixel[1] < 60
+		};
+		assert!(red_at(beams[0]), "the beam in view, drawn where its offset puts it");
+		assert!(!red_at(beams[1]), "the beam past the view's side where it stands");
+		assert!(!red_at(beams[2]), "the beam behind the eye where it stands");
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
 	}
 
 	#[test]
