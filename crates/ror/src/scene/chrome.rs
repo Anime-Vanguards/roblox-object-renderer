@@ -45,6 +45,12 @@ const FLASH_RISE: i64 = 6;
 const FLASH_FADE: i64 = 8;
 const FLASH_HELD: i64 = 1;
 const FLASH_LENGTH: i64 = 30;
+/// The frames from the one the session's first flash counts from in which it draws nothing: a client's overlay draws its
+/// image from the second frame it shows on (`IsLoaded` false in the first), and its first flash comes up in the first.
+const FLASH_LOADING: i64 = 1;
+/// The frames the health bar is not drawn in the first time it shows (Health below MaxHealth, the switch on): its images load
+/// (13 sessions of 0.747 clients' presented frames, R15). Once drawn it shows in its frame, after Health is turned off and on too.
+const BAR_LOADING: i64 = 2;
 
 /// rur's frame: the fixture's changes are a frame apart, as a client's at 60 frames a second.
 const FRAME: f32 = 1.0 / 60.0;
@@ -131,13 +137,14 @@ pub enum StatValue {
 /// The flash of a hit: the frame it counts from and what it comes up from.
 ///
 /// A drop of [`HURT_DROP`] of MaxHealth or more that a client's health bar sees flashes: from the next frame on, its first
-/// step a frame after the one it counts from, the drop's own (the session's first hit a frame sooner: a 0.747 client's, in
-/// all nine sessions that stepped a frame at a time, against thirteen later hits; whether the hit's own frame already shows
-/// it varies, eight to one; a recording that starts after a client's first hit is drawn a frame early there). With Health off
-/// (SetCoreGuiEnabled) it sees none; when Health is turned on it compares the health it last followed with the one it finds,
-/// and that flash is a frame later. While a flash comes up a further hit changes nothing; at its fullest a hit holds it
-/// there; in its fade a hit starts it again from where it is (rur notes/interaction.md "bursts of hits": 63 trains of hits
-/// in clients, frame by frame).
+/// step a frame after the one it counts from, the drop's own. The session's first flash counts from a frame sooner: the
+/// overlay's animation (an Otter ease) starts its clock anew when its goal changes, and its very first goal changes none, so
+/// that first step is a frame's (R15, 0.747 clients: a hit, a character coming with less health, a drop found as Health is
+/// turned on; never a later one, a new character's first hit included). That flash draws nothing in its first frame
+/// ([`FLASH_LOADING`]). With Health off (SetCoreGuiEnabled) it sees none; when Health is turned on it compares the health it
+/// last followed with the one it finds, and that flash is a frame later. While a flash comes up a further hit changes
+/// nothing; at its fullest a hit holds it there; in its fade a hit starts it again from where it is (rur
+/// notes/interaction.md "bursts of hits": 63 trains of hits in clients, frame by frame).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Flash {
 	/// Frames from the one it counts from to the moment (negative: that one is to come).
@@ -199,6 +206,7 @@ impl Flash {
 /// shows).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Humanoid {
+	/// Its Health as the bar draws it: MaxHealth while the bar's images load ([`BAR_LOADING`]).
 	pub health: f64,
 	pub max: f64,
 	pub flashes: Vec<Flash>,
@@ -823,12 +831,20 @@ pub fn runs(stretches: &[Stretch], most: u32, timing: Timing) -> Vec<Run> {
 		if runs.last_mut().is_some_and(|run| run.take(index, stretch, most)) {
 			continue;
 		}
-		// (a state that stays, drawn in the frame nearest the next state's)
+		// (a state that stays, drawn in the frame nearest the next state's; a frame sooner where only that lets the run draw the
+		// next one too: a session's first flash, first drawn a frame after its hit, is made in the hit's own frame, which the run
+		// must then not draw)
 		let chrome = stretch.chrome;
 		let stays = chrome.turns.is_empty() && chrome.humanoid.as_ref().is_none_or(|humanoid| humanoid.flashes.is_empty());
-		let near = stays && stretches.get(index + 1).is_some_and(|next| next.first > stretch.last && next.first - stretch.last <= GAP);
-		let origin = if near { stretch.last } else { stretch.first };
-		runs.push(Drawing { script: Script::of(chrome, timing), origin, last: origin, stats: chrome.stat_values(), health: chrome.health(), drawn: vec![(index, 0)] });
+		let next = stretches.get(index + 1).filter(|next| stays && next.first > stretch.last && next.first - stretch.last <= GAP);
+		let origin = match next {
+			Some(next) => {
+				let joins = |origin: i64| Drawing::new(chrome, timing, index, origin).take(index + 1, next, most);
+				if stretch.first < stretch.last && !joins(stretch.last) && joins(stretch.last - 1) { stretch.last - 1 } else { stretch.last }
+			}
+			None => stretch.first,
+		};
+		runs.push(Drawing::new(chrome, timing, index, origin));
 	}
 	runs.into_iter().map(Drawing::finish).collect()
 }
@@ -845,7 +861,12 @@ struct Drawing<'a> {
 	drawn: Vec<(usize, u32)>,
 }
 
-impl Drawing<'_> {
+impl<'a> Drawing<'a> {
+	/// A run that draws the state of stretch `index`, `chrome`, in recorded frame `origin`.
+	fn new(chrome: &'a Chrome, timing: Timing, index: usize, origin: i64) -> Self {
+		Drawing { script: Script::of(chrome, timing), origin, last: origin, stats: chrome.stat_values(), health: chrome.health(), drawn: vec![(index, 0)] }
+	}
+
 	/// Draws `stretch` too, in its first frame, when the run, given what happened since the last frame it draws, shows there
 	/// what the state's own fixture does.
 	fn take(&mut self, index: usize, stretch: &Stretch, most: u32) -> bool {
@@ -1047,6 +1068,8 @@ pub struct Track {
 	/// Every flash of the recording, by the time of what makes it: the frame it counts from, in 60ths of a second, and
 	/// [`Flash::from`].
 	flashes: Vec<(f32, f64, f64)>,
+	/// When the health bar first shows ([`BAR_LOADING`]).
+	bar_from: Option<f32>,
 }
 
 impl Track {
@@ -1060,22 +1083,38 @@ fn frames_between(from: f64, to: f64) -> i64 {
 	(to - from + 0.25).floor() as i64
 }
 
-/// A recording's flashes ([`Flash`]), from its Health's switch and the local character's health over time.
+/// The Health and MaxHealth a client's health bar holds before the local player's first character (its top bar's
+/// `InitialHealth`). The character's coming is a change of health like any other, so one with 95 or less flashes; while the
+/// player has no character the bar keeps the last one's (R15, 0.747 clients: a character at 50 of 100 or 90 of 1000 coming
+/// to none flashes, one at 60 coming after one at 40 and none between does not).
+const INITIAL_HEALTH: f64 = 100.0;
+
+/// A recording's flashes ([`Flash`]), from its Health's switch and the local character's health over time. A client's recording
+/// starts as the client joins (ree), so its first flash is the client's first.
 fn flashes(switch: &Steps<bool>, health: &Steps<Option<(f64, f64)>>) -> Vec<(f32, f64, f64)> {
 	let mut times: Vec<f32> = switch.changes.iter().map(|(at, _)| *at).chain(health.changes.iter().map(|(at, _)| *at)).collect();
 	times.sort_by(f32::total_cmp);
+	// what the bar sees at each: the switch and the health (a character the recording starts with comes in its first frame,
+	// before what that frame changes)
+	let start = health.file.map(|state| (0.0, Some(state), switch.file));
+	let seen = start.into_iter().chain(times.into_iter().map(|time| (time, health.at(time + SLACK), switch.at(time + SLACK))));
 	let mut flashes: Vec<(f32, f64, f64)> = Vec::new();
-	// what a client's health script followed last (it follows Health while it is on, and looks again when it is turned on)
-	let mut followed = health.file.map(|(health, _)| health);
+	// what a client's health script followed last (it follows Health while it is on, and looks again when it is turned on), and
+	// the MaxHealth its bar holds, which a drop it follows counts against (the bar takes a Humanoid's Health before its
+	// MaxHealth: a character at 90 of 1000 coming to none flashes)
+	let mut followed = INITIAL_HEALTH;
+	let mut bar_max = INITIAL_HEALTH;
 	let mut was_on = switch.file;
-	for time in times {
-		let on = switch.at(time + SLACK);
+	for (time, state, on) in seen {
 		let found = on && !was_on;
+		let Some((health, max)) = state else {
+			was_on = on;
+			continue;
+		};
 		// (a call shows a frame later: in the one that turns Health off it is followed yet)
-		if (on || was_on)
-			&& let Some((health, max)) = health.at(time + SLACK)
-		{
-			if followed.is_some_and(|followed| hurts(followed, health, max)) {
+		if on || was_on {
+			// (one found as Health is turned on counts against the MaxHealth there is then)
+			if hurts(followed, health, if found { max } else { bar_max }) {
 				let start = time as f64 * 60.0 + found as u8 as f64;
 				let from = match flashes.last() {
 					None => Some(1.0),
@@ -1091,11 +1130,20 @@ fn flashes(switch: &Steps<bool>, health: &Steps<Option<(f64, f64)>>) -> Vec<(f32
 					flashes.push((time, start - flashes.is_empty() as u8 as f64, from));
 				}
 			}
-			followed = Some(health);
+			followed = health;
 		}
+		bar_max = max;
 		was_on = on;
 	}
 	flashes
+}
+
+/// The time the health bar first shows in a recording: the local character's Health below its MaxHealth while Health's switch
+/// shows (a frame after a call turns it on).
+fn bar_from(switch: &Steps<bool>, health: &Steps<Option<(f64, f64)>>) -> Option<f32> {
+	let mut times: Vec<f32> = health.file.map(|_| 0.0).into_iter().chain(health.changes.iter().map(|(at, _)| *at)).chain(switch.changes.iter().map(|(at, _)| *at + FRAME)).collect();
+	times.sort_by(f32::total_cmp);
+	times.into_iter().find(|&time| switch.at(time - FRAME + SLACK) && health.at(time + SLACK).is_some_and(|(health, max)| health < max))
 }
 
 /// Where in a recording a chrome was read: its frame's time, and the recording's [`Track`]. Any two are equal: what a
@@ -1155,7 +1203,8 @@ pub fn read(document: &Document, resolved: &Resolved, device: Device) -> Option<
 		let switches = Switch::ALL.map(|switch| switch_steps(document, resolved, switch));
 		let health = player.map_or(Steps { file: None, changes: Vec::new() }, |player| local_health(document, resolved, player));
 		let flashes = flashes(&switches[Switch::Health.place()], &health);
-		Track { frames: resolved.frames_to_come().to_vec(), switches, health, stats, flashes }
+		let bar_from = bar_from(&switches[Switch::Health.place()], &health);
+		Track { frames: resolved.frames_to_come().to_vec(), switches, health, stats, flashes, bar_from }
 	});
 	Some(Chrome { device, name, stats, ..at(time, has_humanoid, &track) })
 }
@@ -1258,9 +1307,20 @@ fn at(time: f32, has_humanoid: bool, track: &Arc<Track>) -> Chrome {
 	}
 	turns.sort_by_key(|&(before, ..)| std::cmp::Reverse(before));
 	let humanoid = has_humanoid.then(|| {
-		let (health, max) = track.health.at(sample(0)).unwrap_or((100.0, 100.0));
+		let (mut health, max) = track.health.at(sample(0)).unwrap_or((100.0, 100.0));
+		// (the bar is not drawn while its images load: as at full health, which a client shows no bar at)
+		if track.bar_from.is_some_and(|from| (0..BAR_LOADING).contains(&frames_between(from as f64 * 60.0, time as f64 * 60.0))) {
+			health = max;
+		}
 		let known = &track.flashes[..track.flashes.partition_point(|(at, ..)| *at <= sample(0) + 1e-6)];
-		let flashes = known.iter().map(|&(_, start, from)| Flash { before: frames_between(start, time as f64 * 60.0), from }).filter(|flash| flash.before < FLASH_SETTLED).collect();
+		let flashes = known
+			.iter()
+			.enumerate()
+			.map(|(index, &(_, start, from))| (index, Flash { before: frames_between(start, time as f64 * 60.0), from }))
+			// (the session's first is not drawn while the overlay's image loads)
+			.filter(|&(index, flash)| flash.before < FLASH_SETTLED && !(index == 0 && flash.before <= FLASH_LOADING))
+			.map(|(_, flash)| flash)
+			.collect();
 		Humanoid { health, max, flashes }
 	});
 	// (what no longer moves is where the fixture starts: a frame's GUI then depends on few frames before it; a call of chat's
@@ -1464,8 +1524,16 @@ pub(crate) mod tests {
 	/// The GUI is the frame's the world shows: a moment rounded to just before a frame shows the frame before, for both.
 	#[test]
 	fn the_chrome_is_the_frames_the_world_shows() {
-		let (mut document, playback) = recording(100.0, serde_json::json!([{"at": 0.53333, "set": {"Health": 60}, "target": "Scene.Me.Humanoid"}]));
-		for (time, hurt) in [(0.53333f32, false), (32.0 / 60.0, true), (0.54, true)] {
+		// (a first hit long before, whose bar and flash have loaded)
+		let (mut document, playback) = recording(
+			100.0,
+			serde_json::json!([
+				{"at": 0.1, "set": {"Health": 90}, "target": "Scene.Me.Humanoid"},
+				{"at": 0.2, "set": {"Health": 100}, "target": "Scene.Me.Humanoid"},
+				{"at": 1.53333, "set": {"Health": 60}, "target": "Scene.Me.Humanoid"}
+			]),
+		);
+		for (time, hurt) in [(1.53333f32, false), (92.0 / 60.0, true), (1.54, true)] {
 			let resolved = playback.resolve_at(&document, time).unwrap();
 			let undo = resolved.apply_state(&mut document).unwrap();
 			let humanoid = document.dom.descendants().find(|instance| instance.class == "Humanoid").unwrap();
@@ -1547,6 +1615,57 @@ pub(crate) mod tests {
 		assert_eq!(humanoid(2.05), is(80.0, &[(3, 1.0)]));
 	}
 
+	/// A client's first hit, frame by frame, against a later one (R15, 0.747 clients, presented frames, kit probe/ror-R15): the
+	/// bar's health and the ImageTransparency drawn from the hit's own frame on (100 and 1: nothing drawn). The first flash comes
+	/// up a frame sooner and draws nothing in its own frame, and the bar shows from the third, their images loading; a later
+	/// hit's bar shows in its own frame and its flash starts from 1.
+	#[test]
+	fn the_clients_first_flash_is_a_frame_sooner_and_loads_in_its_first() {
+		let (mut document, playback) = recording(
+			100.0,
+			serde_json::json!([
+				{"at": 3.0, "set": {"Health": 60}, "target": "Scene.Me.Humanoid"},
+				{"at": 4.5, "set": {"Health": 100}, "target": "Scene.Me.Humanoid"},
+				{"at": 5.5, "set": {"Health": 60}, "target": "Scene.Me.Humanoid"}
+			]),
+		);
+		let drawn = |document: &mut Document, frame: i64| {
+			let chrome = at(document, &playback, frame as f32 / 60.0);
+			(chrome.shown().health.map(|(health, _)| health), chrome.shown().flash.transparency())
+		};
+		// (the client's rows: first 1, 4/6, 3/6, 2/6, 1/6, 0, 0, 0, then its fade, the bar from the third; later 1, 5/6, 4/6, ...)
+		let first = [1.0, 4.0 / 6.0, 3.0 / 6.0, 2.0 / 6.0, 1.0 / 6.0, 0.0, 0.0, 0.0, 1.0 / 30.0];
+		let later = [1.0, 5.0 / 6.0, 4.0 / 6.0, 3.0 / 6.0, 2.0 / 6.0, 1.0 / 6.0, 0.0, 0.0, 0.0, 1.0 / 30.0];
+		assert_eq!(drawn(&mut document, 179), (Some(100.0), 1.0));
+		for (hit, rows, bar) in [(180, first.as_slice(), 2), (330, later.as_slice(), 0)] {
+			for (k, transparency) in rows.iter().enumerate() {
+				let (health, shown) = drawn(&mut document, hit + k as i64);
+				let bar_health = if k < bar { 100.0 } else { 60.0 };
+				assert!(health == Some(bar_health) && (shown - transparency).abs() < 1e-6, "hit at {hit}, frame {k}: {health:?} {shown}, the client {bar_health} {transparency}");
+			}
+		}
+	}
+
+	/// What makes a client's flashes (R15, 0.747 clients): its bar holds 100 of 100 before the player's first character and
+	/// keeps the last one's while it has none, and a drop counts against the MaxHealth the bar held.
+	#[test]
+	fn the_bar_starts_at_100_and_keeps_a_gone_characters_health() {
+		let health = |file: Option<(f64, f64)>, changes: &[(f32, Option<(f64, f64)>)]| Steps { file, changes: changes.to_vec() };
+		let on = Steps { file: true, changes: Vec::new() };
+		let starts = |flashes: Vec<(f32, f64, f64)>| flashes.iter().map(|&(_, start, _)| (start * 1000.0).round() / 1000.0).collect::<Vec<_>>();
+		// a character at 50 of 100 coming to none flashes, the first (a frame sooner); a hit later counts from its own frame
+		assert_eq!(starts(flashes(&on, &health(None, &[(0.5, Some((50.0, 100.0))), (1.5, Some((30.0, 100.0)))]))), [29.0, 90.0]);
+		// one at 96 does not; one at 90 of 1000 does (10 of the bar's 100); one the recording starts with at 50 does, in its first frame
+		assert_eq!(starts(flashes(&on, &health(None, &[(0.5, Some((96.0, 100.0)))]))), [] as [f64; 0]);
+		assert_eq!(starts(flashes(&on, &health(None, &[(0.5, Some((90.0, 1000.0))), (1.5, Some((900.0, 1000.0))), (2.5, Some((850.0, 1000.0)))]))), [29.0, 150.0]);
+		assert_eq!(starts(flashes(&on, &health(Some((50.0, 100.0)), &[]))), [-1.0]);
+		// at 40, then none, then a character at 60: nothing (the bar kept 40)
+		assert_eq!(starts(flashes(&on, &health(Some((100.0, 100.0)), &[(0.2, Some((40.0, 100.0))), (0.5, None), (1.0, Some((60.0, 100.0)))]))), [11.0]);
+		// a drop found as Health is turned on, the first: from the frame of the call (a later one's a frame after)
+		let off_on = Steps { file: false, changes: vec![(0.5, true)] };
+		assert_eq!(starts(flashes(&off_on, &health(Some((100.0, 100.0)), &[(0.3, Some((60.0, 100.0)))]))), [30.0]);
+	}
+
 	/// The recording's chrome at each of its first frames.
 	pub(crate) fn frames(document: &mut Document, playback: &super::super::playback::Playback, count: u32) -> Vec<Chrome> {
 		(0..count).map(|frame| at(document, playback, frame as f32 / 60.0)).collect()
@@ -1601,9 +1720,11 @@ pub(crate) mod tests {
 		]}])).unwrap();
 		let shown = |chrome: &Chrome| chrome.humanoid.clone().map(|humanoid| (humanoid.health, humanoid.flashes)).expect("its Humanoid");
 		let flash = |before: i64, from: f64| Flash { before, from };
-		// the frame before the hit (41) shows none of it; the hit is the recording's first
+		// the frame before the hit (41) shows none of it; the hit is the recording's first, whose own frame draws neither the
+		// flash nor the bar, and the next the flash alone
 		assert_eq!(shown(&at(&mut document, &playback, 41.0 / 60.0)), (100.0, vec![]));
-		assert_eq!(shown(&at(&mut document, &playback, 42.0 / 60.0)), (60.0, vec![flash(1, 1.0)]));
+		assert_eq!(shown(&at(&mut document, &playback, 42.0 / 60.0)), (100.0, vec![]));
+		assert_eq!(shown(&at(&mut document, &playback, 43.0 / 60.0)), (100.0, vec![flash(2, 1.0)]));
 		assert_eq!(shown(&at(&mut document, &playback, 44.0 / 60.0)), (60.0, vec![flash(3, 1.0)]));
 		// it rises 2 a frame, and a drop of 30 in the flash's fade starts it again
 		for frame in 45..52 {
@@ -1627,17 +1748,20 @@ pub(crate) mod tests {
 		);
 		let frames = frames(&mut document, &playback, 200);
 		let stretches = stretches(&frames);
-		// full health; the first hit's five shades coming up, its fullest, with the stat's new value its fullest, 29 shades of its
-		// fade; settled. The second's none yet, five coming up, its fullest, its fade's 29; settled as it began
-		assert_eq!(stretches.len(), 1 + 5 + 1 + 1 + 29 + 1 + 1 + 5 + 1 + 29);
+		// full health, the first hit's own frame too (neither its flash nor the bar draws yet); its flash without the bar, three
+		// shades coming up with it, its fullest, with the stat's new value its fullest, 29 shades of its fade; settled. The
+		// second's none yet, five coming up, its fullest, its fade's 29; settled as it began
+		assert_eq!(stretches.len(), 1 + 1 + 3 + 1 + 1 + 29 + 1 + 1 + 5 + 1 + 29);
 		for timing in RURS {
 			let runs = super::runs(&stretches, 120, timing);
-			assert_eq!(runs.iter().map(|run| (run.drawn.len(), run.frames)).collect::<Vec<_>>(), [(38, 39), (36, 38)], "{timing:?}");
+			assert_eq!(runs.iter().map(|run| (run.drawn.len(), run.frames)).collect::<Vec<_>>(), [(37, 39), (36, 38)], "{timing:?}");
 			// full health in the frame before the hit, and every state in a frame after the one before it
 			assert!(runs[0].drawn.iter().enumerate().all(|(place, (index, _))| place == *index) && runs[0].drawn.windows(2).all(|pair| pair[0].1 < pair[1].1));
+			// hit in the hit's own frame (the run's frame 60 is the recording's 29), which it does not draw, the bar from the hit's
+			// third frame, and the stat's new value in the frame that shows it (36 is 0.6 s)
 			let fixture = &runs[0].fixture;
-			assert!(fixture.contains("[61] = function() for V = Humanoid.Health, 60.0, -4.0 do Humanoid.Health = V end Humanoid.Health = 60.0 Flash() end,"), "{fixture}");
-			// the stat's new value in the frame that shows it (36 is 0.6 s; the run's frame 60 is the recording's 29)
+			assert!(fixture.contains("[61] = function() Flash() end,") && runs[0].drawn[1].1 == 2, "{fixture}");
+			assert!(fixture.contains("[63] = function() for V = Humanoid.Health, 60.0, -4.0 do Humanoid.Health = V end Humanoid.Health = 60.0 end,"), "{fixture}");
 			assert!(fixture.contains("[67] = function() Stats:GetChildren()[1].Value = 135.0 end,"), "{fixture}");
 		}
 		// a run draws so many frames at most

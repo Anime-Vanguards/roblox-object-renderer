@@ -214,25 +214,27 @@ mod tests {
 
 	#[test]
 	fn a_clips_states_are_drawn_in_one_run_with_the_first_it_misses() {
-		// full health for 30 frames, the hit's flash (35 of its 38 frames differ), then settled: 37 states
+		// full health for 31 frames (the hit's own frame shows as the one before: neither the session's first flash nor the bar
+		// draws there yet), the flash without the bar, then with it (34 of its 37 frames differ), then settled: 36 states, drawn
+		// from the frame before the hit's (the run makes the hit in the hit's own frame, which a rur flashes)
 		let hits = clip(1280.0, 1.0, 0.5);
-		assert_eq!(planned(&hits, 4, |_| false), [(37, 1, Some(39))]);
-		assert_eq!(planned(&hits, 40, |_| false), [(37, 9, Some(39))]);
+		assert_eq!(planned(&hits, 4, |_| false), [(36, 1, Some(39))]);
+		assert_eq!(planned(&hits, 40, |_| false), [(36, 8, Some(39))]);
 		// the clip's later states are drawn already, or those before: what is left
 		assert_eq!(planned(&hits, 4, |key| *key != hits[0].0), [(1, 1, None)]);
 		let first = hits[0].0;
-		assert_eq!(planned(&hits, 31, |key| *key == first), [(36, 1, Some(38))]);
+		assert_eq!(planned(&hits, 31, |key| *key == first), [(35, 0, Some(37))]);
 		// a phone's frames are bigger: fewer in a run
 		let phone = clip(2532.0, 3.0, 0.5);
-		assert_eq!(planned(&phone, 4, |_| false), [(37, 1, Some(39))]);
+		assert_eq!(planned(&phone, 4, |_| false), [(36, 1, Some(39))]);
 		let huge = clip(4080.0, 3.0, 0.5);
-		assert_eq!(planned(&huge, 4, |_| false), [(37, 1, Some(39))]);
+		assert_eq!(planned(&huge, 4, |_| false), [(36, 1, Some(39))]);
 	}
 
 	#[test]
 	fn a_view_of_odd_size_is_drawn_state_by_state() {
 		let odd = clip(1365.0, 1.5, 0.5);
-		assert_eq!(planned(&odd, 34, |_| false), vec![(1, 1, None); 5]);
+		assert_eq!(planned(&odd, 34, |_| false), vec![(1, 1, None); 4]);
 	}
 
 	#[test]
