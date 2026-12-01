@@ -2561,10 +2561,13 @@ mod tests {
 				})
 				.collect()
 		};
-		// yellow plates against the GUI: over it, their yellow outweighs its blue
+		// yellow plates against the GUI: over it, their yellow shows ((223, 223, 49)); under it, its blue
+		// over their yellow makes a grey ((131, 131, 131) on a GPU, a level more green on the software
+		// adapter), so green over blue is read with a margin
 		let plates = [(3.01, [255, 255, 0]), (3.03, [255, 255, 0]), (2.9, [255, 255, 0]), (3.5, [255, 255, 0])];
-		let over: Vec<bool> = pixels(&scene(true, &plates), plates.len()).iter().map(|pixel| pixel[1] > pixel[2]).collect();
-		assert_eq!(over, vec![false, true, false, true], "plates 3.01 / 3.03 / 2.9 / 3.5 studs before a GUI of ZOffset 3");
+		let seen = pixels(&scene(true, &plates), plates.len());
+		let over: Vec<bool> = seen.iter().map(|pixel| pixel[1] as i32 - pixel[2] as i32 > 80).collect();
+		assert_eq!(over, vec![false, true, false, true], "plates 3.01 / 3.03 / 2.9 / 3.5 studs before a GUI of ZOffset 3: {seen:?}");
 		// blue plates before red squares: over one, their blue shows
 		let plates = [(0.09, [0, 0, 255]), (0.11, [0, 0, 255]), (0.0, [0, 0, 255]), (0.5, [0, 0, 255])];
 		let seen = pixels(&scene(false, &plates), plates.len());

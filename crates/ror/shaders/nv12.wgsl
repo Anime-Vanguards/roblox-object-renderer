@@ -86,14 +86,15 @@ fn chroma(pair: u32, sum: ptr<function, u32>, bright: ptr<function, u32>, white:
 
 @compute @workgroup_size(64)
 fn convert(@builtin(global_invocation_id) invocation: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-	if settings.measure != 0u {
-		if lane == 0u {
-			atomicStore(&wg_sum, 0u);
-			atomicStore(&wg_bright, 0u);
-			atomicStore(&wg_white, 0u);
-		}
-		workgroupBarrier();
+	// Both barriers stand outside any branch: the software adapter (WARP) crashes in its own code when the one
+	// after the conversion is inside the `measure` branch, uniform as that branch is. Without `measure` the
+	// counts stay 0, so nothing is added.
+	if lane == 0u {
+		atomicStore(&wg_sum, 0u);
+		atomicStore(&wg_bright, 0u);
+		atomicStore(&wg_white, 0u);
 	}
+	workgroupBarrier();
 	var local_sum = 0u;
 	var local_bright = 0u;
 	var local_white = 0u;
@@ -116,30 +117,28 @@ fn convert(@builtin(global_invocation_id) invocation: vec3<u32>, @builtin(local_
 			output[word] = first | (second << 16u);
 		}
 	}
-	if settings.measure != 0u {
-		if local_sum != 0u {
-			atomicAdd(&wg_sum, local_sum);
+	if local_sum != 0u {
+		atomicAdd(&wg_sum, local_sum);
+	}
+	if local_bright != 0u {
+		atomicAdd(&wg_bright, local_bright);
+	}
+	if local_white != 0u {
+		atomicAdd(&wg_white, local_white);
+	}
+	workgroupBarrier();
+	if lane == 0u {
+		let s = atomicLoad(&wg_sum);
+		if s != 0u {
+			atomicAdd(&stats.sum, s);
 		}
-		if local_bright != 0u {
-			atomicAdd(&wg_bright, local_bright);
+		let b = atomicLoad(&wg_bright);
+		if b != 0u {
+			atomicAdd(&stats.bright, b);
 		}
-		if local_white != 0u {
-			atomicAdd(&wg_white, local_white);
-		}
-		workgroupBarrier();
-		if lane == 0u {
-			let s = atomicLoad(&wg_sum);
-			if s != 0u {
-				atomicAdd(&stats.sum, s);
-			}
-			let b = atomicLoad(&wg_bright);
-			if b != 0u {
-				atomicAdd(&stats.bright, b);
-			}
-			let w = atomicLoad(&wg_white);
-			if w != 0u {
-				atomicAdd(&stats.near_white, w);
-			}
+		let w = atomicLoad(&wg_white);
+		if w != 0u {
+			atomicAdd(&stats.near_white, w);
 		}
 	}
 }
