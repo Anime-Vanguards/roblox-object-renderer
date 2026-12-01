@@ -18,6 +18,8 @@
 @group(0) @binding(11) var surface_normal: texture_2d<f32>;
 // Studio's wang index (pre-2022 Wang-tiled materials)
 @group(0) @binding(12) var wang_index: texture_2d<f32>;
+// the pre-2022 materials' detail normal maps, x in red and y in green, a layer each (render::detail)
+@group(0) @binding(23) var detail_maps: texture_2d_array<f32>;
 // bindings 13, 14 and 20, the local lights' shadows and clusters: lights.wgsl
 // binding 15, the light grid: shadow.wgsl
 // the screen-space ambient occlusion of the opaque surfaces (render::ao; 1 x 1 white without)
@@ -397,6 +399,32 @@ fn material_texel(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, layers: 
 	let a = studio_mips(map, size, layers.a, layers.dx, layers.dy);
 	let b = studio_mips(map, size, layers.b, layers.dx, layers.dy);
 	return mix(a, b, layers.fade);
+}
+
+// A detail normal map's slopes at `uv` (render::materials::DetailNormal): layer `layer` of `detail_maps`, the two levels
+// round the LOD mixed linearly by its fraction. A client reads them so, not as `studio_mips` mixes a material map's:
+// fitted against Plastic's grain from 1.5 to 12 studs, the strength it takes is 0.41-0.50 so, and 0.37-0.74 through
+// studio_mips' narrowed mix (at 9 and 12 studs, LOD 3.2 and 3.6, where level 4 is all but flat; 0.37-4.3 through the
+// GPU's own mix). Plastic's grain (layer 0, the install's file) without anisotropy, at the longer footprint's LOD, as a
+// MeshPart's own texture (`own_texture`); the packs' with it, as material maps: a slab 45 degrees off at 8 studs,
+// client / ror in the finest band, Plastic 0.82-0.84 with anisotropy and 0.97-0.99 without, Slate 1.01 and 1.16,
+// Concrete 1.03 and 1.18 (two sessions).
+fn detail_slopes(uv: vec2<f32>, layer: i32, dx: vec2<f32>, dy: vec2<f32>) -> vec2<f32> {
+	let size = vec2<f32>(textureDimensions(detail_maps).xy);
+	let isotropic = layer == 0;
+	let lod = max(sampled_lod(size, dx, dy, isotropic), 0.0);
+	let level = floor(lod);
+	var lower: vec2<f32>;
+	var upper: vec2<f32>;
+	if (isotropic) {
+		lower = textureSampleLevel(detail_maps, own_sampler, uv, layer, level).rg;
+		upper = textureSampleLevel(detail_maps, own_sampler, uv, layer, level + 1.0).rg;
+	} else {
+		let scale = select(exp2(level - lod), 1.0, lod <= 0.0);
+		lower = textureSampleGrad(detail_maps, material_sampler, uv, layer, dx * scale, dy * scale).rg;
+		upper = textureSampleGrad(detail_maps, material_sampler, uv, layer, dx * scale * 2.0, dy * scale * 2.0).rg;
+	}
+	return mix(lower, upper, lod - level) * 2.0 - 1.0;
 }
 
 // GGX of width α
@@ -920,7 +948,10 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	if (!front_facing) {
 		n = -n;
 	}
-	if ((flags & (TEX_NORMAL | TEX_FLAT_NORMAL)) != 0u || surface_group != 0u) {
+	// a pre-2022 material's detail normal map, instance.lobe.z studs a tile in the material's face frame from its texture
+	// offset (render::materials::DetailNormal)
+	let detail = instance.lobe.z > 0.0 && !is_decal;
+	if ((flags & (TEX_NORMAL | TEX_FLAT_NORMAL)) != 0u || surface_group != 0u || detail) {
 		var t = normalize(input.world_tangent.xyz - n * dot(n, input.world_tangent.xyz));
 		var b = cross(n, t) * input.world_tangent.w;
 		if (((flags & TEX_MATERIAL) != 0u || surface_group != 0u) && dot(material.u_axis, material.u_axis) > 0.5) {
@@ -949,6 +980,15 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 				strength *= pow(clamp(view_depth, 1.0, instance.tint.w) / instance.tint.w, instance.texture.w);
 			}
 			sample = vec3<f32>(sample.xy * strength, sample.z);
+		}
+		if (detail) {
+			// its slopes, times instance.lobe.w, over the material's relief (whiteout blend), texture detail as the rest
+			let per_tile = instance.size.w / instance.lobe.z;
+			var slopes = detail_slopes(material.studs / instance.lobe.z + instance.tiling.xy, i32(instance.specular.y), organic.dx * per_tile, organic.dy * per_tile) * instance.lobe.w;
+			if (shading_term(2u) && high < 1.0) {
+				slopes *= high;
+			}
+			sample = vec3<f32>(sample.xy + slopes, sample.z * sqrt(saturate(1.0 - dot(slopes, slopes))));
 		}
 		if (surface_group != 0u) {
 			// the tile's relief over the material's (whiteout blend)

@@ -442,6 +442,8 @@ impl Pipelines {
 				texture_entry(21, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Float { filterable: false }),
 				// point and spot lights' warped shadow moments (shadow_blur.wgsl `fs_point_shadow_cols`)
 				texture_entry(22, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Float { filterable: false }),
+				// the pre-2022 materials' detail normal maps, a layer each (render::detail)
+				texture_entry(23, wgpu::TextureViewDimension::D2Array, float),
 			],
 		});
 		let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

@@ -69,6 +69,7 @@ pub(crate) mod chrome;
 pub mod clouds;
 pub mod composite;
 mod culling;
+mod detail;
 #[cfg(test)]
 mod cutout_depth_tests;
 #[cfg(test)]
@@ -1441,6 +1442,8 @@ struct PartMaterial {
 	/// Material textures: the colour map's far tiling (far tiles per tile, 0: none) and 1 / the view
 	/// depth where it has taken over (render::materials::FarTiling).
 	far: [f32; 2],
+	/// A pre-2022 material's detail normal map (render::materials::DetailNormal)
+	detail: Option<materials::DetailNormal>,
 	/// Provenance of any local TexturePack files read while resolving this material (empty when no
 	/// local pack was read).
 	pack_proofs: Vec<(String, resources::StampProof)>,
@@ -1754,6 +1757,8 @@ pub struct RendererInner {
 	/// The cloud volume's 2D stand-in the lowest looks lay flat ([`clouds::load_flat`]), loaded the first
 	/// time a view draws them, or why it could not be
 	clouds_flat: std::sync::OnceLock<Result<(wgpu::TextureView, wgpu::TextureView), String>>,
+	/// The pre-2022 materials' detail normal maps, made the first time a scene draws one ([`detail`])
+	detail_maps: Mutex<Option<Arc<detail::DetailMaps>>>,
 	/// What kept textures' levels go up through (texture_files)
 	staging: texture_files::Staging,
 	/// The bytes of material maps a render's views must be able to save for their levels to be read
@@ -2842,6 +2847,7 @@ impl Renderer {
 				voxel_field: std::sync::OnceLock::new(),
 				clouds: std::sync::OnceLock::new(),
 				clouds_flat: std::sync::OnceLock::new(),
+				detail_maps: Mutex::new(None),
 				staging: texture_files::Staging::new(),
 				recent_keys: Mutex::default(),
 				residency_from: std::sync::atomic::AtomicU64::new(residency::FEEDBACK_FROM),
@@ -4926,6 +4932,8 @@ impl Renderer {
 		drop(last);
 		let prepared::Layout { mut instances, draws, part_draws, draw_parts, drawn, offsets } = laid;
 		cluster_boxes(&mut instances);
+		// the detail normal maps where a part draws one (pre-2022 Plastic, Concrete, Slate and Wood)
+		let detail_maps = instances.iter().any(|instance| instance.lobe[2] > 0.0).then(|| self.detail_maps(&mut stats.missing));
 		if profile {
 			eprintln!("profile: parts {:.1} ms ({} of {} prepared)", phase.elapsed().as_secs_f64() * 1000.0, fresh.len(), scene.parts.len());
 		}
@@ -4976,6 +4984,7 @@ impl Renderer {
 			bounds,
 			organic_noise,
 			surface_maps,
+			detail_maps,
 			part_draws,
 			parts,
 			draw_parts,
@@ -5116,7 +5125,11 @@ impl Renderer {
 		let (instances, draws, missing) = (&mut out.instances, &mut out.draws, &mut out.missing);
 		let neon_share = context.neon_share;
 		{
-			let PartMaterial { mut key, mut flags, params, studs_per_tile, emissive: emission, offset, noise_offset, noise_frequency, normal_strength, normal_falloff, lobe, albedo, far, pack_proofs } = material;
+			let PartMaterial { mut key, mut flags, params, studs_per_tile, emissive: emission, offset, noise_offset, noise_frequency, normal_strength, normal_falloff, lobe, albedo, far, detail, pack_proofs } = material;
+			if detail.is_some() {
+				// a detail map lies in the material's face frame, from its texture offset, maps or none
+				flags |= TEX_MATERIAL;
+			}
 			if let Some(local_keys) = local_keys {
 				for (uri, proof) in &pack_proofs {
 					stable &= proof_matches(uri, proof, local_keys);
@@ -5460,12 +5473,13 @@ impl Renderer {
 				// their tiling)
 				tiling: [offset[0], offset[1], noise_offset[0], noise_offset[1]],
 				part_inverse: part_inverse.to_cols_array_2d(),
-				specular: [specular[0], 0.0, 0.0, normal_strength],
+				// y: a detail normal map's layer (render::detail)
+				specular: [specular[0], detail.map_or(0.0, |detail| detail.layer as f32), 0.0, normal_strength],
 				material: [emission.x, emission.y, emission.z, noise_frequency],
 				// what of it shadows (`fs_shadow_cutout`): 1 - Transparency, a shadow-only part's whole
 				texture: [far[0], far[1], if part.shadow_only { 1.0 } else { 1.0 - part.transparency }, normal_falloff.1],
 				tint: [tint.x, tint.y, tint.z, normal_falloff.0],
-				lobe: [lobe.1, lobe.0, 0.0, 0.0],
+				lobe: [lobe.1, lobe.0, detail.map_or(0.0, |detail| detail.studs_per_tile), detail.map_or(0.0, |detail| detail.strength)],
 				cluster_low: [0.0; 4],
 				cluster_high: [0.0; 4],
 			});
@@ -6277,6 +6291,11 @@ impl Renderer {
 				wgpu::BindGroupEntry { binding: 20, resource: lights.clusters.as_entire_binding() },
 				wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(lights.shadow_moments) },
 				wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(lights.point_moments) },
+				// (a placeholder array where no part has a detail normal map: never read)
+				wgpu::BindGroupEntry {
+					binding: 23,
+					resource: wgpu::BindingResource::TextureView(prepared.detail_maps.as_ref().map_or(&self.defaults.no_sky_images, |maps| &maps.view)),
+				},
 			],
 		})
 	}
@@ -7865,6 +7884,7 @@ impl Renderer {
 			lobe: (0.0, 0.0),
 			albedo: 1.0,
 			far: [0.0; 2],
+			detail: None,
 			pack_proofs: Vec::new(),
 		};
 		if params.shading == materials::SHADING_FORCEFIELD {
@@ -8081,8 +8101,14 @@ impl Renderer {
 				material.normal_strength = textures.normal_strength;
 				material.normal_falloff = textures.normal_falloff;
 				material.lobe = textures.lobe;
+				material.detail = materials::detail_normal(part.material, materials.use_2022);
 				maps
 			} else {
+				// pre-2022 Plastic: its grain alone, from a random offset per part as the client's
+				material.detail = materials::detail_normal(part.material, materials.use_2022);
+				if material.detail.is_some() {
+					material.offset = part_offset(part);
+				}
 				[None, None, None, None, None]
 			};
 			let [color, normal, metalness, roughness, emissive] = maps;

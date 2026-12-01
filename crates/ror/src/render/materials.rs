@@ -364,13 +364,20 @@ const fn pre_far(pack: &'static str, studs_per_tile: f32, scale: f32, depth: f32
 	BuiltInTextures { far: Some(FarTiling { scale, depth }), ..pre(pack, studs_per_tile) }
 }
 
+/// The view depth where pre-2022 Concrete's far tiling has taken over: 75 studs in the engine (0.747; flat-lit 600-stud
+/// slabs straight down from 20 to 80 studs, fixtures/materials-generation.luau "detail": the near and far layers fitted
+/// alike on its frames and ror's read 0.61 / 0.76 / 0.88 at 40 / 50 / 60 studs against 0.74 / 0.86 / 0.96 at 64, and
+/// every band of the high-pass 0.98-1.02 of the client's from 20 to 80 studs at 75, 0.85-1.04 at 64, 1.00-1.12 at 80).
+/// The capture Studio (0.741) had 64.
+const CONCRETE_PRE2022_FAR_DEPTH: f32 = 75.0;
+
 /// The built-in materials' textures without `MaterialService.Use2022Materials` (notes/materials.md
 /// "Pre-2022 materials"). material-swatches matched every capture against the pack tables: the
 /// classic materials show 2021 packs at 4-15 studs per tile, the terrain-type ones 2022-era packs at
 /// 8, the eight newer ones their 2022 packs. Tile sizes from autocorrelation peaks and whole-frame
 /// fits; Wang and far tilings from material-swatches, material-far and material-depths; the Organic
-/// noise frequencies are the 2022 materials' (not measured on these packs). Plastic's faint detail
-/// relief is not mapped; SmoothPlastic, Neon and ForceField have no textures.
+/// noise frequencies are the 2022 materials' (not measured on these packs). Plastic's grain and the detail relief of
+/// Concrete, Slate and Wood are [`DETAIL_PRE2022`]; SmoothPlastic, Neon and ForceField have no textures.
 const PACKS_PRE2022: [(u32, BuiltInTextures); 39] = [
 	(512, pre("7547303225", 5.0)),                          // Wood
 	(528, pre_wang("7547332968", 8.0)),                     // WoodPlanks
@@ -378,7 +385,7 @@ const PACKS_PRE2022: [(u32, BuiltInTextures); 39] = [
 	(788, pre_organic("9873270487", 0.05)),                 // Basalt
 	(800, pre_far("7547298114", 10.0, 0.25, 72.0)),         // Slate
 	(804, pre("9438582231", 8.0)),                          // CrackedLava
-	(816, pre_far("7546653951", 20.0 / 3.0, 0.25, 64.0)),   // Concrete
+	(816, pre_far("7546653951", 20.0 / 3.0, 0.25, CONCRETE_PRE2022_FAR_DEPTH)), // Concrete
 	(820, pre_organic("9873289812", 0.04)),                 // Limestone
 	(832, pre_far("7547164710", 10.0, 0.25, FAR_DEPTH)),    // Granite
 	(836, pre("9873322398", 8.0)),                          // Pavement
@@ -412,6 +419,55 @@ const PACKS_PRE2022: [(u32, BuiltInTextures); 39] = [
 	(2310, pack_2022(2310, "14108672569", 0.0)),            // Plaster
 	(2311, pack_2022(2311, "14108675388", 0.0)),            // Rubber
 ];
+
+/// A pre-2022 material's detail normal map: layer `layer` of [`DETAIL_MAPS`], `studs_per_tile` studs a tile from the
+/// part's texture offset in the material's own face frame, its slopes times `strength` added to the material's relief.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetailNormal {
+	pub layer: u32,
+	pub studs_per_tile: f32,
+	pub strength: f32,
+}
+
+/// The detail normal maps (render::detail holds them as one array, a layer each): Plastic's grain from the install's
+/// `plastic/normaldetail.dds` (its own levels, which keep their relief to level 3 and fade it from level 4; read without
+/// anisotropy, mesh.wgsl `detail_slopes`), then the normal maps of three normal-only pre-2022 packs.
+pub const DETAIL_MAPS: [&str; 4] = ["rbxasset://textures/plastic/normaldetail.dds", "rbxassetid://7546654144", "rbxassetid://7547298323", "rbxassetid://7547298786"];
+
+/// Which pre-2022 materials show a detail normal map over their own relief, (material, layer, studs per tile, strength).
+/// In a Roblox client (0.747; fixtures/materials-generation.luau "detail", white 600-stud slabs straight down from 1.5
+/// to 200 studs under a low sun from the east and from the south) each one's close-up high-pass folds onto one tile of
+/// its map, in the material's face frame, unturned: Plastic every 0.769 studs (1 / 1.3; the fold keeps 0.61-0.79 of
+/// the high-pass at 3-6 studs, the map at the view's levels explains 0.83-0.92 of the fold), Concrete every 2/3 stud
+/// (its tile / 10; 0.71), Slate every 2 studs (its tile / 5; 0.45), Wood every 5/7 stud (its tile / 7; 0.74).
+/// SmoothPlastic, Ice and the other classic materials fold onto nothing (Ice's close-up excess stays open).
+/// Strengths: the layer's share of each band of the high-pass (finest, 1.5-4, 4-12, 12-40 px), sqrt(client² - ror
+/// without it²) over sqrt(ror with it² - ror without it²), in the bands it makes most of (east and south arms): Plastic
+/// 0.49-0.51 from 1.5 to 24 studs (median 0.506 over 43 bands), Concrete 0.95-1.07 (1.02), Slate 0.96-1.11 (0.99), Wood
+/// 0.55-0.59 (0.56).
+const DETAIL_PRE2022: [(u32, u32, f32, f32); 4] = [(256, 0, 1.0 / 1.3, 0.5), (816, 1, 20.0 / 3.0 / 10.0, 1.0), (800, 2, 2.0, 1.0), (512, 3, 5.0 / 7.0, 0.56)];
+
+/// A material's detail normal map in a place with or without the 2022 materials (only the pre-2022 set has them).
+pub fn detail_normal(material: u32, use_2022: bool) -> Option<DetailNormal> {
+	if use_2022 {
+		return None;
+	}
+	let tuned = tune_detail_normal();
+	DETAIL_PRE2022.iter().find(|(value, ..)| *value == material).map(|&(_, layer, studs_per_tile, strength)| DetailNormal {
+		layer,
+		studs_per_tile,
+		strength: tuned.map_or(strength, |strengths| strengths[layer as usize]),
+	})
+}
+
+/// `ROR_TUNE_DETAIL_NORMAL=<plastic>,<concrete>,<slate>,<wood>`: the detail maps' strengths, for fits.
+fn tune_detail_normal() -> Option<[f32; 4]> {
+	static TUNE: std::sync::OnceLock<Option<[f32; 4]>> = std::sync::OnceLock::new();
+	*TUNE.get_or_init(|| {
+		let numbers: Vec<f32> = std::env::var("ROR_TUNE_DETAIL_NORMAL").ok()?.split(',').map(|number| number.trim().parse().ok()).collect::<Option<_>>()?;
+		numbers.try_into().ok()
+	})
+}
 
 /// The part colour's level for a built-in material whose pack is drawn without a colour map: 2022 DiamondPlate (its own
 /// left out, [`BuiltInTextures::skip_color`]) and 2022 Foil (a normal map alone) reflect as a white texture does, not as
@@ -613,8 +669,25 @@ mod tests {
 		assert_eq!(far(832, true), Some(FarTiling { scale: 0.25, depth: 122.0 }));
 		assert_eq!(far(1392, false), Some(FarTiling { scale: 0.6, depth: 122.0 }));
 		assert_eq!((far(832, false).map(|far| far.depth), far(1040, false).map(|far| far.depth)), (Some(122.0), Some(122.0)));
-		assert_eq!((far(800, false).map(|far| far.depth), far(816, false).map(|far| far.depth)), (Some(72.0), Some(64.0)));
+		assert_eq!((far(800, false).map(|far| far.depth), far(816, false).map(|far| far.depth)), (Some(72.0), Some(75.0)));
 		// pre-2022 Fabric and Cobblestone repeat as one tiling in the engine
 		assert_eq!((far(1312, false), far(880, false)), (None, None));
+	}
+
+	/// Pre-2022 Plastic, Concrete, Slate and Wood show a detail normal map over their relief at the tile and strength the
+	/// engine shows (fixtures/materials-generation.luau "detail"): Plastic the install's grain, the others a pack each;
+	/// no other material and no 2022 one has one.
+	#[test]
+	fn pre2022_detail_normal_maps_follow_the_engine() {
+		for (material, layer, studs, strength) in [(256, 0, 0.769, 0.5), (816, 1, 0.667, 1.0), (800, 2, 2.0, 1.0), (512, 3, 0.714, 0.56)] {
+			let detail = detail_normal(material, false).unwrap();
+			assert_eq!((detail.layer, detail.strength), (layer, strength), "{material}");
+			assert!((detail.studs_per_tile - studs).abs() < 0.001, "{material}: {} studs a tile", detail.studs_per_tile);
+			assert!(detail_normal(material, true).is_none());
+		}
+		assert_eq!(DETAIL_MAPS[0], "rbxasset://textures/plastic/normaldetail.dds");
+		for material in [272, 1536, 1088, 832, 848, 528, 1056, 1072] {
+			assert!(detail_normal(material, false).is_none(), "{material}");
+		}
 	}
 }

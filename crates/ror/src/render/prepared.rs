@@ -115,6 +115,8 @@ pub(super) struct PreparedGeometry {
 	pub bounds: Option<(Vec3, Vec3)>,
 	pub organic_noise: Option<Arc<GpuTexture>>,
 	pub surface_maps: Option<(Arc<GpuTexture>, Arc<GpuTexture>)>,
+	/// The detail normal maps, where a part draws one (render::detail)
+	pub detail_maps: Option<Arc<super::detail::DetailMaps>>,
 	pub part_draws: Vec<Option<(u32, usize)>>,
 	/// The prepared parts its draws came from, and each draw's among them (`parts[draw_parts[i]]`
 	/// drew `draws[i]`): a clip's residency knows a part it has seen by its preparation
@@ -168,6 +170,7 @@ impl PreparedGeometry {
 			bounds: self.bounds,
 			organic_noise: self.organic_noise.clone(),
 			surface_maps: self.surface_maps.clone(),
+			detail_maps: self.detail_maps.clone(),
 			part_draws: self.part_draws.clone(),
 			parts: self.parts.clone(),
 			draw_parts: self.draw_parts.clone(),
