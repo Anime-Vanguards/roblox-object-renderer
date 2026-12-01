@@ -8,8 +8,8 @@
 -- "viewports": ViewportFrames holding Neon and Glass, a Sky, coloured light and ambient, what the world
 -- draws around parts (fog, Atmosphere, bloom, local lights, Highlights, GUIs, particles, beams), a UICorner, a
 -- wide and a tall frame (the field of view's axis), a UIGradient, Rotation, a vertex-alpha hole through a
--- framed one's background, a CanvasGroup, studs on balls and cylinders, and ladders of Neon, Glass and
--- Metal.
+-- framed one's background, a CanvasGroup, studs on balls and cylinders, ladders of Neon, Glass and Metal,
+-- Neon with a channel at 0, and the light's glint on plates and balls.
 --
 -- ror render fixtures/screen-guis.luau --context '{"Case":"inset-None"}' --size 1644x1116@1 --camera ...
 -- (ROR_REE, ROR_RUR; Lighting from a place with black light)
@@ -462,6 +462,118 @@ Cases.viewports = {
 				local Colors = { Color3.fromRGB(245, 90, 70), Color3.fromRGB(80, 220, 130), Color3.fromRGB(90, 145, 250) }
 				Part("Piece", Vector3.new(2, 2, 2), CFrame.new((PartIndex - 2) * 1.8, 0, 0), Colors[PartIndex], World, { Shape = Shape, Studs = true, Material = Enum.Material.Plastic })
 			end
+		end
+		return { Gui }
+	end,
+	-- VPF-NEON-ZERO: Neon with a channel at 0 (blue, green, red by row) beside other channels from 0 to 1, and a
+	-- row with a small third channel
+	["vp-neon-zero"] = function()
+		local Gui = Screen("Vp", { IgnoreGuiInset = true })
+		local Pairs = { { 1, 0 }, { 1, 0.05 }, { 1, 0.1 }, { 1, 0.25 }, { 1, 0.5 }, { 1, 0.75 }, { 1, 1 }, { 0.75, 0.5 }, { 0.5, 0.5 }, { 0.5, 0.25 }, { 0.35, 0.2 }, { 0.25, 0.25 } }
+		local Rows = {
+			function(A: number, B: number) return Color3.new(A, B, 0) end,
+			function(A: number, B: number) return Color3.new(B, 0, A) end,
+			function(A: number, B: number) return Color3.new(0, A, B) end,
+			function(A: number, B: number) return Color3.new(1, 0.5, B * 0.3) end,
+		}
+		for Row, Make in Rows do
+			local _, World = Viewport(Gui, "Zero" .. Row, { 40, 60 + (Row - 1) * 260, 1560, 240 }, Vector3.new(0, 0, 40), 8)
+			for Column, Pair in Pairs do
+				Part("Tile", Vector3.new(1.6, 1.6, 0.2), CFrame.new((Column - 6.5) * 2.2, 0, 0), Make(Pair[1], Pair[2]), World, { Material = Enum.Material.Neon })
+			end
+		end
+		return { Gui }
+	end,
+	-- VPF-2: per pixel or by vertex in a frame: the light's glint on a wide and a narrow SmoothPlastic plate and on
+	-- Metal, Foil and Plastic plates facing it, and white Plastic, SmoothPlastic and Metal balls
+	["vp-glint"] = function()
+		local Gui = Screen("Vp", { IgnoreGuiInset = true })
+		local _, World = Viewport(Gui, "Glint", { 40, 60, 1000, 760 }, Vector3.new(0, 0, 24), 50, { LightDirection = Vector3.new(0, 0, -1), LightColor = Color3.fromRGB(150, 150, 150), Ambient = Color3.fromRGB(40, 40, 40) })
+		Part("Wide", Vector3.new(16, 8, 0.4), CFrame.new(0, 3, -2), Color3.new(1, 1, 1), World)
+		for Column, Material in { Enum.Material.SmoothPlastic, Enum.Material.Metal, Enum.Material.Foil, Enum.Material.Plastic } do
+			Part("Plate", Vector3.new(2, 2, 0.4), CFrame.new((Column - 2.5) * 3.2, -2.2, 0), Color3.new(1, 1, 1), World, { Material = Material })
+		end
+		for Column, Material in { Enum.Material.Plastic, Enum.Material.SmoothPlastic, Enum.Material.Metal } do
+			Part("Ball", Vector3.new(2.4, 2.4, 2.4), CFrame.new((Column - 2) * 3.4, -5.6, 0), Color3.new(1, 1, 1), World, { Shape = Enum.PartType.Ball, Material = Material })
+		end
+		return { Gui }
+	end,
+	-- VPF-2b-GLASS: Glass at Transparency 0 to 1 in steps of 0.05 before black, grey, white, red and green bars, white,
+	-- pale blue and red Glass under the frame's ambient alone (Ambient 200 grey, the light off), and white Glass with
+	-- the light on
+	["vp-glass-grid"] = function()
+		local Gui = Screen("Vp", { IgnoreGuiInset = true })
+		local Backs = { Color3.new(0, 0, 0), Color3.new(0.5, 0.5, 0.5), Color3.new(1, 1, 1), Color3.new(1, 0, 0), Color3.new(0, 1, 0) }
+		local Glasses = { Color3.new(1, 1, 1), Color3.fromRGB(150, 200, 255), Color3.new(1, 0.4, 0.4), Color3.new(1, 1, 1) }
+		for Index, Color in Glasses do
+			local Lit = Index == 4
+			local _, World = Viewport(Gui, "Grid" .. Index, { 40, 60 + (Index - 1) * 264, 1560, 256 }, Vector3.new(0, 0, 40), 10.5, { Ambient = Color3.fromRGB(200, 200, 200), LightColor = Lit and Color3.fromRGB(120, 120, 120) or Color3.new(0, 0, 0) })
+			for Row, Back in Backs do
+				Part("Back", Vector3.new(30, 1.2, 0.4), CFrame.new(0, (3 - Row) * 1.4, -2), Back, World)
+				for Column = 0, 20 do
+					Part("Tile", Vector3.new(1, 1, 0.2), CFrame.new((Column - 10) * 1.3, (3 - Row) * 1.4, 0), Color, World, { Material = Enum.Material.Glass, Transparency = Column / 20 })
+				end
+			end
+		end
+		return { Gui }
+	end,
+	-- what a frame's surfaces show below their light: black and dark grey SmoothPlastic, Plastic, Metal and Neon
+	-- unlit (a black and a grey background), under the frame's ambient alone and its light alone
+	["vp-floor"] = function()
+		local Gui = Screen("Vp", { IgnoreGuiInset = true })
+		local Setups = {
+			{ Color3.new(0, 0, 0), Color3.new(0, 0, 0), Color3.new(0, 0, 0) },
+			{ Color3.new(0, 0, 0), Color3.new(0, 0, 0), Color3.fromRGB(60, 60, 60) },
+			{ Color3.fromRGB(200, 200, 200), Color3.new(0, 0, 0), Color3.new(0, 0, 0) },
+			{ Color3.new(0, 0, 0), Color3.new(1, 1, 1), Color3.new(0, 0, 0) },
+		}
+		local Greys = { 0, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3 }
+		for Index, Setup in Setups do
+			local _, World = Viewport(Gui, "Floor" .. Index, { 40, 60 + (Index - 1) * 264, 1560, 256 }, Vector3.new(0, 0, 40), 10.5, { Ambient = Setup[1], LightColor = Setup[2], BackgroundColor3 = Setup[3] })
+			for Row, Material in { Enum.Material.SmoothPlastic, Enum.Material.Plastic, Enum.Material.Metal } do
+				for Column, Grey in Greys do
+					Part("Tile", Vector3.new(1.6, 1.6, 0.2), CFrame.new((Column - 4) * 2.2 - 4, (2 - Row) * 2, 0), Color3.new(Grey, Grey, Grey), World, { Material = Material })
+				end
+			end
+			for Row, Grey in { 0, 0.05, 0.1 } do
+				Part("Neon", Vector3.new(1.6, 1.6, 0.2), CFrame.new(12, (2 - Row) * 2, 0), Color3.new(Grey, Grey, Grey), World, { Material = Enum.Material.Neon })
+			end
+		end
+		return { Gui }
+	end,
+	-- VPF-2b-GLASS: white Glass at Transparency 0.49 to 0.51 over a black and a white bar, the frame's ambient alone
+	["vp-glass-half"] = function()
+		local Gui = Screen("Vp", { IgnoreGuiInset = true })
+		local _, World = Viewport(Gui, "Half", { 40, 60, 1560, 300 }, Vector3.new(0, 0, 40), 10.5, { Ambient = Color3.fromRGB(200, 200, 200), LightColor = Color3.new(0, 0, 0) })
+		for Row, Back in { Color3.new(0, 0, 0), Color3.new(1, 1, 1) } do
+			Part("Back", Vector3.new(30, 1.6, 0.4), CFrame.new(0, Row == 1 and 1 or -1, -2), Back, World)
+			for Column, Transparency in { 0.49, 0.495, 0.498, 0.499, 0.5, 0.501, 0.502, 0.505, 0.51 } do
+				Part("Tile", Vector3.new(1.4, 1.4, 0.2), CFrame.new((Column - 5) * 2, Row == 1 and 1 or -1, 0), Color3.new(1, 1, 1), World, { Material = Enum.Material.Glass, Transparency = Transparency })
+			end
+		end
+		return { Gui }
+	end,
+	-- VPF-2b-METAL: Metal blocks and balls of grey 0.25, 0.5, 0.75 and 1, a white Plastic and SmoothPlastic block, under
+	-- a Sky child white all round (light off and on), dark all round, and none, Ambient 100 grey
+	["vp-metal-ladder"] = function()
+		local Gui = Screen("Vp", { IgnoreGuiInset = true })
+		local Dark, White = "rbxasset://textures/AvatarEditorImages/DarkPixel.png", "rbxasset://textures/ui/InGameMenu/WhiteSquare.png"
+		local Setups = { { White, false }, { White, true }, { Dark, false }, { false, false } }
+		for Index, Setup in Setups do
+			local Item, World = Viewport(Gui, "Ladder" .. Index, { 40 + ((Index - 1) % 2) * 790, 60 + (Index > 2 and 520 or 0), 770, 500 }, Vector3.new(0, 0, 18), 30, { LightColor = Setup[2] and Color3.new(1, 1, 1) or Color3.new(0, 0, 0), Ambient = Color3.fromRGB(100, 100, 100) })
+			if Setup[1] then
+				local Sky = Instance.new("Sky")
+				Sky.SkyboxBk, Sky.SkyboxDn, Sky.SkyboxFt, Sky.SkyboxLf, Sky.SkyboxRt, Sky.SkyboxUp = Setup[1], Setup[1], Setup[1], Setup[1], Setup[1], Setup[1]
+				Sky.CelestialBodiesShown = false
+				Sky.Parent = Item
+			end
+			for Column, Grey in { 0.25, 0.5, 0.75, 1 } do
+				local Color = Color3.new(Grey, Grey, Grey)
+				Part("Block", Vector3.new(2.2, 2.2, 2.2), CFrame.new((Column - 3) * 2.8, 1.5, 0), Color, World, { Material = Enum.Material.Metal })
+				Part("Ball", Vector3.new(2.2, 2.2, 2.2), CFrame.new((Column - 3) * 2.8, -1.5, 0), Color, World, { Shape = Enum.PartType.Ball, Material = Enum.Material.Metal })
+			end
+			Part("Plastic", Vector3.new(2.2, 2.2, 2.2), CFrame.new(2 * 2.8, 1.5, 0), Color3.new(1, 1, 1), World, { Material = Enum.Material.Plastic })
+			Part("Smooth", Vector3.new(2.2, 2.2, 2.2), CFrame.new(2 * 2.8, -1.5, 0), Color3.new(1, 1, 1), World)
 		end
 		return { Gui }
 	end,
