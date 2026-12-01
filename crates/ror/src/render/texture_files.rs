@@ -82,10 +82,20 @@ fn name(key: &str, usage: TextureUse, bc: bool) -> String {
 	format!("{}.tex", &hash.to_hex()[..32])
 }
 
-/// The file name a local file with `bytes` drawn as `usage` is kept under, keyed by its content.
-fn local_name(bytes: &[u8], usage: TextureUse, bc: bool) -> String {
+/// The file name a local file with `bytes` drawn as `usage` is kept under, keyed by its content (and apart when it
+/// keeps its blue, [`keeps_blue`]: a file kept before as a BC5 normal map never stands in for it).
+fn local_name(uri: &str, bytes: &[u8], usage: TextureUse, bc: bool) -> String {
 	let content = blake3::hash(bytes).to_hex();
-	name(&format!("local:v1\n{content}"), usage, bc)
+	let kind = if keeps_blue(uri, usage) { "local:v1:blue" } else { "local:v1" };
+	name(&format!("{kind}\n{content}"), usage, bc)
+}
+
+/// An EditableImage drawn as a normal map keeps its blue channel as the normal's z: a Roblox client lights such a map
+/// by (2 x - 1, 2 y - 1, 2 blue - 1) normalised, whatever its blue (0.747, fixtures/sky-reflections.luau "normal-z":
+/// blue 255 to 0 under x 200, 128 and 60), where a BC5 transcode keeps x and y alone and the shader rebuilds z from
+/// them. It stays RGBA8 with box mips of its stored values.
+fn keeps_blue(uri: &str, usage: TextureUse) -> bool {
+	usage == TextureUse::Normal && super::is_editable_image_uri(uri)
 }
 
 /// Keeps the texture made from `image` (as uploaded, `GpuTexture::uploadable`) for `usage` at
@@ -411,12 +421,15 @@ pub(super) fn open(path: &Path, label: &str) -> Option<GpuTexture> {
 fn decode_local(uri: &str, bytes: &[u8], usage: TextureUse, supports_bc: bool) -> Result<ror_image::Image> {
 	let mut image = ror_image::decode(bytes).map_err(|error| anyhow::anyhow!("{uri}: {error}"))?;
 	if image.format == ror_image::PixelFormat::Rgba8 && image.levels.len() <= 1 {
+		let blue = keeps_blue(uri, usage);
 		match usage {
 			TextureUse::Color => ror_image::generate_mips_client(&mut image),
+			TextureUse::Normal if blue => ror_image::generate_mips(&mut image),
 			TextureUse::Normal => super::texels::normal_mips(&mut image),
 			TextureUse::Data | TextureUse::Scalar => ror_image::generate_mips(&mut image),
 		}
 		let compressed = match usage {
+			TextureUse::Normal if blue => None,
 			TextureUse::Normal if !image.dxt5nm => ror_image::encode_bc5(&image),
 			TextureUse::Scalar => ror_image::encode_bc4(&image),
 			_ => None,
@@ -498,7 +511,7 @@ impl super::Renderer {
 				Some((snap, stamped)) if snap.verify_read(&path, &bytes) => (true, StampProof::Proven(stamped.clone())),
 				_ => (false, StampProof::Moved),
 			};
-			let file_name = local_name(&bytes, usage, self.gpu.supports_bc());
+			let file_name = local_name(uri, &bytes, usage, self.gpu.supports_bc());
 			let own = dir.join(&file_name);
 			if !config.refresh
 				&& let Some(mut texture) = open(&own, uri).or_else(|| take_kept_for(state_dir, store_root, &file_name, &own, uri))
@@ -646,6 +659,27 @@ mod tests {
 	}
 
 	#[test]
+	fn an_editable_images_normal_map_keeps_its_blue() {
+		// (200, 128, 64): x 0.57 over z 2 · 64 / 255 - 1 = -0.5, a normal a client lights as it is (fixtures/sky-reflections.luau
+		// "normal-z"); a BC5 transcode would keep x and y alone and the shader rebuild z = 0.82 from them
+		let bytes = crate::output::encode_png(8, 8, &[200u8, 128, 64, 255].repeat(64), true).unwrap();
+		let editable = "file:///C:/state/editable-images/a/normal.png";
+		let image = decode_local(editable, &bytes, TextureUse::Normal, true).unwrap();
+		assert_eq!(image.format, ror_image::PixelFormat::Rgba8);
+		assert_eq!(image.levels.len(), 4, "box mips down to 1 x 1");
+		for level in &image.levels {
+			assert_eq!(&level[..4], &[200, 128, 64, 255], "every level keeps the stored texel");
+		}
+		// neither DXT5nm nor BC5 (TEX_NORMAL_RG): the shader reads z from blue
+		assert!(!image.dxt5nm);
+		// any other local file stays a BC5 normal map, and the two are kept under different names
+		let other = "file:///C:/models/normal.png";
+		assert_eq!(decode_local(other, &bytes, TextureUse::Normal, true).unwrap().format, ror_image::PixelFormat::Bc5);
+		assert_ne!(local_name(editable, &bytes, TextureUse::Normal, true), local_name(other, &bytes, TextureUse::Normal, true));
+		assert_eq!(local_name(editable, &bytes, TextureUse::Color, true), local_name(other, &bytes, TextureUse::Color, true));
+	}
+
+	#[test]
 	fn a_kept_texture_reads_back_as_written() {
 		let gpu = Gpu::new().expect("a GPU (or the software adapter)");
 		let directory = std::env::temp_dir().join(format!("ror-texture-files-{}", std::process::id()));
@@ -762,7 +796,7 @@ mod tests {
 		assert_eq!(tex_count(), 2, "rewritten local file gets a new content-addressed .tex");
 		// A truncated/corrupted .tex (simulated dying writer) is rejected by open() and recreated cleanly
 		let raw_green = std::fs::read(&png_a).unwrap();
-		let green_tex = tex_dir.join(local_name(&raw_green, TextureUse::Color, renderer.gpu.supports_bc()));
+		let green_tex = tex_dir.join(local_name(&uri(&png_a), &raw_green, TextureUse::Color, renderer.gpu.supports_bc()));
 		let whole = file_bytes(&green_tex);
 		std::fs::write(&green_tex, &whole[..HEADER - 4]).unwrap();
 		assert!(open(&green_tex, "corrupt").is_none(), "truncated header rejected");
