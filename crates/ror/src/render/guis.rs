@@ -1309,6 +1309,17 @@ fn prune_disk_cache(directory: &std::path::Path) {
 }
 
 
+/// The world GUI a GUI's content stands for, as rur takes it (render::rur::WORLD_ATTRIBUTE): a BillboardGui's and a
+/// SurfaceGui's; none for ScreenGuis and name tags (drawn as ScreenGuis). The kind goes with each GUI in rur's atlas,
+/// so one batch may hold several kinds (a SurfaceGui's and a BillboardGui's never share one: their glyph scales differ).
+fn world_kind(gui: &Gui) -> Option<&'static str> {
+	match gui.kind {
+		GuiKind::Billboard(_) => Some("BillboardGui"),
+		GuiKind::Surface(_) => Some("SurfaceGui"),
+		_ => None,
+	}
+}
+
 /// What one rur call draws its whole atlas at: the scale and the glyph scale ([`GuiKey`]'s 1/1024 steps; glyph
 /// scale zero: none).
 type BatchScales = (u32, u32);
@@ -1640,7 +1651,7 @@ impl Renderer {
 			let first = members[0].0;
 			let requests: Vec<rur::Request> = members
 				.iter()
-				.map(|(key, gui, content, snaps)| rur::Request { content: laid_out(key, content), canvas: key.canvas(), margin: key.margin(), z_index_behavior: gui.z_index_behavior, local_snaps: (*snaps).clone() })
+				.map(|(key, gui, content, snaps)| rur::Request { content: laid_out(key, content), canvas: key.canvas(), margin: key.margin(), z_index_behavior: gui.z_index_behavior, local_snaps: (*snaps).clone(), world: world_kind(gui) })
 				.collect();
 			match rur::render(&rur, &requests, first.scale(), first.glyph_scale(), &directory, offline) {
 				Ok((pieces, report)) => finish(members.iter().zip(pieces).map(|((key, gui, ..), piece)| (*key, *gui, piece)).collect(), report.warnings, false),
@@ -3385,7 +3396,7 @@ mod tests {
 		let work = dir.join("work");
 		let reqs: Vec<rur::Request> = draws_for_race
 			.iter()
-			.map(|d| rur::Request { content: scene.guis[d.gui].content.clone(), canvas: d.key.canvas(), margin: d.key.margin(), z_index_behavior: scene.guis[d.gui].z_index_behavior, local_snaps: d.local_snaps.clone() })
+			.map(|d| rur::Request { content: scene.guis[d.gui].content.clone(), canvas: d.key.canvas(), margin: d.key.margin(), z_index_behavior: scene.guis[d.gui].z_index_behavior, local_snaps: d.local_snaps.clone(), world: world_kind(&scene.guis[d.gui]) })
 			.collect();
 		let (staged_race, stable_race) = rur::stage_local_files(&reqs, &work);
 		assert_eq!(stable_race, vec![false, false], "moving file between plan() and rur staging must be marked unstable");
@@ -3395,7 +3406,7 @@ mod tests {
 		let draws_settled = plan(&scene, &camera, &request);
 		let reqs_settled: Vec<rur::Request> = draws_settled
 			.iter()
-			.map(|d| rur::Request { content: scene.guis[d.gui].content.clone(), canvas: d.key.canvas(), margin: d.key.margin(), z_index_behavior: scene.guis[d.gui].z_index_behavior, local_snaps: d.local_snaps.clone() })
+			.map(|d| rur::Request { content: scene.guis[d.gui].content.clone(), canvas: d.key.canvas(), margin: d.key.margin(), z_index_behavior: scene.guis[d.gui].z_index_behavior, local_snaps: d.local_snaps.clone(), world: world_kind(&scene.guis[d.gui]) })
 			.collect();
 		let (staged_a, stable_a) = rur::stage_local_files(&reqs_settled, &work);
 		assert_eq!(stable_a, vec![true, true], "unchanged file must be marked stable");

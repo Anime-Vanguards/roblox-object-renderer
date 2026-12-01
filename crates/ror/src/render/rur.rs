@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
-use rbx_dom_weak::types::{ContentType, Enum, UDim, UDim2, Variant};
+use rbx_dom_weak::types::{Attributes, ContentType, Enum, UDim, UDim2, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
 use crate::scene::chrome::Timing;
@@ -175,6 +175,34 @@ pub struct Request {
 	pub z_index_behavior: u32,
 	/// Live local-file snapshots captured when this request's [`GuiKey`] was built.
 	pub local_snaps: Arc<[(PathBuf, Option<ror_assets::FileSnapshot>)]>,
+	/// The world GUI whose content this is ("BillboardGui", "SurfaceGui"; None: a ScreenGui's or a name tag's): rur
+	/// draws it as a client draws that kind's content ([`WORLD_ATTRIBUTE`]).
+	pub world: Option<&'static str>,
+}
+
+/// The attribute of an atlas ScreenGui naming the world GUI whose content it holds: rur (R11b on) draws a Path2D there
+/// as a solid strip at 4 samples a pixel and a BillboardGui's TextScaled text by its own size rule, as a client does
+/// (rur docs/render.md "World GUIs"); an older rur ignores it ([`OLD_RUR_WORLD`]).
+pub const WORLD_ATTRIBUTE: &str = "RurWorldGui";
+
+/// What a render's report says when the rur it found ignores [`WORLD_ATTRIBUTE`]: world GUIs' Path2Ds and billboards'
+/// TextScaled text are drawn as a ScreenGui's, as before.
+pub const OLD_RUR_WORLD: &str = "draws world GUIs as ScreenGuis (rur without R11b's RurWorldGui): Path2Ds in SurfaceGuis and BillboardGuis are drawn with a ScreenGui's soft edge, and BillboardGui TextScaled text at a ScreenGui's whole size, where a Roblox client draws them otherwise (update rur)";
+
+/// Whether rur drew world GUIs' content as such: a rur that reads [`WORLD_ATTRIBUTE`] reports its world layers
+/// (`worldGuis` in the service's summary, `world` on the scene's layers); an older one neither.
+fn drew_world_guis(summary: &serde_json::Value, scene: impl FnOnce() -> Option<Vec<u8>>) -> bool {
+	#[derive(serde::Deserialize)]
+	struct Scene {
+		#[serde(default)]
+		layers: Vec<Layer>,
+	}
+	#[derive(serde::Deserialize)]
+	struct Layer {
+		world: Option<String>,
+	}
+	summary.get("worldGuis").and_then(serde_json::Value::as_u64).is_some_and(|count| count > 0)
+		|| scene().and_then(|scene| serde_json::from_slice::<Scene>(&scene).ok()).is_some_and(|scene| scene.layers.iter().any(|layer| layer.world.is_some()))
 }
 
 /// A GUI's pixels: straight-alpha RGBA8 (display values), the canvas covering `canvas · scale` device
@@ -571,15 +599,17 @@ fn atlas_model(requests: &[Request], cells: &[(u32, u32)], (width, height): (u32
 	for (index, request) in requests.iter().enumerate() {
 		let content = rbx_binary::from_reader(request.content.as_slice()).map_err(|error| anyhow!("GUI content: {error}"))?;
 		let gui = content.root().children().first().copied().context("GUI content without the GUI")?;
-		let screen = atlas.insert(
-			root,
-			InstanceBuilder::new("ScreenGui")
-				.with_name(format!("RorGui{index}"))
-				.with_property("IgnoreGuiInset", true)
-				.with_property("ResetOnSpawn", false)
-				.with_property("DisplayOrder", index as i32)
-				.with_property("ZIndexBehavior", Enum::from_u32(request.z_index_behavior)),
-		);
+		let mut builder = InstanceBuilder::new("ScreenGui")
+			.with_name(format!("RorGui{index}"))
+			.with_property("IgnoreGuiInset", true)
+			.with_property("ResetOnSpawn", false)
+			.with_property("DisplayOrder", index as i32)
+			.with_property("ZIndexBehavior", Enum::from_u32(request.z_index_behavior));
+		// (a world GUI's content: its kind, for rur to draw it as a client draws that kind's)
+		if let Some(world) = request.world {
+			builder = builder.with_property("Attributes", Attributes::new().with(WORLD_ATTRIBUTE, Variant::String(world.into())));
+		}
+		let screen = atlas.insert(root, builder);
 		roots.push(screen);
 		let scale = scale as f64;
 		let (cell_x, cell_y) = cells[index];
@@ -659,6 +689,10 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 		|| std::fs::read(out.join("scene.json")).is_ok_and(|scene| laid_out_at_glyph_scale(&scene));
 	if atlas.glyph_scale.is_some() && !has_glyph_scale {
 		report.warnings.push(format!("rur at {} {OLD_RUR_GLYPHS}", rur.display()));
+	}
+	// (only a render that sent world GUIs reads the scene for it)
+	if requests.iter().any(|request| request.world.is_some()) && !drew_world_guis(&summary, || std::fs::read(out.join("scene.json")).ok()) {
+		report.warnings.push(format!("rur at {} {OLD_RUR_WORLD}", rur.display()));
 	}
 	report_problems(&summary, &mut report, "");
 	// the service's pixels as they came (rur 261164e on), else its render.png
@@ -1642,6 +1676,55 @@ mod tests {
 
 	/// rur with `--glyph-scale` says so in its scene's viewport; an older rur skips the option and writes no glyph scale
 	/// there (a text's own raster scale is not the option's).
+	#[test]
+	fn a_render_tells_whether_rur_drew_world_guis_as_such() {
+		let none = serde_json::json!({"status": "ok"});
+		let scene = |bytes: &[u8]| {
+			let bytes = bytes.to_vec();
+			move || Some(bytes)
+		};
+		// (the service's summary answers without the scene being read)
+		assert!(drew_world_guis(&serde_json::json!({"worldGuis": 2}), || -> Option<Vec<u8>> { panic!("read the scene") }));
+		assert!(!drew_world_guis(&serde_json::json!({"worldGuis": 0}), || None));
+		assert!(drew_world_guis(&none, scene(br#"{"layers":[{"root":1,"draw":[]},{"root":2,"world":"BillboardGui","draw":[]}]}"#)));
+		assert!(!drew_world_guis(&none, scene(br#"{"layers":[{"root":1,"draw":[],"roblox":true}]}"#)));
+		assert!(!drew_world_guis(&none, scene(b"not json")));
+		assert!(!drew_world_guis(&none, || None));
+	}
+
+	/// The atlas holds each world GUI's kind on its ScreenGui, and nothing on a ScreenGui's or a name tag's.
+	#[test]
+	fn an_atlas_names_each_world_guis_kind() {
+		let content = |class: &str| {
+			let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+			let root = dom.root_ref();
+			let gui = dom.insert(root, InstanceBuilder::new(class));
+			dom.insert(gui, InstanceBuilder::new("Frame").with_name("Back"));
+			let mut bytes = Vec::new();
+			rbx_binary::to_writer(&mut bytes, &dom, &[gui]).unwrap();
+			Arc::new(bytes)
+		};
+		let request = |class: &str, world: Option<&'static str>| Request { content: content(class), canvas: [40.0, 20.0], margin: [0, 0], z_index_behavior: 1, local_snaps: Arc::from(Vec::new()), world };
+		let requests = [request("BillboardGui", Some("BillboardGui")), request("SurfaceGui", Some("SurfaceGui")), request("ScreenGui", None)];
+		let model = atlas_model(&requests, &[(0, 0), (0, 30), (0, 60)], (64, 96), 1.0, &HashMap::new()).unwrap();
+		let atlas = rbx_binary::from_reader(model.as_slice()).unwrap();
+		let kinds: Vec<Option<String>> = atlas
+			.root()
+			.children()
+			.iter()
+			.map(|&screen| match atlas.get_by_ref(screen).unwrap().properties.get(&rbx_dom_weak::ustr("Attributes")) {
+				// (a string attribute reads back as Roblox stores it: bytes)
+				Some(Variant::Attributes(attributes)) => match attributes.get(WORLD_ATTRIBUTE) {
+					Some(Variant::String(kind)) => Some(kind.clone()),
+					Some(Variant::BinaryString(kind)) => Some(String::from_utf8_lossy(kind.as_ref()).into_owned()),
+					_ => None,
+				},
+				_ => None,
+			})
+			.collect();
+		assert_eq!(kinds, [Some("BillboardGui".to_string()), Some("SurfaceGui".to_string()), None]);
+	}
+
 	#[test]
 	fn a_scene_tells_whether_rur_laid_it_out_at_a_glyph_scale() {
 		assert!(laid_out_at_glyph_scale(br#"{"background":null,"nodes":[],"viewport":{"glyphScale":1,"height":40,"scale":6,"width":64}}"#));
