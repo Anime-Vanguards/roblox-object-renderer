@@ -62,9 +62,10 @@ pub struct Quality {
 	/// studs at 6, 19.5 at 7, 39 at 8, 66.5 at 9 ... 525.5 at 18, 599.5 from 19 (the shadow maps' reach from 9 to 17);
 	/// under PrioritizeLightingQuality false 0 through 9, 3 at 10 ... 51 at 13, then about the maps' reach under false.
 	pub back_light_radius: f32,
-	/// The built-in glow round Neon: 0 at levels 1-5, 1 at 6-11, 2 from 12 (render/bloom.rs GLOW_TIERS).
+	/// The glow (the built-in one round Neon and bright light, or the BloomEffects'): 0 none at levels 1-5, 1 at 6-11 the
+	/// chain from an eighth of the picture, 2 from 12 the whole chain (render/bloom.rs `Bloom::eighth`).
 	pub glow: u8,
-	/// BloomEffect (from 12).
+	/// BloomEffects (from 6: their Threshold, Intensity and Size act on the glow the level draws).
 	pub bloom_effect: bool,
 	/// Ambient occlusion (from 20).
 	pub ambient_occlusion: bool,
@@ -273,7 +274,7 @@ impl Quality {
 				6..=11 => 1,
 				_ => 2,
 			},
-			bloom_effect: level >= 12,
+			bloom_effect: level >= 6,
 			ambient_occlusion: level >= 20,
 			msaa: match level {
 				0..=16 => 1,
@@ -474,9 +475,10 @@ mod tests {
 				}
 			}
 		}
-		// glow 1-5 / 6-11 / 12+, BloomEffect from 12, AO from 20, MSAA 1 / 2 / 4, refraction and SunRays from 16
+		// glow none at 1-5, from an eighth of the picture at 6-11, whole from 12, BloomEffects from 6, AO from 20, MSAA 1 / 2 /
+		// 4, refraction and SunRays from 16
 		assert_eq!([5, 6, 11, 12].map(|level| Quality::new(level, false, true).glow), [0, 1, 1, 2]);
-		assert!(!Quality::new(11, false, true).bloom_effect && Quality::new(12, false, true).bloom_effect);
+		assert!(!Quality::new(5, false, true).bloom_effect && Quality::new(6, false, true).bloom_effect);
 		assert!(!Quality::new(19, false, true).ambient_occlusion && Quality::new(20, false, true).ambient_occlusion);
 		assert_eq!([16, 17, 18].map(|level| Quality::new(level, false, true).msaa), [1, 2, 4]);
 		assert!(!Quality::new(15, false, true).glass_refraction && Quality::new(16, false, true).sun_rays_depth_of_field);

@@ -26,14 +26,8 @@ const BLOOM_SIZE: f32 = 24.0;
 /// The most levels a bloom keeps
 const LEVELS: usize = 5;
 
-/// The built-in glow's strength by graphics quality level (crate::quality::Quality::glow: levels 1-5, 6-11, 12 and
-/// up). A client draws the chain above from 12. Below it draws another, an eighth of the picture's size, its light
-/// held to 1 of the excess over the threshold and blurred once before the levels: round a 2.4-stud square 5 px out
-/// a screenshot's halo reads 0.64 of the whole chain's light at 11, 8, 6, 5 and 3 alike, and at 5 and 3 sources
-/// under its 8 px step glow much less (a 6 px line 0.0025 of it, 0.56 at 6-11). ror draws both as a weaker
-/// built-in glow, picked on that scene of lines, dots and squares at EV 0 and -2 (mean |difference| of 255 at 3:
-/// 1.9 and 1.2 with 0.4, 4.6 and 2.9 without a glow; at 8: 2.5 and 1.6 with 0.8).
-const GLOW_TIERS: [f32; 3] = [0.4, 0.8, 1.0];
+/// The level an eighth of the picture is among the chain's ([`Bloom::eighth`] starts there).
+pub(super) const EIGHTH_LEVEL: usize = 2;
 
 /// The bloom a view draws: every value of the chain that a scene's effects, the image's size or a graphics
 /// quality level change. [`bloom_parameters`] is the one place that sets them.
@@ -45,6 +39,11 @@ pub(super) struct Bloom {
 	pub intensity: f32,
 	/// Each level's weight, first to last (0 past the last level used, all 0 for no bloom)
 	pub levels: [f32; LEVELS],
+	/// The chain a client draws below graphics quality level 12 (crate::quality::Quality::glow 1): its first level is an
+	/// eighth of the picture (`EIGHTH_LEVEL`), read from the source at once, each channel held to 1 in 8 bits, and
+	/// blurred (bloom.wgsl `fs_eighth`, `fs_eighth_blur`); the levels finer than it are not drawn, the coarser ones as
+	/// the whole chain's, by `levels` (the eighth itself whole whatever its weight there)
+	pub eighth: bool,
 }
 
 impl Bloom {
@@ -79,13 +78,16 @@ fn bloom_levels(size: f32, (width, height): (u32, u32)) -> [f32; LEVELS] {
 /// 1 and 2 matched 1, 3 and 2 matched 2, Sizes 30 and 40 matched 40; a Camera's BloomEffect and
 /// ColorCorrectionEffect drew exactly as the Lighting's).
 ///
-/// At a graphics quality level (crate::quality::Quality) below 12 BloomEffects add nothing (a white
-/// Neon bar's halo in the dark 0.8 studs out reads 78 of 255 at level 11 with a BloomEffect of Threshold
-/// 0.8 and without, 145 with it at 12) and the built-in glow takes the level's strength (GLOW_TIERS).
+/// At a graphics quality level (crate::quality::Quality::glow) below 12 a client draws no glow at 1-5 and at 6-11 the
+/// chain from an eighth of the picture ([`Bloom::eighth`]) under the same Threshold, Intensity and Size. Its light is held
+/// to 1 there, so Neon in the dark, far over any threshold, glows the same with a BloomEffect of a lower Threshold or a
+/// higher Intensity and without one (P23b's "a BloomEffect adds nothing below 12"), while light just over the threshold,
+/// a sunlit wall's, takes more (P23c's "half of 12's round the sun at 11").
 pub(super) fn bloom_parameters(environment: &Environment, quality: &Quality, picture: (u32, u32)) -> Bloom {
-	let of = |intensity: f32, size: f32, threshold: f32| Bloom { threshold, intensity, levels: bloom_levels(if intensity > 0.0 { size } else { 0.0 }, picture) };
-	if !quality.bloom_effect || quality.glow < 2 {
-		return of(GLOW_TIERS[quality.glow.min(2) as usize], BLOOM_SIZE, BLOOM_THRESHOLD);
+	let eighth = quality.glow < 2;
+	let of = |intensity: f32, size: f32, threshold: f32| Bloom { threshold, intensity, levels: bloom_levels(if intensity > 0.0 { size } else { 0.0 }, picture), eighth };
+	if quality.glow == 0 {
+		return of(0.0, BLOOM_SIZE, BLOOM_THRESHOLD);
 	}
 	let mut combined: Option<(f32, f32, f32)> = None;
 	for effect in &environment.effects {
@@ -142,21 +144,28 @@ mod tests {
 		assert_eq!(count(56.0, (3840, 2160)), 5.0, "five at the most");
 	}
 
-	/// Below graphics quality level 12 a BloomEffect adds nothing and the built-in glow takes the level's tier:
-	/// weakest at 1-5, weaker at 6-11; from 12 as without a level.
+	/// By graphics quality level (a Roblox client's frames at 3, 8 and 12): no glow at 1-5, with or without a
+	/// BloomEffect; at 6-11 the chain from an eighth of the picture, under the BloomEffects' Threshold, Intensity and
+	/// Size as from 12 (level 8: Threshold 0.8 lights a Neon square of light 1.721 to 235 of 255 in the eighth, Intensity
+	/// 0.3 holds a full one to 153, Size 8 keeps no level past the eighth and 56 two); from 12 the whole chain.
 	#[test]
 	fn a_quality_level_picks_its_glow() {
 		let effect = vec![PostEffect::Bloom { intensity: 1.0, size: 24.0, threshold: 0.8 }];
 		let at = |level: u32, effects: Vec<PostEffect>| bloom_parameters(&Environment { effects, ..Default::default() }, &Quality::new(level, false, true), PICTURE);
 		assert_eq!(at(12, effect.clone()), bloom_of(effect.clone()), "12 draws the BloomEffect");
 		assert_eq!(at(21, Vec::new()), bloom_of(Vec::new()));
-		for level in [1, 5, 6, 11] {
-			assert_eq!(at(level, effect.clone()), at(level, Vec::new()), "level {level}: the BloomEffect adds nothing");
+		assert!(!at(12, Vec::new()).eighth);
+		for level in [1, 5] {
+			assert_eq!(at(level, effect.clone()).level_count(), 0, "level {level}: no glow");
+			assert_eq!(at(level, Vec::new()).level_count(), 0, "level {level}: no glow");
 		}
-		let (low, middle, top) = (at(5, Vec::new()), at(6, Vec::new()), at(12, Vec::new()));
-		assert_eq!(at(1, Vec::new()), low);
-		assert_eq!(at(11, Vec::new()), middle);
-		assert!(0.0 < low.intensity && low.intensity < middle.intensity && middle.intensity < top.intensity, "weaker below 12, weakest at 1-5");
-		assert_eq!((low.threshold, middle.threshold), (top.threshold, top.threshold), "no lower threshold: daylight does not glow");
+		for level in [6, 8, 11] {
+			let (plain, low) = (at(level, Vec::new()), at(level, effect.clone()));
+			assert!(plain.eighth && low.eighth, "level {level}: the chain from an eighth");
+			assert_eq!((plain.threshold, plain.intensity, plain.levels), (2.0, 1.0, bloom_of(Vec::new()).levels), "level {level}: the built-in glow's");
+			assert_eq!((low.threshold, low.levels), (0.8, bloom_of(effect.clone()).levels), "level {level}: the BloomEffect's Threshold and Size");
+		}
+		let size = |size: f32| at(8, vec![PostEffect::Bloom { intensity: 1.0, size, threshold: 2.0 }]).level_count();
+		assert_eq!((size(8.0), size(24.0), size(56.0)), (3, 4, 5), "the eighth alone at Size 8, one level past it at 24, two at 56");
 	}
 }

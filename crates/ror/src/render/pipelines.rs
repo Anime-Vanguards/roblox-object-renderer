@@ -9,6 +9,8 @@ use super::geometry::Vertex;
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// What the bloom reads: the scene as a Roblox client keeps it (bloom.wgsl fs_extract)
 pub const BLOOM_SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
+/// The glow's first level below graphics quality level 12 and its blur along the rows: 8 bits a channel, as a client's
+pub const EIGHTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// The sun's blurred shadow moments (shadow_blur.wgsl), read with textureLoad
@@ -91,6 +93,11 @@ pub enum Key {
 	BloomExtract,
 	BloomDown,
 	BloomUp,
+	/// The glow below graphics quality level 12 (render::bloom::Bloom::eighth): its first level, an eighth of the
+	/// picture in 8 bits, then its blur along the rows (8 bits) and the columns (a level's format)
+	BloomEighth,
+	BloomEighthRows,
+	BloomEighthColumns,
 	Resolve,
 	/// The opaque parts' depth from the camera, single-sampled, for ForceField's contact glow and soft
 	/// particles (double-sided parts'?)
@@ -130,7 +137,7 @@ pub enum Key {
 
 impl Key {
 	/// How many there are ([`Key::index`]).
-	const COUNT: usize = 59;
+	const COUNT: usize = 62;
 
 	/// With a sample count the pipelines are made for: one [`SAMPLE_COUNTS`] lacks draws with the
 	/// first's.
@@ -184,6 +191,9 @@ impl Key {
 			Key::AoHalf => 56,
 			Key::SurfaceShadowRows => 57,
 			Key::SurfaceShadowCols => 58,
+			Key::BloomEighth => 59,
+			Key::BloomEighthRows => 60,
+			Key::BloomEighthColumns => 61,
 		}
 	}
 
@@ -207,6 +217,9 @@ impl Key {
 			Key::BloomExtract,
 			Key::BloomDown,
 			Key::BloomUp,
+			Key::BloomEighth,
+			Key::BloomEighthRows,
+			Key::BloomEighthColumns,
 			Key::Resolve,
 		];
 		for flag in [false, true] {
@@ -765,6 +778,9 @@ impl Pipelines {
 			Key::BloomExtract => self.bloom_pipeline("fs_extract", &self.bloom_pipeline_layout, BLOOM_SOURCE_FORMAT),
 			Key::BloomDown => self.bloom_pipeline("fs_down", &self.bloom_pipeline_layout, HDR_FORMAT),
 			Key::BloomUp => self.bloom_pipeline("fs_up", &self.bloom_pair_pipeline_layout, HDR_FORMAT),
+			Key::BloomEighth => self.bloom_pipeline("fs_eighth", &self.bloom_pipeline_layout, EIGHTH_FORMAT),
+			Key::BloomEighthRows => self.bloom_pipeline("fs_eighth_blur", &self.bloom_pipeline_layout, EIGHTH_FORMAT),
+			Key::BloomEighthColumns => self.bloom_pipeline("fs_eighth_blur", &self.bloom_pipeline_layout, HDR_FORMAT),
 			Key::Resolve => self.resolve_pipeline(),
 			Key::SceneDepth(double_sided) => self.scene_depth_pipeline(cull(double_sided)),
 			Key::SceneDepthCutout(double_sided) => self.scene_depth_cutout_pipeline(cull(double_sided), "fs_cutout_prepass"),

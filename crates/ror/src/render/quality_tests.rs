@@ -229,6 +229,51 @@ fn a_level_draws_its_samples() {
 	assert_eq!(at(Some(21), 1), 1);
 }
 
+/// The glow by level, as a Roblox client's frames show it (fixtures/quality-levels.luau `glow`, levels 3, 5, 6, 8, 11 and
+/// 12): none at 1-5, whatever the BloomEffects; at 6-11 the chain from an eighth of the picture, its light held to 1 and
+/// under the BloomEffects' Threshold and Intensity; from 12 the whole chain. A Neon square of grey 0.6 in the dark (light
+/// 1.72, under the built-in threshold of 2) glows only under a BloomEffect of Threshold 0.8; a white one (light 4, the cap)
+/// glows as much at level 8 with a BloomEffect of Intensity 3 as without (held to 1), less with Intensity 0.3.
+#[test]
+fn the_glow_below_level_12_starts_at_an_eighth() {
+	let views = Views::new();
+	let square = |grey: u8| {
+		let mut model = ModelBuilder::new("Glow");
+		model.part(&PartSpec { name: "Square".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.1, 0.0)), size: Vec3::new(3.0, 0.2, 3.0), color: [grey; 3], material: 288, ..Default::default() });
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		let environment = &mut scene.environment;
+		(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale, environment.brightness) = (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0, 0.0);
+		environment.sky = Some(views.sky([0, 0, 0]));
+		scene
+	};
+	// the level 8 pixels outside the square's edge (it spans 36 of the view's 128 pixels)
+	let halo = |scene: &Scene, quality: Option<u32>, bloom: bool| {
+		let request = ViewRequest { width: 128, height: 128, camera: CameraSpec::LookAt { eye: [0.0, 20.0, 0.01], target: [0.0; 3], fov: 30.0 }, background: Background::Color([0.0; 3]), bloom, quality, ..Default::default() };
+		let (images, _) = views.renderer.render(scene, &[request]).unwrap();
+		let index = (64 * 128 + 64 + 18 + 8) * 4;
+		images[0].rgba[index] as f32
+	};
+	let with = |mut scene: Scene, intensity: f32, threshold: f32| {
+		scene.environment.effects = vec![crate::scene::environment::PostEffect::Bloom { intensity, size: 24.0, threshold }];
+		scene
+	};
+	let (white, grey) = (square(255), square(153));
+	let dark = halo(&white, Some(8), false);
+	for level in [1, 5] {
+		assert_eq!(halo(&white, Some(level), true), dark, "level {level}: no glow");
+		assert_eq!(halo(&with(white.clone(), 3.0, 0.0), Some(level), true), dark, "level {level}: no glow with a BloomEffect");
+	}
+	let plain = halo(&white, Some(8), true);
+	assert!(plain > dark + 20.0, "level 8 glows round the white square: {plain} against {dark}");
+	let (stronger, weaker) = (halo(&with(white.clone(), 3.0, 2.0), Some(8), true), halo(&with(white.clone(), 0.3, 2.0), Some(8), true));
+	assert!(weaker < plain - 10.0, "Intensity 0.3 holds it lower: {weaker} against {plain}");
+	assert!(stronger - plain < (plain - weaker) * 0.5, "held to 1: Intensity 3 ({stronger}) adds little to 1's ({plain})");
+	let under = halo(&grey, Some(8), true);
+	assert!(under <= dark + 1.0, "the grey square is under the built-in threshold: {under} against {dark}");
+	let lit = halo(&with(grey.clone(), 1.0, 0.8), Some(8), true);
+	assert!(lit > dark + 10.0, "a BloomEffect of Threshold 0.8 lights the grey square's halo: {lit}");
+}
+
 /// A client culls round Camera.Focus as well as round the camera, by the same distance (E16): at level 1 (500 studs) a cube
 /// 200 studs ahead is left out when the view looks at a focus 700 studs past it (its box 680 from the focus), and drawn with
 /// the focus 400 studs past it, at 13 (2,200), at 21, and from a CFrame camera, whose focus is the camera itself.

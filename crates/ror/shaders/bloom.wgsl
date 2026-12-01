@@ -92,6 +92,49 @@ fn fs_down(input_position: FullscreenOutput) -> @location(0) vec4<f32> {
 	return stored(color * (excess / (peak + FAINT)) * bloom.source.z);
 }
 
+// The glow a client draws below graphics quality level 12 (render/bloom.rs `Bloom::eighth`) starts at an eighth of the
+// picture (its size rounded down): each texel keeps the first level's excess of the light two pixels across both ways
+// from its middle, times the intensity, each channel held to 1 in 8 bits (an Rgba8Unorm target, rounded); then a
+// Gaussian of 1 texel cut at 2 along the rows (8 bits again) and the columns (`fs_eighth_blur`), then the levels below
+// an eighth as the whole chain's. A client's texel reads one of the two places, which by a rule of its own the pictures
+// do not show (half each, mixed; level 8 and 6, 1644 x 1116): their mean light comes nearest its picture (mean
+// |difference| of its shown pixels 1.30 of 255 over ten frames of Neon, sunlit columns and a textured floor at several
+// Thresholds, Intensities, Sizes and exposures, against 1.57 reading the middle and 1.69 averaging the two's excess)
+const EIGHTH_READ: f32 = 2.0;
+// the Gaussian's five weights, exp(-x² / 2) over their sum
+const EIGHTH_BLUR: array<f32, 3> = array<f32, 3>(0.402619947, 0.244201342, 0.054488685);
+
+@fragment
+fn fs_eighth(input_position: FullscreenOutput) -> @location(0) vec4<f32> {
+	let source = vec2<f32>(textureDimensions(input));
+	let size = max(floor(source / 8.0), vec2<f32>(1.0));
+	let middle = input_position.clip.xy * source / size;
+	let first = textureSampleLevel(input, bloom_sampler, (middle + EIGHTH_READ) / source, 0.0).rgb;
+	let second = textureSampleLevel(input, bloom_sampler, (middle - EIGHTH_READ) / source, 0.0).rgb;
+	let light = (first * first + second * second) * (LIGHT_AT_CAP * 0.5);
+	let peak = max(light.r, max(light.g, light.b));
+	let excess = max(peak - bloom.source.y, 0.0);
+	return vec4<f32>(saturate(light * (excess / (peak + FAINT)) * bloom.source.z), 1.0);
+}
+
+// along the rows (step.w 0, into 8 bits) or the columns (1, stored as the levels are)
+@fragment
+fn fs_eighth_blur(input_position: FullscreenOutput) -> @location(0) vec4<f32> {
+	let size = vec2<i32>(textureDimensions(input));
+	let texel = vec2<i32>(input_position.clip.xy);
+	let along = select(vec2<i32>(1, 0), vec2<i32>(0, 1), bloom.step.w > 0.5);
+	var color = textureLoad(input, texel, 0).rgb * EIGHTH_BLUR[0];
+	for (var k = 1; k <= 2; k++) {
+		let low = clamp(texel - along * k, vec2<i32>(0), size - 1);
+		let high = clamp(texel + along * k, vec2<i32>(0), size - 1);
+		color += (textureLoad(input, low, 0).rgb + textureLoad(input, high, 0).rgb) * EIGHTH_BLUR[k];
+	}
+	if (bloom.step.w > 0.5) {
+		return stored(color);
+	}
+	return vec4<f32>(color, 1.0);
+}
+
 @fragment
 fn fs_up(input_position: FullscreenOutput) -> @location(0) vec4<f32> {
 	// this level's texel and a tent of the coarser level, 1 2 1 by the column and the row a texel of it apart

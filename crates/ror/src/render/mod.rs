@@ -7012,7 +7012,12 @@ impl Renderer {
 				let mut wanted = pipelines::Wanted::default();
 				families.keys(samples, scene_depth.is_some(), &mut wanted.keys);
 				wanted.keys.extend([Key::Sky(samples), Key::Resolve]);
-				if bloom_on {
+				if bloom_on && bloom.eighth {
+					wanted.keys.extend([Key::BloomExtract, Key::BloomEighth, Key::BloomEighthRows, Key::BloomEighthColumns]);
+					if bloom_count > bloom::EIGHTH_LEVEL + 1 {
+						wanted.keys.extend([Key::BloomDown, Key::BloomUp]);
+					}
+				} else if bloom_on {
 					wanted.keys.extend([Key::BloomExtract, Key::BloomDown]);
 					if bloom_count > 1 {
 						wanted.keys.push(Key::BloomUp);
@@ -7283,24 +7288,37 @@ impl Renderer {
 		let mut bloom_steps: Vec<(wgpu::BindGroup, &wgpu::RenderPipeline, usize, &str)> = Vec::new();
 		let mut bloom_output = usize::MAX;
 		if bloom_on {
-			let uniform = |first: bool, weight: f32| BloomUniform {
+			let uniform = |first: bool, weight: f32, columns: bool| BloomUniform {
 				source: [frame.environment[2] / bloom::LIGHT_CAP, bloom.threshold, bloom.intensity, 0.0],
-				step: [supersample as f32, weight, if first { 1.0 } else { 0.0 }, 0.0],
+				step: [supersample as f32, weight, if first { 1.0 } else { 0.0 }, if columns { 1.0 } else { 0.0 }],
 			};
 			// the textures: the source, each level's texels, then each level but the last again, with the
-			// coarser ones added
+			// coarser ones added. Below graphics quality level 12 the first level is an eighth of the picture, made
+			// from the source at once and blurred (bloom::Bloom::eighth), and the levels below it follow
 			bloom_views.push(bloom_target("bloom source", (width, height), pipelines::BLOOM_SOURCE_FORMAT));
+			bloom_steps.push((step(&scene_view, None, uniform(false, 0.0, false)), self.pipelines.get(Key::BloomExtract), 0, "bloom extract"));
 			let mut size = (width, height);
 			let mut levels = Vec::new();
-			for _ in 0..bloom_count {
+			let (first, mut previous) = if bloom.eighth {
+				size = ((width / 8).max(1), (height / 8).max(1));
+				bloom_views.push(bloom_target("bloom eighth", size, pipelines::EIGHTH_FORMAT));
+				bloom_views.push(bloom_target("bloom eighth rows", size, pipelines::EIGHTH_FORMAT));
+				bloom_views.push(bloom_target("bloom level", size, HDR_FORMAT));
+				let (eighth, rows, level) = (bloom_views.len() - 3, bloom_views.len() - 2, bloom_views.len() - 1);
+				bloom_steps.push((step(&bloom_views[0], None, uniform(false, 0.0, false)), self.pipelines.get(Key::BloomEighth), eighth, "bloom eighth"));
+				bloom_steps.push((step(&bloom_views[eighth], None, uniform(false, 0.0, false)), self.pipelines.get(Key::BloomEighthRows), rows, "bloom eighth rows"));
+				bloom_steps.push((step(&bloom_views[rows], None, uniform(false, 0.0, true)), self.pipelines.get(Key::BloomEighthColumns), level, "bloom eighth columns"));
+				levels.push((level, size));
+				(bloom::EIGHTH_LEVEL, level)
+			} else {
+				(0, 0)
+			};
+			for _ in levels.len() + first..bloom_count {
 				size = ((size.0 / 2).max(1), (size.1 / 2).max(1));
 				bloom_views.push(bloom_target("bloom level", size, HDR_FORMAT));
-				levels.push((bloom_views.len() - 1, size));
-			}
-			bloom_steps.push((step(&scene_view, None, uniform(false, 0.0)), self.pipelines.get(Key::BloomExtract), 0, "bloom extract"));
-			let mut previous = 0;
-			for (index, &(level, _)) in levels.iter().enumerate() {
-				bloom_steps.push((step(&bloom_views[previous], None, uniform(index == 0, 0.0)), self.pipelines.get(Key::BloomDown), level, "bloom down"));
+				let level = bloom_views.len() - 1;
+				bloom_steps.push((step(&bloom_views[previous], None, uniform(levels.is_empty(), 0.0, false)), self.pipelines.get(Key::BloomDown), level, "bloom down"));
+				levels.push((level, size));
 				previous = level;
 			}
 			let mut upper = previous;
@@ -7308,7 +7326,7 @@ impl Renderer {
 				let (level, size) = levels[index];
 				bloom_views.push(bloom_target("bloom sum", size, HDR_FORMAT));
 				let up = bloom_views.len() - 1;
-				bloom_steps.push((step(&bloom_views[upper], Some(&bloom_views[level]), uniform(false, bloom.levels[index + 1])), self.pipelines.get(Key::BloomUp), up, "bloom up"));
+				bloom_steps.push((step(&bloom_views[upper], Some(&bloom_views[level]), uniform(false, bloom.levels[first + index + 1], false)), self.pipelines.get(Key::BloomUp), up, "bloom up"));
 				upper = up;
 			}
 			bloom_output = upper;
