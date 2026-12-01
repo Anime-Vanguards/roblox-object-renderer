@@ -37,6 +37,13 @@
 --   kinds       white plates 1 to 8 studs wide, cards and shapes in the sun's glare: which a level lights by vertex
 --   backs       balls, blocks, plates, a slab, a cylinder and a wedge 40 studs up, seen from the side away from the
 --               sun: the light faces turned from the sun take, within the shadow maps and past them
+--   glow        Neon squares faint to full, lines and dots finer than an eighth of the picture, coloured squares, in
+--               the dark from above: at four exposures and under BloomEffects of other Thresholds, Intensities, Sizes
+--   glowsun     the post station's sunlit columns under BloomEffects of several Thresholds and Intensities
+--   glowfoot    a textured floor under Ambient alone and BloomEffects of Threshold 0: every pixel glows
+--   edges       white plates turned 7 and 25 degrees and a wire finer than a pixel: the anti-aliasing's samples
+--   glare       the sun's glare on plates 2 to 256 studs wide, balls' and a cylinder's tops, each from the camera
+--               that sees the sun mirrored at its middle: how the shading lit by vertex takes it
 --
 -- The scene is the same whatever the Lighting; Layout.Captures lists for each capture the Lighting it is
 -- measured under (properties to set, effects to add, the Sky) and its camera. The sun's direction those
@@ -1133,6 +1140,115 @@ return function(Context)
 		end
 		for _, F in { Foci[1], Foci[2 * 4], Foci[2 * 4 + 1], Foci[#Foci - 1] } do
 			Capture(`rg-sky-{F[1]}`, With(SKY_ONLY, { Settle = 5 }), Top(F[2]))
+		end
+	elseif Station == "glow" then
+		-- Neon in the dark, seen from above: a row of white squares from faint to full, lines and dots finer than an
+		-- eighth of the picture, a wide square and coloured squares; at several exposures and under BloomEffects
+		-- of other Thresholds, Intensities and Sizes
+		local BLACK_EXPOSED = function(Exposure)
+			return With(BLACK, { ExposureCompensation = Exposure })
+		end
+		for Index, Grey in { 0.1, 0.2, 0.3, 0.45, 0.6, 0.8, 1 } do
+			local X = -18 + (Index - 1) * 6
+			Block(`Square{Grey}`, Vector3.new(3, 0.2, 3), Vector3.new(X, 0.1, -9), Color3.new(Grey, Grey, Grey), Enum.Material.Neon)
+			Sample(`square-{Grey}`, Vector3.new(X, 0.2, -9))
+			Sample(`square-{Grey}-halo`, Vector3.new(X + 2.2, 0, -9))
+		end
+		for Index, Width in { 0.1, 0.2, 0.4 } do
+			Block(`Line{Width}`, Vector3.new(14, 0.2, Width), Vector3.new(-12, 0.1, -2 + (Index - 1) * 2.5), Color3.new(1, 1, 1), Enum.Material.Neon)
+			Sample(`line-{Width}-halo`, Vector3.new(-12, 0, -2 + (Index - 1) * 2.5 + 0.8))
+		end
+		for Index, Size in { 0.2, 0.4, 0.8 } do
+			Block(`Dot{Size}`, Vector3.new(Size, 0.2, Size), Vector3.new(4 + (Index - 1) * 3, 0.1, 0), Color3.new(1, 1, 1), Enum.Material.Neon)
+			Sample(`dot-{Size}-halo`, Vector3.new(4 + (Index - 1) * 3, 0, 1))
+		end
+		Block("Wide", Vector3.new(6, 0.2, 6), Vector3.new(16, 0.1, 0), Color3.new(1, 1, 1), Enum.Material.Neon)
+		Sample("wide-halo", Vector3.new(16, 0, 4))
+		for Index, Colour in { Color3.fromRGB(255, 40, 40), Color3.fromRGB(40, 255, 40), Color3.fromRGB(40, 40, 255), Color3.fromRGB(40, 200, 255) } do
+			local X = -12 + (Index - 1) * 8
+			Block(`Colour{Index}`, Vector3.new(3, 0.2, 3), Vector3.new(X, 0.1, 9), Colour, Enum.Material.Neon)
+			Sample(`colour{Index}-halo`, Vector3.new(X + 2.2, 0, 9))
+		end
+		local View = Camera(Vector3.new(0, 40, 0.01), Vector3.new(0, 0, 0), 50)
+		for _, Exposure in { -3, -1.5, 0, 1.5 } do
+			Capture(`glow-ev{(string.gsub(tostring(Exposure), "%.", "p"))}`, BLACK_EXPOSED(Exposure), View)
+		end
+		Capture("glow-t08", BLACK, View, { { Class = "BloomEffect", Intensity = 1, Size = 24, Threshold = 0.8 } })
+		Capture("glow-t0", BLACK, View, { { Class = "BloomEffect", Intensity = 1, Size = 24, Threshold = 0 } })
+		Capture("glow-i3", BLACK, View, { { Class = "BloomEffect", Intensity = 3, Size = 24, Threshold = 2 } })
+		Capture("glow-i03", BLACK, View, { { Class = "BloomEffect", Intensity = 0.3, Size = 24, Threshold = 2 } })
+		Capture("glow-s56", BLACK, View, { { Class = "BloomEffect", Intensity = 1, Size = 56, Threshold = 2 } })
+		Capture("glow-s8", BLACK, View, { { Class = "BloomEffect", Intensity = 1, Size = 8, Threshold = 2 } })
+	elseif Station == "glowsun" then
+		-- the post station's columns towards the low sun, under BloomEffects of several Thresholds and Intensities:
+		-- light just over a threshold
+		Block("Floor", Vector3.new(800, 1, 800), Vector3.new(-200, -0.5, 0))
+		local Ahead = Vector3.new(Sun.X, 0, Sun.Z).Unit
+		local Side = Vector3.new(-Ahead.Z, 0, Ahead.X)
+		for Index, Distance in { 10, 20, 40, 80, 160 } do
+			local Offset = if Index % 2 == 1 then -1 else 1
+			local Base = Ahead * Distance + Side * Offset * (2 + Distance * 0.15)
+			Block(`Column{Distance}`, Vector3.new(2, 10, 2), Base + Vector3.new(0, 5, 0), Color3.fromRGB(230, 230, 230))
+			Sample(`column-{Distance}`, Base + Vector3.new(0, 4, 0))
+		end
+		local Eye = Vector3.new(0, 6, 0)
+		local View = Camera(Eye, Eye + Ahead * 100 + Vector3.new(0, math.tan(math.rad(12)) * 100, 0), 70)
+		Capture("sun-none", DAY, View)
+		Capture("sun-t08", DAY, View, { { Class = "BloomEffect", Intensity = 1, Size = 24, Threshold = 0.8 } })
+		Capture("sun-t15", DAY, View, { { Class = "BloomEffect", Intensity = 1, Size = 24, Threshold = 1.5 } })
+		Capture("sun-t0", DAY, View, { { Class = "BloomEffect", Intensity = 1, Size = 24, Threshold = 0 } })
+		Capture("sun-i3", DAY, View, { { Class = "BloomEffect", Intensity = 3, Size = 24, Threshold = 0.8 } })
+		Capture("sun-i03", DAY, View, { { Class = "BloomEffect", Intensity = 0.3, Size = 24, Threshold = 0.8 } })
+	elseif Station == "glowfoot" then
+		-- a textured floor lit by Ambient alone under BloomEffects of Threshold 0: every pixel glows in proportion to its
+		-- light, so the glow's reads of the picture can be told apart
+		local LIT = With(DARK, { Sky = "dark", Ambient = Color3.fromRGB(255, 255, 255), OutdoorAmbient = Color3.new(0, 0, 0) })
+		Block("Floor", Vector3.new(80, 1, 80), Vector3.new(0, -0.5, 0), Color3.fromRGB(255, 255, 255), Enum.Material.Granite)
+		Block("Pebbles", Vector3.new(14, 1, 14), Vector3.new(-12, -0.45, 0), Color3.fromRGB(255, 255, 255), Enum.Material.Pebble)
+		Block("Bricks", Vector3.new(14, 1, 14), Vector3.new(12, -0.45, 0), Color3.fromRGB(255, 255, 255), Enum.Material.Brick)
+		Sample("floor", Vector3.new(0, 0, 0))
+		local View = Camera(Vector3.new(0, 30, 0.01), Vector3.new(0, 0, 0), 50)
+		Capture("foot-i05", LIT, View, { { Class = "BloomEffect", Intensity = 0.5, Size = 24, Threshold = 0 } })
+		Capture("foot-i1", LIT, View, { { Class = "BloomEffect", Intensity = 1, Size = 24, Threshold = 0 } })
+	elseif Station == "edges" then
+		-- white plates turned 7 and 25 degrees and a wire finer than a pixel, lit by Ambient alone over a dark sky,
+		-- from straight above: what each pixel along an edge covers shows the anti-aliasing's samples
+		local LIT = With(DARK, { Sky = "dark", Ambient = Color3.fromRGB(255, 255, 255), OutdoorAmbient = Color3.new(0, 0, 0) })
+		Block("Plate7", Vector3.new(10, 1, 10), CFrame.new(-8, 0, 0) * CFrame.Angles(0, math.rad(7), 0), Color3.fromRGB(255, 255, 255))
+		Block("Plate25", Vector3.new(10, 1, 10), CFrame.new(8, 0, 0) * CFrame.Angles(0, math.rad(25), 0), Color3.fromRGB(255, 255, 255))
+		Block("Wire", Vector3.new(0.03, 1, 24), CFrame.new(0, 0, 0) * CFrame.Angles(0, math.rad(4), 0), Color3.fromRGB(255, 255, 255))
+		Sample("plate7", Vector3.new(-8, 0.5, 0))
+		Sample("plate25", Vector3.new(8, 0.5, 0))
+		Capture("edges", LIT, Camera(Vector3.new(0, 60, 0.01), Vector3.new(0, 0, 0), 30))
+	elseif Station == "glare" then
+		-- the sun's glare on white plates 2 to 256 studs wide (SmoothPlastic, three of Plastic, a red one), on balls' and a
+		-- cylinder's tops, each centred on the
+		-- sun's mirror image from the same camera (the view's ray from the camera reflects into the sun there), under
+		-- the sun alone: how the shading lit by vertex (crate::quality::Quality::lit_radius) interpolates it
+		local Away = Vector3.new(-Sun.X, Sun.Y, -Sun.Z)
+		local Shapes = { { "plate2", 2 }, { "plate4", 4 }, { "plate8", 8 }, { "plate16", 16 }, { "plate32", 32 }, { "plate64", 64 },
+			{ "plate128", 128 }, { "plate256", 256 }, { "ball4", 4 }, { "ball16", 16 }, { "cylinder8", 8 }, { "plastic4", 4 },
+			{ "plastic16", 16 }, { "plastic64", 64 }, { "red8", 8 } }
+		for Index, Shape in Shapes do
+			local Middle = Vector3.new(0, 0, (Index - 1) * 700)
+			local Name, Size = Shape[1], Shape[2]
+			if string.sub(Name, 1, 5) == "plate" or string.sub(Name, 1, 7) == "plastic" or string.sub(Name, 1, 3) == "red" then
+				Block(Name, Vector3.new(Size, 1, Size), Middle - Vector3.new(0, 0.5, 0),
+					if string.sub(Name, 1, 3) == "red" then Color3.fromRGB(200, 40, 40) else Color3.fromRGB(255, 255, 255),
+					if string.sub(Name, 1, 7) == "plastic" then Enum.Material.Plastic else Enum.Material.SmoothPlastic)
+			else
+				Block(`{Name}-floor`, Vector3.new(40, 1, 40), Middle - Vector3.new(0, 0.5 + Size, 0), Color3.fromRGB(20, 20, 20))
+				local Part = Block(Name, Vector3.new(Size, if string.sub(Name, 1, 4) == "ball" then Size else Size / 2, Size),
+					CFrame.new(Middle - Vector3.new(0, if string.sub(Name, 1, 4) == "ball" then Size / 2 else Size / 4, 0)) * CFrame.Angles(0, 0, if string.sub(Name, 1, 4) == "ball" then 0 else math.rad(90)),
+					Color3.fromRGB(255, 255, 255))
+				Part.Shape = if string.sub(Name, 1, 4) == "ball" then Enum.PartType.Ball else Enum.PartType.Cylinder
+				if Part.Shape == Enum.PartType.Cylinder then
+					Part.Size = Vector3.new(Size / 2, Size, Size)
+				end
+			end
+			Sample(`{Name}-peak`, Middle)
+			local Distance = if Size > 32 and string.sub(Name, 1, 4) ~= "ball" then 120 else 40
+			Capture(`glare-{Name}`, SUN_ONLY, Camera(Middle + Away * Distance, Middle, 50))
 		end
 	else
 		error("quality-levels: no station " .. tostring(Station))
