@@ -108,6 +108,22 @@ fn dark_tiles_cross_levels_where_the_client_does() {
 	}
 }
 
+/// The fog's share is 2 (1 - 2^-u) of the way u from FogStart to FogEnd: in the client (fixtures/sky-fog.luau
+/// "fog", FogEnd 1000) black Neon panels under a white fog show 76 and 159 of 255 at u 0.0209 and 0.0674 at EV +2,
+/// 93 and 138 at u 0.1135 and 0.2178 at EV 0; the u (1 + 0.325 (1 - u)) ror drew before showed 2-3 levels less.
+#[test]
+fn the_fog_takes_its_exponential_share() {
+	let mut tone = Tone::new();
+	let (mut scene, _) = tiles(&[]);
+	// the wall's face 65.5 studs from the eye, the fog's end put where the panel's u falls there
+	let wall = [Vec3::new(0.0, 0.0, 5.5)];
+	for (exposure, u, client) in [(2.0f32, 0.0209f32, 76.0f32), (2.0, 0.0674, 159.0), (0.0, 0.1135, 93.0), (0.0, 0.2178, 138.0)] {
+		scene.environment = Environment { fog_end: 65.5 / u, fog_color: Vec3::ONE, ..flat(0.0, exposure) };
+		let level = tone.levels(&scene, Vec3::ZERO, &wall, 9)[0];
+		assert!((level - client).abs() <= 1.0, "u {u} at EV {exposure}: {level}, the client {client}");
+	}
+}
+
 /// Roblox holds FogEnd to 100000: in the client a black wall 66 studs away reads the same under FogEnd
 /// 10⁸ as under 100000 (4 of 255 at EV +3, 2 at +2, the default fog's x 0.00095 there), and black
 /// with FogColor black. ror drew no fog at FogEnd 10⁸ (0 of 255).

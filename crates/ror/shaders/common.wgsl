@@ -426,12 +426,15 @@ fn haze_over_reflected(frame: Frame, direction: vec3<f32>) -> vec3<f32> {
 }
 
 // Lighting's fog (FogStart, FogEnd, FogColor), unless an Atmosphere with Density replaces it: with u
-// the distance's share of the way from FogStart to FogEnd, the fog takes u (1 + 0.325 (1 - u)) of
-// the colour (fog: tile rows at 5-150 studs, rms 0.006; linear in u misses by 0.06), its colour the
-// radiance 1.935 · FogColor² (the sky's scale; frame.fog_color). Additive light fades.
+// the distance's share of the way from FogStart to FogEnd, the fog takes 2 (1 - 2^-u) of the colour,
+// an exponential reaching all of it at FogEnd (a Roblox client's scene target, fixtures/sky-fog.luau
+// "fog": 324 panels 2 to 64,000 studs out under 16 FogStart / FogEnd pairs, within 0.1 % rms, the
+// exponent 0.690 for ln 2; the u (1 + 0.325 (1 - u)) fitted on Studio's displays was 4 % short where
+// the fog is thin), its colour the radiance 1.9375 · FogColor² (the sky's scale; frame.fog_color).
+// Additive light fades.
 fn linear_fog_share(frame: Frame, distance: f32) -> f32 {
 	let u = saturate((distance - frame.fog.x) / max(frame.fog.y - frame.fog.x, 1e-3));
-	return u * (1.0 + 0.325 * (1.0 - u));
+	return 2.0 * (1.0 - exp2(-u));
 }
 
 fn linear_fog(frame: Frame, position: vec3<f32>, color: vec3<f32>, additive: f32) -> vec3<f32> {

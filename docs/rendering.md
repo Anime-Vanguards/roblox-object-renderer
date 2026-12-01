@@ -53,7 +53,7 @@ Shared rules in `shaders/common.wgsl`:
 - **Skybox (`roblox_sky_direction`):** `Ft` = `-Z`, `Bk` = `+Z`, `Lf` = `+X`, `Rt` = `-X`, with `Up` and `Dn` rotated 90°, further rotated by `SkyboxOrientation`. Displayed at full resolution via the tone curve of `1.935 * texel²`.
 - **Stars (`sky.wgsl` `stars`):** With `CelestialBodiesShown`, `StarCount` stars (at most 5,000; 3,000 without a `Sky`) strewn over the whole sky, 0.6 of them above the horizon, each a square one pixel across at any field of view in one of four colours, its light (a fitted distribution) spread over the pixels by the 4x multisampling points it covers. They dim towards the horizon, by the time of day (`render::environment::star_light`: full by night, a quarter to a half around sunrise and sunset, none from 7:15 to 16:45), slightly with `EnvironmentDiffuseScale`, and in steps under an `Atmosphere`'s haze. Roblox strews them anew whenever `StarCount` changes and redraws some of their brightness every ~0.7 s; ror's field is fixed, so only their statistics match.
 - **Atmosphere (`AtmosphereSky`):** Renders sky haze/glare and blends distant geometry into atmospheric scattering.
-- **Fog:** Given normalized distance `u` from `FogStart` to `FogEnd` (`0..1`), surfaces blend by `u * (1 + 0.325 * (1 - u))` toward `1.935 * FogColor²`.
+- **Fog:** Given normalized distance `u` from `FogStart` to `FogEnd` (`0..1`), surfaces blend by `2 * (1 - 2^-u)` toward `1.9375 * FogColor²`, as a Roblox client does (measured in its scene target from 2 to 64,000 studs); `FogEnd` is held to 100,000.
 
 ## Clouds
 
