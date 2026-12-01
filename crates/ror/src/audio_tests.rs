@@ -855,6 +855,47 @@ fn a_flat_reader_hears_no_seam_at_rows_that_only_move_a_voice() {
 	assert!(with.iter().any(|sample| sample.abs() > 0.05), "the mix is heard");
 }
 
+/// ree writes each row of the sound log and each listener entry on a line of its own (compact JSON in the otherwise pretty
+/// events.json, since 2026-12-01), where it spread them over a line a field before: the shared fixtures (spread out) and the
+/// same logs a row a line give the same spans, envelopes, drifts and warnings through `read_log`.
+#[test]
+fn a_log_reads_the_same_a_row_a_line_or_spread_out() {
+	fn view(log: &Log) -> String {
+		let envelopes: std::collections::BTreeMap<_, _> = log.envelopes.iter().collect();
+		let drifts: std::collections::BTreeMap<_, _> = log.drifts.iter().collect();
+		format!("{:?} {:?} {envelopes:?} {drifts:?}", log.spans, log.warnings)
+	}
+	/// `bytes` with each element of its `listener` and `sounds` arrays a line of compact JSON, four spaces in
+	fn a_row_a_line(bytes: &[u8]) -> Vec<u8> {
+		let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+		let mut arrays = Vec::new();
+		for key in ["listener", "sounds"] {
+			if let Some(items) = value.get_mut(key) {
+				let lines: Vec<String> = items.as_array().unwrap().iter().map(|item| format!("    {}", serde_json::to_string(item).unwrap())).collect();
+				*items = serde_json::Value::String(format!("@{key}@"));
+				arrays.push((key, lines));
+			}
+		}
+		let mut text = serde_json::to_string_pretty(&value).unwrap();
+		for (key, lines) in arrays {
+			text = text.replace(&format!("\"@{key}@\""), &format!("[\n{}\n  ]", lines.join(",\n")));
+		}
+		text.into_bytes()
+	}
+	let dir = scratch("layout");
+	for (name, bytes) in [("flat", FIXTURE), ("spatial", SPATIAL)] {
+		let lines = a_row_a_line(bytes);
+		let rows = std::str::from_utf8(&lines).unwrap().lines().filter(|line| line.starts_with("    {") && line.ends_with(['}', ','])).count();
+		assert!(rows > 10 && lines.len() < bytes.len(), "{name}: a row a line ({rows} lines, {} of {} bytes)", lines.len(), bytes.len());
+		let (lines_file, spread_file) = (dir.join(format!("{name}-lines.json")), dir.join(format!("{name}-spread.json")));
+		std::fs::write(&lines_file, &lines).unwrap();
+		std::fs::write(&spread_file, bytes).unwrap();
+		let read = |path: &Path| view(&read_log(path).unwrap().unwrap());
+		assert_eq!(read(&lines_file), read(&spread_file), "{name}: the two layouts read otherwise");
+	}
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The client's Doppler law (measured through the silent tap: notes/video-sound.md): pitch Ãƒâ€” 1 + DopplerScale Ãƒâ€” the speed at which
 /// emitter and listener close / (DistanceFactor Ãƒâ€” 10,190), along the line between them; none without the fields
 #[test]
