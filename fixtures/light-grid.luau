@@ -21,10 +21,18 @@
 --             sky's light alone and under a day's Lighting, each under LightingStyle Realistic and Soft
 --   roof      a 48 x 48 roof 16 studs up of a block (x -100) and of the install's quad mesh (x 100) in the
 --             sun alone, and under OutdoorAmbient alone (the sun where the shadow maps are not drawn, by
---             graphics quality level)
+--             graphics quality level), and a plate under a half roof near and from 700 studs
+--   region    a plate 3072 studs square seen from far below and above, blocks on it, a ball and a cube floating
+--             inside and past the square round the camera where a client keeps the grid
+--   sunpart   the grid's sun round voxels filled in part: plates 0.1-4 thick, slabs and blocks off the voxels
+--   edge      a floor across a roof's edge under Ambient and OutdoorAmbient alone and together, and the sky's light
+--   lean      floors under tilted slabs, leaning sheets, Torso SpecialMeshes and rows of upright sheets whose tops
+--             stand 1 to 6 studs over the layer they rise from
+--   depth     closed boxes 8 to 128 studs tall: how much OutdoorAmbient reaches their floors
 --
--- Measured in a Roblox client (0.747) at 1600 x 900, the job writing each arm's Lighting
--- and, at identity 4, its LightingStyle. ror renders the same views with the arm's Lighting through
+-- Measured in a Roblox client (0.747) at 1600 x 900 and 1024 x 1024 (region on), the job writing each arm's Lighting
+-- and, at identity 4, its LightingStyle (a ClockTime write, even of the value it holds, makes the client clear its
+-- grid and refill it over some seconds: write only what changes). ror renders the same views with the arm's Lighting through
 -- --lighting-from (a place with Layout.Base) and --set Lighting.<Property>=<value> (notes/render.md "Light
 -- grid", "Ambient occlusion").
 return function(Context)
@@ -275,6 +283,151 @@ return function(Context)
 				lighting = { Brightness = 2, Ambient = { 70, 70, 70 }, OutdoorAmbient = { 128, 128, 128 }, EnvironmentDiffuseScale = 1, EnvironmentSpecularScale = 1 },
 			})
 		end
+	elseif Phase == "region" then
+		-- where a client keeps the grid round Camera.Focus: a plate 3072 studs square (tiles 256 across), its top at 0, whose underside reads
+		-- the closed layer below it wherever the grid is kept and the open sky past it (seen from 1,100 studs below), and
+		-- 8-stud blocks every 64 studs along X and along Z on its top casting the grid's sun (seen from 1,100 above)
+		local Options = { Color = Color3.fromRGB(200, 200, 200) }
+		for I = -6, 5 do
+			for K = -6, 5 do
+				Span(`Plate{I}_{K}`, Vector3.new(256 * I, -1, 256 * K), Vector3.new(256 * I + 256, 0, 256 * K + 256), Options)
+			end
+		end
+		for Step = -15, 15 do
+			Span(`rx{Step}`, Vector3.new(64 * Step, 0, 0), Vector3.new(64 * Step + 8, 8, 8), Options)
+			if Step ~= 0 then
+				Span(`rz{Step}`, Vector3.new(0, 0, 64 * Step), Vector3.new(8, 8, 64 * Step + 8), Options)
+			end
+		end
+		-- a ball and a cube 16 across floating 100 studs up inside the grid's square round the origin and past it
+		for _, Spec in { { "In", -300 }, { "Out", 800 } } do
+			Box(`Ball{Spec[1]}`, Vector3.new(Spec[2], 100, 300), Vector3.new(16, 16, 16), { Color = Options.Color, Shape = Enum.PartType.Ball })
+			Box(`Cube{Spec[1]}`, Vector3.new(Spec[2], 100, -300), Vector3.new(16, 16, 16), Options)
+		end
+		Layout.views = {
+			{ name = "under", eye = { 0, -1100, 0.05 }, target = { 0, 0, 0 }, fov = 86 },
+			{ name = "top", eye = { 0, 1100, 0.05 }, target = { 0, 0, 0 }, fov = 86 },
+		}
+		Layout.arms = {
+			{ name = "outdoor", lighting = { OutdoorAmbient = { 178, 178, 178 } } },
+			{ name = "sun", lighting = { Brightness = 3 } },
+			{ name = "sky", lighting = { EnvironmentDiffuseScale = 1 } },
+			{ name = "specular", lighting = { EnvironmentSpecularScale = 1, ExposureCompensation = 2 } },
+			{ name = "outdoor-nogs", lighting = { OutdoorAmbient = { 178, 178, 178 }, GlobalShadows = false } },
+			{ name = "sky-nogs", lighting = { EnvironmentDiffuseScale = 1, GlobalShadows = false } },
+		}
+	elseif Phase == "sunpart" then
+		-- the grid's sun round voxels filled in part, the sun 26 degrees up (ClockTime 16.2, latitude 38: shadows fall 1.96
+		-- studs along +X and 0.57 along -Z per stud of height), on a 1-stud floor, every caster's bottom 8 studs up: row
+		-- "a" plates 4 x 4 on one voxel's column 0.1 to 1.6 thick, a 4-stud block, and 0.2 plates higher in the layer;
+		-- row "b" plates 0.2 thick, slabs 1 and blocks 4 thick 16 and 8 across; row "c" 4-stud blocks and a 0.2 plate off
+		-- the voxels by 1 or 2 studs along X, Z or both. Seen from 900 studs up (past the shadow maps), the focus on the row
+		local Options = { Color = Color3.fromRGB(200, 200, 200) }
+		Span("Floor", Vector3.new(-32, -1, -32), Vector3.new(416, 0, 176), Options)
+		local Rows = {
+			a = { 0, { { 0, 4, 0.1 }, { 0, 4, 0.2 }, { 0, 4, 0.4 }, { 0, 4, 0.8 }, { 0, 4, 1.6 }, { 0, 4, 4 }, { 2, 4, 0.2 }, { 3.8, 4, 0.2 } } },
+			b = { 64, { { 0, 16, 0.2 }, { 0, 16, 1 }, { 0, 16, 4 }, { 0, 8, 0.2 }, { 0, 8, 4 } } },
+			c = { 128, { { 0, 4, 4, 0, 0 }, { 0, 4, 4, 2, 0 }, { 0, 4, 4, 0, 2 }, { 0, 4, 4, 2, 2 }, { 0, 4, 4, 1, 1 }, { 0, 4, 4, 1, 0 }, { 0, 4, 0.2, 2, 2 } } },
+		}
+		for Row, Spec in Rows do
+			local Z = Spec[1]
+			for Index, Caster in Spec[2] do
+				local Lift, Side, Thick, OffX, OffZ = Caster[1], Caster[2], Caster[3], Caster[4] or 0, Caster[5] or 0
+				local Min = Vector3.new(48 * (Index - 1) + OffX, 8 + Lift, Z + OffZ)
+				Span(`{Row}{Index}`, Min, Min + Vector3.new(Side, Thick, Side), Options)
+			end
+			table.insert(Layout.views, { name = `row-{Row}`, eye = { 192, 900, Z + 8 - 0.05 }, target = { 192, 0, Z + 8 }, fov = 30 })
+		end
+		Layout.arms = { { name = "sun", lighting = { ClockTime = 16.2, GeographicLatitude = 38, Brightness = 2 } } }
+	elseif Phase == "edge" then
+		-- a white floor under a 48 x 4 x 48 roof 8 to 12 studs up, its edge at x 0, seen under the edge from outside:
+		-- Ambient and OutdoorAmbient alone and together where the grid is partly open (how the client adds them), and the
+		-- sky's diffuse light with Ambient
+		Span("Floor", Vector3.new(-48, -1, -48), Vector3.new(96, 0, 48))
+		Span("Roof", Vector3.new(0, 8, -24), Vector3.new(48, 12, 24))
+		Layout.views = {
+			Look("under", Vector3.new(-30, 6, -16), Vector3.new(16, 0, 4), 70),
+			Down("open", -30, 0, 7.5, 70),
+		}
+		Layout.arms = {
+			{ name = "oa", lighting = { OutdoorAmbient = { 178, 178, 178 } } },
+			{ name = "a", lighting = { Ambient = { 100, 100, 100 } } },
+			{ name = "a-oa", lighting = { Ambient = { 100, 100, 100 }, OutdoorAmbient = { 178, 178, 178 } } },
+			{ name = "a60", lighting = { Ambient = { 60, 60, 60 } } },
+			{ name = "a60-oa", lighting = { Ambient = { 60, 60, 60 }, OutdoorAmbient = { 178, 178, 178 } } },
+			{ name = "sky", lighting = { EnvironmentDiffuseScale = 1 } },
+			{ name = "a-sky", lighting = { Ambient = { 100, 100, 100 }, EnvironmentDiffuseScale = 1 } },
+		}
+	elseif Phase == "lean" then
+		-- white floors 40 studs square 48 apart under what fills the grid in part, centred 10 studs up, seen straight down
+		-- from under each (OutdoorAmbient alone) and the rows from 900 up (the sun alone, its shadows past the shadow maps):
+		-- row 0 slabs 24 x 1 x 24 tilted about X, sheets 0.5 x 8 x 24 leaning off upright along X (seen from 5.5 up), Torso
+		-- SpecialMeshes of three footprints; row 64 rows of upright sheets 0.5 thick (one in the middle of each column of voxels along Z)
+		-- from 8 up to tops 9 to 14 studs up
+		local Cases: { any } = {
+			{ Name = "tilt10", Size = Vector3.new(24, 1, 24), Tilt = 10 },
+			{ Name = "tilt20", Size = Vector3.new(24, 1, 24), Tilt = 20 },
+			{ Name = "tilt30", Size = Vector3.new(24, 1, 24), Tilt = 30 },
+			{ Name = "tilt45", Size = Vector3.new(24, 1, 24), Tilt = 45 },
+			{ Name = "lean20", Size = Vector3.new(0.5, 8, 24), Lean = 20, Eye = 5.5 },
+			{ Name = "lean40", Size = Vector3.new(0.5, 8, 24), Lean = 40, Eye = 5.5 },
+			{ Name = "lean10", Size = Vector3.new(0.5, 8, 24), Lean = 10, Eye = 5.5 },
+			{ Name = "torso", Size = Vector3.new(24, 4, 24), Mesh = "Torso" },
+			{ Name = "torso-z12", Size = Vector3.new(24, 4, 12), Mesh = "Torso" },
+			{ Name = "top9", Sheet = 9 },
+			{ Name = "top10", Sheet = 10 },
+			{ Name = "top11", Sheet = 11 },
+			{ Name = "top12", Sheet = 12 },
+			{ Name = "top13", Sheet = 13 },
+			{ Name = "top14", Sheet = 14 },
+			{ Name = "torso-x12", Size = Vector3.new(12, 4, 24), Mesh = "Torso" },
+		}
+		for Index, Case in Cases do
+			local Column, Row = (Index - 1) % 9, if Index > 9 then 64 else 0
+			local X = 48 * Column + 20
+			table.insert(Layout.views, Down(Case.Name, X, Row, Case.Eye or 7.5, 90))
+			Box(`Floor-{Case.Name}`, Vector3.new(X, -0.5, Row), Vector3.new(40, 1, 40))
+			local At = Vector3.new(X, 10, Row)
+			if Case.Mesh then
+				local Part = Box(`Roof-{Case.Name}`, At, Case.Size)
+				local Mesh = Instance.new("SpecialMesh")
+				Mesh.MeshType = Enum.MeshType[Case.Mesh]
+				Mesh.Parent = Part
+			elseif Case.Size then
+				Box(`Roof-{Case.Name}`, CFrame.new(At) * CFrame.Angles(math.rad(Case.Tilt or 0), 0, math.rad(Case.Lean or 0)), Case.Size)
+			else
+				for I = -3, 2 do
+					Box(`Sheet-{Case.Name}-{I}`, Vector3.new(X + I * 4 + 2, (8 + Case.Sheet) / 2, Row), Vector3.new(0.5, Case.Sheet - 8, 24))
+				end
+			end
+		end
+		table.insert(Layout.views, { name = "row0", eye = { 212, 900, -0.05 }, target = { 212, 0, 0 }, fov = 30 })
+		table.insert(Layout.views, { name = "row64", eye = { 212, 900, 63.95 }, target = { 212, 0, 64 }, fov = 30 })
+		Layout.arms = {
+			{ name = "outdoor", lighting = { OutdoorAmbient = { 178, 178, 178 } } },
+			{ name = "sun", lighting = { ClockTime = 16.2, GeographicLatitude = 38, Brightness = 2 } },
+		}
+	elseif Phase == "depth" then
+		-- closed boxes of Parts 2 thick, 48 x 48 inside, their floors' tops at 0 and their roofs' undersides 8 to 128
+		-- studs up, 96 apart along X, each seen straight down from halfway up inside it (OutdoorAmbient and Ambient alone and
+		-- together, the sky's light): how much of the sky reaches a floor far below a closed roof
+		local Options = { Color = Color3.fromRGB(200, 200, 200) }
+		for Index, Height in { 8, 16, 32, 64, 128 } do
+			local X = 96 * (Index - 1)
+			Span(`Floor{Height}`, Vector3.new(X - 26, -2, -26), Vector3.new(X + 26, 0, 26), Options)
+			Span(`Roof{Height}`, Vector3.new(X - 26, Height, -26), Vector3.new(X + 26, Height + 2, 26), Options)
+			Span(`WallA{Height}`, Vector3.new(X - 26, 0, -26), Vector3.new(X - 24, Height, 26), Options)
+			Span(`WallB{Height}`, Vector3.new(X + 24, 0, -26), Vector3.new(X + 26, Height, 26), Options)
+			Span(`WallC{Height}`, Vector3.new(X - 24, 0, -26), Vector3.new(X + 24, Height, -24), Options)
+			Span(`WallD{Height}`, Vector3.new(X - 24, 0, 24), Vector3.new(X + 24, Height, 26), Options)
+			table.insert(Layout.views, Down(`box{Height}`, X, 0, Height / 2, 100))
+		end
+		Layout.arms = {
+			{ name = "oa", lighting = { OutdoorAmbient = { 178, 178, 178 } } },
+			{ name = "a", lighting = { Ambient = { 60, 60, 60 } } },
+			{ name = "a-oa", lighting = { Ambient = { 60, 60, 60 }, OutdoorAmbient = { 178, 178, 178 } } },
+			{ name = "sky", lighting = { EnvironmentDiffuseScale = 1 } },
+		}
 	elseif Phase == "roof" then
 		for _, Case in { { "block", -100 }, { "quad", 100 } } do
 			local Name, X = Case[1], Case[2]
@@ -287,6 +440,14 @@ return function(Context)
 			table.insert(Layout.views, Down(`{Name}-under`, X, 0, 15, 90))
 			table.insert(Layout.views, Look(`{Name}-side`, Vector3.new(X + 60, 40, -60), Vector3.new(X + 10, 0, 0), 60))
 		end
+		-- a plate 24 x 0.5 x 24 under a roof 24 x 1 x 12 six studs over its -Z half, near and from 700 studs (past every
+		-- level's shadow maps)
+		Box("Plate-edge", Vector3.new(0, 0, 200), Vector3.new(24, 0.5, 24))
+		Box("Roof-edge", Vector3.new(0, 6, 194), Vector3.new(24, 1, 12))
+		local Edge = Vector3.new(0, 0, 200)
+		local Away = Vector3.new(0.35, 1, 0.5).Unit
+		table.insert(Layout.views, Look("edge-near", Edge + Away * 45, Edge, 40))
+		table.insert(Layout.views, Look("edge-far", Edge + Away * 700, Edge, 2.6))
 		Layout.arms = {
 			{ name = "sun", lighting = { Brightness = 3 } },
 			{ name = "outdoor", lighting = { OutdoorAmbient = { 128, 128, 128 } } },
