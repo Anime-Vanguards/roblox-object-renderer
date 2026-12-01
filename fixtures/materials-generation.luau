@@ -16,6 +16,9 @@
 -- Context.Phase "shapes": a block, a ball, a cylinder, a wedge and a corner wedge of each material, seen from 55 studs
 -- off and 26 up (fov 50): how the texture wraps each shape. "organic", "far" and "shapes" are drawn under flat
 -- ambient light (Brightness 0, Ambient 0.7, the environment scales 0).
+-- Context.Phase "detail": a white 600-stud slab of each classic material (and SmoothPlastic and two terrain-type
+-- ones), seen straight down from 1.5 to 200 studs under a low sun from the east and from the south and under flat
+-- ambient light: the relief each shows up close, Plastic's grain among it.
 --
 -- Measured in a Roblox client (0.747, quality level 21, LightingStyle Realistic, Technology Future) in places written
 -- with and without a MaterialService (a place file without one loads the pre-2022 materials), the case's parts built
@@ -103,6 +106,20 @@ return function(Context)
 		for Index, Name in MATERIALS do
 			local Origin = Vector3.new((Index - 1) * 2000, 0, 0)
 			Block(Name, Origin, Vector3.new(1000, 2, 1000), Enum.Material[Name], Color3.new(1, 1, 1))
+			table.insert(Layout, { name = Name, x = Origin.X, y = 1, z = Origin.Z })
+		end
+	elseif Phase == "detail" then
+		-- the relief a material shows up close: a white 600-stud slab of each material, 1000 studs apart, seen straight
+		-- down from 1.5 to 200 studs (fov 70) under a low sun from two sides and under flat ambient light, and at 45
+		-- degrees; the slabs' tops at Y 1
+		local MATERIALS = {
+			"Plastic", "SmoothPlastic", "Slate", "Concrete", "Wood", "Ice", "Metal", "Granite", "Marble", "Brick", "Pebble",
+			"DiamondPlate", "Foil", "CorrodedMetal", "Fabric", "Sand", "WoodPlanks", "Cobblestone", "Grass", "Glass",
+			"Sandstone", "Pavement",
+		}
+		for Index, Name in MATERIALS do
+			local Origin = Vector3.new((Index - 1) * 1000, 0, 20000)
+			Block(Name, Origin, Vector3.new(600, 2, 600), Enum.Material[Name], Color3.new(1, 1, 1))
 			table.insert(Layout, { name = Name, x = Origin.X, y = 1, z = Origin.Z })
 		end
 	elseif Phase == "shapes" then
