@@ -37,8 +37,8 @@ pub struct Quality {
 	/// Whether any part is lit per pixel, with the direct specular: those within `lit_radius` of the focus (from
 	/// level 5; 7 under PrioritizeLightingQuality false). Below, every part takes the lowest shading.
 	pub specular: bool,
-	/// The sun's shadow maps (from level 8; 14 under PrioritizeLightingQuality false), `None` below:
-	/// the voxel sun everywhere.
+	/// The sun's shadow maps (from level 8; 14 under PrioritizeLightingQuality false; never under LightingStyle Soft with
+	/// it false), `None` below: the voxel sun everywhere.
 	pub sun_shadows: Option<SunReach>,
 	/// Local lights per pixel, with their shadows, within this distance of the camera; through the light
 	/// grid's voxels past it and everywhere at 0 (below 14, 17 under PrioritizeLightingQuality false, every
@@ -228,7 +228,12 @@ impl Quality {
 	/// PrioritizeLightingQuality (`prioritize`).
 	pub fn new(level: u32, soft: bool, prioritize: bool) -> Self {
 		let level = level.clamp(1, TOP);
-		let sun_shadows = if prioritize {
+		// LightingStyle Soft with PrioritizeLightingQuality false draws no sun shadow maps at any level (R30, the `coverage`
+		// station in a client at 14, 17, 19, 20 and 21, two sessions at 14, 17 and 21: none of the rails' strips, the voxel
+		// sun alone; Soft with it true draws them as Realistic, the same pictures to 0.01 of 255 at 14 and 17)
+		let sun_shadows = if soft && !prioritize {
+			None
+		} else if prioritize {
 			match level {
 				0..=7 => None,
 				8..=18 => {
@@ -428,6 +433,11 @@ mod tests {
 		assert_eq!(Quality::new(19, false, true).sun_shadows.unwrap().gone, 587.5);
 		assert_eq!(Quality::new(13, false, false).sun_shadows, None);
 		assert_eq!(Quality::new(14, false, false).sun_shadows.unwrap().gone, 84.0);
+		// none at any level under Soft with PrioritizeLightingQuality false; under Soft with it true as under Realistic
+		for level in [8, 14, 17, 19, 21] {
+			assert_eq!(Quality::new(level, true, false).sun_shadows, None, "level {level}");
+			assert_eq!(Quality::new(level, true, true).sun_shadows, Quality::new(level, false, true).sun_shadows, "level {level}");
+		}
 		// specular from 5 (7 under false); local lights per pixel from 14 (17 under false; never under Soft)
 		assert!(!Quality::new(4, false, true).specular && Quality::new(5, false, true).specular);
 		assert!(!Quality::new(6, false, false).specular && Quality::new(7, false, false).specular);
