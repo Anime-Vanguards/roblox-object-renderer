@@ -207,12 +207,49 @@ pub fn normal_mips(image: &mut ror_image::Image) {
 	}
 }
 
+/// What [`mask_key`] puts before an EmissiveMask image's URI.
+const MASK_PREFIX: &str = "ror-mask:";
+
+/// The texture key of a SurfaceAppearance's EmissiveMask image (an asset drawn as its transcode; other content as
+/// [`super::transcode::image_key`] keys it): the image's level 0 read as a single-channel map, its red box-filtered
+/// on the stored values into the smaller levels (BC4 where the device takes it), as a Roblox client builds the layer
+/// it makes of an appearance's maps. The transcode's own levels are not what a client draws: 32-stud quads of the
+/// portal atlas (the R18 kit's place, a 0.747 client in darkness, the mask straight on at 0.5 to 8 texels a pixel)
+/// glow 0.997-0.998 of a box filter of the image's red at levels 1-3 (r 0.99), while the transcode's levels read
+/// 0.999 / 1.007 / 1.041 x the client's (1.14 x in its dimmest fifth at level 3); the client's level 0 differs from
+/// the transcode's and the upload's in 4 x 4 blocks of its own compression.
+pub(super) fn mask_key(uri: &str) -> String {
+	let asset = matches!(ror_assets::ContentId::parse(uri), Ok(ror_assets::ContentId::Asset { .. }));
+	if asset && super::transcode::enabled() { format!("{MASK_PREFIX}{uri}") } else { super::transcode::image_key(uri) }
+}
+
+/// `image`'s level 0 as an EmissiveMask's layer ([`mask_key`]): RGBA8, every smaller level box-filtered on the
+/// stored values, BC4 of its red where the device takes block compression.
+fn mask_layer(image: &ror_image::Image, bc: bool) -> ror_image::Image {
+	let mut layer = ror_image::to_rgba8(image);
+	layer.levels.truncate(1);
+	ror_image::generate_mips(&mut layer);
+	match ror_image::encode_bc4(&layer).filter(|_| bc) {
+		Some(compressed) => compressed,
+		None => layer,
+	}
+}
+
 impl super::Renderer {
 	/// The image a texture key (a transcode layer's, else an image's URI) draws, before
 	/// [`uploadable`]: an image asset's transcode, else (none, or not an asset) its upload with ror's
 	/// own mips. With the upload drawn in place of a transcode that should be there (Roblox still
 	/// making it, none cached offline, not fetched now), why: a stand-in, reported and not kept.
 	pub(super) fn texture_image(&self, uri: &str, usage: TextureUse) -> Result<(ror_image::Image, Option<String>)> {
+		// an EmissiveMask image (mask_key): its transcode's level 0 (the upload where that is not to be had), its red
+		// box-filtered into the smaller levels
+		if let Some(mask) = uri.strip_prefix(MASK_PREFIX) {
+			let (image, stand_in) = match self.transcode_chain(mask, ror_assets::Transcode::Image, false) {
+				Ok(image) => (image, None),
+				Err(error) => (self.source_image(mask, TextureUse::Data, false)?, super::transcode::stand_in_reason(mask, &error)),
+			};
+			return Ok((mask_layer(&image, self.gpu.supports_bc()), stand_in));
+		}
 		match super::transcode::parse_layer_key(uri) {
 			Some((layer, asset)) => match self.transcode_chain(asset, layer, super::transcode::is_first_pack(uri)) {
 				Ok(image) => Ok((image, None)),
@@ -274,6 +311,52 @@ mod tests {
 		assert_eq!(size, levels.iter().map(|level| level.padded * level.rows).sum::<u64>());
 		let (levels, _) = layout(ror_image::PixelFormat::Rgba8, 100, 3, 2);
 		assert_eq!((levels[1].row, levels[1].padded, levels[1].rows, levels[1].offset), (200, 256, 1, 3 * 512));
+	}
+
+	/// A SurfaceAppearance's EmissiveMask image is drawn as its red alone, box-filtered on the stored values into the
+	/// smaller levels (`mask_key`; here its upload stands in for a transcode not cached offline): a red checker of 0 and
+	/// 255 under blue, green and a varying alpha reads 127.5 at every level above 0, where a colour map's chain in linear
+	/// light would read 188.
+	#[test]
+	fn emissive_masks_box_filter_their_red() {
+		let state = std::env::temp_dir().join(format!("ror-emissive-mask-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&state);
+		std::fs::create_dir_all(&state).unwrap();
+		let config = ror_assets::AssetConfig { offline: true, studio_content: Some(state.join("no-studio")), ..ror_assets::AssetConfig::new(&state) };
+		let renderer = super::super::Renderer::new(super::super::test_gpu(), ror_assets::Assets::new(config)).expect("a renderer");
+		let uri = "rbxassetid://7171717";
+		let rgba: Vec<u8> = (0..16 * 16).flat_map(|index| [if (index % 16 + index / 16) % 2 == 0 { 255 } else { 0 }, 90, 200, (index * 7 % 256) as u8]).collect();
+		let png = state.join("mask.png");
+		crate::output::write_png(&png, 16, 16, &rgba, true).unwrap();
+		// the asset cache's layout (ror_assets: FNV-1a 128 of the URI)
+		let mut hash = 0x6c62272e07bb014262b821756295c58du128;
+		for byte in uri.as_bytes() {
+			hash ^= *byte as u128;
+			hash = hash.wrapping_mul(0x0000000001000000000000000000013b);
+		}
+		let hex = format!("{hash:032x}");
+		let dir = state.join("assets").join(&hex[..2]);
+		std::fs::create_dir_all(&dir).unwrap();
+		let bytes = std::fs::read(&png).unwrap();
+		std::fs::write(dir.join(format!("{hex}.bin")), &bytes).unwrap();
+		std::fs::write(dir.join(format!("{hex}.json")), serde_json::json!({"uri": uri, "fetched_at": 1, "source_host": "test", "size": bytes.len(), "kind": "png"}).to_string()).unwrap();
+
+		let key = mask_key(uri);
+		assert_ne!(key, super::super::transcode::image_key(uri));
+		assert!(key.ends_with(uri));
+		// content that is not an asset keeps its image key
+		assert_eq!(mask_key("rbxasset://textures/x.png"), super::super::transcode::image_key("rbxasset://textures/x.png"));
+		let (image, stand_in) = renderer.texture_image(&key, TextureUse::Color).expect("the upload");
+		assert!(stand_in.is_some(), "the upload stands in for the transcode");
+		let rgba = ror_image::to_rgba8(&image);
+		assert_eq!(rgba.levels.len(), 5);
+		for level in 1..rgba.levels.len() {
+			let red: Vec<f32> = rgba.levels[level].chunks_exact(4).map(|texel| texel[0] as f32).collect();
+			let mean = red.iter().sum::<f32>() / red.len() as f32;
+			assert!((mean - 127.5).abs() < 3.0, "level {level}: red {mean}");
+		}
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
 	}
 
 	#[test]

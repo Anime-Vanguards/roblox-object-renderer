@@ -7965,7 +7965,7 @@ impl Renderer {
 				let [color, normal, metalness, roughness, pack_emissive] =
 					pack_or(appearance.texture_pack.as_ref(), [appearance.color_map.clone(), appearance.normal_map.clone(), appearance.metalness_map.clone(), appearance.roughness_map.clone(), None])
 						.map(|map| map.map(|uri| transcode::image_key(&uri)));
-				let emissive = appearance.emissive_mask.as_ref().and_then(|mask| pack_emissive.or_else(|| Some(transcode::image_key(mask))));
+				let emissive = appearance.emissive_mask.as_ref().and_then(|mask| pack_emissive.or_else(|| Some(texels::mask_key(mask))));
 				// a mask image glows by its red channel alone, as a pack's third layer holds it (sa-emission-sweep:
 				// the portal atlas, red 55 and blue 191 on average, glows gray under a white map, Studio 109 against
 				// ror's 116 / 39 / 211; a uniform (76, 18, 30) image as one of 76)
