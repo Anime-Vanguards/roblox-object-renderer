@@ -782,9 +782,17 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 		normal_texel = vec3<f32>(xy, sqrt(saturate(1.0 - dot(xy, xy)))) * 0.5 + 0.5;
 	}
 	// surface types (Plastic primitives): the face's group of the atlas, a tile per 2 x 2 studs from
-	// the face's top-left corner (surfaces: map-odd2, map-rotated)
+	// the face's top-left corner (surfaces: map-odd2, map-rotated); on a Ball at its cube face's own scale,
+	// not its textures' BALL_UV_SCALE (fixtures/screen-guis.luau "vp-studs" in a 0.747 client, the frame and the
+	// same parts in the world alike: a ball's stud ring a mean 5.8 of 255 off over its 100 x 75 px, 2.7 at the
+	// face's scale; blocks and cylinders unchanged)
 	let surface_group = select((instance.flags.z >> (4u * SURFACE_FACE[min(material.face, 8u)])) & 15u, 0u, (flags & TEX_DECAL) != 0u);
-	let surface_tiles = material.studs * 0.5;
+	var surface_studs = material.studs;
+	if (instance.flags.w == UV_BALL) {
+		let corner = 0.5 * vec2<f32>(abs(dot(instance.size.xyz, MATERIAL_FACE_U[material.face])), abs(dot(instance.size.xyz, MATERIAL_FACE_V[material.face])));
+		surface_studs = (material.studs - corner) * BALL_UV_SCALE + corner;
+	}
+	let surface_tiles = surface_studs * 0.5;
 	let surface_uv = vec2<f32>(fract(surface_tiles.x), (f32(max(surface_group, 1u) - 1u) * 4.0 + 1.0 + fract(surface_tiles.y)) / SURFACE_ATLAS_TILES);
 	let surface_scale = vec2<f32>(1.0, 1.0 / SURFACE_ATLAS_TILES);
 	let surface_dx = dpdx(surface_tiles) * surface_scale;
