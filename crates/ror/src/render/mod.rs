@@ -1439,8 +1439,8 @@ struct PartMaterial {
 	/// The part colour's level (render::materials::untextured_level: 2022 DiamondPlate's and Foil's, drawn without a
 	/// colour map); 1 elsewhere.
 	albedo: f32,
-	/// Material textures: the colour map's far tiling (far tiles per tile, 0: none) and 1 / the view
-	/// depth where it has taken over (render::materials::FarTiling).
+	/// Material textures: the colour map's far tiling (far tiles per tile, 0: none; negative: the normal map's) and 1 / the
+	/// view depth where it has taken over (render::materials::FarTiling).
 	far: [f32; 2],
 	/// A pre-2022 material's detail normal map (render::materials::DetailNormal)
 	detail: Option<materials::DetailNormal>,
@@ -8079,6 +8079,10 @@ impl Renderer {
 				}
 				if let Some(far) = textures.far {
 					material.far = [far.scale, 1.0 / far.depth];
+				}
+				// Foil's: its normal map's (a negative scale; mesh.wgsl)
+				if let Some(far) = textures.normal_far {
+					material.far = [-far.scale, 1.0 / far.depth];
 				}
 				if let Some(frequency) = textures.organic {
 					material.flags |= TEX_ORGANIC;

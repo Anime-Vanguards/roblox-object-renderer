@@ -140,6 +140,9 @@ pub struct BuiltInTextures {
 	/// of every quarter-tile cell of the surface (the pre-2022 packs with `<tiling>2</tiling>`).
 	pub wang: bool,
 	pub far: Option<FarTiling>,
+	/// The normal map's far tiling: Foil's crumples, in both generations, blend into 4 x larger tiles with view depth
+	/// ([`FOIL_FAR`], [`FOIL_PRE2022_FAR`]); no other pack's relief does.
+	pub normal_far: Option<FarTiling>,
 	/// Studio shifts the texture by a random offset per part (material-offsets: a new one each time
 	/// the part is created), so no capture can be matched exactly; ror derives one from the part.
 	/// The Organic materials too (organic-anchor, organic-reset), and every pre-2022 pack but the
@@ -195,14 +198,16 @@ const GLASS_NORMAL_STRENGTH: f32 = 0.05;
 /// 91 % of pixels at 0.1, 74 % at 1 (materials-generation).
 const GLASS_PRE2022_NORMAL_STRENGTH: f32 = 0.1;
 
-/// Pre-2022 Foil (its pack 7546645012, a normal map on white) tilts less than its normal map says, and less the
-/// farther it is, like 2022 Foil: 0.66 from 120 studs of view depth on, nearer (depth / 120)^-0.14 times that (0.91
-/// at 12 studs, 0.73 at 59). The pre-2022 capture Studio's sun-lit Foil against ror's, high-pass per band (finest /
-/// 1.5-4 / 4-12 px): material-depths at 12 studs 1.45 / 1.37 / 1.31 at a constant 0.73, 1.05 / 0.99 / 0.96 now; the
-/// swatch (59 studs) 1.06 / 1.06 / 1.08 -> 1.07 / 1.06 / 1.08; material-depths at 120 0.77 / 0.80 / 0.91 -> 0.87 /
-/// 0.91 / 1.03 (rms log 0.224 -> 0.073); the engine wants 0.65 from 200 (materials-generation "sun").
-const FOIL_PRE2022_NORMAL_STRENGTH: f32 = 0.66;
-const FOIL_PRE2022_NORMAL_FALLOFF: (f32, f32) = (120.0, -0.14);
+/// Foil's normal map blends into 4 x larger tiles with view depth, linearly from the camera, as 2022 Granite's colour map
+/// does: in a Roblox client (0.747; fixtures/material-statistics.luau, 600-stud slabs straight down from 12 to 300 studs
+/// under a low sun, two sessions) 2022 Foil repeats every 32 studs from 200 studs out (its tile 8) and pre-2022 Foil
+/// every 40 (its tile 10), where ror repeated every 8 and 10 and showed 1.2-21 x less relief in the wider bands of the
+/// high-pass. Fitted on ror's renders against the client's, every band (finest, 1.5-4, 4-12, 12-40 px) at every depth:
+/// 2022 Foil over 340 studs (rms log of client / ror 1.16 -> 0.14 over 13 views; 320 / 360 studs 0.16 / 0.15), pre-2022
+/// Foil over 300 (1.01 -> 0.017; 280 / 320 studs 0.041 / 0.049). The near law stays (`FOIL_NORMAL_FALLOFF`); a later
+/// start, a finer level for the far tiles or its own strength fitted no better.
+const FOIL_FAR: FarTiling = FarTiling { scale: 0.25, depth: 340.0 };
+const FOIL_PRE2022_FAR: FarTiling = FarTiling { scale: 0.25, depth: 300.0 };
 
 /// Materials whose texture Studio shifts by a random offset per part (material-offsets: Marble,
 /// CrackedLava, Pavement, Pebble, Cobblestone, Salt, Glass, Fabric and Metal changed phase between
@@ -340,6 +345,7 @@ const fn pack_2022(material: u32, pack: &'static str, noise: f32) -> BuiltInText
 		organic: if organic { Some(noise) } else { None },
 		wang: false,
 		far: None,
+		normal_far: None,
 		random_offset,
 		skip_color: material == 1056,
 		normal_strength: 1.0,
@@ -351,7 +357,7 @@ const fn pack_2022(material: u32, pack: &'static str, noise: f32) -> BuiltInText
 
 /// A pre-2022 pack, tiling regularly from a random offset per part.
 const fn pre(pack: &'static str, studs_per_tile: f32) -> BuiltInTextures {
-	BuiltInTextures { pack, studs_per_tile, organic: None, wang: false, far: None, random_offset: true, skip_color: false, normal_strength: 1.0, normal_falloff: (1.0, 0.0), lobe: (0.0, 0.0), normal_linear: false }
+	BuiltInTextures { pack, studs_per_tile, organic: None, wang: false, far: None, normal_far: None, random_offset: true, skip_color: false, normal_strength: 1.0, normal_falloff: (1.0, 0.0), lobe: (0.0, 0.0), normal_linear: false }
 }
 
 /// A pre-2022 pack tiled in Wang cells.
@@ -401,7 +407,7 @@ const PACKS_PRE2022: [(u32, BuiltInTextures); 39] = [
 	(912, pre_organic("9873521380", 0.03)),                 // Sandstone
 	(1040, pre_far("7547184629", 10.0, 0.5, FAR_DEPTH)),    // CorrodedMetal
 	(1056, pre("7547162198", 5.0)),                         // DiamondPlate
-	(1072, BuiltInTextures { normal_strength: FOIL_PRE2022_NORMAL_STRENGTH, normal_falloff: FOIL_PRE2022_NORMAL_FALLOFF, ..pre("7546645012", 10.0) }), // Foil (a normal map; white colour)
+	(1072, BuiltInTextures { normal_far: Some(FOIL_PRE2022_FAR), ..pre("7546645012", 10.0) }), // Foil (a normal map; white colour, its relief as stored)
 	(1088, pre("7547288171", 5.0)),                         // Metal
 	(1280, pre_wang("7547169285", 400.0 / 39.0)),           // Grass
 	(1284, pre_organic("9873288083", 0.05)),                // LeafyGrass
@@ -499,6 +505,7 @@ pub fn built_in_textures(material: u32, use_2022: bool) -> Option<BuiltInTexture
 			},
 			normal_falloff: if material == 1072 { tune_foil_normal().map_or(FOIL_NORMAL_FALLOFF, |(_, falloff)| falloff) } else { (1.0, 0.0) },
 			lobe: if material == 1072 { foil_lobe() } else { (0.0, 0.0) },
+			normal_far: (material == 1072).then_some(FOIL_FAR),
 			normal_linear: material == PLASTIC,
 			far: FAR_2022.iter().find(|(value, _)| *value == material).map(|&(_, far)| far),
 			..pack_2022(material, pack, noise)
@@ -621,24 +628,42 @@ mod tests {
 		}
 	}
 
-	/// Pre-2022 Glass and Foil show less relief than their normal maps hold, as the engine draws them
-	/// (materials-generation); DiamondPlate, which matches at 1, keeps its map's.
+	/// Pre-2022 Glass shows less relief than its normal map holds, as the engine draws it (materials-generation);
+	/// DiamondPlate, which matches at 1, keeps its map's, and so does pre-2022 Foil, whose relief only seemed to fall
+	/// with depth while its far tiles blended in.
 	#[test]
-	fn pre2022_glass_and_foil_flatten_their_normal_maps() {
+	fn pre2022_glass_flattens_its_normal_map() {
 		let strength = |material| built_in_textures(material, false).unwrap().normal_strength;
-		assert_eq!((strength(1568), strength(1072), strength(1056)), (0.1, 0.66, 1.0));
+		assert_eq!((strength(1568), strength(1072), strength(1056)), (0.1, 1.0, 1.0));
 	}
 
-	/// Foil's relief grows nearer the camera in both generations (material-zoom, material-depths); no other
-	/// material's changes with depth.
+	/// 2022 Foil's relief grows nearer the camera (material-zoom); pre-2022 Foil's and every other material's keep their
+	/// strength at every depth.
 	#[test]
 	fn foil_relief_grows_up_close() {
 		let falloff = |material, generation| built_in_textures(material, generation).unwrap().normal_falloff;
 		assert_eq!(falloff(1072, true), (40.0, -0.15));
-		assert_eq!(falloff(1072, false), (120.0, -0.14));
+		assert_eq!(falloff(1072, false).1, 0.0);
 		for material in [256, 1056, 848, 800] {
 			assert_eq!(falloff(material, true).1, 0.0);
 		}
+	}
+
+	/// Foil's normal map blends into 4 x larger tiles over 340 studs (2022) and 300 (pre-2022), as a client draws it
+	/// (fixtures/material-statistics.luau "relief" and "survey"); no other pack's normal map has a far tiling.
+	#[test]
+	fn foil_far_tiles_its_relief() {
+		let normal_far = |material, generation| built_in_textures(material, generation).unwrap().normal_far;
+		assert_eq!(normal_far(1072, true), Some(FarTiling { scale: 0.25, depth: 340.0 }));
+		assert_eq!(normal_far(1072, false), Some(FarTiling { scale: 0.25, depth: 300.0 }));
+		for (material, _, _) in PACKS_2022.iter().filter(|(material, ..)| *material != 1072) {
+			assert_eq!(normal_far(*material, true), None, "{material}");
+		}
+		for (material, _) in PACKS_PRE2022.iter().filter(|(material, _)| *material != 1072) {
+			assert_eq!(normal_far(*material, false), None, "{material}");
+		}
+		// Foil's pack is a normal map alone: no colour map takes a far tiling
+		assert_eq!((built_in_textures(1072, true).unwrap().far, built_in_textures(1072, false).unwrap().far), (None, None));
 	}
 
 	/// 2022 Foil's lobe widens with the view depth as the client's does (sharp glints at 12 studs, roughness ~0.21;

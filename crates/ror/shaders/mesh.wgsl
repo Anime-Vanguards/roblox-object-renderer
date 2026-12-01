@@ -814,6 +814,12 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	var normal_sample = vec4<f32>(0.5, 0.5, 1.0, 1.0);
 	if ((flags & TEX_NORMAL) != 0u) {
 		normal_sample = mixed_texel(normal_map, material_info.sizes[0].zw, uv, organic, wang, instance.specular.z > 0.5);
+		// Foil's normal map blends into its far tiling (a negative instance.texture.x) linearly with view depth, as the
+		// colour maps above (render::materials FOIL_FAR: crumples 4 x as large past a few hundred studs)
+		if (far < 0.0) {
+			let far_normal = studio_mips(normal_map, material_info.sizes[0].zw, uv * -far, organic.dx * -far, organic.dy * -far);
+			normal_sample = mix(normal_sample, far_normal, saturate(view_depth * instance.texture.y));
+		}
 	}
 	var normal_texel = normal_sample.xyz;
 	if ((flags & (TEX_NORMAL_DXT5NM | TEX_NORMAL_RG)) != 0u) {
@@ -1608,7 +1614,7 @@ fn record_level(slot: u32, size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, isotro
 }
 
 // What shade_surface reads of each map, under the same flags: the five maps through material_texel
-// with the unshifted coordinate's derivatives, the colour map also at its far tiling; none where a
+// with the unshifted coordinate's derivatives, the colour map (or Foil's normal map) also at its far tiling; none where a
 // decal leaves its part's surface out (what it reads there is discarded)
 fn record_surface(input: VertexOutput, is_decal: bool) {
 	let instance = instances[input.instance];
@@ -1629,6 +1635,11 @@ fn record_surface(input: VertexOutput, is_decal: bool) {
 	}
 	if ((flags & TEX_NORMAL) != 0u) {
 		record_level(material_info.ids[0].y, material_info.sizes[0].zw, dx, dy, isotropic);
+		// Foil's far tiling (a negative instance.texture.x)
+		let far = select(0.0, instance.texture.x, (flags & TEX_MATERIAL) != 0u);
+		if (far < 0.0) {
+			record_level(material_info.ids[0].y, material_info.sizes[0].zw, dx * -far, dy * -far, isotropic);
+		}
 	}
 	if ((flags & TEX_METALNESS) != 0u) {
 		record_level(material_info.ids[0].z, material_info.sizes[1].xy, dx, dy, isotropic);
