@@ -28,6 +28,22 @@
 -- "minlength" (x 6000): trails sliding at 60 studs a second 60 studs off (MinLength 2, 4 and 0) and at 180 studs a
 --   second 600 studs off (MinLength 6 and 0), Transparency 1 at the head and the tail and 0 mid-life, Lifetime 1,
 --   captured mid-slide; each mover a small red block, its place on screen the moment captured.
+-- "zneg" (x 7000 on, 100 studs apart, each seen from its origin along +Z): negative ZOffset. Rows of red squares
+--   (Size 0.8) and of solid beams of the same size 20 studs out at ZOffset 0 to -6 over a gray block whose face is 22
+--   out and covers their lower halves; 36-stud VelocityParallel strips from 6 to 42 out at ZOffset 0, -3, -6 and 3
+--   ("ztilt", the square's opaque middle 13 to 35 out), 30-stud ones from 3 to 33 out at ZOffset 0 to -3 ("zstrip")
+--   and from 5 behind the eye to 25 out at ZOffset 0, -1, -3, -6 and 3 ("znear"), the right one crossing a wall 14
+--   (12) out; effects off the view's side 8 out (a beam and a square) and 4 behind the eye (a beam and a square) at
+--   ZOffset -24 and -20, beside a beam at ZOffset -24 in view ("zoff"); beams whose near end lies 0.2 to 1 stud past
+--   the view's side ("zedge").
+-- "msort" (x 8000 on): the point a see-through MeshPart sorts by. Gray Transparency 0.5 plates 20 out (a Part, a
+--   flat quad MeshPart, the same with its pivot 10 studs behind it, a SpecialMesh brick moved 5 studs nearer or
+--   further by its Offset), a closed box MeshPart and a MeshPart whose quad lies 5 studs before the middle of its box, with red
+--   squares at depths about each (columns), and beams before and behind a quad MeshPart at ZOffsets either way.
+-- "cull3" (x 9000 on): one emitter (ZOffset 10) whose two squares stand behind a 10 x 10 block at 30 and beside it,
+--   behind a block that reaches past the view's edge and off the view, and a beam from behind that block to past the
+--   view's edge: whether the client's occlusion culling tests an emitter by its particles' box, and what of a box
+--   off the view counts.
 --
 -- Measured in a Roblox client (0.747, quality level 21, 1644 x 1116) against ror's render of the same place: the
 -- job returns each view's camera; ror's side emits the same counts (`--emit <path>=<count>@0`), plays the same
@@ -40,6 +56,17 @@ return function(Context)
 	local RED, GREEN = Color3.new(1, 0, 0), Color3.new(0, 1, 0)
 	local Views = {}
 	local Groups = {}
+	-- `Context.Only` (a group's name or a list of them) builds those groups alone
+	local function Want(Name)
+		local Only = Context and Context.Only
+		if Only == nil then
+			return true
+		end
+		if type(Only) == "string" then
+			return Only == Name
+		end
+		return table.find(Only, Name) ~= nil
+	end
 
 	local function V3(v)
 		return { v.X, v.Y, v.Z }
@@ -174,7 +201,7 @@ return function(Context)
 	end
 
 	-- legacy: a Fire among what blends
-	do
+	if Want("legacy") then
 		local O = Vector3.new(0, 0, 0)
 		local G = Group("legacy")
 		Block(G, "Backdrop", CFrame.new(O + Vector3.new(0, 0, 30)), Vector3.new(200, 120, 1), Color3.new(0, 0, 0))
@@ -223,7 +250,7 @@ return function(Context)
 	end
 
 	-- legacy2: a Fire against particle squares and between panes (x 500, seen from -Z)
-	do
+	if Want("legacy2") then
 		local O = Vector3.new(500, 0, 0)
 		local G = Group("legacy2")
 		Block(G, "Backdrop", CFrame.new(O + Vector3.new(0, 0, 30)), Vector3.new(200, 120, 1), Color3.new(0, 0, 0))
@@ -263,7 +290,7 @@ return function(Context)
 	end
 
 	-- zcut: ZOffset's near cut by depth and orientation
-	do
+	if Want("zcut") then
 		local O = Vector3.new(1000, 0, 0)
 		local G = Group("zcut")
 		Block(G, "Backdrop", CFrame.new(O + Vector3.new(0, 0, 200)), Vector3.new(600, 400, 1), Color3.new(0, 0, 0), Enum.Material.Neon)
@@ -310,7 +337,7 @@ return function(Context)
 
 	-- zcut2: the same squares all at depth 30 (columns: ZOffset 0, 1, 5, 10, 20, 25, 27, 28, 29, 29.5, 30.5, 31, 32),
 	-- facing (top), tilted (middle) and flat (bottom), no plates
-	do
+	if Want("zcut2") then
 		local O = Vector3.new(1500, 0, 0)
 		local G = Group("zcut2")
 		Block(G, "Backdrop", CFrame.new(O + Vector3.new(0, 0, 200)), Vector3.new(600, 400, 1), Color3.new(0, 0, 0), Enum.Material.Neon)
@@ -333,7 +360,7 @@ return function(Context)
 	end
 
 	-- ties: draws at one depth
-	do
+	if Want("ties") then
 		local G = Group("ties")
 		local function Spot(Index)
 			return Vector3.new(2000 + Index * 60, 0, 0)
@@ -433,7 +460,7 @@ return function(Context)
 	end
 
 	-- trails: ties on one pair of attachments, and the point a trail sorts by
-	do
+	if Want("trails") then
 		local G = Group("trails")
 		-- two trails on one pair (red first at the top mover, green first at the bottom one)
 		do
@@ -475,7 +502,7 @@ return function(Context)
 	end
 
 	-- cull: occlusion culling of effects brought in front of an occluder by ZOffset or motion
-	do
+	if Want("cull") then
 		local G = Group("cull")
 		local Index = 0
 		local function Case(Tag, Build, Extra)
@@ -542,7 +569,7 @@ return function(Context)
 	-- behind a 10 x 10 elliptic cylinder SpecialMesh wall at 30 (staff: cylinder SpecialMeshes never occlude), behind
 	-- 1-stud blocks covering their middles only, half behind the block's edge, and an AlwaysOnTop BillboardGui (a red
 	-- frame) behind the block
-	do
+	if Want("cull2") then
 		local G = Group("cull2")
 		local Index = 0
 		local function Case(Tag, Build, Extra)
@@ -598,7 +625,7 @@ return function(Context)
 	end
 
 	-- minlength: trails sliding with and without MinLength, near and far
-	do
+	if Want("minlength") then
 		local O = Vector3.new(6000, 0, 0)
 		local G = Group("minlength")
 		local Move = {}
@@ -630,6 +657,302 @@ return function(Context)
 		end
 		View("minlength", "ml-a", O, O + Vector3.new(0, 0, 10), 70, "dark", { Move = Move, Duration = 1.5, CaptureAt = 0.95 })
 		View("minlength", "ml-b", O, O + Vector3.new(0, 0, 10), 70, "dark", { Move = Move, Duration = 1.5, CaptureAt = 0.95 })
+	end
+
+	-- the cases of a group from x `X` on, 100 studs apart, each before a black backdrop 120 studs out and seen from
+	-- its origin along +Z
+	local function Cases(Name, X, Fov)
+		local G = Group(Name)
+		local Index = 0
+		return G, function(Tag, Build)
+			local O = Vector3.new(X + Index * 100, 0, 0)
+			Index += 1
+			Block(G, `{Tag}-backdrop`, CFrame.new(O + Vector3.new(0, 0, 120)), Vector3.new(400, 300, 1), Color3.new(0, 0, 0))
+			local More = Build(O) or {}
+			View(Name, Tag, O, O + Vector3.new(0, 0, 10), Fov, "flat", More)
+			return O, More
+		end
+	end
+	local BLUE, YELLOW = Color3.new(0, 0, 1), Color3.new(1, 1, 0)
+
+	-- zneg: negative ZOffset
+	if Want("zneg") then
+		local G, Case = Cases("zneg", 7000, 50)
+		local Row = { 0, -1, -1.5, -1.9, -2.1, -2.5, -3, -6 }
+		-- squares 20 out at each ZOffset, a block whose face is 22 out covering their lower halves on the screen
+		Case("zsq", function(O)
+			Block(G, "zsq-wall", CFrame.new(O + Vector3.new(0, 0, 22.5)), Vector3.new(24, 1.6, 1), GRAY)
+			local Emit = {}
+			for Column, ZOffset in Row do
+				local At = Holder(G, `zsq{Column}`, O + Vector3.new((Column - 4.5) * 2.2, 0.8, 20))
+				Emitter(At, `zsq{Column}-e`, { Size = Constant(0.8), Color = ColorSequence.new(RED), ZOffset = ZOffset })
+				Emit[`zsq{Column}-e`] = 1
+			end
+			return { Emit = Emit, Age = 0.3 }
+		end)
+		-- beams of the same size at the same places
+		Case("zbeam", function(O)
+			Block(G, "zbeam-wall", CFrame.new(O + Vector3.new(0, 0, 22.5)), Vector3.new(24, 1.6, 1), GRAY)
+			for Column, ZOffset in Row do
+				local A0, A1 = Pair(G, `zbeam{Column}`, O + Vector3.new((Column - 4.5) * 2.2, 0.8, 20), Vector3.new(-0.8, 0, 0), Vector3.new(0.8, 0, 0))
+				Beam(G, `zbeam{Column}-b`, A0, A1, { Color = ColorSequence.new(RED), Width0 = 1.6, Width1 = 1.6, ZOffset = ZOffset, Segments = 1 })
+			end
+			return {}
+		end)
+		-- 36-stud strips (VelocityParallel, Size 6, Squash -2: 36 along the motion, 4 across) from 6 to 42 out, 2.5
+		-- studs either side of the view's axis, moving away a hair off it; the right one crosses a wall 14 out that
+		-- covers the view's right half
+		for _, ZOffset in { 0, -3, -6, 3 } do
+			local Tag = `ztilt{ZOffset < 0 and "n" or "p"}{math.abs(ZOffset)}`
+			Case(Tag, function(O)
+				Block(G, `{Tag}-wall`, CFrame.new(O + Vector3.new(10, 0, 14.5)), Vector3.new(20, 30, 1), GRAY)
+				local Emit = {}
+				for Side, X in { -2.5, 2.5 } do
+					local At = Holder(G, `{Tag}{Side}`, O + Vector3.new(X, 0, 24), CFrame.Angles(0, X < 0 and -0.02 or 0.02, 0) * CFrame.Angles(math.pi / 2, 0, 0))
+					Emitter(At, `{Tag}{Side}-e`, {
+						Size = Constant(6),
+						Squash = Constant(-2),
+						Orientation = Enum.ParticleOrientation.VelocityParallel,
+						Speed = NumberRange.new(0.01, 0.01),
+						Color = ColorSequence.new(GREEN),
+						ZOffset = ZOffset,
+					})
+					Emit[`{Tag}{Side}-e`] = 1
+				end
+				return { Emit = Emit, Age = 0.3 }
+			end)
+		end
+		-- 30-stud strips (Size 5) from 3 to 33 out, the square's opaque middle 8.7 to 27.3, the right one crossing the
+		-- wall 14 out, at ZOffset 0 to -3: how far a negative ZOffset pushes each point of a long quad
+		for _, ZOffset in { 0, -0.5, -1, -2, -3 } do
+			local Tag = `zstrip{ZOffset < 0 and "n" or "p"}{(string.gsub(tostring(math.abs(ZOffset)), "%.", ""))}`
+			Case(Tag, function(O)
+				Block(G, `{Tag}-wall`, CFrame.new(O + Vector3.new(10, 0, 14.5)), Vector3.new(20, 30, 1), GRAY)
+				local Emit = {}
+				for Side, X in { -2.5, 2.5 } do
+					local At = Holder(G, `{Tag}{Side}`, O + Vector3.new(X, 0, 18), CFrame.Angles(0, X < 0 and -0.02 or 0.02, 0) * CFrame.Angles(math.pi / 2, 0, 0))
+					Emitter(At, `{Tag}{Side}-e`, {
+						Size = Constant(5),
+						Squash = Constant(-2),
+						Orientation = Enum.ParticleOrientation.VelocityParallel,
+						Speed = NumberRange.new(0.01, 0.01),
+						Color = ColorSequence.new(GREEN),
+						ZOffset = ZOffset,
+					})
+					Emit[`{Tag}{Side}-e`] = 1
+				end
+				return { Emit = Emit, Age = 0.3 }
+			end)
+		end
+		-- beams 1.5 long and 1 wide 8 out at ZOffset -24 whose near end lies 0.2, 0.4, 0.6 and 1 studs past the view's
+		-- side (rows 1, 0, -1 and -2 studs up): which box of a beam's the client tests against the view
+		Case("zedge", function(O)
+			-- the view's half width 8 out (field of view 50 at 1644 x 1116)
+			local Edge = 8 * math.tan(math.rad(25)) * 1644 / 1116
+			for Row, Past in { 0.2, 0.4, 0.6, 1 } do
+				local A0, A1 = Pair(G, `zedge{Row}`, O + Vector3.new(Edge + Past + 0.75, 2 - Row, 8), Vector3.new(-0.75, 0, 0), Vector3.new(0.75, 0, 0))
+				Beam(G, `zedge{Row}-b`, A0, A1, { Color = ColorSequence.new(RED), ZOffset = -24, Segments = 1 })
+			end
+			return {}
+		end)
+		-- a beam (red) and a square (blue) off the view's left edge 8 out at ZOffset -24, a beam (green) and a square
+		-- (yellow) 4 studs behind the eye at ZOffset -20, and a beam (white) in view 8 out at ZOffset -24
+		Case("zoff", function(O)
+			local A0, A1 = Pair(G, "zoff-left", O + Vector3.new(-7.25, 1, 8), Vector3.new(-0.75, 0, 0), Vector3.new(0.75, 0, 0))
+			Beam(G, "zoff-left-b", A0, A1, { Color = ColorSequence.new(RED), ZOffset = -24, Segments = 1 })
+			local B0, B1 = Pair(G, "zoff-behind", O + Vector3.new(0, -1, -4), Vector3.new(-1, 0, 0), Vector3.new(1, 0, 0))
+			Beam(G, "zoff-behind-b", B0, B1, { Color = ColorSequence.new(GREEN), ZOffset = -20, Segments = 1 })
+			local C0, C1 = Pair(G, "zoff-in", O + Vector3.new(3, 1, 8), Vector3.new(-0.75, 0, 0), Vector3.new(0.75, 0, 0))
+			Beam(G, "zoff-in-b", C0, C1, { ZOffset = -24, Segments = 1 })
+			Emitter(Holder(G, "zoff-sqleft", O + Vector3.new(-7, -2, 8)), "zoff-sqleft-e", { Size = Constant(0.5), Color = ColorSequence.new(BLUE), ZOffset = -24 })
+			Emitter(Holder(G, "zoff-sqbehind", O + Vector3.new(1.5, 1.5, -4)), "zoff-sqbehind-e", { Size = Constant(0.5), Color = ColorSequence.new(YELLOW), ZOffset = -20 })
+			return { Emit = { ["zoff-sqleft-e"] = 1, ["zoff-sqbehind-e"] = 1 }, Age = 0.3 }
+		end)
+		-- strips as "zstrip" from 5 studs behind the eye to 25 out (the opaque middle from 0.7 behind to 20.7 out), the right
+		-- one crossing a wall 12 out, at ZOffset 0, -1, -3, -6 and 3: a quad's corners behind the eye
+		for _, ZOffset in { 0, -1, -3, -6, 3 } do
+			local Tag = `znear{ZOffset < 0 and "n" or "p"}{math.abs(ZOffset)}`
+			Case(Tag, function(O)
+				Block(G, `{Tag}-wall`, CFrame.new(O + Vector3.new(10, 0, 12.5)), Vector3.new(20, 30, 1), GRAY)
+				local Emit = {}
+				for Side, X in { -2.5, 2.5 } do
+					local At = Holder(G, `{Tag}{Side}`, O + Vector3.new(X, 0, 10), CFrame.Angles(0, X < 0 and -0.02 or 0.02, 0) * CFrame.Angles(math.pi / 2, 0, 0))
+					Emitter(At, `{Tag}{Side}-e`, {
+						Size = Constant(5),
+						Squash = Constant(-2),
+						Orientation = Enum.ParticleOrientation.VelocityParallel,
+						Speed = NumberRange.new(0.01, 0.01),
+						Color = ColorSequence.new(GREEN),
+						ZOffset = ZOffset,
+					})
+					Emit[`{Tag}{Side}-e`] = 1
+				end
+				return { Emit = Emit, Age = 0.3 }
+			end)
+		end
+	end
+
+	-- msort: the point a see-through MeshPart sorts by, against red squares (Size 0.5) at depths in columns 1.5 studs
+	-- apart and beams with ZOffset; the plates and meshes gray at Transparency 0.5
+	if Want("msort") then
+		local G, Case = Cases("msort", 8000, 40)
+		local AssetService = game:GetService("AssetService")
+		-- an EditableMesh of `Faces` ({ { a, b, c }, normal }, counterclockwise seen from the front)
+		local function Mesh(Faces)
+			local Editable = AssetService:CreateEditableMesh()
+			for _, Face in Faces do
+				local Normal = Editable:AddNormal(Face[2])
+				local Id = Editable:AddTriangle(Editable:AddVertex(Face[1][1]), Editable:AddVertex(Face[1][2]), Editable:AddVertex(Face[1][3]))
+				Editable:SetFaceNormals(Id, { Normal, Normal, Normal })
+			end
+			return Editable
+		end
+		-- a 16 x 3 quad at local z `Z` facing +Z
+		local function QuadFaces(Z)
+			local P = { Vector3.new(-8, -1.5, Z), Vector3.new(8, -1.5, Z), Vector3.new(8, 1.5, Z), Vector3.new(-8, 1.5, Z) }
+			return { { { P[1], P[2], P[3] }, Vector3.zAxis }, { { P[1], P[3], P[4] }, Vector3.zAxis } }
+		end
+		-- a 16 x 3 x 10 box, its faces facing out
+		local function BoxFaces()
+			local Half = Vector3.new(8, 1.5, 5)
+			local Faces = {}
+			for _, Axis in { Vector3.xAxis, Vector3.yAxis, Vector3.zAxis } do
+				local U = if Axis == Vector3.xAxis then Vector3.yAxis elseif Axis == Vector3.yAxis then Vector3.zAxis else Vector3.xAxis
+				for _, Sign in { 1, -1 } do
+					local N = Axis * Sign
+					local V = N:Cross(U)
+					local Middle = N * math.abs(N:Dot(Half))
+					local Hu, Hv = U * math.abs(U:Dot(Half)), V * math.abs(V:Dot(Half))
+					local P = { Middle - Hu - Hv, Middle + Hu - Hv, Middle + Hu + Hv, Middle - Hu + Hv }
+					table.insert(Faces, { { P[1], P[2], P[3] }, N })
+					table.insert(Faces, { { P[1], P[3], P[4] }, N })
+				end
+			end
+			return Faces
+		end
+		local Quad = Mesh(QuadFaces(0))
+		-- the quad 5 studs before the middle of its box: a speck of a triangle 10 studs behind it makes the box 10 deep
+		local AsymmetricFaces = QuadFaces(5)
+		table.insert(AsymmetricFaces, { { Vector3.new(0, 0, -5), Vector3.new(0.01, 0, -5), Vector3.new(0, 0.01, -5) }, Vector3.zAxis })
+		local Asymmetric = Mesh(AsymmetricFaces)
+		local Box = Mesh(BoxFaces())
+		local function Dress(Part, Name, CF)
+			Part.Name = Name
+			Part.Anchored = true
+			Part.CastShadow = false
+			Part.Material = Enum.Material.SmoothPlastic
+			Part.Color = GRAY
+			Part.Transparency = 0.5
+			Part.CFrame = CF
+			Part.Parent = G
+			return Part
+		end
+		-- (turned half round so a quad facing +Z in its mesh faces the camera)
+		local TURN = CFrame.Angles(0, math.pi, 0)
+		-- red squares at depths `Depths`, in columns 1.5 studs apart
+		local function Squares(Tag, O, Depths)
+			local Emit = {}
+			for Column, Depth in Depths do
+				local At = Holder(G, `{Tag}{Column}`, O + Vector3.new((Column - (#Depths + 1) / 2) * 1.5, 0, Depth))
+				Emitter(At, `{Tag}{Column}-e`, { Size = Constant(0.5), Color = ColorSequence.new(RED) })
+				Emit[`{Tag}{Column}-e`] = 1
+			end
+			return { Emit = Emit, Age = 0.3 }
+		end
+		local NEAR = { 19.95, 20.05, 20.08, 20.12, 20.15, 20.3 }
+		local FAR = { 20.05, 20.15, 21, 22.5, 24.95, 25.05, 25.15, 26 }
+		-- a Part plate, a quad MeshPart and the quad with its pivot 10 studs behind it, 20 out
+		Case("pquad", function(O)
+			Block(G, "pquad-plate", CFrame.new(O + Vector3.new(0, 0, 20)), Vector3.new(16, 3, 0.05), GRAY, nil, 0.5)
+			return Squares("pquad", O, NEAR)
+		end)
+		Case("mquad", function(O)
+			Dress(AssetService:CreateMeshPartAsync(Content.fromObject(Quad)), "mquad-plate", CFrame.new(O + Vector3.new(0, 0, 20)) * TURN)
+			return Squares("mquad", O, NEAR)
+		end)
+		Case("mpivot", function(O)
+			local Part = Dress(AssetService:CreateMeshPartAsync(Content.fromObject(Quad)), "mpivot-plate", CFrame.new(O + Vector3.new(0, 0, 20)) * TURN)
+			Part.PivotOffset = CFrame.new(0, 0, -10)
+			return Squares("mpivot", O, NEAR)
+		end)
+		-- a closed box MeshPart 20 to 30 out, squares about its middle, seen from both ends
+		local BoxAt, BoxEmits = Case("mbox", function(O)
+			Block(G, "mbox-backdrop2", CFrame.new(O + Vector3.new(0, 0, -70)), Vector3.new(400, 300, 1), Color3.new(0, 0, 0))
+			Dress(AssetService:CreateMeshPartAsync(Content.fromObject(Box)), "mbox-box", CFrame.new(O + Vector3.new(0, 0, 25)))
+			return Squares("mbox", O, { 24.7, 24.85, 24.88, 24.92, 24.95, 25.05, 25.08, 25.12, 25.15, 25.3 })
+		end)
+		View("msort", "mbox-rev", BoxAt + Vector3.new(0, 0, 50), BoxAt + Vector3.new(0, 0, 40), 40, "flat", BoxEmits)
+		-- a MeshPart whose quad, 20 out, lies 5 studs before the middle of its 10-deep box, and a SpecialMesh brick moved 5
+		-- studs nearer than its part by its Offset, its plate 15 out: squares from just behind the quad to past the middle
+		Case("masym", function(O)
+			Dress(AssetService:CreateMeshPartAsync(Content.fromObject(Asymmetric)), "masym-plate", CFrame.new(O + Vector3.new(0, 0, 25)) * TURN)
+			return Squares("masym", O, FAR)
+		end)
+		Case("mspecial", function(O)
+			local Part = Block(G, "mspecial-plate", CFrame.new(O + Vector3.new(0, 0, 20)), Vector3.new(16, 3, 0.2), GRAY, nil, 0.5)
+			local Special = Instance.new("SpecialMesh")
+			Special.MeshType = Enum.MeshType.Brick
+			Special.Offset = Vector3.new(0, 0, -5)
+			Special.Parent = Part
+			local Depths = {}
+			for Index, Depth in FAR do
+				Depths[Index] = Depth - 5
+			end
+			return Squares("mspecial", O, Depths)
+		end)
+		-- the brick moved 5 studs further than its part instead, its plate 25 out: squares about the part's middle and
+		-- about the plate
+		Case("mspecialb", function(O)
+			local Part = Block(G, "mspecialb-plate", CFrame.new(O + Vector3.new(0, 0, 20)), Vector3.new(16, 3, 0.2), GRAY, nil, 0.5)
+			local Special = Instance.new("SpecialMesh")
+			Special.MeshType = Enum.MeshType.Brick
+			Special.Offset = Vector3.new(0, 0, 5)
+			Special.Parent = Part
+			return Squares("mspecialb", O, { 19.95, 20.05, 20.15, 24.95, 25.05, 25.15 })
+		end)
+		-- solid red beams across the look, behind the quad MeshPart (20.5 out, top row) at ZOffset 0.3 to 1 and before it
+		-- (19.5 out, bottom row) at ZOffset -0.3 to -1.2
+		Case("mbeam", function(O)
+			Dress(AssetService:CreateMeshPartAsync(Content.fromObject(Quad)), "mbeam-plate", CFrame.new(O + Vector3.new(0, 0, 20)) * TURN)
+			for Row, Spec in { { 20.5, 0.75, { 0.3, 0.35, 0.45, 0.55, 0.7, 1 } }, { 19.5, -0.75, { -0.3, -0.45, -0.55, -0.65, -0.8, -1.2 } } } do
+				for Column, ZOffset in Spec[3] do
+					local A0, A1 = Pair(G, `mbeam{Row}{Column}`, O + Vector3.new((Column - 3.5) * 2.2, Spec[2], Spec[1]), Vector3.new(-0.5, 0, 0), Vector3.new(0.5, 0, 0))
+					Beam(G, `mbeam{Row}{Column}-b`, A0, A1, { Color = ColorSequence.new(RED), ZOffset = ZOffset, Segments = 1 })
+				end
+			end
+			return {}
+		end)
+	end
+
+	-- cull3: an emitter's two squares and a beam reaching off the view, behind blocks, at ZOffset 10
+	if Want("cull3") then
+		local G, Case = Cases("cull3", 9000, 50)
+		local function Wall(Name, O, Wide)
+			if Wide then
+				-- from 5 studs left of the view's axis to well past the view's right edge
+				return Block(G, Name, CFrame.new(O + Vector3.new(20, 0, 30)), Vector3.new(50, 10, 1), GRAY)
+			end
+			return Block(G, Name, CFrame.new(O + Vector3.new(0, 0, 30)), Vector3.new(10, 10, 1), GRAY)
+		end
+		-- (tag, wide wall, where the second square is emitted from, relative to the first; none: one square)
+		for _, Spec in { { "two", false, { 9, 0, 0 } }, { "twohid", false, { 2, 0, 0 } }, { "sqhidwide", true }, { "twooff", true, { 40, 0, 0 } } } do
+			local Tag = Spec[1]
+			Case(Tag, function(O)
+				Wall(`{Tag}-wall`, O, Spec[2])
+				Emitter(Holder(G, `{Tag}-holder`, O + Vector3.new(0, 0, 36)), `{Tag}-e`, { Size = Constant(1.5), Color = ColorSequence.new(GREEN), ZOffset = 10 })
+				return { Emit = { [`{Tag}-e`] = 1 }, Age = 0.3, Then = Spec[3] and { Mover = `{Tag}-holder`, By = Spec[3], Emit = { [`{Tag}-e`] = 1 } } }
+			end)
+		end
+		-- a beam behind the wide block, in view and reaching past the view's right edge
+		for _, Spec in { { "beamhidwide", 3 }, { "beamoff", 40 } } do
+			local Tag = Spec[1]
+			Case(Tag, function(O)
+				Wall(`{Tag}-wall`, O, true)
+				local A0, A1 = Pair(G, `{Tag}-beam`, O + Vector3.new(0, 2, 36), Vector3.new(-3, 0, 0), Vector3.new(Spec[2], 0, 0))
+				Beam(G, `{Tag}-b`, A0, A1, { Color = ColorSequence.new(RED), ZOffset = 10, Segments = 10 })
+				return {}
+			end)
+		end
 	end
 
 	Root.Parent = workspace
