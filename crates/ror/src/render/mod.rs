@@ -27,6 +27,8 @@ pub struct ClipKept {
 	reported_parts: Mutex<std::collections::HashSet<u64, foldhash::fast::RandomState>>,
 	/// Per-ViewportFrame clip state so animated ViewportFrame worlds reuse their own prepared parts
 	worlds: Mutex<HashMap<String, Arc<ClipKept>>>,
+	/// The pipelines made on the device when a frame last looked ([`Renderer::save_clip_pipelines`])
+	pipelines_seen: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -42,6 +44,7 @@ impl ClipKept {
 			stand_ins: Default::default(),
 			reported_parts: Mutex::default(),
 			worlds: Mutex::default(),
+			pipelines_seen: Default::default(),
 		}
 	}
 }
@@ -3356,8 +3359,17 @@ impl Renderer {
 		}
 		drop(admission);
 		// the driver's compiles of the pipelines these views were the first to draw with, for the next process
-		// (render::gpu), and what compiling them left free on this thread back to the system
-		if self.gpu.save_pipeline_cache() {
+		// (render::gpu), and what compiling them left free on this thread back to the system: a clip's frame
+		// leaves the cache to its clip's end (Renderer::save_clip_pipelines), the driver copying its whole
+		// cache out each time (45 ms a time on a clip whose first frames each made some)
+		let made = match kept {
+			Some((clip, _)) => {
+				let made = self.gpu.pipelines_made.load(std::sync::atomic::Ordering::Acquire);
+				clip.pipelines_seen.swap(made, std::sync::atomic::Ordering::AcqRel) != made
+			}
+			None => self.gpu.save_pipeline_cache(),
+		};
+		if made {
 			crate::release_thread_memory();
 		}
 		if std::env::var_os("ROR_PROFILE").is_some() {
@@ -4881,6 +4893,13 @@ impl Renderer {
 		}
 		let frame = table.map(|context| prepared::FramePieces { context, flags, reusable, had_failures, instances, drawn, offsets });
 		Ok((prepared, moving, frame, remembered, offline_fallback, all_stable, skipped_missing))
+	}
+
+	/// The pipeline cache to disk at a clip's end, its frames having left it ([`ClipKept`]).
+	pub fn save_clip_pipelines(&self) {
+		if self.gpu.save_pipeline_cache() {
+			crate::release_thread_memory();
+		}
 	}
 
 	/// Monotonic count of offline-view misses and isolated fallbacks across the preparation caches.
@@ -10595,6 +10614,31 @@ mod pipeline_tests {
 		renderer.render(&scene_of(0.5), &views).unwrap();
 		assert!(renderer.pipelines.is_made(Key::Transparent(samples, false)) || renderer.pipelines.is_made(Key::Transparent(samples, true)), "{:?}", renderer.pipelines.made_keys());
 		assert!(made() > count);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+	/// A clip's frames leave the pipelines they made to the clip's end: the driver's cache is asked for once,
+	/// at [`Renderer::save_clip_pipelines`], not after each frame that made one.
+	#[test]
+	fn a_clips_frames_leave_the_pipeline_cache_to_its_end() {
+		let state = std::env::temp_dir().join(format!("ror-clip-pipelines-test-{}", std::process::id()));
+		let gpu = Arc::new(Gpu::new().expect("a GPU (or the software adapter)"));
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu.clone(), assets).expect("a renderer");
+		let made = || gpu.pipelines_made.load(std::sync::atomic::Ordering::Acquire);
+		let mut model = crate::scene::build::ModelBuilder::new("Plate");
+		model.part(&crate::scene::build::PartSpec { name: "Plate".into(), size: glam::Vec3::new(8.0, 1.0, 8.0), ..Default::default() });
+		let scene = crate::scene::extract::extract(&model.into_document());
+		let request = ViewRequest { width: 160, height: 90, camera: CameraSpec::LookAt { eye: [12.0, 10.0, -12.0], target: [0.0; 3], fov: 70.0 }, ..Default::default() };
+		let clip = ClipKept::new();
+		for _ in 0..2 {
+			let sky = renderer.prepare_environment(&scene);
+			let (mut views, mut stats) = renderer.submit_frame(&scene, std::slice::from_ref(&request), sky, None, Default::default(), None, Some((&clip, false))).unwrap();
+			views.pop().unwrap().finish(&mut stats).unwrap();
+		}
+		assert!(made() > 0, "the frames made the pipelines they draw with");
+		assert_eq!(clip.pipelines_seen.load(std::sync::atomic::Ordering::Acquire), made(), "the frames saw what was made");
+		renderer.save_clip_pipelines();
+		assert!(!gpu.save_pipeline_cache(), "the clip's end asked the driver's cache for its frames' pipelines");
 		let _ = std::fs::remove_dir_all(&state);
 	}
 }

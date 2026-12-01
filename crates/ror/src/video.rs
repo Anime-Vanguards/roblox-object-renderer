@@ -3037,6 +3037,8 @@ fn run_admitted(
 			Ok(())
 		})();
 		drawn_at = Some(Instant::now());
+		// what the frames made of the pipeline cache, while the encoder finishes
+		renderer.save_clip_pipelines();
 		// the producer, the encoder and the lints end once their channels close
 		drop(scene_receiver);
 		drop(frame_sender);
