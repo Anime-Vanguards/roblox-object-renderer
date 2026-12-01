@@ -153,12 +153,15 @@ pub fn triangles(trail: &Trail, eye: Vec3, out: &mut Vec<BeamVertex>) -> Option<
 			(next - previous).normalize_or(Vec3::X)
 		};
 		let across = (point.position0 - point.position1) * 0.5;
-		// FaceCamera: the attachments' distance across the view; else between the attachments
+		// FaceCamera: the attachments' distance across the view; else between the attachments.
+		// WidthScale narrows a trail but never widens it: a Roblox client draws 1.5, 2 and 4 as 1, a
+		// FaceCamera trail too, and a ramp from 0 to 4 reaches full width where it passes 1 (clamped
+		// after the sequence is read, not per keypoint: a 0.747 client's trails at 0.5-4 and a 0-4 ramp)
 		let half = if trail.face_camera {
 			(eye - center).cross(tangent).normalize_or(across.normalize_or(Vec3::Y)) * across.length()
 		} else {
 			across
-		} * width_scale.max(0.0);
+		} * width_scale.clamp(0.0, 1.0);
 		let normal = tangent.cross(half).normalize_or(Vec3::Y);
 		// the image runs from the head towards the tail (trail-texture: the arrow pointer's tiles)
 		let u = match trail.texture_mode {
@@ -228,5 +231,28 @@ mod tests {
 		assert_eq!(vertices.len(), 12);
 		let ys: Vec<f32> = vertices.iter().map(|vertex| vertex.position[1]).collect();
 		assert!(ys.iter().all(|y| (y.abs() - 0.5).abs() < 1e-5), "{ys:?}");
+	}
+
+	/// WidthScale above 1 draws the attachments' own width (a client's trails at 1.5, 2 and 4 alike);
+	/// a ramp past 1 holds full width from where it passes 1
+	#[test]
+	fn width_scale_never_widens_a_trail() {
+		let point = |time: f32, x: f32| TrailPoint { time, position0: Vec3::new(x, 0.5, 0.0), position1: Vec3::new(x, -0.5, 0.0), starts_strip: time == 0.0 };
+		let mut wide = trail(vec![point(0.0, 0.0), point(0.5, 4.0), point(1.0, 8.0)]);
+		wide.width_scale = vec![(0.0, 4.0, 0.0), (1.0, 4.0, 0.0)];
+		wide.lifetime = 2.0;
+		let mut vertices = Vec::new();
+		assert!(triangles(&wide, Vec3::new(0.0, 0.0, -20.0), &mut vertices).is_some());
+		assert!(vertices.iter().all(|vertex| (vertex.position[1].abs() - 0.5).abs() < 1e-5));
+		// 0 at the head to 4 at the end of life: the point 0.5 s old (life 0.25) is at full width, the
+		// head at none
+		let mut ramp = wide.clone();
+		ramp.width_scale = vec![(0.0, 0.0, 0.0), (1.0, 4.0, 0.0)];
+		vertices.clear();
+		assert!(triangles(&ramp, Vec3::new(0.0, 0.0, -20.0), &mut vertices).is_some());
+		let half_at = |x: f32| vertices.iter().filter(|vertex| (vertex.position[0] - x).abs() < 1e-4).map(|vertex| vertex.position[1].abs()).fold(0.0f32, f32::max);
+		assert!(half_at(8.0) < 1e-5);
+		assert!((half_at(4.0) - 0.5).abs() < 1e-5);
+		assert!((half_at(0.0) - 0.5).abs() < 1e-5);
 	}
 }
