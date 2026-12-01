@@ -249,7 +249,7 @@ impl Renderer {
 	/// How `request` draws `prepared` (as render_view does: its camera, frustum, size and samples).
 	pub(super) fn residency_plan<'a>(&self, scene: &Scene, prepared: &'a Prepared, request: &ViewRequest) -> ViewPlan<'a> {
 		let supersample = request.supersample.clamp(1, 4);
-		let samples = super::view_samples(request);
+		let samples = super::view_samples(request, self.two_samples);
 		let (width, height) = (request.width.max(1), request.height.max(1));
 		let render = (width * supersample, height * supersample);
 		let camera = request.camera.place(prepared.bounds, width, height);

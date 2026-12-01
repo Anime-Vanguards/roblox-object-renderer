@@ -220,13 +220,13 @@ fn the_voxel_sun_reads_six_studs_out_within_the_focus_chunks() {
 	assert!((beside - open).abs() < 1.5, "2 studs past the 4-stud block: {beside} against {open} unshadowed");
 }
 
-/// Anti-aliasing by level: none at 1-16, 4 samples from 17 (the client's 2 at 17: ror has no 2-sample passes), as
-/// `msaa` asks no more.
+/// Anti-aliasing by level: none at 1-16, 2 samples at 17 (4 on a device without 2), 4 from 18, as `msaa` asks no more.
 #[test]
 fn a_level_draws_its_samples() {
-	let at = |quality: Option<u32>, msaa: u32| view_samples(&ViewRequest { quality, msaa, ..Default::default() });
-	assert_eq!([None, Some(21), Some(18), Some(17), Some(16), Some(1)].map(|quality| at(quality, 4)), [4, 4, 4, 4, 1, 1]);
-	assert_eq!(at(Some(21), 1), 1);
+	let at = |quality: Option<u32>, msaa: u32, two: bool| view_samples(&ViewRequest { quality, msaa, ..Default::default() }, two);
+	assert_eq!([None, Some(21), Some(18), Some(17), Some(16), Some(1)].map(|quality| at(quality, 4, true)), [4, 4, 4, 2, 1, 1]);
+	assert_eq!(at(Some(17), 4, false), 4);
+	assert_eq!((at(Some(21), 1, true), at(Some(17), 1, true)), (1, 1));
 }
 
 /// The glow by level, as a Roblox client's frames show it (fixtures/quality-levels.luau `glow`, levels 3, 5, 6, 8, 11 and
@@ -272,6 +272,36 @@ fn the_glow_below_level_12_starts_at_an_eighth() {
 	assert!(under <= dark + 1.0, "the grey square is under the built-in threshold: {under} against {dark}");
 	let lit = halo(&with(grey.clone(), 1.0, 0.8), Some(8), true);
 	assert!(lit > dark + 10.0, "a BloomEffect of Threshold 0.8 lights the grey square's halo: {lit}");
+}
+
+/// Anti-aliasing at level 17 takes 2 samples a pixel, as a Roblox client's frames do (`edges`: a white plate turned 7
+/// degrees, its edge's pixels only none, half or all of it), 4 from 18, none at 16; on a device without 2 samples 17 draws 4.
+#[test]
+fn level_17_draws_two_samples() {
+	let views = Views::new();
+	let mut model = ModelBuilder::new("Edges");
+	model.part(&PartSpec { name: "Plate".into(), cframe: Affine3A::from_rotation_y(7f32.to_radians()), size: Vec3::new(10.0, 1.0, 10.0), color: [255; 3], material: 272, ..Default::default() });
+	let mut scene = crate::scene::extract::extract(&model.into_document());
+	let environment = &mut scene.environment;
+	(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale, environment.brightness) = (Vec3::ONE, Vec3::ZERO, 0.0, 0.0, 0.0);
+	environment.sky = Some(views.sky([0, 0, 0]));
+	let shades = |quality: u32| {
+		let request = ViewRequest { width: 96, height: 96, camera: CameraSpec::LookAt { eye: [0.0, 40.0, 0.01], target: [0.0; 3], fov: 20.0 }, background: Background::Color([0.0; 3]), bloom: false, quality: Some(quality), ..Default::default() };
+		let (images, _) = views.renderer.render(&scene, &[request]).unwrap();
+		// the plate's own level aside: what its edges' pixels take between it and the black
+		let plate = images[0].rgba.chunks(4).map(|pixel| pixel[0]).max().unwrap_or(0);
+		let mut levels: Vec<u8> = images[0].rgba.chunks(4).map(|pixel| pixel[0]).filter(|&level| level > 2 && level + 3 < plate).collect();
+		levels.sort_unstable();
+		levels.dedup_by(|a, b| a.abs_diff(*b) <= 2);
+		levels.len()
+	};
+	assert_eq!(shades(16), 0, "no anti-aliasing at 16");
+	assert!(shades(18) >= 3, "4 samples at 18");
+	if views.renderer.two_samples {
+		assert_eq!(shades(17), 1, "2 samples at 17: one shade between");
+	} else {
+		assert_eq!(shades(17), shades(18));
+	}
 }
 
 /// A client culls round Camera.Focus as well as round the camera, by the same distance (E16): at level 1 (500 studs) a cube

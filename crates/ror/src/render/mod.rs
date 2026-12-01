@@ -903,10 +903,16 @@ fn view_focus(spec: &CameraSpec, camera: &camera::Camera, bounds: Option<(Vec3, 
 }
 
 /// The samples a view draws with: 4 with `msaa` 4 or more, else 1, and none past its graphics quality level's
-/// anti-aliasing (crate::quality::Quality::msaa: none at levels 1-16, 2 samples at 17, which draws 4 here, 4 from 18)
-pub(crate) fn view_samples(request: &ViewRequest) -> u32 {
+/// anti-aliasing (crate::quality::Quality::msaa: none at levels 1-16, 2 samples at 17 where the device draws them
+/// (`two`, else 4), 4 from 18)
+pub(crate) fn view_samples(request: &ViewRequest, two: bool) -> u32 {
 	let level = request.quality.map_or(4, |level| crate::quality::Quality::new(level, false, true).msaa);
-	if request.msaa >= 4 && level > 1 { 4 } else { 1 }
+	match level {
+		_ if request.msaa < 4 => 1,
+		2 if two => 2,
+		1 => 1,
+		_ => 4,
+	}
 }
 
 /// The sun's cascades at `quality` for a camera whose spheres reach the scene's bounds.
@@ -1746,6 +1752,9 @@ pub struct RendererInner {
 	/// Whether clips keep their ambient occlusion between frames: on an adapter that draws on a GPU
 	/// ([`ao::keeps`]; a test sets it to draw either way)
 	pub(crate) ao_keeps: std::sync::atomic::AtomicBool,
+	/// Whether the device draws 2 samples a pixel into the colour and depth targets (graphics quality level 17's
+	/// anti-aliasing, [`view_samples`]): an adapter's own, as 8 is; WebGPU promises 1 and 4
+	two_samples: bool,
 	preparations: prepared::Preparations,
 	shadows: shadow_reuse::Shadows,
 	nv12: std::sync::OnceLock<nv12::Conversion>,
@@ -2808,6 +2817,8 @@ impl Renderer {
 		}
 		let reuse = reuse::Reuse::for_adapter(gpu.adapter_info.device_type);
 		let ao_keeps = ao::keeps(gpu.adapter_info.device_type).into();
+		let two_samples = gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+			&& [HDR_FORMAT, DEPTH_FORMAT].iter().all(|format| gpu.adapter.get_texture_format_features(*format).flags.sample_count_supported(2));
 		Ok(Self {
 			gpu,
 			assets,
@@ -2840,6 +2851,7 @@ impl Renderer {
 				effect_bindings: Default::default(),
 				reuse,
 				ao_keeps,
+				two_samples,
 				preparations: prepared::Preparations::new(cache_budget("PREPARED", 256)),
 				// a view's sun atlas is 84 MB (4096 x 1280 moments of four floats): under 128 MB a still
 				// camera's frames draw the sun's shadows once (at 64 MB none was ever kept)
@@ -3054,7 +3066,7 @@ impl Renderer {
 		let mut sets: Vec<crate::budget::TargetSet> = Vec::new();
 		for view in views {
 			let supersample = view.supersample.clamp(1, 4);
-			let samples = view_samples(view);
+			let samples = view_samples(view, self.two_samples);
 			let (width, height) = (view.width.max(1), view.height.max(1));
 			let key = (width * supersample, height * supersample, samples);
 			if sets.iter().any(|set| set.key == key) {
@@ -6505,7 +6517,7 @@ impl Renderer {
 		// shadow maps to keep, kept once the frame is submitted (shadow_reuse: published read-only)
 		let mut publish: Vec<PendingShadows> = Vec::new();
 		let supersample = request.supersample.clamp(1, 4);
-		let samples = view_samples(request);
+		let samples = view_samples(request, self.two_samples);
 		let (width, height) = (request.width.max(1), request.height.max(1));
 		let (render_width, render_height) = (width * supersample, height * supersample);
 		let limit = device.limits().max_texture_dimension_2d;
@@ -11368,7 +11380,7 @@ mod pipeline_tests {
 			crate::scene::extract::extract(&model.into_document())
 		};
 		let views = [ViewRequest { width: 320, height: 180, camera: CameraSpec::LookAt { eye: [12.0, 10.0, -12.0], target: [0.0; 3], fov: 70.0 }, ..Default::default() }];
-		let samples = view_samples(&views[0]);
+		let samples = view_samples(&views[0], renderer.two_samples);
 		let (first, _) = renderer.render(&scene_of(0.0), &views).unwrap();
 		let keys = renderer.pipelines.made_keys();
 		for key in [Key::Opaque(samples, false), Key::Sky(samples), Key::Resolve] {

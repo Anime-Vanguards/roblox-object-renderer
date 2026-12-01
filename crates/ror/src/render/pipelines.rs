@@ -137,7 +137,7 @@ pub enum Key {
 
 impl Key {
 	/// How many there are ([`Key::index`]).
-	const COUNT: usize = 62;
+	const COUNT: usize = 75;
 
 	/// With a sample count the pipelines are made for: one [`SAMPLE_COUNTS`] lacks draws with the
 	/// first's.
@@ -158,6 +158,11 @@ impl Key {
 	/// Its place among the pipelines kept (a [`Key::listed`] one's).
 	fn index(self) -> usize {
 		let sample = |samples: u32| SAMPLE_COUNTS.iter().position(|&count| count == samples).unwrap_or(0);
+		// 1 and 4 samples where they always were, 2 (graphics quality level 17) after the rest
+		let family = |first: usize, two: usize, samples: u32, flag: bool| match sample(samples) {
+			2 => two + flag as usize,
+			index => first + index * 2 + flag as usize,
+		};
 		match self {
 			Key::Shadow => 0,
 			Key::LightShadow => 1,
@@ -181,13 +186,16 @@ impl Key {
 			Key::AoPrepassSamples(double_sided) => 24 + double_sided as usize,
 			Key::AoPrepassCoverageSamples(double_sided) => 26 + double_sided as usize,
 			Key::OpaqueShare(multisampled) => 28 + multisampled as usize,
-			Key::Opaque(samples, double_sided) => 30 + sample(samples) * 2 + double_sided as usize,
-			Key::Transparent(samples, double_sided) => 34 + sample(samples) * 2 + double_sided as usize,
-			Key::Glass(samples, double_sided) => 38 + sample(samples) * 2 + double_sided as usize,
-			Key::CutoutDepth(samples, double_sided) => 42 + sample(samples) * 2 + double_sided as usize,
-			Key::Coverage(samples, double_sided) => 46 + sample(samples) * 2 + double_sided as usize,
-			Key::Decal(samples, bind_pose) => 50 + sample(samples) * 2 + bind_pose as usize,
-			Key::Sky(samples) => 54 + sample(samples),
+			Key::Opaque(samples, double_sided) => family(30, 62, samples, double_sided),
+			Key::Transparent(samples, double_sided) => family(34, 64, samples, double_sided),
+			Key::Glass(samples, double_sided) => family(38, 66, samples, double_sided),
+			Key::CutoutDepth(samples, double_sided) => family(42, 68, samples, double_sided),
+			Key::Coverage(samples, double_sided) => family(46, 70, samples, double_sided),
+			Key::Decal(samples, bind_pose) => family(50, 72, samples, bind_pose),
+			Key::Sky(samples) => match sample(samples) {
+				2 => 74,
+				index => 54 + index,
+			},
 			Key::AoHalf => 56,
 			Key::SurfaceShadowRows => 57,
 			Key::SurfaceShadowCols => 58,
@@ -389,11 +397,13 @@ pub struct Pipelines {
 	clouds: OnceLock<[wgpu::RenderPipeline; 2]>,
 	/// Residency's pipelines per sample count (`SAMPLE_COUNTS`), made the first time a view reads levels:
 	/// surfaces, decals, decals on posed skinned meshes (`fs_residency`, `fs_residency_decal`)
-	residency: [OnceLock<[wgpu::RenderPipeline; 3]>; 2],
+	residency: [OnceLock<[wgpu::RenderPipeline; 3]>; SAMPLE_COUNTS.len()],
 }
 
-// WebGPU guarantees 1 and 4 for every render format; 8 is adapter-specific
-pub const SAMPLE_COUNTS: [u32; 2] = [1, 4];
+// WebGPU guarantees 1 and 4 for every render format; 2 (a client's anti-aliasing at graphics quality level 17,
+// crate::quality::Quality::msaa) and 8 are adapter-specific: a view draws 2 only where the device has them for its
+// targets (render::two_samples)
+pub const SAMPLE_COUNTS: [u32; 3] = [1, 4, 2];
 
 fn texture_entry(binding: u32, view_dimension: wgpu::TextureViewDimension, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
 	wgpu::BindGroupLayoutEntry {

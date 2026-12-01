@@ -69,7 +69,7 @@ pub struct Quality {
 	pub bloom_effect: bool,
 	/// Ambient occlusion (from 20).
 	pub ambient_occlusion: bool,
-	/// Anti-aliasing samples: 1 at levels 1-16, 2 at 17, 4 from 18 (17 draws 4: render::view_samples).
+	/// Anti-aliasing samples: 1 at levels 1-16, 2 at 17, 4 from 18 (render::view_samples: 17 draws 4 on a device without 2).
 	pub msaa: u32,
 	/// Glass refracts what is behind it (from 16; plain blending below; mesh.wgsl `fs_glass`).
 	pub glass_refraction: bool,
