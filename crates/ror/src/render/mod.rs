@@ -856,32 +856,20 @@ fn quality_shading(quality: &crate::quality::Quality) -> [f32; 4] {
 	[finite(quality.shading_radius * 0.75), finite(quality.shading_radius * 1.25), finite(quality.lit_radius), shading_terms() as f32]
 }
 
-/// The cells a Roblox client groups parts into by their middles, whose joint box decides how they take the sun near the
-/// focus (crate::quality::Quality::back_light_radius; the `cluster` station: a ball's far side follows a part of any
-/// material, transparency or kind 68 studs off in its 128 x 64 x 128-stud cell, not one across X = 128 or Y = 64, and a
-/// bar whose middle is in the cell while it reaches past it)
-const SUN_CLUSTER_CELL: Vec3 = Vec3::new(128.0, 64.0, 128.0);
-
 /// Each instance's cluster box (`InstanceData::cluster_low`, `cluster_high`; mesh.wgsl `near_sun`): the box round every
-/// part's box whose middle shares its part's cell ([`SUN_CLUSTER_CELL`]); decals take their part's. A box that is not
-/// finite stands alone, as wide as the world (always near the focus).
+/// part's box whose middle shares its part's cell ([`culling::cluster_boxes`]); decals take their part's. A box that is
+/// not finite stands alone, as wide as the world (always near the focus).
 fn cluster_boxes(instances: &mut [InstanceData]) {
-	let boxes: Vec<Option<(glam::IVec3, Vec3, Vec3)>> = instances
+	let parts: Vec<(Vec3, Vec3, Vec3)> = instances
 		.iter()
 		.map(|instance| {
 			let part = Mat4::from_cols_array_2d(&instance.part_inverse).inverse();
 			let centre = part.w_axis.truncate();
 			let half = (part.x_axis.truncate().abs() + part.y_axis.truncate().abs() + part.z_axis.truncate().abs()) * 0.5;
-			(centre.is_finite() && half.is_finite()).then(|| ((centre / SUN_CLUSTER_CELL).floor().as_ivec3(), centre - half, centre + half))
+			(centre, centre - half, centre + half)
 		})
 		.collect();
-	let mut clusters: std::collections::HashMap<glam::IVec3, (Vec3, Vec3)> = std::collections::HashMap::new();
-	for &(cell, low, high) in boxes.iter().flatten() {
-		let cluster = clusters.entry(cell).or_insert((low, high));
-		*cluster = (cluster.0.min(low), cluster.1.max(high));
-	}
-	for (instance, part) in instances.iter_mut().zip(&boxes) {
-		let (low, high) = part.map_or((Vec3::splat(-1e30), Vec3::splat(1e30)), |(cell, ..)| clusters[&cell]);
+	for (instance, (low, high)) in instances.iter_mut().zip(culling::cluster_boxes(&parts)) {
 		instance.cluster_low = [low.x, low.y, low.z, 0.0];
 		instance.cluster_high = [high.x, high.y, high.z, 0.0];
 	}
@@ -3390,7 +3378,8 @@ impl Renderer {
 			let client = view.quality.filter(|_| view.lod.is_none()).map(|_| view_quality(view, &scene.environment));
 			let lod = view.lod.or(client.map(|quality| crate::lod::Lod { quality: quality.level, cull: true })).map(|lod| {
 				let camera = view.camera.place(prepared.bounds, view.width.max(1), view.height.max(1));
-				let (geometry, report) = levels::for_view(scene, &prepared.geometry, &camera, lod, client.as_ref());
+				let focus = view_focus(&view.camera, &camera, prepared.bounds);
+				let (geometry, report) = levels::for_view(scene, &prepared.geometry, &camera, focus, lod, client.as_ref());
 				if let Some(geometry) = geometry {
 					prepared.casters = Some(std::mem::replace(&mut prepared.geometry, Arc::new(geometry)));
 				}

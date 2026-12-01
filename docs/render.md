@@ -73,7 +73,7 @@ By default every view draws what a Roblox client draws at its highest graphics q
 - the high-quality shading only within the level's distance of the camera (from level 7: 55 studs, 142 at 9, 310 at 12, 547 at 15, 756 at 17, everywhere from 18), fading over a quarter of that distance each way: past it metals and `Foil` reflect no sky and are drawn as any surface, nothing shows the sky's specular, and normal maps lie flat;
 - the built-in glow round bright surfaces in three strengths (levels 1-5, 6-11, 12 and up, the lower two weaker and weighing a source's luminance), and no `BloomEffect` below level 12;
 - ambient occlusion from level 20; no anti-aliasing below level 17 (4 samples from 17, where a client takes 2); `SunRaysEffect` and `DepthOfFieldEffect` from level 16; `BlurEffect` at every level;
-- without `--lod`: each `MeshPart` at its level of detail, as `--lod` draws it, and none of the parts the client's view distance and size cull at that level leave out (490 studs at level 1, 1,600 at 4 to 12, 10,000 at 17). `summary.json`'s `lod` says `"client": true`. With `--lod roblox:N` the cull is Studio's edit quality's instead.
+- without `--lod`: each `MeshPart` at its level of detail, as `--lod` draws it, and none of the parts the client's view distance and size cull at that level leave out (500 studs at level 1, 1,600 at 4 to 12, 10,000 at 17, 100,000 from 18), from the camera and from the view's focus (what a look-at or orbit camera looks at, else the camera). `summary.json`'s `lod` says `"client": true`. With `--lod roblox:N` the cull is Studio's edit quality's instead.
 
 Level 21 with `--quality 21` differs from the default only in the levels of detail and the cull.
 This build's Terrain Clouds draw one look at every level.

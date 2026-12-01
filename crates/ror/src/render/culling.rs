@@ -1,6 +1,32 @@
-//! Conservative clip-volume tests against the bounds of the vertices actually drawn.
+//! Conservative clip-volume tests against the bounds of the vertices actually drawn, and the clusters a Roblox
+//! client groups parts into.
 
-use glam::{Affine3A, Mat4, Vec2, Vec3, Vec4};
+use glam::{Affine3A, IVec3, Mat4, Vec2, Vec3, Vec4};
+
+/// The cells a Roblox client groups parts into by their middles: a cluster is the parts whose middles share a 128 x 64
+/// x 128-stud cell of the world, by the box round them all. That box decides how its parts take the sun near the focus
+/// (crate::quality::Quality::back_light_radius; the `cluster` station: a ball's far side follows a part of any
+/// material, transparency or kind 68 studs off in its 128 x 64 x 128-stud cell, not one across X = 128 or Y = 64, and a
+/// bar whose middle is in the cell while it reaches past it) and whether they are drawn at all past the view distance
+/// from Camera.Focus (crate::quality::Quality::near_focus: rows of touching cubes run past it draw while their cell's
+/// box is within it, 36 of 36 measured).
+pub(super) const CLUSTER_CELL: Vec3 = Vec3::new(128.0, 64.0, 128.0);
+
+/// Each part's cluster box, from the parts' middles and boxes (`(middle, low, high)`, in order): the box round the box of
+/// every part whose middle shares its cell ([`CLUSTER_CELL`]). A part whose middle or box is not finite stands alone, as
+/// wide as the world.
+pub(super) fn cluster_boxes(parts: &[(Vec3, Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
+	let cells: Vec<Option<IVec3>> =
+		parts.iter().map(|&(middle, low, high)| (middle.is_finite() && low.is_finite() && high.is_finite()).then(|| (middle / CLUSTER_CELL).floor().as_ivec3())).collect();
+	let mut clusters: std::collections::HashMap<IVec3, (Vec3, Vec3)> = std::collections::HashMap::new();
+	for (&cell, &(_, low, high)) in cells.iter().zip(parts) {
+		if let Some(cell) = cell {
+			let cluster = clusters.entry(cell).or_insert((low, high));
+			*cluster = (cluster.0.min(low), cluster.1.max(high));
+		}
+	}
+	cells.iter().map(|cell| cell.map_or((Vec3::splat(-1e30), Vec3::splat(1e30)), |cell| clusters[&cell])).collect()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Bounds {
@@ -90,6 +116,39 @@ mod tests {
 			assert!(clip.cmpge(least).all() && clip.cmple(most).all(), "{clip} within {least} .. {most}");
 		}
 		assert!((most - least).max_element() < 0.5, "a span about as wide as the box");
+	}
+
+	/// The client's rows (E16, roblox-sim 0.747 and 0.748 alike, quality level 1 pinned, a view distance of 500): three
+	/// rows of twelve touching 20-stud cubes 150 studs ahead, at heights 50, 120 and -20 (three 64-stud bands), the
+	/// first cube's middle at z 115, 72 and 29, each next 20 farther; Camera.Focus at (150, 50, 525). The first 6, 4 and 2
+	/// drew: by their cell's box, not their own (the sixth of the first row is 500 from the focus, the fourth of the
+	/// second 507, the second of the third 510; the cubes in the next cells 520, 526 and 529).
+	#[test]
+	fn cubes_past_the_focus_reach_draw_while_their_cell_is_within_it() {
+		let focus = Vec3::new(150.0, 50.0, 525.0);
+		let rows = [(50.0, 115.0, 6), (120.0, 72.0, 4), (-20.0, 29.0, 2)];
+		let mut parts = Vec::new();
+		for (height, first, _) in rows {
+			for k in 0..12 {
+				let middle = Vec3::new(150.0, height, first - 20.0 * k as f32);
+				parts.push((middle, middle - Vec3::splat(10.0), middle + Vec3::splat(10.0)));
+			}
+		}
+		let clusters = cluster_boxes(&parts);
+		let quality = crate::quality::Quality::new(1, false, true);
+		let mut own_box_misses = 0;
+		for (row, &(_, _, drew)) in rows.iter().enumerate() {
+			for k in 0..12 {
+				let index = row * 12 + k;
+				assert_eq!(quality.near_focus(focus, clusters[index]), k < drew, "row {row}, cube {k}");
+				own_box_misses += usize::from(quality.near_focus(focus, (parts[index].1, parts[index].2)) != (k < drew));
+			}
+		}
+		assert_eq!(own_box_misses, 2, "by its own box the fourth of the second row and the second of the third would be culled");
+		// a part that is not finite stands alone, as wide as the world
+		let lone = cluster_boxes(&[(Vec3::splat(f32::NAN), Vec3::ZERO, Vec3::ONE), (Vec3::ONE, Vec3::ZERO, Vec3::splat(2.0))]);
+		assert_eq!(lone[0], (Vec3::splat(-1e30), Vec3::splat(1e30)));
+		assert_eq!(lone[1], (Vec3::ZERO, Vec3::splat(2.0)));
 	}
 
 	#[test]

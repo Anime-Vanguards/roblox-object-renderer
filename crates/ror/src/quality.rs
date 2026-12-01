@@ -76,7 +76,8 @@ pub struct Quality {
 	pub sun_rays_depth_of_field: bool,
 	/// Terrain Clouds' look: 0 at levels 1-7, 1 at 8-10, 2 at 11-13, 3 from 14 (render::clouds::uniform).
 	pub clouds: u8,
-	/// A part farther from the camera (to its world box) is not drawn.
+	/// A part farther from the camera (to its world box) is not drawn, nor one whose cluster's box is farther from
+	/// Camera.Focus ([`Quality::near_focus`]).
 	pub view_distance: f32,
 	/// A part whose Size's length · 3,780 is under its centre's distance · tan(fov / 2) times this is not
 	/// drawn.
@@ -112,22 +113,24 @@ const SUN_REACH_UNPRIORITIZED: [f32; 5] = [84.0, 136.0, 208.0, 308.0, 440.0];
 /// Level 21's reach (render::SUN_SHADOWS: the client's shadow stops 587.5 studs from the camera).
 const SUN_REACH_TOP: f32 = crate::render::SUN_SHADOWS.reach;
 
-/// The view distance by level (the `far` and `farfine` stations: pillars at eye height whose world box's
-/// nearest point is the distance named), between the last drawn and the first not: 490 / 500 at 1, 760 / 800,
-/// 1,160 / 1,200, 1,590 / 1,610 at 4-12, 2,200 / 2,230 at 13, 3,000 / 3,100, 3,850 / 4,000, 5,700 / 6,000 and
-/// 10,000 / 10,400 at 14-17; 19,000 drawn from 18 (nothing farther measured: Studio's 100,000 taken). Under
-/// PrioritizeLightingQuality false the same.
+/// The view distance by level, from the camera to a part's box and from Camera.Focus to its cluster's
+/// ([`Quality::near_focus`]): a client's round figures (E16: one isolated cube stepped across each in 0.5 %
+/// steps, the Focus on the cube for the camera's and 200 studs from the camera for the Focus's, both the same at
+/// every level: 499.6 drawn / 502.1 not at 1, 799.2 / 804.4 at 2, 1,195 / 1,202 at 3, 1,599.5 / 1,604.5 at 4, 8
+/// and 12, 2,189 / 2,200 at 13, 2,999 / 3,011 at 14, 3,985 / 4,004 at 15, 5,968 / 6,006 at 16, 9,994 / 10,043 at
+/// 17, 99,725 / 100,728 at 21 with the fog off, from the Focus 99,875 / 100,376 at 18 and 21; the P23 pillars, `far`
+/// and `farfine`, agree). Under PrioritizeLightingQuality false the same.
 fn view_distance(level: u32) -> f32 {
 	match level {
-		0 | 1 => 495.0,
-		2 => 780.0,
-		3 => 1180.0,
+		0 | 1 => 500.0,
+		2 => 800.0,
+		3 => 1200.0,
 		4..=12 => 1600.0,
-		13 => 2215.0,
-		14 => 3050.0,
-		15 => 3925.0,
-		16 => 5850.0,
-		17 => 10200.0,
+		13 => 2200.0,
+		14 => 3000.0,
+		15 => 4000.0,
+		16 => 6000.0,
+		17 => 10000.0,
 		_ => 100_000.0,
 	}
 }
@@ -310,6 +313,14 @@ impl Quality {
 		let distance = center.distance(eye) * (fov.to_radians() * 0.5).tan();
 		distance <= 0.0 || diameter * 3780.0 >= distance * self.size_cull
 	}
+
+	/// Whether a part whose cluster has this box is within the view distance of the view's focus (Camera.Focus): a
+	/// client draws no part of a cluster farther, however near the camera (E16, roblox-sim 0.747 and 0.748: from the
+	/// focus's position, its rotation and Camera.CameraSubject aside, from the render step that wrote it; a cluster is
+	/// the parts whose middles share a 128 x 64 x 128-stud cell, render::culling::cluster_boxes).
+	pub fn near_focus(&self, focus: glam::Vec3, (low, high): (glam::Vec3, glam::Vec3)) -> bool {
+		crate::lod::box_distance(focus, low, high) <= self.view_distance
+	}
 }
 
 impl Default for Quality {
@@ -358,21 +369,23 @@ mod tests {
 		}
 	}
 
-	/// The `far` and `farfine` stations: the last pillar drawn and the first not, by the distance from the eye
-	/// to its box.
+	/// The last cube drawn and the first not, by the distance from the eye to its box (E16's sweeps; the `far` and
+	/// `farfine` pillars agree but at exactly the figure, where a pillar draws by a float's luck: 500, 800, 1,200,
+	/// 4,000 and 6,000 left out there, 2,200, 3,000 and 10,000 drawn; and 19,000 drawn at 18-21).
 	#[test]
 	fn the_view_distance_ends_where_the_clients_did() {
-		let cases: [(&[u32], f32, Option<f32>); 10] = [
-			(&[1], 490.0, Some(500.0)),
-			(&[2], 760.0, Some(800.0)),
-			(&[3], 1160.0, Some(1200.0)),
-			(&[4, 8, 12], 1590.0, Some(1610.0)),
-			(&[13], 2200.0, Some(2230.0)),
-			(&[14], 3000.0, Some(3100.0)),
-			(&[15], 3850.0, Some(4000.0)),
-			(&[16], 5700.0, Some(6000.0)),
-			(&[17], 10000.0, Some(10400.0)),
+		let cases: [(&[u32], f32, Option<f32>); 11] = [
+			(&[1], 499.6, Some(502.1)),
+			(&[2], 799.2, Some(804.4)),
+			(&[3], 1195.2, Some(1201.5)),
+			(&[4, 8, 12], 1599.5, Some(1604.5)),
+			(&[13], 2189.0, Some(2205.0)),
+			(&[14], 2998.8, Some(3011.1)),
+			(&[15], 3984.8, Some(4003.8)),
+			(&[16], 5967.8, Some(6005.9)),
+			(&[17], 9994.2, Some(10043.3)),
 			(&[18, 21], 19000.0, None),
+			(&[18, 21], 99724.7, Some(100728.1)),
 		];
 		let eye = Vec3::new(0.0, 50.0, 0.0);
 		let pillar = |distance: f32| {

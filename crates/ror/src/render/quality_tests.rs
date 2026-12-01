@@ -229,6 +229,30 @@ fn a_level_draws_its_samples() {
 	assert_eq!(at(Some(21), 1), 1);
 }
 
+/// A client culls round Camera.Focus as well as round the camera, by the same distance (E16): at level 1 (500 studs) a cube
+/// 200 studs ahead is left out when the view looks at a focus 700 studs past it (its box 680 from the focus), and drawn with
+/// the focus 400 studs past it, at 13 (2,200), at 21, and from a CFrame camera, whose focus is the camera itself.
+#[test]
+fn a_level_culls_round_the_focus_too() {
+	let views = Views::new();
+	let mut model = ModelBuilder::new("Far");
+	model.part(&PartSpec { name: "Cube".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, -210.0)), size: Vec3::splat(20.0), color: [255; 3], material: 288, ..Default::default() });
+	let mut scene = crate::scene::extract::extract(&model.into_document());
+	scene.environment.sky = Some(views.sky([0, 0, 0]));
+	let looking = |target: f32, quality: Option<u32>| views.level(&scene, view(Vec3::ZERO, Vec3::new(0.0, 0.0, -target), 10.0, quality));
+	let drawn = looking(900.0, None);
+	assert!(drawn > 60.0, "the cube fills the view at 21 ({drawn})");
+	assert!(looking(900.0, Some(1)) < 5.0, "level 1, the focus 680 studs from the cube: left out");
+	// (a level shades the Neon its own way: drawn is most of the view lit)
+	for (target, quality) in [(600.0, 1), (900.0, 13), (900.0, 21)] {
+		let level = looking(target, Some(quality));
+		assert!(level > 60.0, "level {quality}, the focus {target} studs out: drawn ({level})");
+	}
+	let from_camera = ViewRequest { camera: CameraSpec::CFrame { components: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], fov: 10.0, near: None }, ..view(Vec3::ZERO, Vec3::NEG_Z, 10.0, Some(1)) };
+	let level = views.level(&scene, from_camera);
+	assert!(level > 60.0, "a CFrame camera at level 1: drawn ({level})");
+}
+
 /// A part's cluster: the box round every part whose middle shares its 128 x 64 x 128-stud cell (`cluster`: a ball's far
 /// side follows a part 68 studs off in its cell, of any material, and a bar whose middle is in the cell while it reaches
 /// past it; not a part across X = 128 or Y = 64).

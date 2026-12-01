@@ -51,10 +51,23 @@ enum Shown {
 
 /// `geometry`'s draws as `lod` has Roblox draw them from `camera`, and what they were; `None` when
 /// every draw shows as prepared (all at full detail, nothing left out). With `client`, the parts that
-/// level's view distance and size cull leave out are left out instead of Studio's edit quality's.
-pub(super) fn for_view(scene: &Scene, geometry: &PreparedGeometry, camera: &Camera, lod: Lod, client: Option<&Quality>) -> (Option<PreparedGeometry>, LodView) {
+/// level's view distance and size cull leave out are left out instead of Studio's edit quality's: the view
+/// distance from the camera by each part's box, and from the view's `focus` (Camera.Focus: render::view_focus)
+/// by its cluster's box (culling::cluster_boxes).
+pub(super) fn for_view(scene: &Scene, geometry: &PreparedGeometry, camera: &Camera, focus: Vec3, lod: Lod, client: Option<&Quality>) -> (Option<PreparedGeometry>, LodView) {
 	let mut report = LodView { quality: lod.quality, cull: lod.cull, client: client.is_some(), ..Default::default() };
 	let eye = camera.eye;
+	let clusters = client.map(|_| {
+		let parts: Vec<(Vec3, Vec3, Vec3)> = scene
+			.parts
+			.iter()
+			.map(|part| {
+				let (low, high) = lod::world_box(&part.cframe, part.size);
+				(Vec3::from(part.cframe.translation), low, high)
+			})
+			.collect();
+		super::culling::cluster_boxes(&parts)
+	});
 	let mut shown: Vec<Option<Shown>> = vec![None; scene.parts.len()];
 	let mut changed = false;
 	let mut draws: Vec<DrawItem> = Vec::with_capacity(geometry.draws.len());
@@ -68,9 +81,9 @@ pub(super) fn for_view(scene: &Scene, geometry: &PreparedGeometry, camera: &Came
 			}
 			let bounds = lod::world_box(&part.cframe, part.size);
 			let center = Vec3::from(part.cframe.translation);
-			let drawn = match client {
-				Some(quality) => quality.drawn(eye, camera.fov, bounds, center, part.size.length()),
-				None => lod.drawn(eye, camera.fov, bounds, center, part.size.length()),
+			let drawn = match (client, &clusters) {
+				(Some(quality), Some(clusters)) => quality.drawn(eye, camera.fov, bounds, center, part.size.length()) && quality.near_focus(focus, clusters[position]),
+				_ => lod.drawn(eye, camera.fov, bounds, center, part.size.length()),
 			};
 			let stepping = match &part.geometry {
 				Geometry::MeshPart { mesh, fidelity, .. } if part.class == "MeshPart" && draw.mesh.bind.is_none() => {
