@@ -325,7 +325,8 @@ pub struct Viewer {
 pub enum Occlusion {
 	/// NoOcclusion: none.
 	None,
-	/// EnemyOcclusion: an enemy player's character's ([`Side::enemies`]); a rig no player has is no enemy's.
+	/// EnemyOcclusion: an enemy's character's ([`Side::enemies`]); a rig no player has stands on the Neutral side
+	/// ([`Side::NOBODY`]): an enemy of a viewer on a team, not of a Neutral one.
 	Enemies,
 	/// OccludeAll: every name.
 	All,
@@ -339,8 +340,14 @@ pub struct Side {
 }
 
 impl Side {
-	/// Whether two players are enemies (a 0.747 client, the other Player made by a script rather than joined: teams of
-	/// different colours; or one Neutral and one on a team; not two Neutral ones, nor two on teams of one colour).
+	/// A rig no player has: a 0.747 client hides its name under EnemyOcclusion from a viewer on a team (Bright red,
+	/// Bright blue, or a TeamColor no Team has) and shows it to a Neutral one, as a Neutral player's.
+	pub const NOBODY: Side = Side { neutral: true, team_color: 194 };
+
+	/// Whether two players are enemies (a 0.747 client, the other player a second client that joined, and one made by a
+	/// script alike): TeamColors that differ; or one Neutral and one not; not two Neutral ones, nor two of one TeamColor.
+	/// The colours decide, not the Teams: two players whose TeamColors no Team has (Team nil, Neutral false) are enemies
+	/// when the colours differ.
 	pub fn enemies(self, other: Side) -> bool {
 		self.neutral != other.neutral || (!self.neutral && self.team_color != other.team_color)
 	}
@@ -387,7 +394,10 @@ impl Viewer {
 		match self.occlusion {
 			Occlusion::None => false,
 			Occlusion::All => true,
-			Occlusion::Enemies => self.others.iter().any(|&(character, side)| character == model && side.enemies(self.side)),
+			Occlusion::Enemies => {
+				let side = self.others.iter().find(|&&(character, _)| character == model).map_or(Side::NOBODY, |&(_, side)| side);
+				side.enemies(self.side)
+			}
 		}
 	}
 }
@@ -1821,7 +1831,14 @@ mod tests {
 		let viewer = |occlusion: Occlusion, other: Side| Viewer { model: rbx_dom_weak::types::Ref::none(), head: None, name_distance: 100.0, health_distance: 100.0, occlusion, side: side(false, 21), others: vec![(rig, other)] };
 		assert!(viewer(Occlusion::Enemies, side(false, 23)).occludes(rig) && !viewer(Occlusion::Enemies, side(false, 21)).occludes(rig));
 		assert!(!viewer(Occlusion::None, side(false, 23)).occludes(rig) && viewer(Occlusion::All, side(false, 21)).occludes(rig));
-		assert!(!viewer(Occlusion::Enemies, side(false, 23)).occludes(rbx_dom_weak::types::Ref::none()), "a rig no player has is no enemy's");
+		// a rig no player has stands on the Neutral side: hidden from a viewer on a team, shown to a Neutral one (a 0.747
+		// client with a second client joined, two sessions alike)
+		let nobody = rbx_dom_weak::types::Ref::none();
+		assert!(viewer(Occlusion::Enemies, side(false, 23)).occludes(nobody), "a rig no player has, seen from a team");
+		let neutral = Viewer { side: side(true, 21), ..viewer(Occlusion::Enemies, side(false, 23)) };
+		assert!(!neutral.occludes(nobody), "a rig no player has, seen by a Neutral viewer");
+		// the colours decide: off every team (Team nil, Neutral false) two TeamColors that differ are enemies
+		assert!(side(false, 37).enemies(side(false, 9)) && !side(false, 37).enemies(side(false, 37)));
 	}
 
 	/// The name's edge as rur gets it, composited one and two copies deep over a wall in display values, reads what a
