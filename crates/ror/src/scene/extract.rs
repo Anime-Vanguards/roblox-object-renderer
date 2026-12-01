@@ -1419,8 +1419,9 @@ mod tests {
 		assert_eq!(placed, [glam::Vec3::new(1.0, 5.0, 0.0), glam::Vec3::new(3.0, 5.0, 0.0)]);
 	}
 
-	/// An attachment under a Model (not in a part) lights from the model's PrimaryPart, else the centre
-	/// of the box its parts fill, whatever its WorldPivotData (vfx-model-frames, light-bones)
+	/// An attachment under a Model (not in a part) lights from the model's pivot: its PrimaryPart's
+	/// CFrame once it has one, else its WorldPivotData (a 0.747 client's PointLight 10 studs from the
+	/// parts' box, at the pivot)
 	#[test]
 	fn lights_on_model_attachments() {
 		use crate::scene::build::cframe;
@@ -1443,8 +1444,65 @@ mod tests {
 			assert_eq!(scene.lights.len(), 1);
 			glam::Vec3::from(scene.lights[0].cframe.translation)
 		};
-		assert_eq!(place(false), glam::Vec3::new(9.0, 2.0, 2.0));
+		assert_eq!(place(false), glam::Vec3::new(-8.0, 3.0, 2.0));
 		assert_eq!(place(true), glam::Vec3::new(12.0, 3.0, 2.0));
+	}
+
+	/// An attachment under a Model, or a Folder in one, stands on the model's pivot as a 0.747 client
+	/// draws it (particles, a light and a beam on such attachments, and their WorldPosition): the
+	/// PrimaryPart's CFrame times its PivotOffset, else WorldPivotData turned as it is, else the centre
+	/// of the box the parts fill; under a Folder outside any model, the world's.
+	#[test]
+	fn model_attachments_stand_on_the_models_pivot() {
+		use crate::scene::build::cframe;
+		use glam::{Affine3A, Vec3};
+		use rbx_dom_weak::types::{Variant, Vector3};
+
+		let mut model = ModelBuilder::new("Probe");
+		let group = |model: &mut ModelBuilder, name: &str, pivot: Option<Affine3A>| {
+			let group = model.child(model.model, InstanceBuilder::new("Model").with_name(name).with_property("WorldPivotData", Variant::OptionalCFrame(pivot.map(cframe))));
+			let parts: Vec<_> = [-3.0f32, 3.0]
+				.into_iter()
+				.map(|x| model.child(group, InstanceBuilder::new("Part").with_property("CFrame", cframe(Affine3A::from_translation(Vec3::new(x, 40.0, 0.0)))).with_property("Size", Vector3::new(1.0, 1.0, 1.0))))
+				.collect();
+			(group, parts)
+		};
+		let attach = |model: &mut ModelBuilder, parent, x: f32| model.child(parent, InstanceBuilder::new("Attachment").with_property("CFrame", cframe(Affine3A::from_translation(Vec3::new(x, 2.0, 0.0)))));
+		let pivot = Affine3A::from_translation(Vec3::new(-8.0, 40.0, 0.0));
+		let (plain, _) = group(&mut model, "Plain", Some(pivot));
+		let a_plain = attach(&mut model, plain, -4.0);
+		let (turned, _) = group(&mut model, "Turned", Some(pivot * Affine3A::from_rotation_y(90f32.to_radians())));
+		let a_turned = attach(&mut model, turned, 3.0);
+		let (primary, parts) = group(&mut model, "Primary", Some(pivot));
+		model.set(primary, "PrimaryPart", Variant::Ref(parts[1]));
+		model.set(parts[1], "PivotOffset", cframe(Affine3A::from_translation(Vec3::new(0.0, 0.0, 4.0))));
+		let a_primary = attach(&mut model, primary, 0.0);
+		let (bare, _) = group(&mut model, "NoPivot", None);
+		let a_bare = attach(&mut model, bare, -6.0);
+		let (deep, _) = group(&mut model, "Deep", Some(pivot));
+		let outer = model.child(deep, InstanceBuilder::new("Folder"));
+		let inner = model.child(outer, InstanceBuilder::new("Folder"));
+		let a_deep = attach(&mut model, inner, 8.0);
+		let root = model.dom.root_ref();
+		let loose = model.child(root, InstanceBuilder::new("Folder"));
+		let a_loose = attach(&mut model, loose, 2.0);
+		// a Folder in Workspace (a Model by class) holds its attachment in the world's frame too
+		let workspace = model.child(root, InstanceBuilder::new("Workspace"));
+		model.child(workspace, InstanceBuilder::new("Part").with_property("CFrame", cframe(Affine3A::from_translation(Vec3::new(50.0, 0.0, 0.0)))).with_property("Size", Vector3::new(1.0, 1.0, 1.0)));
+		let in_workspace = model.child(workspace, InstanceBuilder::new("Folder"));
+		let a_workspace = attach(&mut model, in_workspace, 2.0);
+		let document = model.into_document();
+		let at = |attachment| {
+			let world = Vec3::from(crate::scene::beams::world_cframe(&document, attachment).unwrap().translation);
+			(world * 1000.0).round() / 1000.0
+		};
+		assert_eq!(at(a_plain), Vec3::new(-12.0, 42.0, 0.0));
+		assert_eq!(at(a_turned), Vec3::new(-8.0, 42.0, -3.0));
+		assert_eq!(at(a_primary), Vec3::new(3.0, 42.0, 4.0));
+		assert_eq!(at(a_bare), Vec3::new(-6.0, 42.0, 0.0));
+		assert_eq!(at(a_deep), Vec3::new(0.0, 42.0, 0.0));
+		assert_eq!(at(a_loose), Vec3::new(2.0, 2.0, 0.0));
+		assert_eq!(at(a_workspace), Vec3::new(2.0, 2.0, 0.0));
 	}
 
 	/// FileMesh, SpecialMesh's base class, draws its mesh as a SpecialMesh of MeshType FileMesh

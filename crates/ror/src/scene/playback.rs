@@ -3075,8 +3075,8 @@ impl Resolved<'_> {
 					Mover::Attachment(referent, index) => {
 						// placed relative to the parent it has by then (the playback may move it out of its
 						// model in this moment: the parents are set below), in the frame its world CFrame is
-						// read from there (beams::parent_frame: a part's CFrame, a model's PrimaryPart or its
-						// parts' centre, the world's above a Folder), so it stands where its track puts it
+						// read from there (beams::parent_frame: a part's CFrame, a model's pivot, the world's
+						// above a Folder), so it stands where its track puts it
 						let parent = self
 							.parent_by_ref
 							.get(&referent)
@@ -3349,8 +3349,8 @@ impl Resolved<'_> {
 			while let Some(instance) = document.dom.get_by_ref(cur) {
 				if cur == track_ref {
 					// Only `BasePart` and `Attachment` tracks share `tracks[index].pose(t)` as the
-					// parent frame (`beams::world_cframe`); a `Model` track uses `PrimaryPart` or
-					// parts-box center rather than `WorldPivotData`.
+					// parent frame (`beams::world_cframe`); a `Model` track moves its `WorldPivotData`,
+					// which frames its attachments only without a `PrimaryPart` (`beams::model_pivot`).
 					if props::is_a(instance, "BasePart") || props::is_a(instance, "Attachment") {
 						return TrailAnchor::Tracked { track: index, local };
 					}

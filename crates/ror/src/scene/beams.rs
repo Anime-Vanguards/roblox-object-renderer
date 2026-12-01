@@ -143,13 +143,12 @@ pub(super) fn drawn(document: &Document, referent: Ref) -> bool {
 /// outer CFrame · inner CFrame, to 1e-7), or to the world under Terrain. 12 % of one game's emitters sit
 /// on such inner attachments, and the ends of 45 % of its beams and 20 % of its trails (vfx-attack
 /// auto runs: an effect's trails and another's beams were missing). Under a Model, or a Folder in one,
-/// it is relative to that model's PrimaryPart, else to the centre of the box its parts fill, not to
-/// its pivot (vfx-attachment-model: still particles from attachments of Models standing 8 studs
-/// aside, of a Folder and of the experiment's own model, chained and turned, and a beam between two,
-/// drawn by none in ror; vfx-model-frames: a light and a particle on a Model's attachment and in a
-/// Folder of it, its WorldPivotData 8 studs to one side and its parts 6 and 12 studs to the other,
-/// both at the box's centre in Studio, at the PrimaryPart once it has one; 325 of one game's emitters in 7
-/// effects among them).
+/// it is relative to that model's pivot ([`model_pivot`]): a 0.747 client draws particles, a PointLight
+/// and a Beam on such attachments there and reads their WorldPosition there (models whose pivots stand
+/// 8-10 studs from their parts' box, turned, offset from a PrimaryPart, without WorldPivotData, in
+/// Folders two deep, a pivot moved at run time: 13 of 13 cases). Studio's captures of uploaded models
+/// had put them at the box's centre (vfx-attachment-model, vfx-model-frames), the pivot such a model
+/// gets without its WorldPivotData. 325 of one game's emitters in 7 effects sit on such attachments.
 pub(crate) fn world_cframe(document: &Document, referent: Ref) -> Option<Affine3A> {
 	let attachment = document.dom.get_by_ref(referent)?;
 	if !props::is_a(attachment, "Attachment") {
@@ -161,7 +160,7 @@ pub(crate) fn world_cframe(document: &Document, referent: Ref) -> Option<Affine3
 
 /// The frame an Attachment's CFrame is relative to under `parent` ([`world_cframe`]): the world's
 /// under Terrain, a part's CFrame, an attachment's world CFrame, else [`frame_above`] (a Model's
-/// PrimaryPart or its parts' centre, the world's above a Folder outside any model). `None` without
+/// pivot, the world's above a Folder outside any model). `None` without
 /// the parent. A playback placing a moving attachment writes its CFrame in this same frame.
 pub(crate) fn parent_frame(document: &Document, parent: Ref) -> Option<Affine3A> {
 	let instance = document.dom.get_by_ref(parent)?;
@@ -177,19 +176,20 @@ pub(crate) fn parent_frame(document: &Document, parent: Ref) -> Option<Affine3A>
 }
 
 /// The frame of the nearest part or model at or above an instance (through Folders): a part's
-/// CFrame, a model's PrimaryPart's CFrame, else the centre of the box its parts fill (its
-/// WorldPivotData does not count: vfx-model-frames), the world's above them all.
+/// CFrame, a model's pivot ([`model_pivot`]), the world's above them all and in Workspace itself (a
+/// 0.747 client: an attachment in a Folder in Workspace at its CFrame in the world).
 fn frame_above(document: &Document, referent: Ref) -> Affine3A {
 	let mut current = referent;
 	while let Some(instance) = document.dom.get_by_ref(current) {
 		if props::is_a(instance, "BasePart") {
 			return props::cframe(instance, "CFrame").unwrap_or(Affine3A::IDENTITY);
 		}
+		// Workspace is a Model by class, but a Folder in it holds its attachments in the world's frame
+		if instance.class == "Workspace" {
+			break;
+		}
 		if props::is_a(instance, "Model") {
-			if let Some(primary) = props::reference(instance, "PrimaryPart").and_then(|part| document.dom.get_by_ref(part)).and_then(|part| props::cframe(part, "CFrame")) {
-				return primary;
-			}
-			return Affine3A::from_translation(parts_box_center(document, current));
+			return model_pivot(document, current);
 		}
 		if current == document.dom.root_ref() {
 			break;
@@ -197,6 +197,20 @@ fn frame_above(document: &Document, referent: Ref) -> Affine3A {
 		current = instance.parent();
 	}
 	Affine3A::IDENTITY
+}
+
+/// A model's pivot, as a Roblox client reads it: its PrimaryPart's CFrame times that part's
+/// PivotOffset, else its WorldPivotData, else the centre of the box its parts fill (world axes).
+fn model_pivot(document: &Document, model: Ref) -> Affine3A {
+	let Some(instance) = document.dom.get_by_ref(model) else {
+		return Affine3A::IDENTITY;
+	};
+	if let Some(part) = props::reference(instance, "PrimaryPart").and_then(|part| document.dom.get_by_ref(part))
+		&& let Some(cframe) = props::cframe(part, "CFrame")
+	{
+		return cframe * props::cframe(part, "PivotOffset").unwrap_or(Affine3A::IDENTITY);
+	}
+	props::cframe(instance, "WorldPivotData").unwrap_or_else(|| Affine3A::from_translation(parts_box_center(document, model)))
 }
 
 /// The centre of the world-aligned box the parts under an instance fill (their corners), the origin
