@@ -975,8 +975,11 @@ fn atmosphere_levels() -> (f32, f32, f32) {
 /// LIGHT_UNIT; notes/render.md "Sky").
 const SKY_RADIANCE: f32 = 1.9375;
 
-/// The sky light's radiance over the sky's own (notes/render.md "Sky").
-const SKY_LIGHT_SCALE: f32 = 1.044;
+/// The sky light's radiance over the sky's own (notes/render.md "Sky"): Studio 0.741's 1.044 (sky-kernel) less the
+/// 0.9 % a Roblox client's scene target shows under it (0.747, fixtures/sky-fog.luau "balls": a white ball lit by
+/// the default sky alone at noon, 6.25 and EnvironmentDiffuseScale 0.5, its six axes 1.005-1.017 over in ror, ror's
+/// occlusion off).
+const SKY_LIGHT_SCALE: f32 = 1.035;
 
 /// The sky light's cube resolution, texels a face side (sky-kernel: a white image over dark ones
 /// lights the axis it faces with 0.5438 of a white sky and each neighbour with 0.1140, as 4 x 4
