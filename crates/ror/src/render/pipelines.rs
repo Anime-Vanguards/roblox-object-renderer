@@ -25,6 +25,7 @@ pub(super) const VOXEL_READ: &str = include_str!("../../shaders/voxel_read.wgsl"
 pub(super) const SHADOW: &str = include_str!("../../shaders/shadow.wgsl");
 pub(super) const LIGHTS: &str = include_str!("../../shaders/lights.wgsl");
 const SHADOW_BLUR: &str = include_str!("../../shaders/shadow_blur.wgsl");
+const POINT_SHADOW_MOMENTS: &str = include_str!("../../shaders/point_shadow_moments.wgsl");
 pub(crate) const FULLSCREEN: &str = include_str!("../../shaders/fullscreen.wgsl");
 const SKY: &str = include_str!("../../shaders/sky.wgsl");
 /// Terrain Clouds' generic model, which the sky pass draws (render::clouds)
@@ -359,8 +360,14 @@ pub struct Pipelines {
 	/// its face (`fs_shadow_clip`), made the first time one casts
 	light_shadow_clip: OnceLock<[wgpu::RenderPipeline; 2]>,
 	/// Point and spot lights' shadow passes, writing each fragment's own depth with no bias (`fs_point_shadow`,
-	/// `fs_point_shadow_cutout`), and their moments' two blur passes, made the first time one casts
-	point_shadow: OnceLock<[wgpu::RenderPipeline; 7]>,
+	/// `fs_point_shadow_cutout`), made the first time one casts
+	point_shadow: OnceLock<[wgpu::RenderPipeline; 4]>,
+	/// Fallback fragment passes for point and spot lights' shadow moments when storage-texture compute is
+	/// unavailable (`fs_point_shadow_rows`, `fs_point_shadow_cols`, `fs_point_shadow_empty`)
+	point_shadow_blur: OnceLock<[wgpu::RenderPipeline; 3]>,
+	/// Fused compute passes for point and spot lights' shadow moments (`cs_point_shadow_moments`,
+	/// `cs_point_shadow_empty`), made the first time one casts on an adapter supporting `Rg32Float` storage
+	point_shadow_moments: OnceLock<PointMomentsPipelines>,
 	/// The same four for parts whose colour map's alpha cuts their shadow (`fs_shadow_cutout`), made the
 	/// first time one casts: the sun's single- and double-sided, local lights' single- and double-sided
 	shadow_cutout: OnceLock<[wgpu::RenderPipeline; 4]>,
@@ -647,6 +654,8 @@ impl Pipelines {
 			ao_history: OnceLock::new(),
 			light_shadow_clip: OnceLock::new(),
 			point_shadow: OnceLock::new(),
+			point_shadow_blur: OnceLock::new(),
+			point_shadow_moments: OnceLock::new(),
 			shadow_cutout: OnceLock::new(),
 			clouds: OnceLock::new(),
 			residency: Default::default(),
@@ -1205,11 +1214,9 @@ impl Pipelines {
 	/// position gives and no bias moves it (the rasterised depth of a floor's triangles clipped at the 0.05-stud
 	/// near plane lay in steps of ~2.6e-4, 4.7 studs of floor wide 30 studs out, and world positions 12,000
 	/// studs out interpolated over them were off by a tenth of a stud, which the warped moments read as
-	/// shadow: a floor 6 studs under the light 0.64-0.85 of the light 10-22 studs out against 1.00), then
-	/// their moments' rows and columns (`fs_point_shadow_rows`, `fs_point_shadow_cols`) and an empty face's
-	/// (`fs_point_shadow_empty`): [single-sided, double-sided, cut-out single-sided, cut-out double-sided, rows,
-	/// columns, empty].
-	pub fn point_shadow(&self, device: &wgpu::Device) -> &[wgpu::RenderPipeline; 7] {
+	/// shadow: a floor 6 studs under the light 0.64-0.85 of the light 10-22 studs out against 1.00):
+	/// [single-sided, double-sided, cut-out single-sided, cut-out double-sided].
+	pub fn point_shadow(&self, device: &wgpu::Device) -> &[wgpu::RenderPipeline; 4] {
 		self.point_shadow.get_or_init(|| {
 			let _making = making(&self.made, &"point light shadow");
 			let pipeline = |cull: Option<wgpu::Face>, cutout: bool| {
@@ -1230,10 +1237,33 @@ impl Pipelines {
 				pipeline(None, false),
 				pipeline(Some(wgpu::Face::Back), true),
 				pipeline(None, true),
+			]
+		})
+	}
+
+	/// Fallback fragment passes for point and spot lights' shadow moments when `POINT_MOMENTS_FORMAT` cannot
+	/// be bound as a storage texture: [rows, columns, empty].
+	pub(super) fn point_shadow_blur(&self, _device: &wgpu::Device) -> &[wgpu::RenderPipeline; 3] {
+		self.point_shadow_blur.get_or_init(|| {
+			let _making = making(&self.made, &"point shadow blur");
+			[
 				self.blur_pass("point shadow rows", &self.surface_shadow_rows_layout, "fs_point_shadow_rows", POINT_MOMENTS_FORMAT),
 				self.blur_pass("point shadow cols", &self.sun_blur_layout, "fs_point_shadow_cols", POINT_MOMENTS_FORMAT),
 				self.blur_pass("point shadow empty", &self.sun_blur_layout, "fs_point_shadow_empty", POINT_MOMENTS_FORMAT),
 			]
+		})
+	}
+
+	/// Fused compute passes for point and spot lights' shadow moments (`point_shadow_moments.wgsl`).
+	pub(super) fn point_shadow_moments(&self, device: &wgpu::Device) -> &PointMomentsPipelines {
+		self.point_shadow_moments.get_or_init(|| {
+			let _making = making(&self.made, &"point shadow moments");
+			let source = shader_source("point_shadow_moments.wgsl", POINT_SHADOW_MOMENTS);
+			let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+				label: Some("point shadow moments"),
+				source: wgpu::ShaderSource::Wgsl(source),
+			});
+			PointMomentsPipelines::new(device, &module, self.cache.as_ref())
 		})
 	}
 
@@ -1377,6 +1407,58 @@ impl AoHistoryPipelines {
 	}
 }
 
+/// Compute pipelines for point and spot lights' shadow moments (`point_shadow_moments.wgsl`).
+pub(super) struct PointMomentsPipelines {
+	pub layout: wgpu::BindGroupLayout,
+	pub moments: wgpu::ComputePipeline,
+	pub empty: wgpu::ComputePipeline,
+}
+
+impl PointMomentsPipelines {
+	fn new(device: &wgpu::Device, module: &wgpu::ShaderModule, cache: Option<&wgpu::PipelineCache>) -> Self {
+		let compute = wgpu::ShaderStages::COMPUTE;
+		let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+			label: Some("point shadow moments"),
+			entries: &[
+				wgpu::BindGroupLayoutEntry {
+					binding: 0,
+					visibility: compute,
+					ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+					count: None,
+				},
+				wgpu::BindGroupLayoutEntry {
+					binding: 1,
+					visibility: compute,
+					ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false },
+					count: None,
+				},
+				wgpu::BindGroupLayoutEntry {
+					binding: 2,
+					visibility: compute,
+					ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: POINT_MOMENTS_FORMAT, view_dimension: wgpu::TextureViewDimension::D2Array },
+					count: None,
+				},
+			],
+		});
+		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+			label: Some("point shadow moments"),
+			bind_group_layouts: &[&layout],
+			push_constant_ranges: &[],
+		});
+		let make = |entry: &str| {
+			device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+				label: Some(entry),
+				layout: Some(&pipeline_layout),
+				module,
+				entry_point: Some(entry),
+				compilation_options: Default::default(),
+				cache,
+			})
+		};
+		Self { moments: make("cs_point_shadow_moments"), empty: make("cs_point_shadow_empty"), layout }
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1395,12 +1477,12 @@ mod tests {
 		assert_eq!(Key::Sky(3).listed().index(), Key::Sky(SAMPLE_COUNTS[0]).index());
 	}
 
-	/// A point or spot light's moments (shadow_blur.wgsl) and the lookup that reads them (lights.wgsl) warp the
-	/// depth by one exponent.
+	/// A point or spot light's moments (shadow_blur.wgsl, point_shadow_moments.wgsl) and the lookup that
+	/// reads them (lights.wgsl) warp the depth by one exponent.
 	#[test]
 	fn point_shadow_moments_and_lookup_share_their_warp() {
 		let warp = |source: &str| source.lines().find_map(|line| line.strip_prefix("const POINT_SHADOW_WARP: f32 = ")).map(|value| value.trim_end_matches(';').to_string());
-		let (moments, lookup) = (warp(SHADOW_BLUR), warp(LIGHTS));
-		assert!(moments.is_some() && moments == lookup, "shadow_blur.wgsl warps by {moments:?}, lights.wgsl by {lookup:?}");
+		let (moments, compute, lookup) = (warp(SHADOW_BLUR), warp(POINT_SHADOW_MOMENTS), warp(LIGHTS));
+		assert!(moments.is_some() && moments == lookup && compute == lookup, "shadow_blur.wgsl warps by {moments:?}, point_shadow_moments.wgsl by {compute:?}, lights.wgsl by {lookup:?}");
 	}
 }

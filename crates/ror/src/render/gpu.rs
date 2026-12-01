@@ -749,6 +749,16 @@ impl Gpu {
 		self.features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
 	}
 
+	/// Whether `POINT_MOMENTS_FORMAT` (`Rg32Float`) can be bound as a write-only storage texture for
+	/// the fused point-shadow moments compute pass. Software adapters (such as Windows WARP) JIT-compile
+	/// and run the barriered shared-memory compute kernel far slower than the render-pass blur, so they
+	/// keep the render-pass fallback.
+	pub(super) fn supports_point_moments_storage(&self) -> bool {
+		self.adapter_info.device_type != wgpu::DeviceType::Cpu
+			&& self.features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+			&& self.adapter.get_texture_format_features(super::pipelines::POINT_MOMENTS_FORMAT).allowed_usages.contains(wgpu::TextureUsages::STORAGE_BINDING)
+	}
+
 	/// The GPU's own memory as the system shares it out (Vulkan's VK_EXT_memory_budget): what this
 	/// process uses and the budget the system gives it, which shrinks as other programs (a game) take
 	/// more. `None` on other backends or without the extension.
