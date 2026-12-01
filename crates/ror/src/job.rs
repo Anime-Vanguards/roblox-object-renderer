@@ -634,7 +634,7 @@ impl SceneCache {
 	pub(crate) fn lend(&self, scene: &mut Scene, materials_from: Option<&str>, lighting_from: Option<&str>) -> Result<(Option<FileStamp>, Option<FileStamp>)> {
 		let mat_proven = if let Some(path) = materials_from {
 			let (place, proven) = self.place(Path::new(path))?;
-			scene.materials = place.materials.clone();
+			scene.take_materials(&place.materials);
 			proven
 		} else {
 			None
@@ -1351,6 +1351,35 @@ mod tests {
 			scenes.lend(&mut scene, materials, None).unwrap();
 			assert_eq!(scene.materials.use_2022, use_2022, "{name}: the 2022 materials");
 		}
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A lent MaterialService reaches the worlds of the scene's ViewportFrames too: a Roblox client draws a frame
+	/// with the place's materials, as it draws the place (fixtures/screen-guis.luau "vp-metal-ladder" in a place
+	/// without a MaterialService: Metal in a frame as the pre-2022 set draws it). Before, a frame kept the set of the
+	/// document it came from (a script's or a model's: the 2022 one).
+	#[test]
+	fn lent_materials_reach_a_viewport_frames_world() {
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::{CFrame, Matrix3, Variant, Vector3};
+		let state = std::env::temp_dir().join(format!("ror-frame-materials-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let mut model = crate::scene::build::ModelBuilder::new("Scene");
+		let player_gui = model.child(model.model, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+		let view = model.child(player_gui, InstanceBuilder::new("ScreenGui").with_name("View"));
+		let frame = model.child(view, InstanceBuilder::new("ViewportFrame"));
+		let world = model.child(frame, InstanceBuilder::new("WorldModel"));
+		let part = model.part(&crate::scene::build::PartSpec::default());
+		model.dom.transfer_within(part, world);
+		let camera = model.child(frame, InstanceBuilder::new("Camera").with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 10.0), Matrix3::identity())));
+		model.set(frame, "CurrentCamera", Variant::Ref(camera));
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		let frame_materials = |scene: &Scene| scene.guis[0].viewports[0].scene.materials.use_2022;
+		assert!(frame_materials(&scene), "a model's frame draws the 2022 set of its own");
+		let path = state.join("bare.rbxlx");
+		std::fs::write(&path, r#"<roblox version="4"><Item class="Workspace" referent="W"><Properties><string name="Name">Workspace</string></Properties></Item></roblox>"#).unwrap();
+		SceneCache::default().lend(&mut scene, Some(path.to_str().unwrap()), None).unwrap();
+		assert!(!scene.materials.use_2022 && !frame_materials(&scene), "the place's pre-2022 set, in the world and in its frame");
 		let _ = std::fs::remove_dir_all(&state);
 	}
 
