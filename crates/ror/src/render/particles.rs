@@ -1302,27 +1302,24 @@ pub fn quads_at(emitter: &ParticleEmitter, particles: &[Particle], camera: &Came
 		if particle.size <= 0.0 || particle.opacity <= 0.0 || fade <= 0.0 {
 			continue;
 		}
-		// A positive ZOffset leaves the quad where it is (the same size and place on screen) and moves each
-		// corner's depth along the camera's axis from z to z - ZOffset, the GPU clipping what that brings to
-		// the near plane or past it (`vs_particle`; the corners are dropped below once all of them are behind
-		// the eye or past the near plane). A negative one moves the particle along its view ray by view
-		// depth, keeping its size on screen (particle-zoffset-close: one 1 stud above the camera and 0.05-0.3
-		// before it goes behind a wall 6 studs off at ZOffset -10, so to depth 10, and at 0.05 without
-		// ZOffset shows nothing; its corners' own depths, measured only for positive ZOffset in a client,
-		// drew an effect's long VelocityParallel streaks at ZOffset -3 over its fist where Studio shows them
-		// behind it). A particle whose middle is behind the eye draws nothing.
-		let mut center = particle.position;
-		let mut size = particle.size;
+		// ZOffset leaves the quad where it is (the same size and place on screen) and moves each corner's depth
+		// along the camera's axis from z to z - ZOffset, the GPU clipping what that brings to the near plane or
+		// past it (`vs_particle`; the corners are dropped below once all of them are behind the eye or past the
+		// near plane), a negative one as a positive one (`fixtures/draw-order.luau` "zstrip" in a Roblox
+		// client: 30-stud VelocityParallel strips from 3 to 33 studs out crossing a wall 14 out show up to 12.67,
+		// 11.43 and 9.48 studs out at ZOffset -0.5, -1 and -2 and nothing at -3, where the corners' depths put
+		// the cut at 12.57, 11.36, 9.43 and in front of the strip, and a move of the particle along its view ray
+		// at 13.62, 13.26, 12.6 and 12.0; "zsq": squares facing the camera keep their size on screen and go
+		// behind a wall 2 studs back from ZOffset -2.1; "znear": also where a corner behind the eye turns
+		// depth - ZOffset negative, the client drawing a strip's near part over a wall at ZOffset -1 and -3 and
+		// nothing at -6, as `vs_particle` does). A particle whose middle is behind the eye draws nothing.
+		let center = particle.position;
+		let size = particle.size;
 		let depth = (center - camera.eye).dot(-camera_back);
 		if depth <= 0.0 {
 			continue;
 		}
-		let z_offset = emitter.z_offset.max(0.0);
-		if emitter.z_offset < 0.0 {
-			let moved = depth - emitter.z_offset;
-			center = camera.eye + (center - camera.eye) * (moved / depth);
-			size *= moved / depth;
-		}
+		let z_offset = emitter.z_offset;
 		let velocity = particle.velocity.normalize_or_zero();
 		// a velocity-oriented particle at rest has no orientation and draws nothing, nor one slower than
 		// SLOWEST_ORIENTED
@@ -2278,8 +2275,8 @@ mod tests {
 		assert!((width - 8.0).abs() < 1e-4, "{width}");
 	}
 
-	/// ZOffset leaves a particle's quad where it is, the same size on screen, and hands the shader the offset
-	/// for its corners' depths; a quad is dropped only once every corner is behind the eye or brought past
+	/// ZOffset, positive or negative, leaves a particle's quad where it is, the same size on screen, and hands the
+	/// shader the offset for its corners' depths; a quad is dropped only once every corner is behind the eye or brought past
 	/// it, a flat one whose middle the offset brings past the eye keeping the corners still in front
 	/// (`fixtures/draw-order.luau` "zcut" in a Roblox client: such squares show their far part).
 	#[test]
@@ -2304,6 +2301,13 @@ mod tests {
 		assert!(draw(0, depth + 0.5).is_empty());
 		// all four corners brought past the eye: nothing
 		assert!(draw(3, depth + 5.0).is_empty());
+		// a negative ZOffset alike, its quad where it is and its corners' depths pushed back (`fixtures/draw-order.luau`
+		// "zstrip" in a Roblox client), whether it faces the camera or lies flat
+		for orientation in [0, 3] {
+			let pushed = draw(orientation, -3.0);
+			assert_eq!(draw(orientation, 0.0).iter().map(|vertex| vertex.position).collect::<Vec<_>>(), pushed.iter().map(|vertex| vertex.position).collect::<Vec<_>>());
+			assert!(pushed.iter().all(|vertex| vertex.z_offset == -3.0));
+		}
 	}
 
 	#[test]

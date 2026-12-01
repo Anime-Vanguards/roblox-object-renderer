@@ -45,7 +45,7 @@ struct ParticleOutput {
 fn vs_particle(input: ParticleInput) -> ParticleOutput {
 	var output: ParticleOutput;
 	output.clip = frame.view_proj * vec4<f32>(input.position, 1.0);
-	// A positive ZOffset keeps the corner where it is on screen and gives it the depth of its own depth along the
+	// ZOffset (a negative one alike, draw-order "zstrip") keeps the corner where it is on screen and gives it the depth of its own depth along the
 	// view less the offset (the reversed projection's near / (w - ZOffset)), so the GPU clips the quad where
 	// that depth reaches the near plane or passes it, between corners as it clips any triangle: a square
 	// facing the camera shows once ZOffset leaves its middle 0.1 studs or more in front of the eye
