@@ -376,12 +376,14 @@ fn roblox_sky_on(direction: vec3<f32>, image: f32) -> vec2<f32> {
 	return at * 0.5 + 0.5;
 }
 
-// The time of day's radiance tint along `direction` (render::environment::tint_at)
-fn tint_at(direction: vec3<f32>) -> vec3<f32> {
+// The time of day's radiance tint along `direction` (render::environment::tint_at), through an Atmosphere's
+// haze `hazed` (render::environment::hazed_tint_at: the colour below the horizon reaches further up)
+fn tint_at(direction: vec3<f32>, hazed: bool) -> vec3<f32> {
 	let side = max(abs(direction.x), abs(direction.z));
-	var blend = select(1.0, 0.0, direction.y > 0.0);
+	var blend = select(1.0, select(0.0, 0.2, hazed), direction.y > 0.0);
 	if (side > 0.0) {
-		blend = saturate(0.75 * (1.0 - direction.y / side));
+		let rise = 1.0 - direction.y / side;
+		blend = select(saturate(0.75 * rise), min(0.2 + 0.83 * saturate(rise), 1.0), hazed);
 	}
 	let shown = mix(sky.tint_above.rgb, sky.tint_below.rgb, blend);
 	return shown * shown;
@@ -421,7 +423,7 @@ fn skybox(direction: vec3<f32>, ddx: vec3<f32>, ddy: vec3<f32>) -> vec3<f32> {
 	let texel = textureSampleGrad(sky_images, sky_sampler, at.xy, i32(at.z), du, dv).rgb;
 	var radiance = texel * texel * sky.images.z;
 	if (sky.tint_above.w > 0.5) {
-		radiance *= tint_at(direction);
+		radiance *= tint_at(direction, sky.haze.w > 0.5);
 	}
 	if (sky.haze.w > 0.5) {
 		radiance = through_atmosphere(direction, radiance);

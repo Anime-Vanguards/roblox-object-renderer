@@ -3816,8 +3816,8 @@ impl Renderer {
 		// the Atmosphere's haze and glare change the sky drawn and reflected (atmosphere-light), so they
 		// and, with a glare, where it sits, its share by the hour and Brightness key the maps too
 		let lighting = &scene.environment;
-		let atmosphere = lighting.atmosphere.filter(|atmosphere| atmosphere.haze > 0.0);
-		let glare_light = environment::glare_light(lighting.clock_time, lighting.geographic_latitude);
+		let atmosphere = lighting.drawn_atmosphere().filter(|atmosphere| atmosphere.haze > 0.0);
+		let glare_light = environment::glare_light(lighting.clock_time, lighting.geographic_latitude, lighting.environment_diffuse_scale);
 		let glare_tint = environment::glare_tint(lighting.color_shift_top, lighting.environment_diffuse_scale);
 		let atmosphere_key = atmosphere.map(|atmosphere| {
 			let glare = (atmosphere.glare > 0.0).then(|| format!("{:.4?}|{:.4}|{:.4?}", glare_light, lighting.brightness, glare_tint));
@@ -3946,7 +3946,8 @@ impl Renderer {
 			(Some(_), Some(atmosphere)) => Some(environment::AtmosphereSky::new(&atmosphere, light.ambient_cube(), glare_light, brightness, glare_tint)),
 			_ => None,
 		};
-		let drawn_cube = drawn.as_ref().map(|drawn| environment::atmosphere_cube(cube, drawn));
+		// the skybox under the haze takes the time of day's tint as the haze draws it (environment::hazed_tint_at)
+		let drawn_cube = drawn.as_ref().zip(tint).map(|(drawn, tint)| environment::atmosphere_cube(&base.cube.tinted_under_haze(tint), drawn));
 		let haze = hazed.as_ref().zip(drawn.as_ref()).map(|(hazed, drawn)| (hazed.light_over(drawn), *hazed));
 		let drawn_params = drawn.as_ref().or(hazed.as_ref()).map(|drawn| drawn.shader_params());
 		// the images are the sky base's, counted with it
@@ -6371,7 +6372,7 @@ impl Renderer {
 		frame.fog = [environment.fog_start, environment.fog_end.min(FOG_END_LIMIT), if environment.viewport.is_some() { 0.0 } else { 1.0 }, 0.0];
 		// an Atmosphere with Density replaces the fog; one of Density 0 leaves it (fog: FogEnd 100 with an
 		// Atmosphere of Density 0 fogs as without one, with Density 0.5 not at all)
-		if let Some(atmosphere) = environment.atmosphere.filter(|atmosphere| atmosphere.density > 0.0) {
+		if let Some(atmosphere) = environment.drawn_atmosphere().filter(|atmosphere| atmosphere.density > 0.0) {
 			frame.fog[2] = 0.0;
 			let (power, top, offset_power) = atmosphere_levels();
 			let top = top.min(frame.environment[3]);
@@ -6583,9 +6584,9 @@ impl Renderer {
 		if volume.is_some() {
 			let pixel = 2.0 * (camera.fov.to_radians() * 0.5).tan() / buffer_height as f32;
 			// an Atmosphere fades them by its Density whatever its Haze, over a skybox drawn from its images
-			let atmosphere = environment.atmosphere.as_ref().filter(|_| prepared.environment.images.is_some());
+			let atmosphere = environment.drawn_atmosphere().filter(|_| prepared.environment.images.is_some());
 			let look = if flat.is_some() || !clouds::draws_flat(quality.clouds) { quality.clouds } else { 3 };
-			sky_uniform.clouds = clouds::sky_uniform(environment.clouds.as_ref(), look, pixel, atmosphere);
+			sky_uniform.clouds = clouds::sky_uniform(environment.clouds.as_ref(), look, pixel, atmosphere.as_ref());
 		}
 		let drawn_clouds = volume.is_some();
 		let (flat, flat_detail) = flat.map(|(stand_in, detail)| (stand_in, detail)).unwrap_or((&self.defaults.black.view, &self.defaults.black.view));
@@ -7616,7 +7617,7 @@ impl Renderer {
 		};
 		let sun = environment::sun_direction(lighting.clock_time, lighting.geographic_latitude);
 		if sun.y > 0.0 && sky.sun_angular_size > 0.0 {
-			bodies.weights[0] = match lighting.atmosphere {
+			bodies.weights[0] = match lighting.drawn_atmosphere() {
 				Some(atmosphere) => {
 					let haze = environment::AtmosphereSky::new(&atmosphere, [Vec3::ZERO; 6], (sun, Vec3::ONE), lighting.brightness, Vec3::ONE).haze(sun);
 					SUN_ATMOSPHERE_WEIGHT * lighting.brightness.max(0.0) * (1.0 - SUN_HAZE_LOSS * haze)

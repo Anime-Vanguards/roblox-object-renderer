@@ -210,6 +210,12 @@ impl CubeImage {
 	/// floor, a wall and tilted tiles by itself at ClockTime 0-22: Studio's light over ror's with the
 	/// drawn sky's blend 0.47-0.85 on the floor at twilight and 1.11-1.53 at midnight, now 0.95-1.08,
 	/// midnight's walls 1.05-1.15).
+	/// Every texel times the time of day's tint as the sky drawn through an Atmosphere's haze takes it
+	/// ([`hazed_tint_at`]).
+	pub fn tinted_under_haze(&self, tint: (Vec3, Vec3)) -> CubeImage {
+		cube_from(self.size, |face, index, direction| self.faces[face][index] * hazed_tint_at(tint, direction))
+	}
+
 	pub fn tinted_by_halves(&self, (above, below): (Vec3, Vec3)) -> CubeImage {
 		cube_from(self.size, |face, index, direction| {
 			let shown = if direction.y > 0.0 { above } else { below };
@@ -618,16 +624,18 @@ pub fn viewport_floor() -> f32 {
 }
 
 /// Where the Atmosphere's glare sits and how bright it is as a share of the day's, per channel, at a
-/// ClockTime and latitude: about the sun, at the sun's strength by the hour ([`LIGHT_STRENGTH`]) but
-/// never below [`GLARE_NIGHT`], and about the moon at [`GLARE_NIGHT`] in the moon's hours
-/// (atmosphere-sky, atmosphere-night-glare: a dark skybox under haze, Decay (1, 0.5, 0); the red,
-/// even, reads the sun's table to 0.003 at 17.6, 6.1, 6.25 and 6.4; the glare about the moon from
-/// 19.5 to 4.5, about the sun below the horizon at 4.75-5.5 and 18-19.25, at latitudes 0 and 45).
-pub fn glare_light(clock_time: f32, latitude_degrees: f32) -> (Vec3, Vec3) {
-	let hours = clock_time.rem_euclid(24.0);
-	let shown = table3(&LIGHT_STRENGTH, hours);
-	let strength = (shown * shown).max(Vec3::splat(GLARE_NIGHT));
-	(if moonlit(hours) { moon_direction(clock_time, latitude_degrees) } else { sun_direction(clock_time, latitude_degrees) }, strength)
+/// ClockTime, latitude and EnvironmentDiffuseScale: the directional light's own ([`direct_light`]),
+/// about the sun or the moon at the light's strength by the hour, never below the sky's light under
+/// EnvironmentDiffuseScale (atmosphere-sky, atmosphere-night-glare: a dark skybox under haze, Decay
+/// (1, 0.5, 0); the red, even, reads the sun's table to 0.003 at 17.6, 6.1, 6.25 and 6.4; the glare
+/// about the moon from 19.5 to 4.5, about the sun below the horizon at 4.75-5.5 and 18-19.25, at
+/// latitudes 0 and 45; a Roblox client's scene target, 0.747, fixtures/sky-fog.luau "sky" under a dark
+/// skybox and Glare 1 at 0, 3, 19 and 20 o'clock: at EnvironmentDiffuseScale 1 the light's 0.218, at 0
+/// and 0.5 its table's 0.071 at midnight, where ror held every night at 0.221, three times too bright
+/// for a place like the game's lobby at 0.545).
+pub fn glare_light(clock_time: f32, latitude_degrees: f32, diffuse_scale: f32) -> (Vec3, Vec3) {
+	let light = direct_light(clock_time, latitude_degrees, diffuse_scale);
+	(light.direction, light.strength)
 }
 
 /// Roblox tints the skybox by the time of day, from a colour above to one below the horizon: none from 6.5 to
@@ -761,6 +769,30 @@ pub fn tint_at((above, below): (Vec3, Vec3), direction: Vec3) -> Vec3 {
 	shown * shown
 }
 
+/// [`tint_at`] for the skybox seen through an Atmosphere's haze: there the colour below the horizon reaches
+/// further up, min(0.2 + 0.83 saturate(1 - y / max(|x|, |z|)), 1) of it, a fifth from the side faces' top
+/// edge up (a Roblox client's scene target, 0.747, fixtures/sky-fog.luau "sky": the default skybox through a
+/// black Atmosphere of Haze 0.5 and 1 against the same without it, at ClockTime 0 and 20, two views; the
+/// blend's medians by y / max(|x|, |z|) within 0.03 in every channel, the same at both hours and Hazes,
+/// where the drawn sky's 0.75 (1 - y / max(|x|, |z|)) left a midnight sky 1.2-1.6 times too bright up to
+/// 45 degrees and the purple below the horizon at 20 o'clock 0.6 times too faint).
+pub fn hazed_tint_at((above, below): (Vec3, Vec3), direction: Vec3) -> Vec3 {
+	let side = direction.x.abs().max(direction.z.abs());
+	let blend = if side > 0.0 {
+		(HAZED_TINT_FLOOR + HAZED_TINT_SLOPE * (1.0 - direction.y / side).clamp(0.0, 1.0)).min(1.0)
+	} else if direction.y > 0.0 {
+		HAZED_TINT_FLOOR
+	} else {
+		1.0
+	};
+	let shown = above.lerp(below, blend);
+	shown * shown
+}
+
+/// [`hazed_tint_at`]'s share of the colour below the horizon straight up, and its rise towards the horizon.
+const HAZED_TINT_FLOOR: f32 = 0.2;
+const HAZED_TINT_SLOPE: f32 = 0.83;
+
 /// How much of the skybox Studio's Atmosphere haze hides by elevation e (atmosphere-haze: a white
 /// skybox through an orange Color, the blue channel keeps the skybox's share alone): the share
 /// left is floor · exp(-τ0 · sin(e)^-b) above the horizon, none below it. Fitted per Haze within
@@ -801,13 +833,10 @@ const HAZE_LIGHT_SCALE: f32 = 1.024;
 /// height while the sun is up), about the sun in a lobe ((1 + cos θ) / 2)^n per channel whose
 /// exponent n follows that channel's Decay, n = 0.705 (e^(3.785 (1 - Decay)) - 1) (Decay 1 fills
 /// the sky evenly, Decay 0 narrows it to about 40 degrees; Color plays no part); dimmer by night
-/// ([`glare_light`]).
+/// ([`glare_light`]: Studio's even red of 0.221 at 0, 18 and 19 o'clock was the light's floor under
+/// EnvironmentDiffuseScale 1, (7/15)²; just after sunset, 17.75-17.9, Studio's blue reads 0.256, the Roblox
+/// client 0.747's no more than its red).
 const GLARE_SCALE: f32 = 0.975;
-/// The night's glare as a share of the day's (atmosphere-sky at 0, 18 and 19 o'clock, the haze's own
-/// light the skybox's untinted: the even red reads 0.221; atmosphere-night-glare: so from 17.75 to
-/// 6.25 wherever the sun's table gives less, green and blue alike at 19.25 and 4.75-5.5; just after
-/// sunset, 17.75-17.9, Studio's blue reads 0.256, the Roblox client 0.747's no more than its red).
-const GLARE_NIGHT: f32 = 0.221;
 
 /// ColorShift_Top tints the glare keeping its channels' sum: 1 + k (s² - mean(s²)) per channel, k =
 /// 1.73 (1 - 0.47 EnvironmentDiffuseScale) (atmosphere-shift: Haze 10, Glare 1, no sky light, the
@@ -830,13 +859,18 @@ pub fn glare_tint(shift: Vec3, diffuse_scale: f32) -> Vec3 {
 /// The directional light's strength per channel (`strength`, [`direct_light`]'s) under ColorShift_Top
 /// `shift` and EnvironmentDiffuseScale `diffuse_scale`, linear in the scale between two tints (u =
 /// shift², D = u - mean(u), r the strength's root mean square):
-/// at 0 strength + 1.73 r D, the glare's shift added in proportion to the light's brightness, not its
-/// colour; at 1 strength (1 - 0.955 |D|) + 1.69 r |D| u, the light's own colour kept by how grey the
-/// shift is and the shift's colour laid on by how far from grey it is (shift-diffuse: 19 shifts,
-/// primaries, mixes, half tones and greys, at EnvironmentDiffuseScale 0-1 in quarters at noon and 0
-/// and 1 at 6.3; dawn-tint at 6.1-6.5 and 17.6-17.7: mean error 0.5 % of the light against 10 % for
-/// the glare's rule, which kept the light's colour and turned a red shift's green and blue to 0.69 at
-/// 1 where Studio shows 0.22, and a blue shift at dawn to 0.36 of the yellow sun's blue for 0.91).
+/// at 0 strength + √3 r D, the glare's shift added in proportion to the light's brightness, not its
+/// colour; at 1 strength (1 - |D|) + √3 r |D| u, the light's own colour kept by how grey the shift is
+/// and the shift's colour laid on by how far from grey it is (shift-diffuse: 19 shifts, primaries,
+/// mixes, half tones and greys, at EnvironmentDiffuseScale 0-1 in quarters at noon and 0 and 1 at 6.3;
+/// dawn-tint at 6.1-6.5 and 17.6-17.7: mean error 0.5 % of the light against 10 % for the glare's rule,
+/// which kept the light's colour and turned a red shift's green and blue to 0.69 at 1 where Studio
+/// shows 0.22, and a blue shift at dawn to 0.36 of the yellow sun's blue for 0.91). The figures are a
+/// Roblox client's (0.747's scene target, fixtures/sky-fog.luau "night": a white floor, wall and tile
+/// lit by the sun at noon and 6.3 and the moon with the sky's floor at midnight, the light alone taken
+/// as the scene less its Brightness-0 twin: red and orange shifts at EnvironmentDiffuseScale 1 keep
+/// 1.000 of 1 - |D| and lay on 1.732 r |D| u at all three hours, on every face to 0.001; at 0 1.732 r D;
+/// at 0.5 halfway); Studio 0.741 had read 0.955 and 1.69 at 1, a red shift's green 0.22 for 0.18.
 pub fn sun_tint(strength: Vec3, shift: Vec3, diffuse_scale: f32) -> Vec3 {
 	let mix = diffuse_scale.clamp(0.0, 1.0);
 	let squared = shift * shift;
@@ -850,9 +884,9 @@ pub fn sun_tint(strength: Vec3, shift: Vec3, diffuse_scale: f32) -> Vec3 {
 
 /// [`sun_tint`]'s figures: the shift's weight at EnvironmentDiffuseScale 0, and at 1 the light's own
 /// colour's loss and the shift colour's weight by the shift's distance from grey.
-const SUN_SHIFT: f32 = 1.73;
-const SUN_SHIFT_KEEP: f32 = 0.955;
-const SUN_SHIFT_FULL: f32 = 1.69;
+const SUN_SHIFT: f32 = 1.732;
+const SUN_SHIFT_KEEP: f32 = 1.0;
+const SUN_SHIFT_FULL: f32 = 1.732;
 
 /// [`AtmosphereSky`] as the sky pass reads it: haze (τ0, b, floor, 1 when on), the haze colour, the
 /// light along +X, -X, +Y, -Y, +Z, -Z, the glare, its exponents, the sun's direction.
@@ -953,8 +987,21 @@ impl AtmosphereSky {
 	}
 }
 
-/// (τ0, b, floor) of [`HAZE_PROFILE`] at a Haze.
+/// What a Roblox client keeps of the skybox through the haze over Studio's [`HAZE_PROFILE`]: its floor times
+/// this (0.747's scene target, fixtures/sky-fog.luau "sky": the default skybox by day through a black
+/// Atmosphere against the same without it, two views; 1.008-1.010 of the profile's share left from 6 to 90
+/// degrees up at Haze 0.5 and 1, 1.010-1.012 straight up at 2.2 and 3: about none hidden straight up under a
+/// light haze, where Studio hid 0.8 %; unseen by day, where the haze is about as bright as the sky it hides,
+/// but under a night's dark skybox ror's haze straight up was 1.3-1.4 times the client's).
+const HAZE_KEPT: f32 = 1.0085;
+
+/// (τ0, b, floor) of [`HAZE_PROFILE`] at a Haze, the floor the client's ([`HAZE_KEPT`]).
 fn haze_profile(haze: f32) -> (f32, f32, f32) {
+	let (tau, exponent, floor) = studio_haze_profile(haze);
+	(tau, exponent, floor * HAZE_KEPT)
+}
+
+fn studio_haze_profile(haze: f32) -> (f32, f32, f32) {
 	let first = HAZE_PROFILE[0];
 	if haze <= first.0 {
 		return (first.1, first.2, first.3);
@@ -1078,6 +1125,48 @@ mod tests {
 		for (roughness, n_dot_v, scale, bias) in samples {
 			let [a, b] = split_sum_brdf(roughness, n_dot_v, 4096);
 			assert!((a - scale).abs() < 0.006 && (b - bias).abs() < 0.006, "roughness {roughness} n·v {n_dot_v}: {a} {b} vs {scale} {bias}");
+		}
+	}
+
+	/// The client's sky through an Atmosphere: the haze's share straight up (1 - h 0.9791 over the default skybox
+	/// 77 degrees up at Haze 1, Studio's profile 0.9702), and by night the skybox under the haze tinted towards the
+	/// colour below the horizon (a fifth of it straight up, all of it at the horizon, 0.62 where y / max(|x|, |z|) is
+	/// 0.5; without haze none, 0.375).
+	#[test]
+	fn the_sky_through_the_haze_is_the_clients() {
+		let atmosphere = crate::scene::environment::Atmosphere { density: 0.3, offset: 0.0, color: Vec3::ZERO, decay: Vec3::ONE, glare: 0.0, haze: 1.0 };
+		let sky = AtmosphereSky::new(&atmosphere, [Vec3::ZERO; 6], (Vec3::Y, Vec3::ONE), 0.0, Vec3::ONE);
+		let up = Vec3::new(0.0, 77f32.to_radians().sin(), 77f32.to_radians().cos());
+		assert!((1.0 - sky.haze(up) - 0.9791).abs() < 0.0015, "{}", 1.0 - sky.haze(up));
+		let tint = (Vec3::ZERO, Vec3::ONE);
+		let share = |direction: Vec3, hazed: bool| if hazed { hazed_tint_at(tint, direction).x.sqrt() } else { tint_at(tint, direction).x.sqrt() };
+		assert!((share(Vec3::Y, true) - 0.2).abs() < 1e-6 && share(Vec3::Y, false) == 0.0);
+		assert!((share(Vec3::new(0.0, 1.0, 0.0001), true) - 0.2).abs() < 1e-3);
+		assert!((share(Vec3::new(0.0, 1.0, 2.0).normalize(), true) - 0.615).abs() < 1e-3 && (share(Vec3::new(0.0, 1.0, 2.0).normalize(), false) - 0.375).abs() < 1e-3);
+		assert_eq!(share(Vec3::new(1.0, 0.0, 0.0), true), 1.0);
+		assert_eq!(share(Vec3::new(1.0, -0.5, 0.0), true), 1.0);
+	}
+
+	/// The Atmosphere's glare by night is the directional light's own, its floor under EnvironmentDiffuseScale
+	/// included (the client's scene target: 0.218 at midnight and 20 o'clock at 1, 0.071 at midnight at 0 and 0.5).
+	#[test]
+	fn the_night_glare_follows_the_light() {
+		for (clock, scale, share) in [(0.0f32, 1.0f32, 0.21778f32), (0.0, 0.545, 0.07111), (0.0, 0.0, 0.07111), (20.0, 1.0, 0.21778), (20.0, 0.0, 0.02880), (12.0, 0.5, 1.0)] {
+			let (towards, strength) = glare_light(clock, 0.0, scale);
+			assert!((strength - Vec3::splat(share)).abs().max_element() < 2e-4, "{clock} at {scale}: {strength:?}");
+			assert_eq!(towards, direct_light(clock, 0.0, scale).direction);
+		}
+	}
+
+	/// ColorShift_Top on the directional light as the client's scene target shows it (a white light at noon or the
+	/// sky's floor at midnight alike): a red shift at EnvironmentDiffuseScale 1 leaves 1.598, 0.184, 0.184 of the
+	/// light, an orange one 1.539, 0.583, 0.264; at 0 red gives 2.155, 0.423, 0.423; at 0.5 halfway.
+	#[test]
+	fn colour_shift_top_tints_the_light_as_the_client_does() {
+		let white = Vec3::splat(0.5);
+		for (shift, scale, relative) in [(Vec3::X, 1.0f32, Vec3::new(1.598, 0.184, 0.184)), (Vec3::new(1.0, 0.5, 0.0), 1.0, Vec3::new(1.539, 0.583, 0.264)), (Vec3::X, 0.0, Vec3::new(2.155, 0.423, 0.423)), (Vec3::X, 0.5, Vec3::new(1.876, 0.303, 0.303))] {
+			let tinted = sun_tint(white, shift, scale) / white;
+			assert!((tinted - relative).abs().max_element() < 0.003, "{shift:?} at {scale}: {tinted:?}");
 		}
 	}
 

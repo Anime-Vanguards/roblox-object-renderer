@@ -289,6 +289,14 @@ impl Environment {
 		]
 	}
 
+	/// The Atmosphere as a Roblox client draws it: none while Lighting holds no Sky (0.747, fixtures/sky-fog.luau:
+	/// with the built-in sky and no Sky instance an Atmosphere leaves the sky as it is, haze and glare and all, by
+	/// day and at night, and distant surfaces keep Lighting's fog instead of fading into it; a Sky with its default
+	/// faces brings it all back).
+	pub fn drawn_atmosphere(&self) -> Option<Atmosphere> {
+		self.atmosphere.filter(|_| self.sky.is_some())
+	}
+
 	/// Applies a Lighting child (Sky, Atmosphere, a post effect); other classes are ignored, and so is
 	/// one whose `Enabled` is false (a playback's way to keep a Sky or an Atmosphere, which have no
 	/// such property in Roblox, out until an effect brings it).
@@ -395,5 +403,14 @@ mod tests {
 		let with_sky = Environment::viewport_frame(ViewportLighting { sky: Some(Sky::default()), ..lighting });
 		assert_eq!((with_sky.environment_diffuse_scale, with_sky.environment_specular_scale), (0.5, 1.0));
 		assert!(with_sky.sky.is_some());
+	}
+
+	#[test]
+	fn an_atmosphere_is_drawn_only_with_a_sky() {
+		let atmosphere = Atmosphere { density: 0.5, offset: 0.0, color: Vec3::ONE, decay: Vec3::ONE, glare: 0.0, haze: 1.0 };
+		let bare = Environment { atmosphere: Some(atmosphere), ..Environment::default() };
+		assert_eq!(bare.drawn_atmosphere(), None, "no Sky in Lighting: the client draws no Atmosphere");
+		let with_sky = Environment { sky: Some(Sky::default()), ..bare };
+		assert_eq!(with_sky.drawn_atmosphere(), Some(atmosphere));
 	}
 }
