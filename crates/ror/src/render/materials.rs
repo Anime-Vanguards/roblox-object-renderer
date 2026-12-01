@@ -57,8 +57,8 @@ pub const TEXTURE_ALBEDO: f32 = 1.0 / 1.02367;
 /// levels on SmoothPlastic under the sun, 0.2383 (shaders/mesh.wgsl `direct_light`'s law within 0.0002 of it).
 pub const DECAL_ROUGHNESS: f32 = 0.2383;
 
-/// A SurfaceAppearance's roughness where it has no roughness map: a TexturePack's 4 x 4 constant
-/// (notes/render.md "SurfaceAppearance").
+/// A SurfaceAppearance's roughness where it has no roughness map: a TexturePack's 4 x 4 constant, and what a Roblox
+/// client (0.747) draws, 127 and not 128 (balls beside uniform maps of both: notes/render.md "SurfaceAppearance").
 pub const SA_DEFAULT_ROUGHNESS: f32 = 127.0 / 255.0;
 
 /// A dielectric's specular reflectance at normal incidence (a client's scene target: 0.0400 at every roughness).

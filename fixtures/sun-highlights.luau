@@ -4,6 +4,10 @@
 --   surfaces  plates wearing SurfaceAppearances of EditableImages: every roughness, black to white, dielectrics, half
 --             metals and metals, some with a normal map of one direction (undone by the plate's own turn)
 --   parts     SmoothPlastic Parts, black to white and coloured, with Decals and Textures on some
+--   spheres   balls seen from 15 to 150 degrees off the sun: SmoothPlastic, Plastic and Metal Parts black, grey and
+--             white, black Marble, Ice and Wood, and SurfaceAppearance balls (black dielectrics and white metals) of
+--             roughness 51 to 230 and without a RoughnessMap beside 127 and 128; arms "sun" (the sun alone at
+--             Brightness 1), "metal" (EnvironmentSpecularScale 1) and "sky" (the sky's reflection alone)
 --
 -- Context.Seed (1 by default) picks the plates; Context.Control "off" turns every plate 35 to 60 degrees out of its
 -- mirror direction instead: the same plates lit by the sun's diffuse light and the lobe's far tail. Returns the views
@@ -60,6 +64,119 @@ return function(Context)
 		end
 		QuadPart = AssetService:CreateMeshPartAsync(Content.fromObject(Mesh))
 		return QuadPart:Clone()
+	end
+
+	if Phase == "spheres" then
+		-- balls of diameter 8, a grid for each view: Parts of three materials and SurfaceAppearance balls (one
+		-- EditableMesh, 48 segments round and 24 from pole to pole, a normal per vertex), several of them without a
+		-- RoughnessMap beside ones of 127 and 128
+		local BallPart
+		local function SurfaceBall()
+			if BallPart then
+				return BallPart:Clone()
+			end
+			local Mesh = AssetService:CreateEditableMesh()
+			local SEGMENTS, RINGS = 48, 24
+			local Ids = {}
+			for Ring = 0, RINGS do
+				local Theta = math.pi * Ring / RINGS
+				for Segment = 0, SEGMENTS do
+					local Phi = 2 * math.pi * Segment / SEGMENTS
+					local Direction = Vector3.new(math.sin(Theta) * math.cos(Phi), math.cos(Theta), math.sin(Theta) * math.sin(Phi))
+					Ids[Ring * (SEGMENTS + 1) + Segment] = { Mesh:AddVertex(Direction * 0.5), Mesh:AddNormal(Direction), Mesh:AddUV(Vector2.new(Segment / SEGMENTS, Ring / RINGS)) }
+				end
+			end
+			local function Triangle(A, B, C)
+				local Face = Mesh:AddTriangle(A[1], B[1], C[1])
+				Mesh:SetFaceNormals(Face, { A[2], B[2], C[2] })
+				Mesh:SetFaceUVs(Face, { A[3], B[3], C[3] })
+			end
+			for Ring = 0, RINGS - 1 do
+				for Segment = 0, SEGMENTS - 1 do
+					local A = Ids[Ring * (SEGMENTS + 1) + Segment]
+					local B = Ids[Ring * (SEGMENTS + 1) + Segment + 1]
+					local C = Ids[(Ring + 1) * (SEGMENTS + 1) + Segment]
+					local D = Ids[(Ring + 1) * (SEGMENTS + 1) + Segment + 1]
+					if Ring > 0 then
+						Triangle(A, B, C)
+					end
+					if Ring < RINGS - 1 then
+						Triangle(B, D, C)
+					end
+				end
+			end
+			BallPart = AssetService:CreateMeshPartAsync(Content.fromObject(Mesh))
+			return BallPart:Clone()
+		end
+
+		-- the balls by row, top to bottom: {kind, a Part's material and colour or an appearance's colour, metalness
+		-- and roughness (false: no RoughnessMap)}
+		local ROWS = {
+			{ { "part", "SmoothPlastic", 0 }, { "part", "SmoothPlastic", 128 }, { "part", "SmoothPlastic", 255 }, { "part", "Plastic", 0 }, { "part", "Plastic", 128 }, { "part", "Plastic", 255 } },
+			{ { "part", "Metal", 0 }, { "part", "Metal", 128 }, { "part", "Metal", 255 }, { "part", "Marble", 0 }, { "part", "Ice", 0 }, { "part", "Wood", 0 } },
+			{ { "sa", 0, 0, false }, { "sa", 0, 0, 127 }, { "sa", 0, 0, 128 }, { "sa", 0, 0, 51 }, { "sa", 0, 0, 153 }, { "sa", 0, 0, 230 } },
+			{ { "sa", 255, 255, false }, { "sa", 255, 255, 127 }, { "sa", 255, 255, 128 }, { "sa", 255, 255, 51 }, { "sa", 255, 255, 153 }, { "sa", 128, 0, false } },
+		}
+		local Made = {}
+		local function Ball(Look)
+			local Key = table.concat({ tostring(Look[1]), tostring(Look[2]), tostring(Look[3]), tostring(Look[4]) }, " ")
+			if not Made[Key] then
+				local Part
+				if Look[1] == "part" then
+					Part = Instance.new("Part")
+					Part.Shape = Enum.PartType.Ball
+					Part.TopSurface = Enum.SurfaceType.Smooth
+					Part.BottomSurface = Enum.SurfaceType.Smooth
+					Part.Material = (Enum.Material :: any)[Look[2]]
+					Part.Color = Color3.fromRGB(Look[3], Look[3], Look[3])
+				else
+					Part = SurfaceBall()
+					Part.Material = Enum.Material.SmoothPlastic
+					local Maps: any = { ColorMap = Flat(Look[2], Look[2], Look[2]), MetalnessMap = Flat(Look[3], Look[3], Look[3]) }
+					if Look[4] then
+						Maps.RoughnessMap = Flat(Look[4], Look[4], Look[4])
+					end
+					AssetService:CreateSurfaceAppearanceAsync(Maps).Parent = Part
+				end
+				Part.Name = Key
+				Part.Anchored = true
+				Part.CanCollide = false
+				Part.CastShadow = false
+				Part.Size = Vector3.new(8, 8, 8)
+				Made[Key] = Part
+			end
+			return Made[Key]:Clone()
+		end
+
+		local Layout = {
+			root = Root,
+			views = {},
+			arms = {
+				{ name = "sun", lighting = {} },
+				{ name = "metal", lighting = { EnvironmentSpecularScale = 1 } },
+				{ name = "sky", lighting = { Brightness = 0, EnvironmentSpecularScale = 1 } },
+			},
+			base = { Brightness = 1, ExposureCompensation = 0, Ambient = { 0, 0, 0 }, OutdoorAmbient = { 0, 0, 0 }, EnvironmentDiffuseScale = 0, EnvironmentSpecularScale = 0, GlobalShadows = false, ClockTime = 14.5, GeographicLatitude = 0, FogColor = { 0, 0, 0 } },
+		}
+		-- a grid for each view, 1500 studs from the next, its camera `Angle` degrees from the sun and 90 studs off
+		local Side = Sun:Cross(Vector3.yAxis).Unit
+		for Order, Angle in { 15, 50, 85, 120, 150 } do
+			local At = Centre + Vector3.new(0, 0, 1500 * Order)
+			local Towards = (Sun * math.cos(math.rad(Angle)) + Side * math.sin(math.rad(Angle))).Unit
+			local Right = (-Towards):Cross(Vector3.yAxis).Unit
+			local Up = Right:Cross(-Towards)
+			for Row, Looks in ROWS do
+				for Column, Look in Looks do
+					local Part = Ball(Look)
+					Part.Name = `{Part.Name} a{Angle}`
+					Part.CFrame = CFrame.new(At + Right * ((Column - 3.5) * 13) + Up * ((2.5 - Row) * 13))
+					Part.Parent = Root
+				end
+			end
+			table.insert(Layout.views, { name = `a{Angle}`, eye = At + Towards * 90, target = At, fov = 40 })
+		end
+		Root.Parent = workspace
+		return Layout
 	end
 
 	-- the plates' looks: {roughness, colour, metalness, normal map's x} of 255
