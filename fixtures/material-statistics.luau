@@ -11,6 +11,10 @@
 --   no shadows) 13 studs over its middle, at Z 12000 (materials-generation's "light" phase): the light's mirror image.
 -- "tone": a row of 10-stud SmoothPlastic and Neon tiles in warm and gray colours at Z 16000, seen straight down at
 --   several ExposureCompensation values: how each channel rises as one saturates.
+-- "survey": a 600 x 2 x 600 slab of every material with textures (and SmoothPlastic) at Z 40000, 2000 studs apart along X,
+--   seen straight down from far away: which materials change their textures with view depth.
+-- "turns": 600-stud Slate and Pebble slabs turned 0, 90, 180 and 270 degrees about Y at Z 44000 and 46000: whether the
+--   way a low sun lights a material's relief turns with the part.
 -- The job that captures it pins the camera and Lighting per case. Returns each case's name, phase, material and the
 -- middle of its top face.
 return function(Context)
@@ -40,6 +44,12 @@ return function(Context)
 	end
 
 	local WHITE = Color3.new(1, 1, 1)
+	local SURVEY = {
+		"SmoothPlastic", "Plastic", "Wood", "WoodPlanks", "Marble", "Basalt", "Slate", "CrackedLava", "Concrete", "Limestone",
+		"Granite", "Pavement", "Brick", "Pebble", "Cobblestone", "Rock", "Sandstone", "CorrodedMetal", "DiamondPlate", "Foil",
+		"Metal", "Grass", "LeafyGrass", "Sand", "Fabric", "Snow", "Mud", "Ground", "Asphalt", "Salt", "Ice", "Glacier", "Glass",
+		"Cardboard", "Carpet", "CeramicTiles", "ClayRoofTiles", "RoofShingles", "Leather", "Plaster", "Rubber",
+	}
 	if Wants("tiles") then
 		for Index, Name in { "Fabric", "Salt", "Cobblestone", "Granite", "Metal", "Pebble", "Slate", "Concrete", "CorrodedMetal" } do
 			local Origin = Vector3.new((Index - 1) * 2000, 0, 0)
@@ -99,6 +109,23 @@ return function(Context)
 		end
 		Block("Tone-Floor", Origin + Vector3.new(0, -2, 0), Vector3.new(120, 2, 40), Enum.Material.SmoothPlastic, Color3.fromRGB(30, 30, 30))
 		table.insert(Layout, { name = "Tone", phase = "tone", material = "SmoothPlastic", x = Origin.X, y = 1, z = Origin.Z })
+	end
+	if Wants("survey") then
+		for Index, Name in SURVEY do
+			local Origin = Vector3.new((Index - 1) * 2000, 0, 40000)
+			Block(`Survey-{Name}`, Origin, Vector3.new(600, 2, 600), Enum.Material[Name], WHITE)
+			table.insert(Layout, { name = `Survey-{Name}`, phase = "survey", material = Name, x = Origin.X, y = 1, z = Origin.Z })
+		end
+	end
+	if Wants("turns") then
+		for Index, Name in { "Slate", "Pebble" } do
+			for Turn = 0, 3 do
+				local Origin = Vector3.new(Turn * 2000, 0, 44000 + (Index - 1) * 2000)
+				local Part = Block(`Turns-{Name}-{Turn * 90}`, Origin, Vector3.new(600, 2, 600), Enum.Material[Name], WHITE)
+				Part.CFrame = CFrame.new(Origin) * CFrame.Angles(0, math.rad(Turn * 90), 0)
+				table.insert(Layout, { name = `Turns-{Name}-{Turn * 90}`, phase = "turns", material = Name, x = Origin.X, y = 1, z = Origin.Z })
+			end
+		end
 	end
 	if #Layout == 0 then
 		error(`material-statistics: no phase {Phase}`)
