@@ -278,7 +278,7 @@ pub fn to_rgba8(image: &Image) -> Image {
 }
 
 impl Image {
-	fn clone_without_levels(&self) -> Image {
+	pub(crate) fn clone_without_levels(&self) -> Image {
 		Image {
 			width: self.width,
 			height: self.height,

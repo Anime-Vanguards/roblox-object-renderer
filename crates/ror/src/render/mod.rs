@@ -1760,7 +1760,7 @@ pub struct RendererInner {
 	/// time a view draws them, or why it could not be
 	clouds_flat: std::sync::OnceLock<Result<(wgpu::TextureView, wgpu::TextureView), String>>,
 	/// The pre-2022 materials' detail normal maps, made the first time a scene draws one ([`detail`])
-	detail_maps: Mutex<Option<Arc<detail::DetailMaps>>>,
+	detail_maps: Mutex<Option<detail::DetailCache>>,
 	/// What kept textures' levels go up through (texture_files)
 	staging: texture_files::Staging,
 	/// The bytes of material maps a render's views must be able to save for their levels to be read
@@ -4750,19 +4750,76 @@ impl Renderer {
 		}
 		self.memory_checkpoint("meshes");
 		let phase = Instant::now();
+		// what the preload (and playable checks) load is held until the parts' materials hold it: past the
+		// texture cache's budget, a texture let go of before its parts were prepared was loaded again for them
+		let preloaded: Mutex<Vec<Arc<GpuTexture>>> = Mutex::default();
 		// (a part drawn without its appearance in a recording of play is settled: reported, but kept for
 		// later frames as a part whose assets loaded, not prepared again each frame)
-		let resolved: Vec<(PartMaterial, Vec<String>, Option<(Part, String)>)> = each_of(scene, &fresh, |_, part| {
+		let mut resolved = each_of(scene, &fresh, |_, part| {
 			let mut missing = Vec::new();
 			let material = self.part_material(part, &scene.materials, &mut missing, stand_ins);
-			match self.playable(part, &material, scene.play, stand_ins) {
-				Some((plain, reason)) => {
-					let material = self.part_material(&plain, &scene.materials, &mut missing, stand_ins);
-					(material, missing, Some((plain, reason)))
-				}
-				None => (material, missing, None),
-			}
+			(material, missing, None::<(Part, String)>)
 		});
+		if scene.play {
+			// Check each unique SurfaceAppearance MaterialKey's textures once across all fresh parts rather than
+			// repeating failed offline lookups for every shared foliage/effect card.
+			let mut part_key: Vec<Option<usize>> = Vec::with_capacity(resolved.len());
+			let key_errors: Vec<Option<String>> = {
+				let mut unique_keys: Vec<&MaterialKey> = Vec::new();
+				let mut key_index: HashMap<&MaterialKey, usize> = HashMap::new();
+				for (&pos, (material, ..)) in fresh.iter().zip(&resolved) {
+					if scene.parts[pos].surface_appearance.is_some() {
+						let idx = *key_index.entry(&material.key).or_insert_with(|| {
+							let idx = unique_keys.len();
+							unique_keys.push(&material.key);
+							idx
+						});
+						part_key.push(Some(idx));
+					} else {
+						part_key.push(None);
+					}
+				}
+				if unique_keys.is_empty() {
+					Vec::new()
+				} else {
+					type CheckedTexture = Result<Arc<GpuTexture>, String>;
+					let checked: Mutex<HashMap<(String, TextureUse), CheckedTexture>> = Mutex::default();
+					let check_key = |key: &&MaterialKey| -> Option<String> {
+						key.textures().find_map(|(uri, usage)| {
+							let k = (uri.to_string(), usage);
+							if let Some(prev) = checked.lock().get(&k) {
+								return prev.as_ref().err().cloned();
+							}
+							let res = self.load_texture_in(uri, usage, stand_ins).map_err(|e| format!("{e:#}"));
+							if let Ok(tex) = &res {
+								preloaded.lock().push(tex.clone());
+							}
+							let err = res.as_ref().err().cloned();
+							checked.lock().entry(k).or_insert(res);
+							err
+						})
+					};
+					if scene.live || !crate::par::spread(unique_keys.len(), 8) {
+						unique_keys.iter().map(check_key).collect()
+					} else {
+						unique_keys.par_iter().map(check_key).collect()
+					}
+				}
+			};
+			if !key_errors.is_empty() {
+				for ((&pos, key_idx), (material, missing, without)) in fresh.iter().zip(part_key).zip(&mut resolved) {
+					if let Some(idx) = key_idx
+						&& let Some(error) = &key_errors[idx]
+					{
+						let part = &scene.parts[pos];
+						let appearance = part.surface_appearance.as_ref().expect("key_idx set only with surface_appearance");
+						let (plain, reason) = Self::unplayable_part(part, appearance, error);
+						*material = self.part_material(&plain, &scene.materials, missing, stand_ins);
+						*without = Some((plain, reason));
+					}
+				}
+			}
+		}
 		if profile {
 			eprintln!("profile: materials {:.1} ms", phase.elapsed().as_secs_f64() * 1000.0);
 		}
@@ -4790,9 +4847,6 @@ impl Renderer {
 			}));
 			material_missing.push(missing);
 		}
-		// what the preload loads is held until the parts' materials hold it: past the texture cache's
-		// budget, a texture let go of before its parts were prepared was loaded again for them
-		let preloaded: Mutex<Vec<Arc<GpuTexture>>> = Mutex::default();
 		{
 			let unique: Vec<&MaterialKey> = keys.iter().map(|material| &material.key).collect::<std::collections::HashSet<_>>().into_iter().collect();
 			if profile {
@@ -4935,7 +4989,7 @@ impl Renderer {
 		let prepared::Layout { mut instances, draws, part_draws, draw_parts, drawn, offsets } = laid;
 		cluster_boxes(&mut instances);
 		// the detail normal maps where a part draws one (pre-2022 Plastic, Concrete, Slate and Wood)
-		let detail_maps = instances.iter().any(|instance| instance.lobe[2] > 0.0).then(|| self.detail_maps(&mut stats.missing));
+		let detail_maps = (!scene.materials.use_2022 && instances.iter().any(|instance| instance.lobe[2] > 0.0)).then(|| self.detail_maps(&mut stats.missing));
 		if profile {
 			eprintln!("profile: parts {:.1} ms ({} of {} prepared)", phase.elapsed().as_secs_f64() * 1000.0, fresh.len(), scene.parts.len());
 		}
@@ -7968,21 +8022,16 @@ impl Renderer {
 	/// alike, grey, red, white and dark parts all at a Color of 0.49 under flat light and the sun, a
 	/// green-tinted appearance at 0.49 times its tint, Plastic, SmoothPlastic, Brick and Wood within a
 	/// few levels, Neon without its glow, Transparency kept. The part to draw instead and why.
-	fn playable(&self, part: &Part, material: &PartMaterial, play: bool, stand_ins: Option<&ClipStandIns>) -> Option<(Part, String)> {
+	fn unplayable_part(part: &Part, appearance: &crate::scene::SurfaceAppearance, error: &str) -> (Part, String) {
 		const UNGENERATED_GREY: f32 = 0.49;
 		// Enum.Material.SmoothPlastic: lit as a part with an appearance is, with no material texture
 		const SMOOTH_PLASTIC: u32 = 272;
-		if !play {
-			return None;
-		}
-		let appearance = part.surface_appearance.as_ref()?;
-		let error = material.key.textures().find_map(|(uri, usage)| self.load_texture_in(uri, usage, stand_ins).err())?;
 		let mut plain = part.clone();
 		plain.color = UNGENERATED_GREY * appearance.color;
 		plain.material = SMOOTH_PLASTIC;
 		plain.material_variant.clear();
 		plain.surface_appearance = None;
-		Some((plain, format!("{}: {error:#} (its SurfaceAppearance cannot be generated: drawn in flat grey under its tint, as a running game does)", part.path)))
+		(plain, format!("{}: {error} (its SurfaceAppearance cannot be generated: drawn in flat grey under its tint, as a running game does)", part.path))
 	}
 
 	fn part_material(&self, part: &Part, materials: &Materials, missing: &mut Vec<String>, stand_ins: Option<&ClipStandIns>) -> PartMaterial {
@@ -10559,6 +10608,63 @@ mod camera_reuse_tests {
 		let transcode_key = super::transcode::image_key(raw_uri);
 		assert!(online.textures.get(&(super::content_key(&transcode_key), super::resources::TextureUse::Color)).is_none(), "offline stand-in must not promote into shared online cache");
 		drop((kept, offline, online));
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// Many parts sharing an unavailable offline SurfaceAppearance texture check that texture once per
+	/// prepare batch rather than once per part, while reporting every part's flat-grey fallback in order.
+	#[test]
+	fn offline_playable_deduplicates_failed_surface_appearance_checks() {
+		let state = std::env::temp_dir().join(format!("ror-offline-playable-dedup-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&state);
+		std::fs::create_dir_all(&state).unwrap();
+		let config = ror_assets::AssetConfig { offline: false, store: None, studio_content: Some(state.join("no-studio")), ..ror_assets::AssetConfig::new(&state) };
+		let online_assets = ror_assets::Assets::new(config);
+		let online = Renderer::new(crate::render::test_gpu(), online_assets.clone()).expect("a renderer");
+		let renderer = online.with_assets(online_assets.with_offline(true));
+		let make_scene = |count: usize| {
+			let mut model = ModelBuilder::new("Grass");
+			for i in 0..count {
+				model.part(&PartSpec { name: format!("Card{i}"), cframe: Affine3A::from_translation(Vec3::new(i as f32 * 0.5, 1.0, 0.0)), size: Vec3::splat(1.0), ..Default::default() });
+			}
+			let mut scene = crate::scene::extract::extract(&model.into_document());
+			scene.play = true;
+			for part in &mut scene.parts {
+				let p = Arc::make_mut(part);
+				p.surfaces = [0; 6];
+				p.surface_appearance = Some(crate::scene::SurfaceAppearance {
+					color_map: Some("rbxassetid://86255662727309".into()),
+					normal_map: None,
+					metalness_map: Some("rbxassetid://86255662727310".into()),
+					roughness_map: None,
+					texture_pack: None,
+					alpha_mode: 0,
+					color: Vec3::new(0.4, 0.8, 0.3),
+					emissive_mask: None,
+					emissive_strength: 0.0,
+					emissive_tint: Vec3::ONE,
+				});
+			}
+			scene
+		};
+		let request = view([10.0, 6.0, -14.0]);
+		// Warm sky/default textures once, then measure an empty render's baseline hits/misses
+		let _ = renderer.render(&make_scene(0), std::slice::from_ref(&request)).unwrap();
+		let empty_hits_0 = renderer.textures.hits.load(std::sync::atomic::Ordering::Relaxed);
+		let _ = renderer.render(&make_scene(0), std::slice::from_ref(&request)).unwrap();
+		let empty_hits = renderer.textures.hits.load(std::sync::atomic::Ordering::Relaxed) - empty_hits_0;
+
+		let misses_before = renderer.textures.misses.load(std::sync::atomic::Ordering::Relaxed);
+		let hits_before = renderer.textures.hits.load(std::sync::atomic::Ordering::Relaxed);
+		let (_img40, stats40) = renderer.render(&make_scene(40), std::slice::from_ref(&request)).unwrap();
+		let misses_40 = renderer.textures.misses.load(std::sync::atomic::Ordering::Relaxed) - misses_before;
+		let hits_40 = renderer.textures.hits.load(std::sync::atomic::Ordering::Relaxed) - hits_before - empty_hits;
+		assert_eq!(misses_40, 1, "40 cards sharing a missing appearance must probe the first failed texture once (got {misses_40} misses)");
+		assert_eq!(hits_40, 0, "40 cards sharing a missing appearance must not repeat texture cache lookups per card (got {hits_40} hits)");
+		let fallback_msgs: Vec<&String> = stats40.missing.iter().filter(|m| m.contains("SurfaceAppearance cannot be generated")).collect();
+		assert_eq!(fallback_msgs.len(), 40, "every card must still report its fallback");
+		assert!(fallback_msgs[0].contains("Card0") && fallback_msgs[39].contains("Card39"));
+		drop((renderer, online));
 		let _ = std::fs::remove_dir_all(&state);
 	}
 

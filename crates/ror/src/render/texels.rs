@@ -225,9 +225,9 @@ pub(super) fn mask_key(uri: &str) -> String {
 
 /// `image`'s level 0 as an EmissiveMask's layer ([`mask_key`]): RGBA8, every smaller level box-filtered on the
 /// stored values, BC4 of its red where the device takes block compression.
-fn mask_layer(image: &ror_image::Image, bc: bool) -> ror_image::Image {
-	let mut layer = ror_image::to_rgba8(image);
-	layer.levels.truncate(1);
+fn mask_layer(mut image: ror_image::Image, bc: bool) -> ror_image::Image {
+	image.levels.truncate(1);
+	let mut layer = if image.format == ror_image::PixelFormat::Rgba8 { image } else { ror_image::to_rgba8(&image) };
 	ror_image::generate_mips(&mut layer);
 	match ror_image::encode_bc4(&layer).filter(|_| bc) {
 		Some(compressed) => compressed,
@@ -246,9 +246,13 @@ impl super::Renderer {
 		if let Some(mask) = uri.strip_prefix(MASK_PREFIX) {
 			let (image, stand_in) = match self.transcode_chain(mask, ror_assets::Transcode::Image, false) {
 				Ok(image) => (image, None),
-				Err(error) => (self.source_image(mask, TextureUse::Data, false)?, super::transcode::stand_in_reason(mask, &error)),
+				Err(error) => {
+					let fetched = self.assets.fetch(mask).map_err(|e| anyhow::anyhow!("{e}"))?;
+					let image = ror_image::decode(&fetched.bytes).map_err(|e| anyhow::anyhow!("{mask}: {e}"))?;
+					(image, super::transcode::stand_in_reason(mask, &error))
+				}
 			};
-			return Ok((mask_layer(&image, self.gpu.supports_bc()), stand_in));
+			return Ok((mask_layer(image, self.gpu.supports_bc()), stand_in));
 		}
 		match super::transcode::parse_layer_key(uri) {
 			Some((layer, asset)) => match self.transcode_chain(asset, layer, super::transcode::is_first_pack(uri)) {
@@ -370,5 +374,24 @@ mod tests {
 		assert_eq!(image.levels.len(), 2);
 		let y = image.levels[1][1] as f32 / 127.5 - 1.0;
 		assert!((y - 0.383).abs() < 0.01, "y {y}");
+	}
+
+	#[test]
+	fn mask_layer_matches_full_expand_reference_bit_for_bit() {
+		let pixels: Vec<u8> = (0..16 * 16).flat_map(|i| [(i * 19 % 256) as u8, (i * 7 % 256) as u8, (i * 3 % 256) as u8, 255]).collect();
+		let mut rgba = ror_image::Image::from_rgba8(16, 16, pixels);
+		ror_image::generate_mips(&mut rgba);
+		let bc4 = ror_image::encode_bc4(&rgba).unwrap();
+		for src in [rgba, bc4] {
+			for bc in [false, true] {
+				let mut expected = ror_image::to_rgba8(&src);
+				expected.levels.truncate(1);
+				ror_image::generate_mips(&mut expected);
+				let expected = ror_image::encode_bc4(&expected).filter(|_| bc).unwrap_or(expected);
+				let got = mask_layer(src.clone(), bc);
+				assert_eq!(got.format, expected.format);
+				assert_eq!(got.levels, expected.levels);
+			}
+		}
 	}
 }

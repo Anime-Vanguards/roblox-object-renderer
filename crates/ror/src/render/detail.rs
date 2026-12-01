@@ -18,30 +18,54 @@ const LEVELS: u32 = 10;
 const RETRY: Duration = Duration::from_secs(30);
 
 pub(super) struct DetailMaps {
+	texture: wgpu::Texture,
 	pub view: wgpu::TextureView,
+}
+
+pub(super) struct DetailCache {
+	maps: Arc<DetailMaps>,
+	loaded: [bool; materials::DETAIL_MAPS.len()],
+	errors: [Option<String>; materials::DETAIL_MAPS.len()],
 	/// Why a layer did not load (drawn flat)
-	pub missing: Vec<String>,
+	missing: Vec<String>,
 	made: Instant,
+	uploads: u64,
 }
 
 impl Renderer {
-	/// The detail maps, made the first time a scene draws a material that has one (and again past [`RETRY`] while a
-	/// layer is missing). Each missing layer adds why to `missing`.
+	/// The detail maps, made the first time a scene draws a material that has one (and missing layers
+	/// retried past [`RETRY`] in place without recreating or re-uploading already-loaded layers). Each
+	/// missing layer adds why to `missing`.
 	pub(super) fn detail_maps(&self, missing: &mut Vec<String>) -> Arc<DetailMaps> {
 		let mut held = self.detail_maps.lock();
-		let maps = match held.as_ref() {
-			Some(maps) if maps.missing.is_empty() || maps.made.elapsed() < RETRY => maps.clone(),
-			_ => {
-				let maps = Arc::new(self.make_detail_maps());
-				*held = Some(maps.clone());
-				maps
+		let cache = match held.as_mut() {
+			Some(cache) if cache.missing.is_empty() || cache.made.elapsed() < RETRY => cache,
+			Some(cache) => {
+				self.retry_detail_maps(cache);
+				cache
 			}
+			None => held.insert(self.make_detail_maps()),
 		};
-		missing.extend(maps.missing.iter().cloned());
-		maps
+		missing.extend(cache.missing.iter().cloned());
+		cache.maps.clone()
 	}
 
-	fn make_detail_maps(&self) -> DetailMaps {
+	fn upload_detail_layer(&self, texture: &wgpu::Texture, layer: usize, levels: &[Vec<u8>]) -> u64 {
+		let mut bytes = 0u64;
+		for (level, data) in levels.iter().enumerate() {
+			let side = SIDE >> level;
+			self.gpu.queue.write_texture(
+				wgpu::TexelCopyTextureInfo { texture, mip_level: level as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 }, aspect: wgpu::TextureAspect::All },
+				data,
+				wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 4), rows_per_image: Some(side) },
+				wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+			);
+			bytes += data.len() as u64;
+		}
+		bytes
+	}
+
+	fn make_detail_maps(&self) -> DetailCache {
 		let device = &self.gpu.device;
 		let texture = device.create_texture(&wgpu::TextureDescriptor {
 			label: Some("detail normal maps"),
@@ -53,27 +77,54 @@ impl Renderer {
 			usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
 			view_formats: &[],
 		});
-		let mut bytes = 0;
-		let mut missing = Vec::new();
+		let mut bytes = 0u64;
+		let mut flat: Option<Vec<Vec<u8>>> = None;
+		let mut loaded = [false; materials::DETAIL_MAPS.len()];
+		let mut errors: [Option<String>; materials::DETAIL_MAPS.len()] = std::array::from_fn(|_| None);
 		for (layer, uri) in materials::DETAIL_MAPS.iter().enumerate() {
-			let levels = self.detail_levels(uri).unwrap_or_else(|error| {
-				missing.push(format!("detail normal map {uri}: {error:#}"));
-				flat_levels()
-			});
-			for (level, data) in levels.iter().enumerate() {
-				let side = SIDE >> level;
-				self.gpu.queue.write_texture(
-					wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: level as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 }, aspect: wgpu::TextureAspect::All },
-					data,
-					wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 4), rows_per_image: Some(side) },
-					wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
-				);
-				bytes += data.len() as u64;
+			match self.detail_levels(uri) {
+				Ok(levels) => {
+					bytes += self.upload_detail_layer(&texture, layer, &levels);
+					loaded[layer] = true;
+				}
+				Err(error) => {
+					errors[layer] = Some(format!("detail normal map {uri}: {error:#}"));
+					let levels = flat.get_or_insert_with(flat_levels);
+					bytes += self.upload_detail_layer(&texture, layer, levels);
+				}
 			}
 		}
 		self.gpu.uploaded(bytes);
 		let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-		DetailMaps { view, missing, made: Instant::now() }
+		let missing = errors.iter().flatten().cloned().collect();
+		DetailCache { maps: Arc::new(DetailMaps { texture, view }), loaded, errors, missing, made: Instant::now(), uploads: bytes }
+	}
+
+	/// Retries only layers that have not loaded yet, uploading into the existing array texture so loaded
+	/// layers are never re-decoded or re-uploaded and still-missing layers keep their flat texels.
+	fn retry_detail_maps(&self, cache: &mut DetailCache) {
+		let mut bytes = 0u64;
+		for (layer, uri) in materials::DETAIL_MAPS.iter().enumerate() {
+			if cache.loaded[layer] {
+				continue;
+			}
+			match self.detail_levels(uri) {
+				Ok(levels) => {
+					bytes += self.upload_detail_layer(&cache.maps.texture, layer, &levels);
+					cache.loaded[layer] = true;
+					cache.errors[layer] = None;
+				}
+				Err(error) => {
+					cache.errors[layer] = Some(format!("detail normal map {uri}: {error:#}"));
+				}
+			}
+		}
+		if bytes > 0 {
+			self.gpu.uploaded(bytes);
+			cache.uploads += bytes;
+		}
+		cache.missing = cache.errors.iter().flatten().cloned().collect();
+		cache.made = Instant::now();
 	}
 
 	/// One layer's levels, RGBA8 with x in red and y in green: an image file as it is (its own levels), a pack's normal
@@ -184,5 +235,48 @@ mod tests {
 		let at = |lag: usize| plastic.iter().zip(&plastic[lag..]).map(|(x, y)| x * y).sum::<f32>() / (plastic.len() - lag) as f32;
 		let period = (20..50).max_by(|a, b| at(*a).total_cmp(&at(*b))).unwrap();
 		assert!((period as f32 - 42.84 / 1.3).abs() <= 1.0, "period {period} px");
+	}
+
+	/// Retrying detail normal maps past [`RETRY`] offline keeps the existing array texture, does not
+	/// re-fetch, re-decode, or re-upload already-loaded layers, uploads zero bytes when missing layers
+	/// remain unavailable, and still reports the missing layers.
+	#[test]
+	fn retry_only_reloads_missing_detail_layers() {
+		let state = std::env::temp_dir().join(format!("ror-detail-retry-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&state);
+		let content = state.join("content");
+		let plastic_dds = content.join("textures").join("plastic").join("normaldetail.dds");
+		std::fs::create_dir_all(plastic_dds.parent().unwrap()).unwrap();
+		std::fs::write(&plastic_dds, stripes()).unwrap();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, studio_content: Some(content), ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(crate::render::test_gpu(), assets).expect("a renderer");
+
+		let mut missing1 = Vec::new();
+		let maps1 = renderer.detail_maps(&mut missing1);
+		assert_eq!(missing1.len(), materials::DETAIL_MAPS.len() - 1);
+		let (loaded_before, uploads_before) = {
+			let mut guard = renderer.detail_maps.lock();
+			let cache = guard.as_mut().unwrap();
+			assert!(cache.loaded[0] && cache.loaded[1..].iter().all(|&ok| !ok));
+			// Force the next call past RETRY and remove Plastic's DDS to prove layer 0 is never re-read
+			cache.made -= super::RETRY + std::time::Duration::from_secs(1);
+			(cache.loaded, cache.uploads)
+		};
+		std::fs::remove_file(&plastic_dds).unwrap();
+
+		let mut missing2 = Vec::new();
+		let maps2 = renderer.detail_maps(&mut missing2);
+		assert!(Arc::ptr_eq(&maps1, &maps2), "retry must reuse the existing array texture");
+		assert_eq!(missing2, missing1, "retry must keep reporting still-missing layers");
+		{
+			let guard = renderer.detail_maps.lock();
+			let cache = guard.as_ref().unwrap();
+			assert_eq!(cache.loaded, loaded_before);
+			assert_eq!(cache.uploads, uploads_before, "still-missing offline retry must upload 0 bytes");
+		}
+		// Layer 0 stays intact on the GPU after retry
+		let plastic = relief(&columns(&renderer, materials::PLASTIC, false));
+		assert!(spread(&plastic) > 3.0, "pre-2022 Plastic after retry: {}", spread(&plastic));
+		let _ = std::fs::remove_dir_all(&state);
 	}
 }
