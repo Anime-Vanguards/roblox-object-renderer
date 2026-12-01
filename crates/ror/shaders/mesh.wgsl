@@ -955,8 +955,9 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	surface.normal = n;
 
 	if (shading == SHADING_NEON) {
-		// 25 · c⁴ per channel (albedo is c²; neon-colors), capped with every surface in `shade`
-		return vec4<f32>(surface.albedo * surface.albedo * instance.params.w, alpha);
+		// 25 · c⁴ per channel (albedo is c²; neon-colors), capped with every surface in `shade`; in a ViewportFrame's
+		// world a share of it and the little light every surface there shows (frame.ambient.w; render::environment::viewport_floor)
+		return vec4<f32>(surface.albedo * surface.albedo * instance.params.w + frame.ambient.w, alpha);
 	}
 	if (shading == SHADING_UNLIT) {
 		return vec4<f32>(surface.albedo, alpha);
@@ -1024,7 +1025,9 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 			occlusion = 1.0 - SOFT_OCCLUSION * (1.0 - occlusion);
 		}
 	}
-	color += surface.albedo * flat_ambient * occlusion;
+	// (in a ViewportFrame's world never less than frame.ambient.w in each channel, whatever the colour, as a Roblox client
+	// shows a frame's surfaces: render::environment::viewport_floor; 0 elsewhere)
+	color += max(surface.albedo * flat_ambient * occlusion, vec3<f32>(frame.ambient.w));
 	// the sky specular keeps 0.12 of itself where the grid is closed; with GlobalShadows on the open grid
 	// leaves it what it leaves OutdoorAmbient (ibl-near: spheres of every kind from 3 and 150 studs read
 	// 0.989 of their sky specular with GlobalShadows on, with and without a Sky; 0.12 + 0.88 · 0.986 =
@@ -1374,6 +1377,19 @@ fn fs_glass(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @
 	let behind = textureSampleLevel(scene_color, linear_sampler, uv, 0.0);
 	let d = behind.rgb * behind.rgb;
 	let c = sqrt(instance.color.rgb);
+	if ((frame.counts.w & 8u) != 0u) {
+		// a ViewportFrame's world (frame.counts.w bit 4), whose Glass Roblox draws at its lowest quality: nothing
+		// moves (bit 3), and in display values its lit surface at 1 - 2T, premultiplied before the square root
+		// and with the little light every surface in a frame shows (frame.ambient.w), over what is behind it at 2T,
+		// tinted by its colour mixed towards white from T 0.5 (fixtures/screen-guis.luau "vp-glass-grid" in a
+		// 0.747 client: white, pale blue and red Glass at T 0 to 1 over black, grey, white, red and green, under
+		// the frame's ambient alone and with its light: notes/render.md "ViewportFrames")
+		// (its Transparency as a byte, cut down: T 0.5 is 127/255 there, a sliver of its surface still drawn)
+		let byte = floor(t * 255.0 + 1e-3) / 255.0;
+		let cover = saturate(1.0 - 2.0 * byte);
+		let tint = mix(c, vec3<f32>(1.0), saturate(2.0 * byte - 1.0));
+		return vec4<f32>(sqrt(cover * max(surface.rgb, vec3<f32>(0.0)) + frame.ambient.w) + (1.0 - cover) * tint * behind.rgb, max(behind.a, cover));
+	}
 	let grazing = (1.0 - glass_facing) * (1.0 - glass_facing);
 	// what it passes loses F = GLASS_FRESNEL (1 - T²) (1 - n·v)²; the sky it reflects is glass_reflection(T) (1 - n·v)²
 	let fresnel = GLASS_FRESNEL * grazing * max(1.0 - t * t, 0.0);

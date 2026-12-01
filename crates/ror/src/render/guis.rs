@@ -2971,16 +2971,16 @@ mod tests {
 		let _ = std::fs::remove_dir_all(&state);
 	}
 
-	/// Neon in a ScreenGui's ViewportFrame emits 0.515 of what it emits in the world: a grey 0.5 plate (stored as 127)
-	/// reads 230 of 255 as in a Roblox client (fixtures/screen-guis.luau "vp-neon-ladder"); half read 227.
-	#[test]
-	fn neon_in_a_viewport_frame_glows_as_in_a_client() {
+	/// A 64 x 64 view filled by a ScreenGui's ViewportFrame (transparent background, over black) whose camera at
+	/// (0, 0, 10) looks down -Z with a field of view of 40, of Ambient `ambient` and LightColor `light` (greys,
+	/// sRGB 0..1), holding `parts`: the view's picture.
+	fn frame_picture(name: &str, ambient: f32, light: f32, parts: &[crate::scene::build::PartSpec]) -> Vec<u8> {
 		use crate::render::camera::CameraSpec;
-		use crate::scene::build::{ModelBuilder, PartSpec};
+		use crate::scene::build::ModelBuilder;
 		use rbx_dom_weak::InstanceBuilder;
 		use rbx_dom_weak::types::{CFrame, Color3, Enum, Matrix3, UDim, UDim2, Variant, Vector3};
 
-		let state = std::env::temp_dir().join(format!("ror-viewport-neon-test-{}", std::process::id()));
+		let state = std::env::temp_dir().join(format!("ror-viewport-{name}-test-{}", std::process::id()));
 		std::fs::create_dir_all(&state).unwrap();
 		let gpu = crate::render::test_gpu();
 		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
@@ -2994,12 +2994,14 @@ mod tests {
 			InstanceBuilder::new("ViewportFrame")
 				.with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0)))
 				.with_property("BackgroundTransparency", 1.0f32)
-				.with_property("Ambient", Color3::new(0.0, 0.0, 0.0))
-				.with_property("LightColor", Color3::new(0.0, 0.0, 0.0)),
+				.with_property("Ambient", Color3::new(ambient, ambient, ambient))
+				.with_property("LightColor", Color3::new(light, light, light)),
 		);
 		let world = model.child(frame, InstanceBuilder::new("WorldModel"));
-		let plate = model.part(&PartSpec { name: "Neon".into(), size: glam::Vec3::new(20.0, 20.0, 0.2), color: [127, 127, 127], material: 288, cast_shadow: false, ..Default::default() });
-		model.dom.transfer_within(plate, world);
+		for spec in parts {
+			let part = model.part(spec);
+			model.dom.transfer_within(part, world);
+		}
 		let camera = model.child(frame, InstanceBuilder::new("Camera").with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 10.0), Matrix3::identity())).with_property("FieldOfView", 40.0f32));
 		model.set(frame, "CurrentCamera", Variant::Ref(camera));
 		let scene = crate::scene::extract::extract(&model.into_document());
@@ -3014,10 +3016,59 @@ mod tests {
 		renderer.upload_guis(images, &mut textures, &mut warnings, &mut skipped);
 		let (pending, mut stats) = renderer.submit_views(&scene, std::slice::from_ref(&request), None, None, Some((textures, skipped)), None, None).unwrap();
 		let image = pending.into_iter().next().unwrap().finish(&mut stats).unwrap().rgba;
-		let middle = image[((32 * width + 32) * 4) as usize];
-		assert!((229..=231).contains(&middle), "a grey 0.5 Neon plate in a frame reads {middle}, a client 230");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
+		image
+	}
+
+	/// A part of `size` at `z`, of `color`, `material` and Transparency `transparency`, facing the frame's camera.
+	fn frame_part(z: f32, size: f32, color: [u8; 3], material: u32, transparency: f32) -> crate::scene::build::PartSpec {
+		crate::scene::build::PartSpec { name: "Plate".into(), cframe: glam::Affine3A::from_translation(glam::Vec3::new(0.0, 0.0, z)), size: glam::Vec3::new(size, size, 0.2), color, material, transparency, cast_shadow: false, ..Default::default() }
+	}
+
+	/// The red, green and blue at the middle of a 64 x 64 picture.
+	fn middle(picture: &[u8]) -> [u8; 3] {
+		let at = ((32 * 64 + 32) * 4) as usize;
+		[picture[at], picture[at + 1], picture[at + 2]]
+	}
+
+	/// Neon in a ScreenGui's ViewportFrame emits 0.515 of what it emits in the world, and the little light every
+	/// surface there shows beside it: a grey 0.5 plate (stored as 127) reads 230 of 255 and an orange one's blue,
+	/// at 0, 6, as in a Roblox client (fixtures/screen-guis.luau "vp-neon-ladder", "vp-neon-zero"); half read
+	/// 227, and the blue 0 before the floor.
+	#[test]
+	fn neon_in_a_viewport_frame_glows_as_in_a_client() {
+		let grey = middle(&frame_picture("neon", 0.0, 0.0, &[frame_part(0.0, 20.0, [127, 127, 127], 288, 0.0)]));
+		assert!((229..=231).contains(&grey[0]), "a grey 0.5 Neon plate in a frame reads {grey:?}, a client 230");
+		let orange = middle(&frame_picture("neon-zero", 0.0, 0.0, &[frame_part(0.0, 20.0, [255, 127, 0], 288, 0.0)]));
+		assert!((5..=7).contains(&orange[2]), "an orange Neon plate's blue in a frame reads {orange:?}, a client 6");
+	}
+
+	/// Every surface in a ViewportFrame's world shows a little light whatever its colour, the larger of it and its
+	/// ambient: a black plate unlit reads 6 of 255 where the frame's background stays 0, a grey 0.05 one under an
+	/// Ambient of 200 reads 10, not 12 (fixtures/screen-guis.luau "vp-floor" in a Roblox client: 5-6 and 10.2).
+	#[test]
+	fn a_viewport_frames_surfaces_show_a_little_light_whatever_their_colour() {
+		let picture = frame_picture("floor", 0.0, 0.0, &[frame_part(0.0, 2.0, [0, 0, 0], 272, 0.0)]);
+		let black = middle(&picture);
+		assert!((5..=7).contains(&black[0]), "an unlit black plate in a frame reads {black:?}, a client 6");
+		assert_eq!(&picture[..3], &[0, 0, 0], "the frame's background stays as it is");
+		let dark = middle(&frame_picture("floor-ambient", 200.0 / 255.0, 0.0, &[frame_part(0.0, 20.0, [13, 13, 13], 272, 0.0)]));
+		assert!((9..=11).contains(&dark[0]), "a grey 0.05 plate under an Ambient of 200 in a frame reads {dark:?}, a client 10");
+	}
+
+	/// Glass in a ViewportFrame blends as a Roblox client draws it at its lowest quality: in display values its lit
+	/// surface at 1 - 2T (premultiplied before the square root) over what is behind at 2T, its Transparency a byte cut
+	/// down. White Glass at T 0.25 before a black and a white plate under an Ambient of 200 reads 144 and 242 of 255
+	/// in a client, at T 0.5 before the black one 20 (fixtures/screen-guis.luau "vp-glass-grid", "vp-glass-half");
+	/// the world's rule read 100, 175 and 0.
+	#[test]
+	fn glass_in_a_viewport_frame_blends_as_in_a_client() {
+		let glass = |name: &str, back: [u8; 3], transparency: f32| middle(&frame_picture(name, 200.0 / 255.0, 0.0, &[frame_part(0.0, 20.0, [255, 255, 255], 1568, transparency), frame_part(-2.0, 30.0, back, 272, 0.0)]))[0];
+		for (name, back, transparency, client) in [("glass-black", [0, 0, 0], 0.25, 144u8), ("glass-white", [255, 255, 255], 0.25, 242), ("glass-half", [0, 0, 0], 0.5, 20)] {
+			let shown = glass(name, back, transparency);
+			assert!(shown.abs_diff(client) <= 4, "white Glass at T {transparency} before {back:?} in a frame reads {shown}, a client {client}");
+		}
 	}
 
 	/// A Humanoid's name over its head is drawn over the finished image at the text size its distance gives, fading

@@ -52,9 +52,19 @@ pub struct ViewportLighting {
 	pub light_color: Vec3,
 	/// `LightDirection` as set (any length): the way the light travels.
 	pub light_direction: Vec3,
-	/// A Sky child of the frame: half its sky's diffuse light, no reflections of it ([`Environment::viewport_frame`]).
+	/// A Sky child of the frame: its light at [`VIEWPORT_SKY`], diffuse and reflected ([`Environment::viewport_frame`]).
 	pub sky: Option<Sky>,
 }
+
+/// A ViewportFrame's Sky child lights its world at this share of its light in Lighting's world, its diffuse
+/// light and its reflections alike, metals metallic as at EnvironmentSpecularScale 1 (a Roblox client, 0.747 at
+/// level 21, fixtures/screen-guis.luau "vp-sky": a block's faces gain 0.49 and 0.50 of ror's sky light;
+/// "vp-metal-ladder" and "vp-metal-sky": Metal greys 0.25-1 under a Sky white and dark all round, the frame's
+/// light on and off, two sessions alike: a quarter, a half and three quarters of the reflections, the blocks
+/// within 2 of 255 on 72 / 91 / 73 % of a frame under the white Sky, 99 / 100 / 99 % under the dark one; the
+/// light on a Metal face under a Sky is the share of it a metal keeps, 0.0663 against the client's 0.0694,
+/// where without one it is lit as any surface).
+pub const VIEWPORT_SKY: f32 = 0.5;
 
 /// `Enum.LightingStyle.Soft`'s value.
 pub const LIGHTING_STYLE_SOFT: u32 = 1;
@@ -73,11 +83,10 @@ impl Environment {
 	/// ViewportFrame reference) unless the frame holds a Sky, no shadows, fog, Atmosphere, clouds or
 	/// post effects; the render leaves out its local lights, ambient occlusion and bloom too.
 	pub fn viewport_frame(lighting: ViewportLighting) -> Self {
-		// with a Sky child, half the sky's diffuse light and no reflections of it (fixtures/screen-guis.luau
-		// "vp-sky" in a Roblox client: under a sky white above, a block's faces gain half of what ror's sky
-		// light at EnvironmentDiffuseScale 1 gives them, 0.49 and 0.50 in squared values, and a Metal ball
-		// shows the light's highlight alone); without one neither (the reference: they act as 0)
-		let (diffuse_scale, specular_scale) = if lighting.sky.is_some() { (0.5, 0.0) } else { (0.0, 0.0) };
+		// with a Sky child its light at [`VIEWPORT_SKY`] (its diffuse light by EnvironmentDiffuseScale, its
+		// reflections in the render: render::Renderer's sky_specular_colour) and metals metallic, as at
+		// EnvironmentSpecularScale 1; without one neither (the reference: they act as 0)
+		let (diffuse_scale, specular_scale) = if lighting.sky.is_some() { (VIEWPORT_SKY, 1.0) } else { (0.0, 0.0) };
 		Self {
 			ambient: lighting.ambient,
 			outdoor_ambient: Vec3::ZERO,
@@ -382,9 +391,9 @@ mod tests {
 		assert_eq!((environment.environment_diffuse_scale, environment.environment_specular_scale, environment.global_shadows), (0.0, 0.0, false));
 		assert_eq!((environment.ambient, environment.outdoor_ambient, environment.brightness), (Vec3::ONE, Vec3::ZERO, 1.0));
 		assert!(environment.viewport.is_some() && environment.sky.is_none() && environment.atmosphere.is_none() && environment.effects.is_empty() && environment.clouds.is_none());
-		// a Sky child: half its diffuse light, no reflections of it (fixtures/screen-guis.luau "vp-sky" in a client)
+		// a Sky child: half its light, metals metallic (fixtures/screen-guis.luau "vp-sky", "vp-metal-ladder" in a client)
 		let with_sky = Environment::viewport_frame(ViewportLighting { sky: Some(Sky::default()), ..lighting });
-		assert_eq!((with_sky.environment_diffuse_scale, with_sky.environment_specular_scale), (0.5, 0.0));
+		assert_eq!((with_sky.environment_diffuse_scale, with_sky.environment_specular_scale), (0.5, 1.0));
 		assert!(with_sky.sky.is_some());
 	}
 }

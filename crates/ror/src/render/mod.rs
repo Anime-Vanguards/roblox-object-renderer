@@ -6271,8 +6271,10 @@ impl Renderer {
 
 		let mut frame = self.frame_uniform(Some(&camera), render_width, render_height, lights.len() as u32);
 		// bit 1: every surface from the voxels; bit 2: LightingStyle Soft's ambient occlusion; bit 3: Glass
-		// moves nothing behind it, below quality level 16 (mesh.wgsl)
-		frame.counts[3] = u32::from(soft) | u32::from(environment.soft_lighting()) << 1 | u32::from(!quality.glass_refraction) << 2;
+		// moves nothing behind it, below quality level 16; bit 4: a ViewportFrame's world, whose Glass blends as a
+		// frame's (mesh.wgsl fs_glass)
+		let framed = environment.viewport.is_some();
+		frame.counts[3] = u32::from(soft) | u32::from(environment.soft_lighting()) << 1 | u32::from(!quality.glass_refraction || framed) << 2 | u32::from(framed) << 3;
 		if (far_start, far_end) != (LOCAL_LIGHT_FAR_START, LOCAL_LIGHT_FAR_END) {
 			frame.local_light_far = [far_start, far_end, 0.0, 0.0];
 		}
@@ -6324,7 +6326,9 @@ impl Renderer {
 		// Flat ambient: AMBIENT_SCALE · colour², Ambient and OutdoorAmbient combined by a per-channel maximum in
 		// the open (notes/render.md "Ambient"); a ViewportFrame's own Ambient instead
 		let ambient = environment.viewport.as_ref().map_or(linear(environment.ambient) * AMBIENT_SCALE, environment::viewport_ambient);
-		frame.ambient = Vec4::from((ambient, 0.0)).into();
+		// (w: the light every surface shows at least, in a ViewportFrame's world alone)
+		let floor = environment.viewport.as_ref().map_or(0.0, |_| environment::viewport_floor());
+		frame.ambient = Vec4::from((ambient, floor)).into();
 		frame.outdoor_ambient = Vec4::from((linear(environment.outdoor_ambient) * AMBIENT_SCALE, 0.0)).into();
 		for (index, coefficient) in prepared.environment.sh.iter().enumerate() {
 			frame.sky_sh[index] = [coefficient.x, coefficient.y, coefficient.z, 0.0];
@@ -6334,6 +6338,12 @@ impl Renderer {
 		for (index, light) in prepared.environment.cube.iter().enumerate() {
 			let light = *light * SKY_LIGHT_SCALE;
 			frame.sky_cube[index] = [light.x, light.y, light.z, 0.0];
+		}
+		// a ViewportFrame's Sky reflects at its share of the light too (crate::scene::environment::VIEWPORT_SKY)
+		if environment.viewport.as_ref().is_some_and(|viewport| viewport.sky.is_some()) {
+			for channel in &mut frame.sky_specular_colour[..3] {
+				*channel *= crate::scene::environment::VIEWPORT_SKY;
+			}
 		}
 		frame.environment = [
 			environment.environment_diffuse_scale,

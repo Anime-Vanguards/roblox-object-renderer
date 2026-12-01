@@ -10,7 +10,7 @@ struct Frame {
 	sun_direction: vec4<f32>,
 	// linear rgb sun radiance
 	sun_color: vec4<f32>,
-	// linear rgb Lighting.Ambient
+	// linear rgb Lighting.Ambient; w the light every surface shows at least (a ViewportFrame's world alone)
 	ambient: vec4<f32>,
 	// linear rgb Lighting.OutdoorAmbient
 	outdoor_ambient: vec4<f32>,
