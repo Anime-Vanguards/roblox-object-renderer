@@ -6,9 +6,9 @@
 //! transparent geometry (`shaders/gui.wgsl`), and AlwaysOnTop ones are a layer laid over the
 //! finished image, Highlights included.
 //!
-//! A SurfaceGui is laid out at its canvas's pixels and its text drawn from glyphs of one texel a canvas
-//! pixel, as a Roblox client draws it, into an image of a whole number of texels a canvas pixel by how
-//! much the view magnifies it ([`surface_scale`], [`SURFACE_GLYPH_SCALE`]). Sizes in GUI pixels follow
+//! A SurfaceGui is laid out and its text drawn from glyphs at the view's device scale per canvas pixel,
+//! as a Roblox client draws it, into an image of a whole number of texels a canvas pixel by how
+//! much the view magnifies it ([`surface_scale`], [`surface_glyph_scale`]). Sizes in GUI pixels follow
 //! Studio's capture viewport otherwise: a BillboardGui's pixel offsets, text and lines scale with the
 //! image height, `height / 744` device pixels per GUI pixel (744 GUI pixels is the capture viewport's
 //! height at DPI 144, so a 1116 px tall render is Studio's 1.5), unless a view sets `guiScale`.
@@ -41,35 +41,50 @@ const GUI_COMPOSITE: &str = include_str!("../../shaders/gui_composite.wgsl");
 
 /// Device pixels per canvas pixel of Studio's SurfaceGui images: its edit viewport snaps a SurfaceGui's rects to 1/1.5
 /// canvas pixel and rasterises its glyphs at 1.5 x TextSize (gui-surface-basics: magnified, one-pixel frames come out
-/// 0.67 or 1.33 canvas pixels). A Roblox client lays a SurfaceGui out at its canvas's pixels ([`SURFACE_GLYPH_SCALE`]);
+/// 0.67 or 1.33 canvas pixels). A Roblox client lays a SurfaceGui out at its device scale ([`surface_glyph_scale`]);
 /// ror's images of magnified ones are doublings of this ([`surface_scale`]).
 pub const SURFACE_SCALE: f32 = 1.5;
 
-/// The scale a SurfaceGui is laid out and its text rasterised at, whatever its image's scale: a Roblox client lays a
-/// SurfaceGui out at its canvas's pixels (TextBounds, line breaks, AutomaticSize) and draws its text from glyphs of one
-/// texel a canvas pixel, magnified bilinearly with the view, its frames as geometry (fixtures/world-guis.luau "text",
-/// 1 to 20 device pixels a canvas pixel: text rows 0.19-0.29 rms of white from a client's when laid out at the image's
-/// scale, 0.001-0.032 so).
-pub const SURFACE_GLYPH_SCALE: f32 = 1.0;
+/// The scale a SurfaceGui is laid out and its text rasterised at, whatever its image's scale: the view's device scale
+/// (its GUI scale, `view_gui_scale`) to the nearest quarter, at least 1. A Roblox client lays a SurfaceGui out at its
+/// device scale per canvas pixel (TextBounds, line breaks, AutomaticSize, TextScaled: those of a ScreenGui at that
+/// scale) and draws its text from glyphs of that many texels a canvas pixel, magnified bilinearly with the view, its
+/// frames as geometry (fixtures/world-guis.luau "text", 1 to 20 device pixels a canvas pixel at device scale 1: text
+/// rows 0.19-0.29 rms of white from a client's when laid out at the image's scale, 0.001-0.032 so; "labels" at device
+/// scale 1.5: every label's TextBounds a 1.5 ScreenGui's, the canvases 0.164-0.167 rms from a client's when laid out at
+/// 1, 0.013-0.019 at 1.5). Studio's edit viewport at DPI 144 lays it out at 1.5 too ([`SURFACE_SCALE`]). A display's
+/// scale comes in quarters (100 %, 125 %...): an image height's own `height / 744` is rounded to one, which keeps the
+/// layout's grid in rur's atlas a few device pixels (rur::layout_step); no client draws below 1.
+pub fn surface_glyph_scale(view_gui_scale: f32) -> f32 {
+	if !view_gui_scale.is_finite() {
+		return 1.0;
+	}
+	((view_gui_scale * 4.0).round() / 4.0).max(1.0)
+}
 
 /// Device pixels per canvas pixel a SurfaceGui's image is drawn at, from its canvas's corners projected into the view's
 /// pixels (top-left, top-right, bottom-left, bottom-right; `None` behind the camera), by the most a canvas pixel covers
-/// on screen: 1 at one device pixel or less, 2 up to two, else the doubling of SURFACE_SCALE at or past it (3, 6, 12...).
-/// Each a whole number, so that the edges of the canvas's pixels are its texels' edges and the four 4x-MSAA reads
+/// on screen: its glyph scale (the view's device scale, [`surface_glyph_scale`]: 1 or more) at that many device pixels
+/// or less, 2 up to two, else the doubling of SURFACE_SCALE at or past it (3, 6, 12...). At the glyph scale the image
+/// holds the layout's pixels and glyphs one texel each, as the client draws them (a 1.5 client snaps a one-pixel frame
+/// to 1.33 canvas pixels on that grid and draws its glyphs' texels 1:1 at 1.5 device pixels a canvas pixel;
+/// fixtures/world-guis.luau "text" seen at 1.25 and 1.5 by a 1.5 client: rows 0.032-0.061 rms of white from a
+/// client's drawn at 2, 0.006-0.036 so). Past it each a whole number, so that the edges of the canvas's pixels are
+/// its texels' edges and the four 4x-MSAA reads
 /// (gui.wgsl `gui_sample`) show a frame's coverage as a client's geometry does (fixtures/world-guis.luau "sampling": the
 /// fine board's one-pixel lines 2 to 5.6 times smaller 67-79 -> 98-100 % within 2 of a client's, and at 1.01 device
 /// pixels a canvas pixel 83 -> 99.5 %, where an image at 1.5 put every other edge inside a texel), and a canvas the view
 /// magnifies keeps edges a pixel wide (a 32 x 24 canvas at 32 device pixels a canvas pixel: frames as geometry, where
 /// an image at 1.5 ramped over 21 pixels). The texture's size limit caps it ([`GuiKey::new`]).
-fn surface_scale(canvas: [f32; 2], corners: [Option<glam::Vec2>; 4]) -> f32 {
+fn surface_scale(canvas: [f32; 2], corners: [Option<glam::Vec2>; 4], glyph_scale: f32) -> f32 {
 	let [Some(a), Some(b), Some(c), Some(d)] = corners else {
-		return 2.0;
+		return glyph_scale.max(2.0);
 	};
 	let across = a.distance(b).max(c.distance(d)) / canvas[0].max(1e-3);
 	let down = a.distance(c).max(b.distance(d)) / canvas[1].max(1e-3);
 	let shown = across.max(down);
-	if shown.is_nan() || shown <= 1.0 {
-		return 1.0;
+	if shown.is_nan() || shown <= glyph_scale.max(1.0) {
+		return glyph_scale.max(1.0);
 	}
 	if shown <= 2.0 {
 		return 2.0;
@@ -178,7 +193,7 @@ impl GuiKey {
 
 	/// The key with its GUI laid out and its text rasterised at `glyph_scale` device pixels per GUI pixel, its
 	/// image still drawn at its scale: the text magnified (or minified) from those rasters, the frames sharp at
-	/// the scale (rur's `--glyph-scale`; a SurfaceGui's [`SURFACE_GLYPH_SCALE`]).
+	/// the scale (rur's `--glyph-scale`; a SurfaceGui's [`surface_glyph_scale`]).
 	/// A scale capped to the texture ([`GuiKey::within`]) is lowered to the nearest multiple of half the glyph
 	/// scale (or, below that, a halving of it), whose device pixels fall on the layout's grid (rur::layout_step;
 	/// a 64 x 40 canvas that does not clip, seen at 15 device pixels a canvas pixel, was capped to 18.26: its
@@ -749,6 +764,8 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 	let up = Vec3::from(camera.world.y_axis).normalize_or(Vec3::Y);
 	let back = Vec3::from(camera.world.z_axis).normalize_or(Vec3::Z);
 	let tan = (camera.fov.to_radians() * 0.5).tan().max(1e-4);
+	// the view's device scale, GUI pixels to its own (unsupersampled) pixels
+	let view_gui_scale = request.gui_scale.filter(|scale| *scale > 0.0).unwrap_or(height as f32 / REFERENCE_HEIGHT);
 	// where the top bar's band starts: after Roblox's buttons as the recording's client had them (chat off, a gamepad),
 	// else a client's default
 	let band = scene.guis.iter().find_map(|gui| match &gui.kind {
@@ -800,7 +817,8 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 					skipped.push(crate::scene::guis::SkippedGui { path: gui.path.clone(), reason: "outside view frustum".into() });
 					continue;
 				}
-				let key = GuiKey::new(content_hash, surface.canvas, surface_scale(surface.canvas, corners), gui.clips).with_glyph_scale(SURFACE_GLYPH_SCALE);
+				let glyph_scale = surface_glyph_scale(view_gui_scale);
+				let key = GuiKey::new(content_hash, surface.canvas, surface_scale(surface.canvas, corners, glyph_scale), gui.clips).with_glyph_scale(glyph_scale);
 				let [left, top, right, bottom] = key.extent();
 				// a framed ViewportFrame's picture as tall as the view shows the frame (its sides projected),
 				// else as tall as the GUI's image draws it
@@ -3496,24 +3514,30 @@ mod tests {
 	fn a_magnified_surface_gui_is_drawn_at_a_doubling_of_its_scale_past_the_screens() {
 		let corners = |width: f32, height: f32| [Some(glam::Vec2::ZERO), Some(glam::Vec2::new(width, 0.0)), Some(glam::Vec2::new(0.0, height)), Some(glam::Vec2::new(width, height))];
 		// a 32 x 24 canvas 1,024 pixels across: 32 device pixels a canvas pixel, drawn at 48
-		assert_eq!(surface_scale([32.0, 24.0], corners(1024.0, 768.0)), 48.0);
+		assert_eq!(surface_scale([32.0, 24.0], corners(1024.0, 768.0), 1.0), 48.0);
 		// at one device pixel a canvas pixel or smaller, at one texel a canvas pixel
-		assert_eq!(surface_scale([32.0, 24.0], corners(32.0, 24.0)), 1.0);
-		assert_eq!(surface_scale([300.0, 300.0], corners(40.0, 40.0)), 1.0);
+		assert_eq!(surface_scale([32.0, 24.0], corners(32.0, 24.0), 1.0), 1.0);
+		assert_eq!(surface_scale([300.0, 300.0], corners(40.0, 40.0), 1.0), 1.0);
 		// a hair past it, 2; past 2, 3; past 3, 6; a corner behind the camera, 2
-		assert_eq!(surface_scale([100.0, 100.0], corners(101.0, 100.0)), 2.0);
-		assert_eq!(surface_scale([100.0, 100.0], corners(151.0, 100.0)), 2.0);
-		assert_eq!(surface_scale([100.0, 100.0], corners(201.0, 100.0)), 3.0);
-		assert_eq!(surface_scale([100.0, 100.0], corners(301.0, 100.0)), 6.0);
-		assert_eq!(surface_scale([100.0, 100.0], [None, Some(glam::Vec2::ZERO), Some(glam::Vec2::ZERO), Some(glam::Vec2::ZERO)]), 2.0);
+		assert_eq!(surface_scale([100.0, 100.0], corners(101.0, 100.0), 1.0), 2.0);
+		assert_eq!(surface_scale([100.0, 100.0], corners(151.0, 100.0), 1.0), 2.0);
+		assert_eq!(surface_scale([100.0, 100.0], corners(201.0, 100.0), 1.0), 3.0);
+		assert_eq!(surface_scale([100.0, 100.0], corners(301.0, 100.0), 1.0), 6.0);
+		assert_eq!(surface_scale([100.0, 100.0], [None, Some(glam::Vec2::ZERO), Some(glam::Vec2::ZERO), Some(glam::Vec2::ZERO)], 1.0), 2.0);
+		// at a glyph scale of 1.5: up to 1.5 device pixels a canvas pixel at 1.5, then 2, 3, 6 as before
+		assert_eq!(surface_scale([100.0, 100.0], corners(40.0, 40.0), 1.5), 1.5);
+		assert_eq!(surface_scale([100.0, 100.0], corners(150.0, 100.0), 1.5), 1.5);
+		assert_eq!(surface_scale([100.0, 100.0], corners(151.0, 100.0), 1.5), 2.0);
+		assert_eq!(surface_scale([100.0, 100.0], corners(201.0, 100.0), 1.5), 3.0);
+		assert_eq!(surface_scale([100.0, 100.0], corners(301.0, 100.0), 2.0), 6.0);
 	}
 
-	/// A SurfaceGui is laid out and its text rasterised at its canvas's pixels whatever its image's scale, as a Roblox
-	/// client draws it (fixtures/world-guis.luau "text"), magnified or not; a BillboardGui is laid out at its image's scale.
-	/// The glyph scale is part of the image's key and file, and a rur call (one glyph scale for its whole atlas) never
-	/// mixes images of two glyph scales.
+	/// A SurfaceGui is laid out and its text rasterised at the view's device scale per canvas pixel whatever its image's
+	/// scale, as a Roblox client draws it (fixtures/world-guis.luau "text" and "labels"), magnified or not; a BillboardGui
+	/// is laid out at its image's scale. The glyph scale is part of the image's key and file, and a rur call (one glyph
+	/// scale for its whole atlas) never mixes images of two glyph scales.
 	#[test]
-	fn a_surface_gui_is_laid_out_at_its_canvas_pixels() {
+	fn a_surface_gui_is_laid_out_at_the_views_device_scale() {
 		use crate::render::camera::CameraSpec;
 		use crate::scene::build::{ModelBuilder, PartSpec};
 		use rbx_dom_weak::InstanceBuilder;
@@ -3526,22 +3550,32 @@ mod tests {
 		let billboard = model.child(part, InstanceBuilder::new("BillboardGui").with_property("Size", UDim2::new(UDim::new(4.0, 0), UDim::new(2.0, 0))));
 		model.child(billboard, InstanceBuilder::new("TextLabel").with_property("Text", "Name"));
 		let scene = crate::scene::extract::extract(&model.into_document());
-		let glyph_scales = |distance: f32| {
-			let request = ViewRequest { width: 1644, height: 1116, camera: CameraSpec::LookAt { eye: [0.0, 0.0, -distance], target: [0.0; 3], fov: 40.0 }, ..Default::default() };
+		let glyph_scales_at = |distance: f32, height: u32, gui_scale: Option<f32>| {
+			let request = ViewRequest { width: 1644, height, camera: CameraSpec::LookAt { eye: [0.0, 0.0, -distance], target: [0.0; 3], fov: 40.0 }, gui_scale, ..Default::default() };
 			let camera = request.camera.place(None, request.width, request.height);
 			let draws = plan(&scene, &camera, &request);
 			let surface = draws.iter().find(|draw| matches!(scene.guis[draw.gui].kind, GuiKind::Surface(_))).expect("the SurfaceGui is drawn").key;
 			let billboard = draws.iter().find(|draw| matches!(scene.guis[draw.gui].kind, GuiKind::Billboard(_))).expect("the BillboardGui is drawn").key;
 			(surface, billboard)
 		};
+		let glyph_scales = |distance: f32| glyph_scales_at(distance, 1116, Some(1.0));
 		// (the face half a stud nearer) a device pixel a canvas pixel or less: the image at 1; 1.48: at 2; 5.99: at 6
 		for (distance, scale) in [(400.0, 1.0), (260.0, 2.0), (64.5, 6.0)] {
 			let (surface, billboard) = glyph_scales(distance);
-			assert_eq!((surface.scale(), surface.glyph_scale()), (scale, Some(SURFACE_GLYPH_SCALE)), "{distance} studs off");
+			assert_eq!((surface.scale(), surface.glyph_scale()), (scale, Some(1.0)), "{distance} studs off");
 			assert_eq!(billboard.glyph_scale(), None, "a BillboardGui is laid out at its image's scale");
 			assert!(surface.file_name().ends_with("-g1024.gui"), "{}", surface.file_name());
 			assert!(!billboard.file_name().contains("-g"), "{}", billboard.file_name());
 		}
+		// the view's device scale: a 1116-pixel tall view's own 1.5 (Studio's DPI 144), `@2`, 1080's 1.45 to the
+		// quarter, a small view's at least 1; the image's scale apart from it
+		for (height, gui_scale, glyphs) in [(1116, None, 1.5), (1116, Some(2.0), 2.0), (1116, Some(1.25), 1.25), (1080, None, 1.5), (600, None, 1.0), (1116, Some(0.5), 1.0)] {
+			let (surface, _) = glyph_scales_at(260.0, height, gui_scale);
+			assert_eq!(surface.glyph_scale(), Some(glyphs), "{height} tall at {gui_scale:?}");
+			assert!(rur::layout_step(surface.scale(), glyphs).is_some_and(|step| step <= 8), "{height} tall at {gui_scale:?}: {}", surface.scale());
+		}
+		assert!(glyph_scales_at(260.0, 1116, None).0.file_name().ends_with("-g1536.gui"));
+		assert_eq!(surface_glyph_scale(f32::NAN), 1.0);
 
 		// a SurfaceGui's image and a BillboardGui's at one scale: never in one rur call
 		let gui = &scene.guis[0];

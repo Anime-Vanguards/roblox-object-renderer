@@ -20,6 +20,10 @@
 -- from several depths, billboards on Models (with and without a PrimaryPart, a moved WorldPivot), and two
 -- unit-shaped rigs carrying an overhead icon row (stud sizes, LightInfluence 0, TextScaled label with UIStroke
 -- and UIGradient) and a health bar with a name, under daylight.
+-- Context.Phase "labels": white text on black BillboardGuis of pixel and stud sizes (fixed and TextScaled labels,
+-- the lobby's FredokaOne team tag plain and with its UIStroke and UIGradient, gui-content's stroked labels), the
+-- pixel-sized one a quarter, a half and three quarters of a pixel off the view's centre, and Path2Ds (lines 1, 2 and
+-- 4 pixels thick, an arc, a loop) on a SurfaceGui seen 1 to 12 device pixels a canvas pixel and on billboards.
 --
 -- ror render fixtures/world-guis.luau --context '{"Phase":"light","Sun":[x,y,z]}' --camera ... (ROR_REE, ROR_RUR)
 return function(Context)
@@ -628,6 +632,230 @@ return function(Context)
 		for _, Item in Cameras do
 			local UnitEye, UnitTarget, UnitFov = Look(Centre, Item[2], Item[3], Item[4])
 			Capture(Item[1], { "day" }, UnitEye, UnitTarget, UnitFov, UnitProbes)
+		end
+	elseif Phase == "labels" then
+		local FLAT = { "unlit" }
+		-- 1533.1 device pixels a stud at one stud of depth in a 1116-pixel tall view at fov 40
+		local Focal = 558 / math.tan(math.rad(20))
+		local Black = Color3.new(0, 0, 0)
+		local White = Color3.new(1, 1, 1)
+		-- a black wall `Behind` studs past `At`, square to the view along +Z
+		local function Backdrop(Name: string, At: Vector3, Behind: number, Side: number)
+			Block(Name, CFrame.new(At + Vector3.new(0, 0, Behind)), Vector3.new(Side, Side, 1), { Color = Black, CastShadow = false })
+		end
+		local function Label(Parent: Instance, Name: string, Position: UDim2, Size: UDim2, TextSize: number, Face: Font, Text: string): TextLabel
+			local Item = Instance.new("TextLabel")
+			Item.Name = Name
+			Item.BackgroundTransparency = 1
+			Item.BorderSizePixel = 0
+			Item.Position = Position
+			Item.Size = Size
+			Item.FontFace = Face
+			Item.TextSize = TextSize
+			Item.TextColor3 = White
+			Item.TextXAlignment = Enum.TextXAlignment.Left
+			Item.TextYAlignment = Enum.TextYAlignment.Top
+			Item.Text = Text
+			Item.Parent = Parent
+			return Item
+		end
+		local Source, Bold, Fredoka, Builder =
+			Font.fromEnum(Enum.Font.SourceSans), Font.fromEnum(Enum.Font.SourceSansBold), Font.fromEnum(Enum.Font.FredokaOne), Font.new("rbxasset://fonts/families/BuilderSans.json")
+		-- the lobby's team tag: FredokaOne, TextScaled and TextWrapped rich text filling its box (`Full`: with its UIStroke
+		-- and blue-to-white UIGradient)
+		local function Tag(Parent: Instance, Full: boolean): TextLabel
+			local Item = Label(Parent, "Larry", UDim2.fromScale(0.5, 0.5), UDim2.fromScale(1, 1), 46, Fredoka, "Larry")
+			Item.AnchorPoint = Vector2.new(0.5, 0.5)
+			Item.TextXAlignment = Enum.TextXAlignment.Center
+			Item.TextYAlignment = Enum.TextYAlignment.Center
+			Item.RichText = true
+			Item.TextScaled = true
+			Item.TextWrapped = true
+			if Full then
+				Instance.new("UIStroke").Parent = Item
+				local Gradient = Instance.new("UIGradient")
+				Gradient.Color = ColorSequence.new(Color3.fromRGB(46, 67, 255), White)
+				Gradient.Parent = Item
+			end
+			return Item
+		end
+		-- labels of fixed and scaled sizes in a 160 x 100 box, with one-pixel bars at two corners
+		local function Labels(Back: Frame)
+			Label(Back, "S8", UDim2.fromOffset(4, 4), UDim2.fromOffset(70, 9), 8, Source, "HIl|Ag")
+			Label(Back, "S12", UDim2.fromOffset(4, 16), UDim2.fromOffset(70, 13), 12, Source, "HIl|Ag")
+			Label(Back, "S16", UDim2.fromOffset(4, 32), UDim2.fromOffset(70, 17), 16, Source, "HIl|Ag")
+			local Scaled = Label(Back, "Scaled", UDim2.fromOffset(4, 54), UDim2.fromOffset(72, 16), 14, Bold, "Scaled Text")
+			Scaled.TextScaled = true
+			Scaled.BackgroundTransparency = 0
+			Scaled.BackgroundColor3 = Color3.fromRGB(90, 90, 90)
+			local Box = Frame(Back, "TagBox", UDim2.fromOffset(84, 4), UDim2.fromOffset(70, 20), Black)
+			Tag(Box, false)
+			local Centred = Label(Back, "Centred", UDim2.fromOffset(84, 30), UDim2.fromOffset(70, 16), 14, Source, "Wavy Text")
+			Centred.TextXAlignment = Enum.TextXAlignment.Center
+			Centred.TextYAlignment = Enum.TextYAlignment.Center
+			local Right = Label(Back, "Right", UDim2.fromOffset(84, 50), UDim2.fromOffset(70, 12), 11, Font.fromEnum(Enum.Font.Arial), "fox 0.5%")
+			Right.TextXAlignment = Enum.TextXAlignment.Right
+			local Daily = Label(Back, "Daily", UDim2.fromOffset(4, 76), UDim2.fromOffset(100, 20), 24, Builder, "Daily Challenge")
+			Daily.TextScaled = true
+			Frame(Back, "BarRight", UDim2.fromOffset(157, 2), UDim2.fromOffset(1, 8), White)
+			Frame(Back, "BarBottom", UDim2.fromOffset(110, 96), UDim2.fromOffset(8, 1), White)
+		end
+		-- TextScaled labels of other shapes in a 200 x 120 box: wrapped, tall, wide, aligned to each corner, rich text,
+		-- capped at 100 and under a UITextSizeConstraint
+		local function Scaled(Back: Frame)
+			local function Fit(Name: string, Position: Vector2, Size: Vector2, Face: Font, Text: string): TextLabel
+				local Item = Label(Back, Name, UDim2.fromOffset(Position.X, Position.Y), UDim2.fromOffset(Size.X, Size.Y), 14, Face, Text)
+				Item.TextScaled = true
+				return Item
+			end
+			Fit("Wrap", Vector2.new(4, 4), Vector2.new(60, 50), Source, "The quick brown fox jumps").TextWrapped = true
+			Fit("Tall", Vector2.new(68, 4), Vector2.new(30, 40), Source, "Hi")
+			Fit("Wide", Vector2.new(4, 58), Vector2.new(150, 12), Source, "Wide label text here")
+			Fit("Gotham", Vector2.new(102, 4), Vector2.new(80, 20), Font.fromEnum(Enum.Font.GothamBold), "Upgrade")
+			local Corner = Fit("Corner", Vector2.new(102, 28), Vector2.new(60, 20), Source, "Left")
+			local Bottom = Fit("Bottom", Vector2.new(102, 52), Vector2.new(60, 20), Source, "Bottom")
+			Bottom.TextXAlignment = Enum.TextXAlignment.Right
+			Bottom.TextYAlignment = Enum.TextYAlignment.Bottom
+			local Rich = Fit("Rich", Vector2.new(4, 74), Vector2.new(90, 18), Source, "<b>Bold</b> plain")
+			Rich.RichText = true
+			local Limited = Fit("Limited", Vector2.new(4, 96), Vector2.new(80, 22), Source, "Constrained")
+			local Limit = Instance.new("UITextSizeConstraint")
+			Limit.MaxTextSize = 12
+			Limit.Parent = Limited
+			Fit("Centre", Vector2.new(98, 76), Vector2.new(60, 40), Bold, "Mid").TextYAlignment = Enum.TextYAlignment.Center
+			Frame(Back, "BarRight", UDim2.fromOffset(197, 2), UDim2.fromOffset(1, 8), White)
+			local _ = Corner
+		end
+		local function Big(Back: Frame)
+			local Cap = Label(Back, "Cap", UDim2.fromOffset(2, 2), UDim2.fromOffset(196, 116), 14, Bold, "Cap")
+			Cap.TextScaled = true
+		end
+		-- Path2Ds placed by fractions of their parent, so a box of any size holds the same figure: lines 1, 2 and 4
+		-- pixels thick across and down, a diagonal, a quarter arc, a closed loop, and a label beside them
+		local function Paths(Parent: Instance)
+			local function Path(Name: string, Thickness: number, Points: { { number } }, Closed: boolean?)
+				local Item = Instance.new("Path2D")
+				Item.Name = Name
+				Item.Color3 = White
+				Item.Thickness = Thickness
+				Item.Closed = Closed == true
+				local List = {}
+				for Index, Entry in Points do
+					List[Index] = Path2DControlPoint.new(UDim2.fromScale(Entry[1], Entry[2]), UDim2.fromScale(Entry[3] or 0, Entry[4] or 0), UDim2.fromScale(Entry[5] or 0, Entry[6] or 0))
+				end
+				Item:SetControlPoints(List)
+				Item.Parent = Parent
+			end
+			Path("Across1", 1, { { 0.05, 0.1 }, { 0.45, 0.1 } })
+			Path("Across2", 2, { { 0.05, 0.22 }, { 0.45, 0.22 } })
+			Path("Across4", 4, { { 0.05, 0.36 }, { 0.45, 0.36 } })
+			Path("Down2", 2, { { 0.5, 0.08 }, { 0.5, 0.6 } })
+			Path("Diagonal", 1, { { 0.05, 0.48 }, { 0.25, 0.92 } })
+			Path("Arc", 2, { { 0.56, 0.08, 0, 0, 0.21, 0 }, { 0.94, 0.62, 0, -0.3, 0, 0 } })
+			Path("Loop", 1.5, { { 0.82, 0.7, -0.06, 0, 0.06, 0 }, { 0.94, 0.82, 0, -0.06, 0, 0.06 }, { 0.82, 0.94, 0.06, 0, -0.06, 0 }, { 0.7, 0.82, 0, 0.06, 0, -0.06 } }, true)
+			local Text = Label(Parent, "Text", UDim2.fromScale(0.3, 0.7), UDim2.fromScale(0.36, 0.28), 8, Source, "HIl|Ag")
+			Text.TextYAlignment = Enum.TextYAlignment.Top
+		end
+		-- a camera head-on along +Z `Depth` studs before `At`, moved so `At` shows (Right, Down) device pixels from
+		-- the view's centre
+		local function Head(Tag: string, At: Vector3, Depth: number, Right: number, Down: number, Fov: number?)
+			local Pixel = Depth * math.tan(math.rad((Fov or 40) / 2)) / 558
+			local Shift = Vector3.new(Right * Pixel, Down * Pixel, 0)
+			local Eye, Target = At + Shift - Vector3.new(0, 0, Depth), At + Shift
+			Capture(Tag, FLAT, V(Eye), V(Target), Fov or 40, {})
+		end
+		-- a 160 x 100 pixel billboard of labels, its anchor on the view's centre, a quarter, a half and three quarters
+		-- of a pixel off it
+		do
+			local At = Vector3.new(3000, 20, 9000)
+			Backdrop("labels-wall", At, 40, 400)
+			local Gui = Billboard(Anchor("labels-anchor", At), "PixelLabels", UDim2.fromOffset(160, 100), 0)
+			Labels(Frame(Gui, "Back", UDim2.fromScale(0, 0), UDim2.fromScale(1, 1), Black))
+			for _, Off in { 0, 0.25, 0.5, 0.75 } do
+				Head(`BT-px-o{Off * 100}`, At, 20, Off, Off)
+			end
+		end
+		-- the other TextScaled shapes on a 200 x 120 pixel billboard, and a 200 x 120 one whose label reaches the cap
+		do
+			local At = Vector3.new(3000, 80, 9000)
+			Backdrop("scaled-wall", At, 40, 400)
+			local Gui = Billboard(Anchor("scaled-anchor", At), "PixelScaled", UDim2.fromOffset(200, 120), 0)
+			Scaled(Frame(Gui, "Back", UDim2.fromScale(0, 0), UDim2.fromScale(1, 1), Black))
+			Head("BS-px", At, 20, 0, 0)
+			local Capped = At + Vector3.new(0, 40, 0)
+			Backdrop("cap-wall", Capped, 40, 400)
+			local CapGui = Billboard(Anchor("cap-anchor", Capped), "PixelCap", UDim2.fromOffset(200, 120), 0)
+			Big(Frame(CapGui, "Back", UDim2.fromScale(0, 0), UDim2.fromScale(1, 1), Black))
+			Head("BS-cap", Capped, 20, 0, 0)
+		end
+		-- the labels and the other TextScaled shapes on SurfaceGuis (canvases 160 x 100 and 200 x 120, 4 to a stud) seen
+		-- at 2 device pixels a canvas pixel
+		for Index, Case in { { "SurfaceLabels", Vector2.new(160, 100), Labels }, { "SurfaceScaled", Vector2.new(200, 120), Scaled } } do
+			local At = Vector3.new(3500 + 100 * (Index - 1), 20, 9000)
+			local Part = Block(Case[1] .. "-board", CFrame.new(At), Vector3.new(Case[2].X / 4, Case[2].Y / 4, 1), { Color = Black })
+			local Gui = Surface(Part, Case[1], Case[2], 0)
+			Case[3](Frame(Gui, "Back", UDim2.fromScale(0, 0), UDim2.fromScale(1, 1), Black))
+			Head(`SL-{Case[1]}-m2`, At - Vector3.new(0, 0, 0.5), Focal / 8, 0, 0)
+		end
+		-- the team tag (7 x 2 studs) plain and whole, seen 60 to 220 pixels wide
+		for Index, Full in { false, true } do
+			local At = Vector3.new(3100, 20 + 60 * (Index - 1), 9000)
+			Backdrop(`tag-wall{Index}`, At, 120, 600)
+			local Gui = Billboard(Anchor(`tag-anchor{Index}`, At), if Full then "TagFull" else "TagPlain", UDim2.fromScale(7, 2), 0)
+			Tag(Gui, Full)
+			for _, Width in { 60, 90, 140, 220 } do
+				Head(`BL-{if Full then "full" else "plain"}-w{Width}`, At, 7 * Focal / Width, 0, 0)
+			end
+		end
+		-- gui-content's billboard without its image and panel: two TextScaled labels with a UIStroke over a third without,
+		-- 12 x 6 studs, seen from 14 studs (fov 40), 30 and 60 (fov 30)
+		do
+			local At = Vector3.new(3200, 20, 9000)
+			Backdrop("content-wall", At, 60, 600)
+			local Gui = Billboard(Anchor("content-anchor", At), "Content", UDim2.fromScale(12, 6), 0)
+			local Back = Frame(Gui, "Back", UDim2.fromScale(0, 0), UDim2.fromScale(1, 1), Black)
+			local Bare = Label(Back, "Bare", UDim2.fromScale(0.02, 0.05), UDim2.fromScale(0.6, 0.2), 24, Builder, "Daily Challenge")
+			Bare.TextScaled = true
+			for Index, Row in { { "Daily Challenge", White }, { "Resets in: 00:00:00", Color3.fromRGB(255, 220, 80) } } do
+				local Item = Label(Back, `Row{Index}`, UDim2.fromScale(0.36, 0.5 + (Index - 1) * 0.22), UDim2.fromScale(0.6, 0.2), 24, Builder, Row[1])
+				Item.TextScaled = true
+				Item.TextXAlignment = Enum.TextXAlignment.Center
+				Item.TextYAlignment = Enum.TextYAlignment.Center
+				Item.TextColor3 = Row[2]
+				local Stroke = Instance.new("UIStroke")
+				Stroke.Thickness = 2
+				Stroke.Color = Black
+				Stroke.Parent = Item
+			end
+			Head("BC-head", At, 14, 0, 0, 40)
+			Head("BC-mid", At, 30, 0, 0, 30)
+			Head("BC-far", At, 60, 0, 0, 30)
+		end
+		-- Path2Ds on a 64 x 40 canvas (4 to a stud) seen head-on at 1 to 12 device pixels a canvas pixel
+		do
+			local At = Vector3.new(3300, 20, 9000)
+			local Part = Block("paths-board", CFrame.new(At), Vector3.new(16, 10, 1), { Color = Black })
+			local Gui = Surface(Part, "Paths", Vector2.new(64, 40), 0)
+			Paths(Frame(Gui, "Back", UDim2.fromScale(0, 0), UDim2.fromScale(1, 1), Black))
+			local Face = At - Vector3.new(0, 0, 0.5)
+			for _, M in { 1, 2, 3, 6, 12 } do
+				Head(`SP-m{M}`, Face, Focal / (4 * M), 0, 0)
+			end
+		end
+		-- the same Path2Ds on a 64 x 40 pixel billboard and on an 8 x 5 stud one seen 192 and 512 pixels wide
+		do
+			local At = Vector3.new(3400, 20, 9000)
+			Backdrop("paths-wall", At, 80, 600)
+			local Gui = Billboard(Anchor("paths-px-anchor", At), "PathsPixel", UDim2.fromOffset(64, 40), 0)
+			Paths(Frame(Gui, "Back", UDim2.fromScale(0, 0), UDim2.fromScale(1, 1), Black))
+			Head("BP-px", At, 20, 0, 0)
+			local Studs = At + Vector3.new(0, 60, 0)
+			Backdrop("paths-wall2", Studs, 80, 600)
+			local Big = Billboard(Anchor("paths-studs-anchor", Studs), "PathsStuds", UDim2.fromScale(8, 5), 0)
+			Paths(Frame(Big, "Back", UDim2.fromScale(0, 0), UDim2.fromScale(1, 1), Black))
+			for _, Width in { 192, 512 } do
+				Head(`BP-studs-w{Width}`, Studs, 8 * Focal / Width, 0, 0)
+			end
 		end
 	end
 	Root.Parent = workspace
