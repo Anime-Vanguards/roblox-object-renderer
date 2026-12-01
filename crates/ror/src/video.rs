@@ -1360,7 +1360,7 @@ impl<'a> Builder<'a> {
 						eprintln!("profile: the producer's second and third frames {ms:.1} ms or more; {} GB free, {others} other clips making scenes: {}", free.map_or(0, |free| free >> 30), if roomy { "helpers now" } else { "helpers only as the draws wait" });
 					}
 					if ms > EARLY_HELPERS_FROM_MS && roomy {
-						for _ in 0..((ms / EARLY_HELPERS_FROM_MS).ceil() as usize).min(EARLY_HELPERS).min(most) {
+						for _ in 0..((ms / EARLY_HELPERS_PACE_MS).ceil() as usize).min(EARLY_HELPERS).min(most) {
 							let Some(slot) = HelperSlot::take(most) else { break };
 							helpers += 1;
 							scope.spawn(|| {
@@ -1381,9 +1381,9 @@ impl<'a> Builder<'a> {
 					Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
 				}
 				ahead.sent(index);
-				// the draws took every scene as it came, twice the queue's length in a row: the
-				// producer is what they wait for
-				if unblocked >= 2 * SCENES_AHEAD
+				// the draws took every scene as it came, half the queue's length in a row: the producer is
+				// what they wait for (a helper's first scene comes some 0.2 s after it starts: its own document)
+				if unblocked >= SCENES_AHEAD / 2
 					&& remaining > SCENES_AHEAD
 					&& helpers < most
 					&& let Some(slot) = HelperSlot::take(most)
@@ -1591,11 +1591,14 @@ const FOUND_FRAMES: usize = 8;
 /// Scenes made ahead of the GUI stage: as many as it finds together for a clip with GUIs, a few
 /// otherwise (each cosmetic's 2-3 MB; the producer outpaces the draws).
 const SCENES_AHEAD: usize = 8;
-/// A clip's second and third frames both taking longer than this to make start a helper for every such
-/// stretch of the quicker one's time, up to [`EARLY_HELPERS`] ([`Builder::produce`]): a cosmetic's take 2-4 ms and start none.
+/// A clip's second and third frames both taking longer than this to make start a helper for every
+/// [`EARLY_HELPERS_PACE_MS`] of the quicker one's time, up to [`EARLY_HELPERS`] ([`Builder::produce`]): a cosmetic's take
+/// 2-4 ms and start none.
 /// Only with more than [`EARLY_HELPERS_FREE`] of memory free and no other clip making scenes in this
 /// process: their documents sooner cost a map sim ~200 MB more at its peak.
 const EARLY_HELPERS_FROM_MS: f64 = 5.0;
+/// The pace the draws take a clip's scenes at, about: the early helpers are as many as make scenes come that fast.
+const EARLY_HELPERS_PACE_MS: f64 = 2.5;
 const EARLY_HELPERS: usize = 6;
 const EARLY_HELPERS_FREE: u64 = 8 << 30;
 /// Minimum frames still left after frame 2 before spawning early helper threads (avoids re-parsing
