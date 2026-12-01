@@ -361,6 +361,12 @@ fn sampled_lod(size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, isotropic: bool) -
 // level is read at its whole LOD (gradients scaled to it, anisotropic filtering kept) and mixed by
 // hand.
 fn studio_mips(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+	return mixed_mips(map, size, uv, dx, dy, false);
+}
+
+// The two levels round the LOD, the upper weighted by its fraction where `linear` (Plastic's normal map, as a client
+// reads it: render::materials::BuiltInTextures::normal_linear), else as `studio_mips` weights it.
+fn mixed_mips(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, linear: bool) -> vec4<f32> {
 	let lod = sampled_lod(size, dx, dy, false);
 	if (lod <= 0.0) {
 		return textureSampleGrad(map, material_sampler, uv, dx, dy);
@@ -368,7 +374,7 @@ fn studio_mips(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, dx: vec2<f3
 	let level = floor(lod);
 	let scale = exp2(level - lod);
 	let lower = textureSampleGrad(map, material_sampler, uv, dx * scale, dy * scale);
-	let weight = saturate((lod - level - 0.25) * 2.0);
+	let weight = select(saturate((lod - level - 0.25) * 2.0), lod - level, linear);
 	// the upper level weighs nothing in the first quarter of a level: not read
 	if (weight == 0.0) {
 		return lower;
@@ -388,16 +394,21 @@ fn own_texture(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
 // cross-faded, filtered with the gradients of the unshifted coordinate: the Organic shifts and the
 // Wang cells jump.
 fn material_texel(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, layers: OrganicLayers, wang: bool) -> vec4<f32> {
+	return mixed_texel(map, size, uv, layers, wang, false);
+}
+
+// `material_texel`, its levels mixed linearly where `linear` (`mixed_mips`).
+fn mixed_texel(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, layers: OrganicLayers, wang: bool, linear: bool) -> vec4<f32> {
 	if (!layers.on) {
 		// the Wang index is read only for a Wang-tiled material
 		var at = uv;
 		if (wang) {
 			at = wang_uv(uv);
 		}
-		return studio_mips(map, size, at, layers.dx, layers.dy);
+		return mixed_mips(map, size, at, layers.dx, layers.dy, linear);
 	}
-	let a = studio_mips(map, size, layers.a, layers.dx, layers.dy);
-	let b = studio_mips(map, size, layers.b, layers.dx, layers.dy);
+	let a = mixed_mips(map, size, layers.a, layers.dx, layers.dy, linear);
+	let b = mixed_mips(map, size, layers.b, layers.dx, layers.dy, linear);
 	return mix(a, b, layers.fade);
 }
 
@@ -802,7 +813,7 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	let texel = vec4<f32>(decoded * TEXTURE_ALBEDO_SCALE, raw_texel.a);
 	var normal_sample = vec4<f32>(0.5, 0.5, 1.0, 1.0);
 	if ((flags & TEX_NORMAL) != 0u) {
-		normal_sample = material_texel(normal_map, material_info.sizes[0].zw, uv, organic, wang);
+		normal_sample = mixed_texel(normal_map, material_info.sizes[0].zw, uv, organic, wang, instance.specular.z > 0.5);
 	}
 	var normal_texel = normal_sample.xyz;
 	if ((flags & (TEX_NORMAL_DXT5NM | TEX_NORMAL_RG)) != 0u) {

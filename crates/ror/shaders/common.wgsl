@@ -110,7 +110,8 @@ struct Instance {
 	tiling: vec4<f32>,
 	// world → the part's box, normalised to -0.5..0.5 on every axis (decal projection)
 	part_inverse: mat4x4<f32>,
-	// x dielectric F0, y the layer of a part's detail normal map (render::detail), z unused,
+	// x dielectric F0, y the layer of a part's detail normal map (render::detail), z 1 where the material normal map's two
+	// levels mix linearly (render::materials::BuiltInTextures::normal_linear),
 	// w the material normal map's strength (parts; 1 as stored)
 	specular: vec4<f32>,
 	// xyz emission of the material's emissive map at full mask (linear tint · strength), w the Organic

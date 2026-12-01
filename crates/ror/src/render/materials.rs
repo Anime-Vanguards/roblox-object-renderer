@@ -158,16 +158,20 @@ pub struct BuiltInTextures {
 	/// width α = roughness²'s growth per stud of depth); growth 0: the material's roughness at every depth (2022
 	/// Foil: FOIL_LOBE).
 	pub lobe: (f32, f32),
+	/// The normal map's two levels round the LOD mix linearly by its fraction, as a client reads Plastic's, not as
+	/// Studio mixes the other maps (mesh.wgsl `studio_mips`).
+	pub normal_linear: bool,
 }
 
-/// Plastic's normal map draws at under half its relief: 0.44 of its pack's (9475362634; 0.38 of the
-/// steeper map of the 4096 table's pack it was fitted on, 92358737762614, whose slopes are 1.15 x).
-/// With Studio's mip blend and renormalised mips, sun-lit Plastic within 2 of 255 at 0.35 / 0.38 /
-/// 0.40 / 0.45 of that map: surfaces' Plastic blocks 98.7 / 99.0 / 99.1 / 99.2 %, meshpart-relief 93.5
-/// / 93.1 / 92.5 / 90.4, the swatch 99.5 / 98.8 / 98.1 / 95.4, meshpart-materials 94.9 / 94.7 / 94.5 /
-/// 93.7, material-zoom's slab (6-96 studs) 97.6 / 98.5 / 98.4 / 96.0; the swatch 99.9 % with its own
-/// pack's transcode. Slate and Brick match at 1.
-const PLASTIC_NORMAL_STRENGTH: f32 = 0.47;
+/// Plastic's normal map draws at half its relief, its two levels round the LOD mixed linearly
+/// ([`BuiltInTextures::normal_linear`]), as the pre-2022 grain ([`DETAIL_PRE2022`]). The stored captures (Studio 0.741),
+/// mean abs difference on the parts at 0.40 / 0.44 / 0.47 / 0.50 / 0.55 through Studio's narrowed mix of the other maps:
+/// `meshpart-relief` (5-21 studs) 0.377 / 0.350 / 0.363 / 0.398 / 0.487, `surfaces` (40 studs) 0.319 / 0.290 / 0.273 /
+/// 0.261 / 0.254 (no one strength serves both); mixed linearly 0.425 / 0.365 / 0.335 / 0.328 / 0.380 and 0.279 / 0.253 /
+/// 0.241 / 0.235 / 0.245. (Every material's normal map mixed so instead: the Brick, Carpet and CeramicTiles swatches,
+/// placed as ror places them, 96-99 % within 2 of 255 -> 30-72 %.) Its pack's map is 9475362634 (0.38 of the steeper map
+/// of the 4096 table's pack, 92358737762614, whose slopes are 1.15 x).
+const PLASTIC_NORMAL_STRENGTH: f32 = 0.5;
 
 /// Foil's crumples tilt about twice as far as its normal map says (its transcode is the PNG's), and more up close:
 /// 2.0 from 40 studs of view depth on, nearer (depth / 40)^-0.15 times that (2.66 at 6 studs, 2.40 at 12, 2.16 at
@@ -341,12 +345,13 @@ const fn pack_2022(material: u32, pack: &'static str, noise: f32) -> BuiltInText
 		normal_strength: 1.0,
 		normal_falloff: (1.0, 0.0),
 		lobe: (0.0, 0.0),
+		normal_linear: false,
 	}
 }
 
 /// A pre-2022 pack, tiling regularly from a random offset per part.
 const fn pre(pack: &'static str, studs_per_tile: f32) -> BuiltInTextures {
-	BuiltInTextures { pack, studs_per_tile, organic: None, wang: false, far: None, random_offset: true, skip_color: false, normal_strength: 1.0, normal_falloff: (1.0, 0.0), lobe: (0.0, 0.0) }
+	BuiltInTextures { pack, studs_per_tile, organic: None, wang: false, far: None, random_offset: true, skip_color: false, normal_strength: 1.0, normal_falloff: (1.0, 0.0), lobe: (0.0, 0.0), normal_linear: false }
 }
 
 /// A pre-2022 pack tiled in Wang cells.
@@ -494,6 +499,7 @@ pub fn built_in_textures(material: u32, use_2022: bool) -> Option<BuiltInTexture
 			},
 			normal_falloff: if material == 1072 { tune_foil_normal().map_or(FOIL_NORMAL_FALLOFF, |(_, falloff)| falloff) } else { (1.0, 0.0) },
 			lobe: if material == 1072 { foil_lobe() } else { (0.0, 0.0) },
+			normal_linear: material == PLASTIC,
 			far: FAR_2022.iter().find(|(value, _)| *value == material).map(|&(_, far)| far),
 			..pack_2022(material, pack, noise)
 		})
@@ -688,6 +694,17 @@ mod tests {
 		assert_eq!(DETAIL_MAPS[0], "rbxasset://textures/plastic/normaldetail.dds");
 		for material in [272, 1536, 1088, 832, 848, 528, 1056, 1072] {
 			assert!(detail_normal(material, false).is_none(), "{material}");
+		}
+	}
+
+	/// Plastic's normal map draws at half its relief, its levels mixed linearly (`meshpart-relief` and `surfaces` against
+	/// Studio); every other pack's mixes as Studio mixes its maps.
+	#[test]
+	fn plastic_relief_mixes_its_levels_linearly() {
+		let plastic = built_in_textures(PLASTIC, true).unwrap();
+		assert_eq!((plastic.normal_strength, plastic.normal_linear), (0.5, true));
+		for (material, generation) in [(848, true), (800, true), (1072, true), (2306, true), (816, false), (800, false), (512, false), (1088, false)] {
+			assert!(!built_in_textures(material, generation).unwrap().normal_linear, "{material} {generation}");
 		}
 	}
 }
