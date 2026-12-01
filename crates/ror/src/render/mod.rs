@@ -505,8 +505,10 @@ struct LightData {
 	/// rgb 1.98 · Brightness · Color², w how far from the light they reach
 	voxel_color: [f32; 4],
 	/// x: 1 when far surfaces take its voxels, 0 for a light placed with a playback (light-latency);
-	/// y: the Range its shadow's grazing darkening goes by ([`shared_graze_ranges`]); z: a
-	/// SurfaceLight's shadow frustum's half-angle tangent when its map is one aimed face (0: six faces)
+	/// y: the Range its shadow's depth goes over, and a SurfaceLight's grazing darkening by
+	/// ([`shared_graze_ranges`]); z: a SurfaceLight's shadow frustum's half-angle tangent when its map is
+	/// one aimed face (0: six faces); w: the first of its shadow's moment layers, a SurfaceLight's in
+	/// `light_shadow_moments`, a point or spot light's in `light_point_moments` (-1 without)
 	extra: [f32; 4],
 }
 
@@ -1669,6 +1671,7 @@ struct Defaults {
 	/// A one-layer array: no local light shadow maps
 	empty_light_shadows: wgpu::TextureView,
 	empty_light_moments: wgpu::TextureView,
+	empty_point_moments: wgpu::TextureView,
 	/// One identity matrix: no local light shadow faces
 	no_light_matrices: wgpu::Buffer,
 	/// A view's light clusters when it sorts none ([`light_clusters`])
@@ -2083,8 +2086,17 @@ fn blend_runs(legacy: &[bool]) -> Vec<BlendRun> {
 struct PendingShadows {
 	key: Vec<u8>,
 	maps: shadow_reuse::Maps,
-	texture: wgpu::Texture,
-	moments_texture: Option<wgpu::Texture>,
+	/// What the cache keeps of them: a local light's depth faces (unless only point and spot lights cast,
+	/// which read their moments alone) and moments, or the sun's atlas
+	textures: Vec<wgpu::Texture>,
+}
+
+/// A view's local light shadow maps ([`Renderer::render_light_shadow_maps`]): the depth faces, SurfaceLights'
+/// box moments and point and spot lights' warped moments.
+struct LightShadowMaps {
+	depth: wgpu::TextureView,
+	moments: Option<wgpu::TextureView>,
+	point_moments: Option<wgpu::TextureView>,
 }
 
 /// What a frame bind group gives the shader of local lights: a view's lights, their shadow maps
@@ -2093,6 +2105,8 @@ struct LightBindings<'a> {
 	lights: &'a wgpu::Buffer,
 	shadow_maps: &'a wgpu::TextureView,
 	shadow_moments: &'a wgpu::TextureView,
+	/// Point and spot lights' warped moments ([`Renderer::render_light_shadow_maps`])
+	point_moments: &'a wgpu::TextureView,
 	shadow_matrices: &'a wgpu::Buffer,
 	/// Their voxels baked for the view ([`voxel_field`])
 	voxel_field: &'a wgpu::TextureView,
@@ -2344,6 +2358,9 @@ pub(crate) struct ShadowLight {
 	aim: Vec4,
 	near: f32,
 	face: f32,
+	/// A point or spot light's: the Range its moments' depth goes over (LightData extra.y; 0 for a
+	/// SurfaceLight)
+	range: f32,
 }
 
 impl ShadowLight {
@@ -2456,7 +2473,15 @@ fn shadow_light(light: &LightData) -> ShadowLight {
 	// at 0.05 the depth of a board 75 studs out came back to within 0.007 studs alone, and the variance
 	// of its far side (lights.wgsl `surface_light_shadow`) flickered by 2 of 255
 	let near = if light.extra[2] > 0.0 { light.shadow[2].max(0.05) } else { (light.shadow[2] * SIX_FACES_NEAR).max(0.05) };
-	ShadowLight { origin, reach: light.color[3] + light.shadow[2], aim: Vec4::from((direction, light.extra[2])), near, face: light.shadow[2] }
+	let point = light.position[3] < 1.5;
+	ShadowLight {
+		origin,
+		reach: light.color[3] + light.shadow[2],
+		aim: Vec4::from((direction, light.extra[2])),
+		near,
+		face: light.shadow[2],
+		range: if point { light.extra[1].max(light.color[3]) } else { 0.0 },
+	}
 }
 
 /// A shadowed light's grazing darkening (mesh.wgsl `light_graze`) goes by the longest Range of the
@@ -2668,6 +2693,18 @@ impl Renderer {
 				view_formats: &[],
 			})
 			.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+		let empty_point_moments = device
+			.create_texture(&wgpu::TextureDescriptor {
+				label: Some("no point light moments"),
+				size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: wgpu::TextureDimension::D2,
+				format: pipelines::POINT_MOMENTS_FORMAT,
+				usage: wgpu::TextureUsages::TEXTURE_BINDING,
+				view_formats: &[],
+			})
+			.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
 		let no_bloom = device
 			.create_texture(&wgpu::TextureDescriptor {
 				label: Some("no bloom"),
@@ -2713,6 +2750,7 @@ impl Renderer {
 			empty_moments,
 			empty_light_shadows,
 			empty_light_moments,
+			empty_point_moments,
 			no_light_matrices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
 				label: Some("no light shadow matrices"),
 				contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array_2d()),
@@ -5606,13 +5644,12 @@ impl Renderer {
 	/// below the shadow cut in Transparency (light-shadows, light-transparency), and of them only what reaches the
 	/// light's sphere and the face's view.
 	#[allow(clippy::too_many_arguments)]
-	fn render_light_shadow_maps(&self, prepared: &Prepared, lights: &[ShadowLight], size: u32, groups: &residency::ViewGroups, lease: &reuse::Lease, profile: &profile::Profile, encoder: &mut wgpu::CommandEncoder, publish: &mut Vec<PendingShadows>) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+	fn render_light_shadow_maps(&self, prepared: &Prepared, lights: &[ShadowLight], size: u32, groups: &residency::ViewGroups, lease: &reuse::Lease, profile: &profile::Profile, encoder: &mut wgpu::CommandEncoder, publish: &mut Vec<PendingShadows>) -> LightShadowMaps {
 		let key = shadow_reuse::local_key(lights, size);
 		if prepared.immutable && let Some(maps) = self.shadows.get(prepared.casters(), &key, &self.reuse) {
-			let view = maps.view.clone();
-			let moments = maps.moments.clone();
+			let found = LightShadowMaps { depth: maps.view.clone(), moments: maps.moments.clone(), point_moments: maps.point_moments.clone() };
 			lease.hold(maps);
-			return (view, moments);
+			return found;
 		}
 		let keep = prepared.immutable && self.shadows.repeated(prepared.casters(), &key);
 		let matrices: Vec<Mat4> = lights.iter().flat_map(light_shadow_matrices_at).collect();
@@ -5631,8 +5668,11 @@ impl Renderer {
 			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
 			view_formats: &[],
 		};
-		// maps the cache keeps are its alone; the rest are this frame's scratch
-		let texture = if keep { lease.kept(&desc) } else { lease.scratch(&desc) };
+		// maps the cache keeps are its alone; the rest are this frame's scratch. Point and spot lights read
+		// their moments alone (point_light_moments): without a SurfaceLight the cache keeps no depth (36 MB
+		// for 3 lights at 1024 where it kept 96)
+		let keep_depth = keep && lights.iter().any(|light| light.face > 0.0);
+		let texture = if keep_depth { lease.kept(&desc) } else { lease.scratch(&desc) };
 		let faces: Vec<(wgpu::TextureView, wgpu::BindGroup)> = matrices
 			.iter()
 			.enumerate()
@@ -5646,9 +5686,15 @@ impl Renderer {
 				});
 				let mut frame = self.frame_uniform(None, 1, 1, 0);
 				frame.shadow_view_proj = matrix.to_cols_array_2d();
+				let light = &lights[layer / 6];
 				// a SurfaceLight's six faces: the plane behind which nothing casts (mesh.wgsl fs_shadow_clip)
-				if let Some(plane) = lights[layer / 6].clip_plane() {
+				if let Some(plane) = light.clip_plane() {
 					frame.camera_position = plane.into();
+				}
+				// a point or spot light's faces are drawn about it (mesh.wgsl vs_point_shadow)
+				if light.face <= 0.0 {
+					frame.shadow_view_proj = light_shadow_matrices_at(&ShadowLight { origin: Vec3::ZERO, ..*light })[layer % 6].to_cols_array_2d();
+					frame.camera_position = [light.origin.x, light.origin.y, light.origin.z, 1.0];
 				}
 				let frame_buffer = lease.buffer("light shadow frame", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&frame));
 				(view, self.frame_bind_group(prepared, &frame_buffer, &self.no_light_bindings(prepared), &self.defaults.empty_moments, &self.defaults.empty_shadow, &self.defaults.white.view, &self.defaults.black.view))
@@ -5659,7 +5705,9 @@ impl Renderer {
 		let face_axes = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
 		let face_cos = ((LIGHT_SHADOW_FOV * 0.5).to_radians().tan() * std::f32::consts::SQRT_2).atan().cos();
 		// into the frame's encoder (render_view): a submission per light took 0.5 ms of CPU each
-		for ((shadow, light), face_matrices) in lights.iter().zip(faces.chunks(6)).zip(matrices.chunks(6)) {
+		// (which faces draw a caster: a point light's empty face takes the empty moments, point_light_moments)
+		let mut drawn = vec![false; lights.len() * 6];
+		for (light_index, ((shadow, light), face_matrices)) in lights.iter().zip(faces.chunks(6)).zip(matrices.chunks(6)).enumerate() {
 			let (origin, reach, aimed) = (shadow.origin, shadow.reach, shadow.aim.w > 0.0);
 			let casters: Vec<&DrawItem> = prepared
 				.casters()
@@ -5699,13 +5747,22 @@ impl Renderer {
 					cos_center >= (face_cos.acos() + half).min(std::f32::consts::PI).cos()
 				};
 				let clipped = shadow.clip_plane().is_some();
+				// a point or spot light's faces hold each fragment's own depth, unbiased (Pipelines::point_shadow)
+				let point = shadow.face <= 0.0;
 				for double_sided in [false, true] {
 					// (a pipeline no caster of the face draws with is not made: Pipelines::get)
 					let mut sided = casters.iter().filter(|draw| !draw.shadow_cutout && draw.double_sided == double_sided).filter(|draw| draw.in_frustum(&frustum)).filter(in_face).peekable();
 					if sided.peek().is_none() {
 						continue;
 					}
-					pass.set_pipeline(if clipped { self.pipelines.light_shadow_clip(&self.gpu.device)[double_sided as usize] } else { self.pipelines.get(if double_sided { Key::Shadow } else { Key::LightShadow }) });
+					drawn[light_index * 6 + face] = true;
+					pass.set_pipeline(if point {
+						&self.pipelines.point_shadow(&self.gpu.device)[double_sided as usize]
+					} else if clipped {
+						self.pipelines.light_shadow_clip(&self.gpu.device)[double_sided as usize]
+					} else {
+						self.pipelines.get(if double_sided { Key::Shadow } else { Key::LightShadow })
+					});
 					let mut runs = runs::Runs::new(1);
 					for draw in sided {
 						runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, None);
@@ -5713,11 +5770,12 @@ impl Renderer {
 					runs.finish(&mut pass);
 				}
 				if !cutouts.is_empty() {
-					let pipelines = self.pipelines.shadow_cutout(&self.gpu.device);
+					let pipelines = if point { &self.pipelines.point_shadow(&self.gpu.device)[..4] } else { &self.pipelines.shadow_cutout(&self.gpu.device)[..] };
 					for (double_sided, pipeline) in [(false, &pipelines[2]), (true, &pipelines[3])] {
 						pass.set_pipeline(pipeline);
 						let mut runs = runs::Runs::new(1);
 						for (draw, group) in cutouts.iter().filter(|(draw, _)| draw.double_sided == double_sided && draw.in_frustum(&frustum) && in_face(&draw)) {
+							drawn[light_index * 6 + face] = true;
 							runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(group));
 						}
 						runs.finish(&mut pass);
@@ -5838,11 +5896,94 @@ impl Renderer {
 		} else {
 			(None, None, 0)
 		};
+		let (point_view, point_texture, point_bytes) = self.point_light_moments(lights, &drawn, &view, size, keep, lease, profile, encoder);
 		if keep {
-			let depth_bytes = size as u64 * size as u64 * layers as u64 * SHADOW_FORMAT.block_copy_size(Some(wgpu::TextureAspect::DepthOnly)).unwrap() as u64;
-			publish.push(PendingShadows { key, maps: shadow_reuse::Maps { view: view.clone(), moments: moments_view.clone(), places: Vec::new(), bytes: depth_bytes + moments_bytes }, texture, moments_texture });
+			let depth_bytes = if keep_depth { size as u64 * size as u64 * layers as u64 * SHADOW_FORMAT.block_copy_size(Some(wgpu::TextureAspect::DepthOnly)).unwrap() as u64 } else { 0 };
+			let kept_view = if keep_depth { view.clone() } else { self.defaults.empty_light_shadows.clone() };
+			let maps = shadow_reuse::Maps { view: kept_view, moments: moments_view.clone(), point_moments: point_view.clone(), places: Vec::new(), bytes: depth_bytes + moments_bytes + point_bytes };
+			publish.push(PendingShadows { key, maps, textures: keep_depth.then_some(texture).into_iter().chain(moments_texture).chain(point_texture).collect() });
 		}
-		(view, moments_view)
+		LightShadowMaps { depth: view, moments: moments_view, point_moments: point_view }
+	}
+
+	/// Point and spot lights' shadow moments (lights.wgsl `point_light_shadow`): six layers each at half
+	/// their faces' texels (a Roblox client's warped moments fit a face of 512 texels, where these maps hold
+	/// 1024 while there are 4 lights at most: 12.6 MB a light then), from their depth `maps` in two box
+	/// passes (shadow_blur.wgsl `fs_point_shadow_rows`, `fs_point_shadow_cols`); a face no caster was `drawn`
+	/// into takes the empty map's moments in one pass (`fs_point_shadow_empty`)
+	#[allow(clippy::too_many_arguments)]
+	fn point_light_moments(&self, lights: &[ShadowLight], drawn: &[bool], maps: &wgpu::TextureView, size: u32, keep: bool, lease: &reuse::Lease, profile: &profile::Profile, encoder: &mut wgpu::CommandEncoder) -> (Option<wgpu::TextureView>, Option<wgpu::Texture>, u64) {
+		let count = lights.iter().filter(|light| light.face <= 0.0).count() as u32;
+		if count == 0 {
+			return (None, None, 0);
+		}
+		let moment_size = (size / 2).max(1);
+		// room for a power of two of lights, as the depth faces (render_light_shadow_maps)
+		let layers = 6 * count.next_power_of_two();
+		let desc = |label, width, height, layers| wgpu::TextureDescriptor {
+			label: Some(label),
+			size: wgpu::Extent3d { width, height, depth_or_array_layers: layers },
+			mip_level_count: 1,
+			sample_count: 1,
+			dimension: wgpu::TextureDimension::D2,
+			format: pipelines::POINT_MOMENTS_FORMAT,
+			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+			view_formats: &[],
+		};
+		let moments_desc = desc("point shadow moments", moment_size, moment_size, layers);
+		let moments = if keep { lease.kept(&moments_desc) } else { lease.scratch(&moments_desc) };
+		let rows = lease.scratch(&desc("point shadow rows", moment_size, size, 1));
+		let rows_view = rows.create_view(&Default::default());
+		let device = &self.gpu.device;
+		let passes = self.pipelines.point_shadow(device);
+		let span = 2.0 * (LIGHT_SHADOW_FOV * 0.5).to_radians().tan();
+		let mut layer = 0u32;
+		for (light_index, light) in lights.iter().enumerate().filter(|(_, light)| light.face <= 0.0) {
+			for face in 0..6u32 {
+				let uniform = SunBlurUniform {
+					params: [light.near, light.reach.max(light.near + 0.1), light.range, (light_index * 6) as f32 + face as f32],
+					depth: [span, 0.0, 0.0, 0.0],
+					region: [size as f32, moment_size as f32, 0.0, 0.0],
+					place: [0.0; 4],
+				};
+				let uniform_buffer = lease.buffer("point shadow blur", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&uniform));
+				let rows_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+					label: Some("point shadow rows"),
+					layout: &self.pipelines.surface_shadow_rows_layout,
+					entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(maps) }],
+				});
+				let target = moments.create_view(&wgpu::TextureViewDescriptor { label: Some("point shadow moments layer"), dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: layer, array_layer_count: Some(1), ..Default::default() });
+				let cols_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+					label: Some("point shadow cols"),
+					layout: &self.pipelines.sun_blur_layout,
+					entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&rows_view) }],
+				});
+				let empty = !drawn[light_index * 6 + face as usize];
+				let blur = [(&passes[4], &rows_group, &rows_view, "point shadow rows"), (&passes[5], &cols_group, &target, "point shadow cols")];
+				let fill = [(&passes[6], &cols_group, &target, "point shadow empty")];
+				for &(pipeline, group, view, label) in if empty { &fill[..] } else { &blur[..] } {
+					let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+						label: Some(label),
+						color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+							view,
+							depth_slice: None,
+							resolve_target: None,
+							ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+						})],
+						depth_stencil_attachment: None,
+						timestamp_writes: profile.pass(label),
+						occlusion_query_set: None,
+					});
+					pass.set_pipeline(pipeline);
+					pass.set_bind_group(0, group, &[]);
+					pass.draw(0..3, 0..1);
+				}
+				layer += 1;
+			}
+		}
+		let view = moments.create_view(&wgpu::TextureViewDescriptor { label: Some("point shadow moments"), dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+		let bytes = moment_size as u64 * moment_size as u64 * layers as u64 * pipelines::POINT_MOMENTS_FORMAT.block_copy_size(None).unwrap() as u64;
+		(Some(view), Some(moments), bytes)
 	}
 
 	/// The draws among `casters` whose colour map's alpha cuts their shadow, each with its material's
@@ -6067,7 +6208,7 @@ impl Renderer {
 			}
 		}
 		if keep {
-			publish.push(PendingShadows { key, maps: shadow_reuse::Maps { view: atlas.clone(), moments: None, places: places.clone(), bytes: width as u64 * height as u64 * SUN_MOMENTS_FORMAT.block_copy_size(None).unwrap() as u64 }, texture: atlas_texture, moments_texture: None });
+			publish.push(PendingShadows { key, maps: shadow_reuse::Maps { view: atlas.clone(), moments: None, point_moments: None, places: places.clone(), bytes: width as u64 * height as u64 * SUN_MOMENTS_FORMAT.block_copy_size(None).unwrap() as u64 }, textures: vec![atlas_texture] });
 		}
 		(atlas, places)
 	}
@@ -6092,7 +6233,7 @@ impl Renderer {
 
 	/// Local light bindings for passes that shade nothing.
 	fn no_light_bindings<'a>(&'a self, prepared: &'a Prepared) -> LightBindings<'a> {
-		LightBindings { lights: &prepared.no_lights, shadow_maps: &self.defaults.empty_light_shadows, shadow_moments: &self.defaults.empty_light_moments, shadow_matrices: &self.defaults.no_light_matrices, voxel_field: &self.defaults.no_voxel_field, clusters: &self.defaults.no_light_clusters }
+		LightBindings { lights: &prepared.no_lights, shadow_maps: &self.defaults.empty_light_shadows, shadow_moments: &self.defaults.empty_light_moments, point_moments: &self.defaults.empty_point_moments, shadow_matrices: &self.defaults.no_light_matrices, voxel_field: &self.defaults.no_voxel_field, clusters: &self.defaults.no_light_clusters }
 	}
 
 	fn frame_bind_group(&self, prepared: &Prepared, frame_buffer: &wgpu::Buffer, lights: &LightBindings, shadow: &wgpu::TextureView, scene_depth: &wgpu::TextureView, occlusion: &wgpu::TextureView, scene_color: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -6135,6 +6276,7 @@ impl Renderer {
 				wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(lights.voxel_field) },
 				wgpu::BindGroupEntry { binding: 20, resource: lights.clusters.as_entire_binding() },
 				wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(lights.shadow_moments) },
+				wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(lights.point_moments) },
 			],
 		})
 	}
@@ -6238,7 +6380,7 @@ impl Renderer {
 		// order, an orbit around a lit place drew every light's six faces again every frame
 		shadowed.sort_by_key(|&index| places[index]);
 		let mut shadow_lights: Vec<ShadowLight> = Vec::with_capacity(shadowed.len());
-		let mut surface_moment_layer = 0u32;
+		let (mut surface_moment_layer, mut point_moment_layer) = (0u32, 0u32);
 		for index in shadowed {
 			let light = &mut lights[index];
 			light.shadow[0] = (shadow_lights.len() * 6) as f32;
@@ -6249,7 +6391,9 @@ impl Renderer {
 				light.extra[3] = surface_moment_layer as f32;
 				surface_moment_layer += if sl.aim.w > 0.0 { 1 } else { 6 };
 			} else {
-				light.extra[3] = -1.0;
+				// render_light_shadow_maps' point light moments, six layers a light in this order
+				light.extra[3] = point_moment_layer as f32;
+				point_moment_layer += 6;
 			}
 			shadow_lights.push(sl);
 		}
@@ -6462,8 +6606,9 @@ impl Renderer {
 		});
 		let light_bindings = LightBindings {
 			lights: lights_buffer.as_ref().unwrap_or(&prepared.no_lights),
-			shadow_maps: shadow_maps.as_ref().map(|(maps, _)| maps).unwrap_or(&self.defaults.empty_light_shadows),
-			shadow_moments: shadow_maps.as_ref().and_then(|(_, moments)| moments.as_ref()).unwrap_or(&self.defaults.empty_light_moments),
+			shadow_maps: shadow_maps.as_ref().map(|maps| &maps.depth).unwrap_or(&self.defaults.empty_light_shadows),
+			shadow_moments: shadow_maps.as_ref().and_then(|maps| maps.moments.as_ref()).unwrap_or(&self.defaults.empty_light_moments),
+			point_moments: shadow_maps.as_ref().and_then(|maps| maps.point_moments.as_ref()).unwrap_or(&self.defaults.empty_point_moments),
 			shadow_matrices: shadow_matrices_buffer.as_ref().unwrap_or(&self.defaults.no_light_matrices),
 			voxel_field: baked.as_ref().unwrap_or(&self.defaults.no_voxel_field),
 			clusters: clusters_buffer.as_ref().unwrap_or(&self.defaults.no_light_clusters),
@@ -7554,11 +7699,10 @@ impl Renderer {
 		if let Some(capture) = capture {
 			capture.end();
 		}
-		for PendingShadows { key, maps, texture, moments_texture } in publish {
-			if self.shadows.insert(prepared.casters(), key, maps, texture.clone(), moments_texture.clone(), &self.reuse) {
-				lease.hand_out(&texture);
-				if let Some(moments) = &moments_texture {
-					lease.hand_out(moments);
+		for PendingShadows { key, maps, textures } in publish {
+			if self.shadows.insert(prepared.casters(), key, maps, textures.clone(), &self.reuse) {
+				for texture in &textures {
+					lease.hand_out(texture);
 				}
 			}
 		}
@@ -9332,6 +9476,111 @@ mod lighting_style_tests {
 		let [red, green, blue] = [mean(0), mean(1), mean(2)];
 		assert!(green > 5.0 && red >= blue - 0.5 && green >= blue - 0.5, "a grey under the roof, not the blue sky: ({red}, {green}, {blue})");
 		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+}
+
+#[cfg(test)]
+mod point_light_shadow_tests {
+	use super::*;
+	use crate::scene::build::{ModelBuilder, PartSpec};
+
+	/// One setup: a PointLight (Range 120, Brightness 8) on an invisible carrier `up` studs over a white floor
+	/// `half` studs each way (none at 0) round `origin`, the floor casting shadows or not, the light shadowed or not
+	struct Setup {
+		origin: Vec3,
+		half: f32,
+		floor_casts: bool,
+		shadows: bool,
+		up: f32,
+	}
+
+	fn scene(setups: &[Setup], blocks: &[(Vec3, Vec3)]) -> Scene {
+		let mut model = ModelBuilder::new("PointShadows");
+		for (index, setup) in setups.iter().enumerate() {
+			if setup.half > 0.0 {
+				let cframe = Affine3A::from_translation(setup.origin + Vec3::new(0.0, -0.5, 0.0));
+				model.part(&PartSpec { name: format!("Floor{index}"), cframe, size: Vec3::new(setup.half * 2.0, 1.0, setup.half * 2.0), color: [255; 3], material: 272, cast_shadow: setup.floor_casts, ..Default::default() });
+			}
+			let cframe = Affine3A::from_translation(setup.origin + Vec3::new(0.0, setup.up, 0.0));
+			let carrier = model.part(&PartSpec { name: format!("Lamp{index}"), cframe, size: Vec3::ONE, color: [255; 3], material: 272, transparency: 1.0, cast_shadow: false, ..Default::default() });
+			model.child(carrier, rbx_dom_weak::InstanceBuilder::new("PointLight").with_property("Shadows", setup.shadows).with_property("Range", 120.0f32).with_property("Brightness", 8.0f32));
+		}
+		for (index, (at, size)) in blocks.iter().enumerate() {
+			model.part(&PartSpec { name: format!("Block{index}"), cframe: Affine3A::from_translation(*at), size: *size, color: [255; 3], material: 272, ..Default::default() });
+		}
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		let environment = &mut scene.environment;
+		(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale, environment.brightness) = (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0, 0.0);
+		scene
+	}
+
+	/// The mean radiance of small views (a 3-degree field) from each eye at its target, read without the tone
+	/// curve: the image is the square root of the exposed radiance times `scale`
+	fn radiances(renderer: &Renderer, scene: &Scene, looks: &[([f32; 3], [f32; 3])], scale: f32) -> Vec<f32> {
+		let views: Vec<ViewRequest> = looks.iter().map(|&(eye, target)| ViewRequest { width: 16, height: 16, camera: CameraSpec::LookAt { eye, target, fov: 3.0 }, background: Background::Color([0.0; 3]), bloom: false, linear_scale: Some(scale), ..Default::default() }).collect();
+		let (images, _) = renderer.render(scene, &views).unwrap();
+		images.iter().map(|image| image.rgba.chunks(4).map(|pixel| (pixel[1] as f32 / 255.0).powi(2)).sum::<f32>() / (image.rgba.len() / 4) as f32 / scale).collect()
+	}
+
+	/// A shadowed PointLight darkens the floor it grazes by its own shadow, a variance shadow map of warped depth,
+	/// as a Roblox client draws it (lights.wgsl `point_light_shadow`, fixtures/local-lights.luau "extent" and
+	/// "parts"): by the shadow face's planar depth, alike along an axis and a diagonal; not near where the floor
+	/// ends in the map; not at all where the floor casts no shadow; the same thousands of studs from the origin;
+	/// and nothing passes a board 0.02 studs thick
+	#[test]
+	fn point_light_shadows() {
+		let state = std::env::temp_dir().join(format!("ror-point-shadow-test-{}", std::process::id()));
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let at = |x: f32| Vec3::new(x, 0.0, 0.0);
+		let setup = |origin: Vec3, half: f32, floor_casts: bool, shadows: bool| Setup { origin, half, floor_casts, shadows, up: 3.0 };
+		let setups = [
+			setup(at(0.0), 90.0, true, false),
+			setup(at(500.0), 90.0, true, true),
+			setup(at(1000.0), 40.0, true, true),
+			setup(at(1500.0), 40.0, true, false),
+			setup(at(2000.0), 90.0, false, true),
+			setup(at(20000.0), 90.0, true, true),
+			setup(at(20500.0), 90.0, true, false),
+			// a board 0.02 thick between a light and a wall, without and with Shadows
+			Setup { origin: at(3000.0), half: 0.0, floor_casts: true, shadows: false, up: 3.0 },
+			Setup { origin: at(3500.0), half: 0.0, floor_casts: true, shadows: true, up: 3.0 },
+		];
+		let blocks: Vec<(Vec3, Vec3)> = [3000.0, 3500.0].iter().flat_map(|&x| [(Vec3::new(x + 5.0, 3.0, 0.0), Vec3::new(0.02, 4.0, 4.0)), (Vec3::new(x + 10.5, 3.0, 0.0), Vec3::new(1.0, 8.0, 8.0))]).collect();
+		let scene = scene(&setups, &blocks);
+		// straight down onto a floor point `offset` from a setup's light, and onto the wall behind the board
+		let down = |origin: f32, offset: [f32; 2]| ([origin + offset[0], 40.0, offset[1] + 0.001], [origin + offset[0], 0.0, offset[1]]);
+		let wall = |origin: f32| ([origin + 8.0, 3.0, 0.01], [origin + 10.0, 3.0, 0.0]);
+		let looks = [
+			down(0.0, [50.0, 0.0]),
+			down(0.0, [50.0, 50.0]),
+			down(500.0, [50.0, 0.0]),
+			down(500.0, [50.0, 50.0]),
+			down(1000.0, [38.0, 0.0]),
+			down(1500.0, [38.0, 0.0]),
+			down(2000.0, [50.0, 0.0]),
+			down(20000.0, [50.0, 0.0]),
+			down(20500.0, [50.0, 0.0]),
+			wall(3000.0),
+			wall(3500.0),
+		];
+		// the open floor 50 studs out near the top of the range
+		let open = radiances(&renderer, &scene, &looks[..1], 1.0)[0];
+		assert!(open > 1e-4 && open < 1.0, "the open floor's radiance read unclipped ({open})");
+		let lit = radiances(&renderer, &scene, &looks, 0.7 / open);
+		let (axis, diagonal) = (lit[2] / lit[0], lit[3] / lit[1]);
+		// the client: 0.918 and 0.917 (ror's rule by the radial distance had 0.933 and 0.83)
+		assert!((0.89..0.95).contains(&axis) && (axis - diagonal).abs() < 0.02, "a floor 50 studs out keeps {axis} along an axis, {diagonal} diagonally");
+		// the client: 1.000 (the rule: 0.981)
+		let edge = lit[4] / lit[5];
+		assert!(edge > 0.99, "a floor 80 across keeps {edge} 38 studs out");
+		let uncast = lit[6] / lit[0];
+		assert!(uncast > 0.995, "a floor casting no shadow keeps {uncast}");
+		let far = lit[7] / lit[8];
+		assert!((far - axis).abs() < 0.01, "20,000 studs out the floor keeps {far}, at the origin {axis}");
+		assert!(lit[9] > 0.05 && lit[10] < 0.02 * lit[9], "behind the board the wall keeps {} of {}", lit[10], lit[9]);
 		let _ = std::fs::remove_dir_all(&state);
 	}
 }

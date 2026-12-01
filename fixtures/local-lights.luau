@@ -14,6 +14,13 @@
 -- Context.Phase "graze": shadowed and unshadowed PointLights (Brightness 1) 3 studs over white floors of
 -- several sizes, Range 120 and 60, seen from above: how much a light's own shadow darkens the floor it
 -- grazes (notes/render.md "Local lights", the grazing darkening).
+-- Context.Phase "extent" and "parts": shadowed and unshadowed PointLights (Brightness 8, Range 120 but where
+-- named) 3 studs over white floors, seen straight down (fov 70) from 136 studs (30 and 60 for Range 16 and 30),
+-- what their own shadow darkens:
+-- floors 50-180 across under Range 120 and 60, a 2-stud cube 100 or 130 studs out or 100 up beside a floor
+-- 80 across, a ring of floor past a gap, the light 1.5 or 6 studs up or 30 studs off the middle, a floor in
+-- tiles of 4-30 studs, halves, strips, bands, over a plate, 0.05-16 thick, casting no shadow, turned 45
+-- degrees, and Range 16 and 30 (notes/render.md "Local lights", a point light's warped variance shadow map).
 --
 -- ror render fixtures/local-lights.luau --lighting-from <a dark place> --context '{"Phase":"graze"}' ...
 return function(Context)
@@ -127,6 +134,134 @@ return function(Context)
 				local At = Origin + Vector3.new(0, 3, 0)
 				Fixture(Name, At, Vector3.new(1, 1, 1), { Range = Case.Range, Brightness = 1, Shadows = Shadows })
 				table.insert(Layout, { name = Name, x = Origin.X, y = Origin.Y, z = Origin.Z, lx = At.X, ly = At.Y, lz = At.Z, height = math.max(Case.Half, 40) * 1.45 + 6, fov = 70, half = Case.Half })
+			end
+		end
+	elseif Phase == "extent" then
+		-- what sets how far a shadowed PointLight's grazing darkening reaches: floors of several sizes under
+		-- Range 120 and 60, and floors 80 across with a 2-stud cube 100 or 130 studs out or 100 up, with a
+		-- ring of floor past a 6-stud gap, a floor 180 across in 3 x 3 tiles, 4 thick or turned 45 degrees,
+		-- the light 1.5 or 6 studs up, or 30 studs off the floor's middle
+		local CASES: { any } = {
+			{ Name = "r120-h90", Range = 120, Half = 90 },
+			{ Name = "r120-h72", Range = 120, Half = 72 },
+			{ Name = "r120-h60", Range = 120, Half = 60 },
+			{ Name = "r120-h50", Range = 120, Half = 50 },
+			{ Name = "r120-h40", Range = 120, Half = 40 },
+			{ Name = "r120-h30", Range = 120, Half = 30 },
+			{ Name = "r60-h50", Range = 60, Half = 50 },
+			{ Name = "r60-h40", Range = 60, Half = 40 },
+			{ Name = "r60-h30", Range = 60, Half = 30 },
+			{ Name = "r60-h25", Range = 60, Half = 25 },
+			{ Name = "h40-cube100", Range = 120, Half = 40, Cube = Vector3.new(100, 1, 0) },
+			{ Name = "h40-cube100-nocast", Range = 120, Half = 40, Cube = Vector3.new(100, 1, 0), CubeCast = false },
+			{ Name = "h40-cubeup", Range = 120, Half = 40, Cube = Vector3.new(0, 103, 0) },
+			{ Name = "h40-cube130", Range = 120, Half = 40, Cube = Vector3.new(130, 1, 0) },
+			{ Name = "h40-ring", Range = 120, Half = 40, Ring = 46 },
+			{ Name = "h90-tiles", Range = 120, Half = 90, Tiles = 3 },
+			{ Name = "h90-up1.5", Range = 120, Half = 90, Up = 1.5 },
+			{ Name = "h90-up6", Range = 120, Half = 90, Up = 6 },
+			{ Name = "h90-thick4", Range = 120, Half = 90, Thick = 4 },
+			{ Name = "h90-turn45", Range = 120, Half = 90, Turn = 45 },
+			{ Name = "h40-off30", Range = 120, Half = 40, Off = 30 },
+		}
+		local Index = 0
+		for _, Case in CASES do
+			for _, Shadows in { false, true } do
+				local Name = `e-{Case.Name}` .. (if Shadows then "-s" else "")
+				local Origin = Vector3.new(Index * 500, 0, 6000)
+				Index += 1
+				local Half, Thick = Case.Half, Case.Thick or 1
+				local function Floor(Suffix, Centre, Size)
+					local Part = Block(`Floor-{Name}{Suffix}`, Origin + Centre + Vector3.new(0, -Thick / 2, 0), Vector3.new(Size.X, Thick, Size.Y))
+					if Case.Turn then
+						Part.CFrame = Part.CFrame * CFrame.Angles(0, math.rad(Case.Turn), 0)
+					end
+				end
+				if Case.Tiles then
+					local Side = Half * 2 / Case.Tiles
+					for I = 0, Case.Tiles - 1 do
+						for J = 0, Case.Tiles - 1 do
+							Floor(`-{I}{J}`, Vector3.new(-Half + Side * (I + 0.5), 0, -Half + Side * (J + 0.5)), Vector2.new(Side, Side))
+						end
+					end
+				else
+					Floor("", Vector3.zero, Vector2.new(Half * 2, Half * 2))
+				end
+				if Case.Ring then
+					-- four strips from Ring to 90 studs out, past a gap round the floor
+					local Width = 90 - Case.Ring
+					for _, Sign in { -1, 1 } do
+						Floor(`-x{Sign}`, Vector3.new(Sign * (Case.Ring + Width / 2), 0, 0), Vector2.new(Width, 180))
+						Floor(`-z{Sign}`, Vector3.new(0, 0, Sign * (Case.Ring + Width / 2)), Vector2.new(Case.Ring * 2, Width))
+					end
+				end
+				if Case.Cube then
+					Block(`Cube-{Name}`, Origin + Case.Cube, Vector3.new(2, 2, 2), { CastShadow = Case.CubeCast })
+				end
+				local At = Origin + Vector3.new(-(Case.Off or 0), Case.Up or 3, 0)
+				Fixture(Name, At, Vector3.new(1, 1, 1), { Range = Case.Range, Brightness = 8, Shadows = Shadows })
+				table.insert(Layout, { name = Name, x = Origin.X, y = Origin.Y, z = Origin.Z, lx = At.X, ly = At.Y, lz = At.Z, eye = { Origin.X, 136, Origin.Z - 0.01 }, target = { Origin.X, 0, Origin.Z }, fov = 70, half = Half })
+			end
+		end
+	elseif Phase == "parts" then
+		-- the same darkening on floors made of several parts: tiles of 4, 8, 16 and 30 studs (corners on the
+		-- light and half a tile off), a floor in two halves, a centre 80 across with a ring of strips round
+		-- it, strips 10 wide along and across the view, a floor 80 across over a plate reaching 90 out, the
+		-- floor 0.05, 0.2 and 16 thick, one casting no shadow, and full floors at Range 16 and 30
+		local CASES: { any } = {
+			{ Name = "full", Range = 120 },
+			{ Name = "tile4", Range = 120, Tile = 4, Half = 88 },
+			{ Name = "tile8", Range = 120, Tile = 8, Half = 88 },
+			{ Name = "tile16", Range = 120, Tile = 16, Half = 88 },
+			{ Name = "tile30", Range = 120, Tile = 30 },
+			{ Name = "tile16-off", Range = 120, Tile = 16, Half = 88, Shift = 8 },
+			{ Name = "tile8-off", Range = 120, Tile = 8, Half = 88, Shift = 4 },
+			{ Name = "halves", Range = 120, Pieces = { { -90, 0, -90, 90 }, { 0, 90, -90, 90 } } },
+			{ Name = "ring40", Range = 120, Pieces = { { -40, 40, -40, 40 }, { 40, 90, -90, 90 }, { -90, -40, -90, 90 }, { -40, 40, 40, 90 }, { -40, 40, -90, -40 } } },
+			{ Name = "stripx", Range = 120, Pieces = { { -90, 90, -5, 5 } } },
+			{ Name = "band40", Range = 120, Pieces = { { 40, 50, -90, 90 }, { -50, -40, -90, 90 } } },
+			{ Name = "plate", Range = 120, Pieces = { { -40, 40, -40, 40 } }, Plate = true },
+			{ Name = "thin005", Range = 120, Thick = 0.05 },
+			{ Name = "thin02", Range = 120, Thick = 0.2 },
+			{ Name = "thick16", Range = 120, Thick = 16 },
+			{ Name = "nocast", Range = 120, NoCast = true },
+			{ Name = "r30", Range = 30, Half = 40, Height = 60 },
+			{ Name = "r16", Range = 16, Half = 30, Height = 30 },
+			{ Name = "r16-up1", Range = 16, Half = 30, Up = 1, Height = 30 },
+		}
+		local Index = 0
+		for _, Case in CASES do
+			for _, Shadows in { false, true } do
+				local Name = `f-{Case.Name}` .. (if Shadows then "-s" else "")
+				local Origin = Vector3.new(Index * 500, 0, 7000)
+				Index += 1
+				local Half, Thick = Case.Half or 90, Case.Thick or 1
+				local function Piece(Suffix, X0, X1, Z0, Z1, Y)
+					local Part = Block(`Floor-{Name}{Suffix}`, Origin + Vector3.new((X0 + X1) / 2, (Y or 0) - Thick / 2, (Z0 + Z1) / 2), Vector3.new(X1 - X0, Thick, Z1 - Z0), { CastShadow = not Case.NoCast })
+					return Part
+				end
+				if Case.Tile then
+					local Shift = Case.Shift or 0
+					local Count = math.floor(2 * Half / Case.Tile + 0.5)
+					for I = 0, Count - 1 do
+						for J = 0, Count - 1 do
+							local X0, Z0 = -Half + Shift + I * Case.Tile, -Half + Shift + J * Case.Tile
+							Piece(`-{I}-{J}`, X0, X0 + Case.Tile, Z0, Z0 + Case.Tile)
+						end
+					end
+				elseif Case.Pieces then
+					for I, P in Case.Pieces do
+						Piece(`-{I}`, P[1], P[2], P[3], P[4])
+					end
+					if Case.Plate then
+						Block(`Plate-{Name}`, Origin + Vector3.new(0, -2, 0), Vector3.new(180, 0.5, 180))
+					end
+				else
+					Piece("", -Half, Half, -Half, Half)
+				end
+				local At = Origin + Vector3.new(0, Case.Up or 3, 0)
+				Fixture(Name, At, Vector3.new(1, 1, 1), { Range = Case.Range, Brightness = 8, Shadows = Shadows })
+				table.insert(Layout, { name = Name, x = Origin.X, y = Origin.Y, z = Origin.Z, lx = At.X, ly = At.Y, lz = At.Z, eye = { Origin.X, Case.Height or 136, Origin.Z - 0.01 }, target = { Origin.X, 0, Origin.Z }, fov = 70, half = Half })
 			end
 		end
 	end

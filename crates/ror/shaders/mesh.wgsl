@@ -1677,18 +1677,66 @@ const SHADOW_CUT_OPACITY: f32 = 0.252;
 // ror's alpha at the texels' own level closed the holes to 121 (its Parts 132.5), now 133.5
 const SHADOW_CUT_SHARPEN: f32 = 0.25;
 
-@fragment
-fn fs_shadow_cutout(input: ShadowCutoutOutput) {
-	// nothing behind a SurfaceLight's face casts (fs_shadow_clip; the plane is 0 in other shadow passes)
-	if (dot(input.world, frame.camera_position.xyz) + frame.camera_position.w < 0.0) {
-		discard;
-	}
+// Whether a cut-out part's texel casts no shadow (its opacity at or under SHADOW_CUT_OPACITY)
+fn shadow_cut(input: ShadowCutoutOutput) -> bool {
 	let dx = dpdx(input.uv) * SHADOW_CUT_SHARPEN;
 	let dy = dpdy(input.uv) * SHADOW_CUT_SHARPEN;
 	let flags = instances[input.instance].flags.y;
 	let map = select(studio_mips(color_map, material_info.sizes[0].xy, input.uv, dx, dy).a, 1.0, (flags & TEX_MATERIAL) != 0u);
 	let alpha = map * select(1.0, input.vertex_alpha, (flags & (TEX_VERTEX_ALPHA | TEX_ALPHA_TRANSPARENCY)) != 0u);
-	if (alpha * instances[input.instance].texture.z <= SHADOW_CUT_OPACITY) {
+	return alpha * instances[input.instance].texture.z <= SHADOW_CUT_OPACITY;
+}
+
+@fragment
+fn fs_shadow_cutout(input: ShadowCutoutOutput) {
+	// nothing behind a SurfaceLight's face casts (fs_shadow_clip; the plane is 0 in other shadow passes)
+	let cut = shadow_cut(input);
+	if (dot(input.world, frame.camera_position.xyz) + frame.camera_position.w < 0.0 || cut) {
 		discard;
 	}
+}
+
+// A point or spot light's shadow faces are drawn about the light (render::Pipelines::point_shadow:
+// frame.camera_position its origin, frame.shadow_view_proj its face's view-projection from there), and hold
+// the depth each fragment's own position gives: what the rasteriser interpolates over a floor's triangles
+// clipped at the face's near plane lay in steps, and world positions thousands of studs out interpolated over
+// them were off by a tenth of a stud, both of which the warped moments (lights.wgsl `point_light_shadow`) read
+// as shadow
+fn point_shadow_depth(relative: vec3<f32>) -> f32 {
+	let clip = frame.shadow_view_proj * vec4<f32>(relative, 1.0);
+	return clip.z / clip.w;
+}
+
+@vertex
+fn vs_point_shadow(input: VertexInput, @builtin(instance_index) instance_index: u32) -> ShadowClipOutput {
+	let relative = (instances[instance_index].model * vec4<f32>(input.position, 1.0)).xyz - frame.camera_position.xyz;
+	var output: ShadowClipOutput;
+	output.clip = frame.shadow_view_proj * vec4<f32>(relative, 1.0);
+	output.world = relative;
+	return output;
+}
+
+@vertex
+fn vs_point_shadow_cutout(input: VertexInput, @builtin(instance_index) instance_index: u32) -> ShadowCutoutOutput {
+	var output: ShadowCutoutOutput;
+	let relative = (instances[instance_index].model * vec4<f32>(input.position, 1.0)).xyz - frame.camera_position.xyz;
+	output.clip = frame.shadow_view_proj * vec4<f32>(relative, 1.0);
+	output.uv = input.uv;
+	output.instance = instance_index;
+	output.world = relative;
+	output.vertex_alpha = input.color.a;
+	return output;
+}
+
+@fragment
+fn fs_point_shadow(input: ShadowClipOutput) -> @builtin(frag_depth) f32 {
+	return point_shadow_depth(input.world);
+}
+
+@fragment
+fn fs_point_shadow_cutout(input: ShadowCutoutOutput) -> @builtin(frag_depth) f32 {
+	if (shadow_cut(input)) {
+		discard;
+	}
+	return point_shadow_depth(input.world);
 }

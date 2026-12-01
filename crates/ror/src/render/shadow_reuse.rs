@@ -26,6 +26,8 @@ pub(super) struct Maps {
 	/// Pre-filtered SurfaceLight shadow moments (`light_shadow_moments`), when a local-light cache entry
 	/// holds at least one shadowed SurfaceLight
 	pub moments: Option<wgpu::TextureView>,
+	/// Point and spot lights' warped moments (`light_point_moments`), when it holds one
+	pub point_moments: Option<wgpu::TextureView>,
 	/// The sun's atlas: where it holds each cascade (none for a local light's maps)
 	pub places: Vec<super::SunPlace>,
 	pub bytes: u64,
@@ -36,8 +38,8 @@ struct Kept {
 	key: Vec<u8>,
 	/// Held too by every frame drawing with them, until it is submitted
 	maps: Arc<Maps>,
-	texture: wgpu::Texture,
-	moments_texture: Option<wgpu::Texture>,
+	/// The textures its maps are views of
+	textures: Vec<wgpu::Texture>,
 	used: Instant,
 }
 
@@ -49,9 +51,8 @@ impl Kept {
 	/// Its texture to the pool, unless a frame still holds it (then it goes when that is done).
 	fn let_go(self, reuse: &Reuse) {
 		if Arc::strong_count(&self.maps) == 1 {
-			reuse.give_back(self.texture);
-			if let Some(moments) = self.moments_texture {
-				reuse.give_back(moments);
+			for texture in self.textures {
+				reuse.give_back(texture);
 			}
 		}
 	}
@@ -113,7 +114,7 @@ impl Shadows {
 	}
 
 	/// Whether the maps were retained: the caller then removes their texture from its lease.
-	pub fn insert(&self, geometry: &Arc<PreparedGeometry>, key: Vec<u8>, maps: Maps, texture: wgpu::Texture, moments_texture: Option<wgpu::Texture>, reuse: &Reuse) -> bool {
+	pub fn insert(&self, geometry: &Arc<PreparedGeometry>, key: Vec<u8>, maps: Maps, textures: Vec<wgpu::Texture>, reuse: &Reuse) -> bool {
 		if maps.bytes > self.budget {
 			return false;
 		}
@@ -123,7 +124,7 @@ impl Shadows {
 		if let Some(index) = kept.iter().position(|entry| entry.key == key && Weak::ptr_eq(&entry.geometry, &geometry)) {
 			kept.swap_remove(index).let_go(reuse);
 		}
-		kept.push(Kept { geometry, key, maps: Arc::new(maps), texture, moments_texture, used: Instant::now() });
+		kept.push(Kept { geometry, key, maps: Arc::new(maps), textures, used: Instant::now() });
 		let mut total: u64 = kept.iter().map(|entry| entry.maps.bytes).sum();
 		while total > self.budget || kept.len() > KEPT_MAPS {
 			let oldest = kept.iter().enumerate().min_by_key(|(_, entry)| entry.used).map(|(index, _)| index).unwrap();
@@ -156,7 +157,7 @@ pub(super) fn local_key(lights: &[super::ShadowLight], size: u32) -> Vec<u8> {
 	key.extend_from_slice(&size.to_le_bytes());
 	for light in lights {
 		let (origin, aim) = (light.origin, light.aim);
-		key.extend_from_slice(bytemuck::cast_slice(&[origin.x, origin.y, origin.z, light.reach, aim.x, aim.y, aim.z, aim.w, light.near, light.face]));
+		key.extend_from_slice(bytemuck::cast_slice(&[origin.x, origin.y, origin.z, light.reach, aim.x, aim.y, aim.z, aim.w, light.near, light.face, light.range]));
 	}
 	key
 }
@@ -180,14 +181,16 @@ mod tests {
 	use glam::Mat4;
 
 	#[test]
-	fn local_maps_follow_order_origin_reach_aim_and_resolution() {
-		let light = |origin: Vec3, reach: f32| super::super::ShadowLight { origin, reach, aim: glam::Vec4::ZERO, near: 0.05, face: 0.0 };
+	fn local_maps_follow_order_origin_reach_aim_range_and_resolution() {
+		let light = |origin: Vec3, reach: f32| super::super::ShadowLight { origin, reach, aim: glam::Vec4::ZERO, near: 0.05, face: 0.0, range: reach };
 		let lights = [light(Vec3::ZERO, 10.0), light(Vec3::X, 20.0)];
 		let key = local_key(&lights, 128);
 		assert_ne!(key, local_key(&[lights[1], lights[0]], 128));
 		assert_ne!(key, local_key(&[light(Vec3::Y, 10.0), lights[1]], 128));
 		assert_ne!(key, local_key(&[light(Vec3::ZERO, 11.0), lights[1]], 128));
 		assert_ne!(key, local_key(&[super::super::ShadowLight { aim: glam::Vec4::new(0.0, 0.0, 1.0, 0.1), ..lights[0] }, lights[1]], 128));
+		// the Range a point light's moments go over: two lights at one place share the longest (shared_graze_ranges)
+		assert_ne!(key, local_key(&[super::super::ShadowLight { range: 40.0, ..lights[0] }, lights[1]], 128));
 		assert_ne!(key, local_key(&lights, 256));
 	}
 

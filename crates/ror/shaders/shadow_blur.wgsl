@@ -121,3 +121,66 @@ fn fs_surface_shadow_cols(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	let inv = 1.0 / f32(2 * reach + 1);
 	return vec4<f32>(sum * inv, sum_sq * inv, d_min, d_max);
 }
+
+// Point and spot lights' shadow moments (lights.wgsl `point_light_shadow`): a Roblox client's shadow of a point
+// or spot light is a variance shadow map of the negatively warped depth, w = -e^(-c z), z the face's planar
+// depth over the light's Range (1 where the map holds nothing), and w², averaged over a box
+// POINT_SHADOW_BOX wide in a face's tangent (7 texels of a 90-degree face of 512) at each moment texel's
+// centre, rows then columns. Reuses `SunBlur`:
+//   params = (near, far, Range, layer), depth = (the face's tangent span, 0, 0, 0), region = (map size, moment size, 0, 0)
+const POINT_SHADOW_WARP: f32 = 16.7;
+const POINT_SHADOW_BOX: f32 = 0.02734;
+
+// The box's width in the depth map's texels
+fn point_shadow_width() -> f32 {
+	return POINT_SHADOW_BOX * blur.region.x / blur.depth.x;
+}
+
+fn point_shadow_warp(stored: f32) -> vec2<f32> {
+	let near = blur.params.x;
+	let far = blur.params.y;
+	let z = select(min(far * near / (far - stored * (far - near)) / blur.params.z, 1.0), 1.0, stored >= 1.0);
+	let w = -exp(-POINT_SHADOW_WARP * z);
+	return vec2<f32>(w, w * w);
+}
+
+// A row of the map into a moment texel's column: (moment column, map row)
+@fragment
+fn fs_point_shadow_rows(input: FullscreenOutput) -> @location(0) vec4<f32> {
+	let texel = vec2<i32>(floor(input.clip.xy));
+	let last = i32(blur.region.x) - 1;
+	let layer = i32(blur.params.w);
+	let width = point_shadow_width();
+	let centre = (f32(texel.x) + 0.5) * blur.region.x / blur.region.y;
+	let lo = centre - 0.5 * width;
+	let hi = centre + 0.5 * width;
+	var sum = vec2<f32>(0.0);
+	for (var x = i32(floor(lo)); x <= i32(floor(hi)); x++) {
+		let weight = max(min(hi, f32(x + 1)) - max(lo, f32(x)), 0.0);
+		sum += weight * point_shadow_warp(textureLoad(light_depth_array, vec2<i32>(clamp(x, 0, last), texel.y), layer, 0));
+	}
+	return vec4<f32>(sum / width, 0.0, 0.0);
+}
+
+// A face no caster was drawn into: the moments of what it leaves empty
+@fragment
+fn fs_point_shadow_empty(input: FullscreenOutput) -> @location(0) vec4<f32> {
+	return vec4<f32>(point_shadow_warp(1.0), 0.0, 0.0);
+}
+
+// The rows down into a moment texel
+@fragment
+fn fs_point_shadow_cols(input: FullscreenOutput) -> @location(0) vec4<f32> {
+	let texel = vec2<i32>(floor(input.clip.xy));
+	let last = i32(blur.region.x) - 1;
+	let width = point_shadow_width();
+	let centre = (f32(texel.y) + 0.5) * blur.region.x / blur.region.y;
+	let lo = centre - 0.5 * width;
+	let hi = centre + 0.5 * width;
+	var sum = vec2<f32>(0.0);
+	for (var y = i32(floor(lo)); y <= i32(floor(hi)); y++) {
+		let weight = max(min(hi, f32(y + 1)) - max(lo, f32(y)), 0.0);
+		sum += weight * textureLoad(sun_rows, vec2<i32>(texel.x, clamp(y, 0, last)), 0).xy;
+	}
+	return vec4<f32>(sum / width, 0.0, 0.0);
+}

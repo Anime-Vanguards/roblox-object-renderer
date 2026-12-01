@@ -11,6 +11,8 @@
 @group(0) @binding(20) var<storage, read> light_clusters: array<u32>;
 // pre-filtered box moments (E[d - near], E[(d - near)^2], min(d), max(d)) for SurfaceLight shadow faces
 @group(0) @binding(21) var light_shadow_moments: texture_2d_array<f32>;
+// point and spot lights' warped moments (E[w], E[w²]) at half their faces' texels (point_light_shadow)
+@group(0) @binding(22) var light_point_moments: texture_2d_array<f32>;
 
 // Local lights (notes/render.md "Local lights"). No inverse square: full strength out to 0.71 ·
 // Range, then (1 - smoothstep(0.71 R, R, d)) / (1 + ((d - 0.71 R) / 10.5)²), steeper the longer the
@@ -35,12 +37,16 @@ fn light_cone(cos_angle: f32, cos_half: f32) -> f32 {
 }
 
 // The share of a shadowed light reaching `world_position`: its shadow face by the major axis from
-// the light (a SurfaceLight's: from light.shadow.z behind its face, render::light_data), the position
-// pushed off the surface by a texel and a half, 16 compares over a disk of LIGHT_SHADOW_FILTER of a
-// face's 1024 texels whatever its size (light.shadow.w; light-materials g2: Studio's edge on the floor
-// 8 studs from the light is ~0.22 studs from 10 to 90 %; 10 texels gave 0.34).
+// the light (a SurfaceLight's: from light.shadow.z behind its face, render::light_data). A point or spot
+// light's shadow is a warped variance shadow map's (point_light_shadow). A SurfaceLight's is a variance
+// shadow map's (surface_light_shadow), read at the position pushed off the surface by a texel and a half
+// where it faces the light, not towards it (its variance keeps a grazed floor whole, and a push lifted the
+// floor behind a board out of the board's shadow, lit where a Roblox client leaves it black); a surface
+// turned away from it (its size term lights it) is not pushed either: what stands between it and the light
+// shadows it by how thick it is (fixtures/local-lights.luau "backs": the far side of a board 1 or 2 studs
+// thick before a SurfaceLight keeps none of the light in a Roblox client; one 0.2 thick keeps 0.58 at Angle
+// 0, 0.26 at 30 and 0.10 at 90 and 180)
 const LIGHT_SHADOW_TEXELS: f32 = 1024.0;
-const LIGHT_SHADOW_FILTER: f32 = 6.5;
 
 fn light_shadow(light: Light, world_position: vec3<f32>, geometric_normal: vec3<f32>) -> f32 {
 	let from_light = world_position - (light.position.xyz - light.direction.xyz * light.shadow.z);
@@ -51,6 +57,9 @@ fn light_shadow(light: Light, world_position: vec3<f32>, geometric_normal: vec3<
 	} else if (a.y >= a.z) {
 		face = 2u + select(1u, 0u, from_light.y > 0.0);
 	}
+	if (u32(light.position.w) != 2u) {
+		return point_light_shadow(light, world_position, max(a.x, max(a.y, a.z)), face);
+	}
 	// a texel at this distance: 2 tan(50°) / size (the faces' 100° field of view), and one of 1024;
 	// a narrow SurfaceLight's one face aimed down its normal, 2 tan(its half-angle) (render::light_data)
 	var reach = max(a.x, max(a.y, a.z)) * 2.3835;
@@ -59,47 +68,54 @@ fn light_shadow(light: Light, world_position: vec3<f32>, geometric_normal: vec3<
 		reach = max(dot(from_light, light.direction.xyz), 1e-3) * 2.0 * light.extra.z;
 	}
 	let texel = reach / light.shadow.w;
-	let disk = reach / LIGHT_SHADOW_TEXELS * LIGHT_SHADOW_FILTER;
 	let layer = u32(light.shadow.x) + face;
-	// off the surface, and towards the light by as much as the surface recedes across the filter
-	// disk (the slope of a surface the light grazes would shadow itself otherwise), up to tan θ 50
-	// (light-graze-kinds: capped at 10, lights 0.05-0.2 studs over a floor shadowed it to 0.53-0.95
-	// of itself where Studio keeps 0.66-1.03 as `light_graze` gives). A SurfaceLight's shadow is not
-	// pushed towards it (surface_light_shadow: its variance keeps a grazed floor whole, and the push
-	// lifted the floor behind a board out of the board's shadow, lit where a Roblox client leaves it
-	// black), and a surface turned away from one (its size term lights it) is not lifted either: what
-	// stands between it and the light shadows it by how thick it is (fixtures/local-lights.luau "backs":
-	// the far side of a board 1 or 2 studs thick before a SurfaceLight keeps none of the light in a
-	// Roblox client, where the lift crossed the board; one 0.2 thick keeps 0.58 at Angle 0, 0.26 at 30
-	// and 0.10 at 90 and 180)
-	let l = -from_light / max(length(from_light), 1e-4);
-	let facing = dot(geometric_normal, l);
-	let n_dot_l = clamp(facing, 0.02, 1.0);
-	let surface = u32(light.position.w) == 2u;
-	let towards = facing >= 0.0 || !surface;
-	let slope = select(0.0, sqrt(1.0 - n_dot_l * n_dot_l) / n_dot_l, towards && !surface);
-	let lifted = world_position + geometric_normal * select(0.0, texel * 1.5, towards) + l * (disk * slope);
+	let facing = dot(geometric_normal, -from_light / max(length(from_light), 1e-4));
+	let lifted = world_position + geometric_normal * select(0.0, texel * 1.5, facing >= 0.0);
 	let clip = light_shadow_matrices[layer] * vec4<f32>(lifted, 1.0);
 	let ndc = clip.xyz / clip.w;
 	let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-	let taps = array<vec2<f32>, 16>(
-		vec2<f32>(-0.94201624, -0.39906216), vec2<f32>(0.94558609, -0.76890725),
-		vec2<f32>(-0.094184101, -0.92938870), vec2<f32>(0.34495938, 0.29387760),
-		vec2<f32>(-0.91588581, 0.45771432), vec2<f32>(-0.81544232, -0.87912464),
-		vec2<f32>(-0.38277543, 0.27676845), vec2<f32>(0.97484398, 0.75648379),
-		vec2<f32>(0.44323325, -0.97511554), vec2<f32>(0.53742981, -0.47373420),
-		vec2<f32>(-0.26496911, -0.41893023), vec2<f32>(0.79197514, 0.19090188),
-		vec2<f32>(-0.24188840, 0.99706507), vec2<f32>(-0.81409955, 0.91437590),
-		vec2<f32>(0.19984126, 0.78641367), vec2<f32>(0.14383161, -0.14100790),
-	);
-	if (surface) {
-		return surface_light_shadow(light, uv, ndc.z, layer, face);
+	return surface_light_shadow(light, uv, ndc.z, layer, face);
+}
+
+// A point or spot light's shadow (a Roblox client, 0.748, quality 21, fixtures/local-lights.luau "extent" and
+// "parts", notes/render.md "Local lights"): a variance shadow map of the negatively warped depth, w = -e^(-c z),
+// z the planar depth along the face's axis over the light's Range (the longest of the shadowed lights at its
+// very position, render::shared_graze_ranges; what the map leaves empty reads 1), its moments averaged over a
+// box 7 texels wide of a 90-degree face of 512 (shadow_blur.wgsl `fs_point_shadow_rows`), read bilinearly:
+// whole where their mean lies at or past the point's own w, else Chebyshev's bound σ² / (σ² + (w - μ)²) less
+// POINT_SHADOW_BLEED of light bleeding. That is what darkens a floor the light grazes: across the box the
+// floor's warped depth curves below its mean, the more the more grazing and the shorter the Range, to 0.79 of
+// the light at most, in squares round the light (by the face's planar depth, alike along the diagonals), and
+// only where the floor goes on in the map: near where it ends (a floor 80 across under a Range 120 light, a
+// strip 10 studs wide) or after a gap the box spans, it keeps its light, and what lies beyond adds nothing.
+const POINT_SHADOW_WARP: f32 = 16.7;
+const POINT_SHADOW_BLEED: f32 = 0.043;
+// The variance's floor, as this share of the Range in depth: behind a board 0.02 studs thick the light is gone
+const POINT_SHADOW_FLOOR: f32 = 0.0002;
+
+fn point_light_shadow(light: Light, world_position: vec3<f32>, planar: f32, face: u32) -> f32 {
+	let clip = light_shadow_matrices[u32(light.shadow.x) + face] * vec4<f32>(world_position, 1.0);
+	let ndc = clip.xy / clip.w;
+	let z = min(planar / max(light.extra.y, 1e-3), 1.0);
+	let t = -exp(-POINT_SHADOW_WARP * z);
+	let size = vec2<f32>(textureDimensions(light_point_moments).xy);
+	let at = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * size - 0.5;
+	let first = floor(at);
+	let part = at - first;
+	let last = size - 1.0;
+	let layer = i32(light.extra.w) + i32(face);
+	let m00 = textureLoad(light_point_moments, vec2<i32>(clamp(first, vec2<f32>(0.0), last)), layer, 0).xy;
+	let m10 = textureLoad(light_point_moments, vec2<i32>(clamp(first + vec2<f32>(1.0, 0.0), vec2<f32>(0.0), last)), layer, 0).xy;
+	let m01 = textureLoad(light_point_moments, vec2<i32>(clamp(first + vec2<f32>(0.0, 1.0), vec2<f32>(0.0), last)), layer, 0).xy;
+	let m11 = textureLoad(light_point_moments, vec2<i32>(clamp(first + vec2<f32>(1.0, 1.0), vec2<f32>(0.0), last)), layer, 0).xy;
+	let moments = mix(mix(m00, m10, part.x), mix(m01, m11, part.x), part.y);
+	if (t <= moments.x) {
+		return 1.0;
 	}
-	var sum = 0.0;
-	for (var i = 0; i < 16; i++) {
-		sum += textureSampleCompareLevel(light_shadow_maps, shadow_sampler, uv + taps[i] * (LIGHT_SHADOW_FILTER / LIGHT_SHADOW_TEXELS), layer, ndc.z);
-	}
-	return sum / 16.0;
+	let floor_w = POINT_SHADOW_WARP * -t * POINT_SHADOW_FLOOR;
+	let variance = max(moments.y - moments.x * moments.x, floor_w * floor_w);
+	let p = variance / (variance + (t - moments.x) * (t - moments.x));
+	return saturate((p - POINT_SHADOW_BLEED) / (1.0 - POINT_SHADOW_BLEED));
 }
 
 // A SurfaceLight's shadow is a variance shadow map's (a Roblox client, 0.748, quality 21): the mean μ
@@ -219,8 +235,9 @@ fn surface_light_through_width(light: Light) -> f32 {
 	return SURFACE_THROUGH_SCALE * (light.shadow.z + min(light.color.w, SURFACE_THROUGH_MAX_RANGE));
 }
 
-// What a shadowed light keeps of itself on a surface it grazes, Studio's own self-shadowing that the
-// lifted lookup above avoids (light-graze, -graze-more, -graze-kinds, -graze-pairs: PointLights
+// What a shadowed SurfaceLight of six faces keeps of itself on a surface it grazes (a point or spot light's
+// own shadow darkens what it grazes: point_light_shadow), the rule first fitted to PointLights (light-graze,
+// -graze-more, -graze-kinds, -graze-pairs: PointLights
 // 0.05-4 studs over floors at Range 4-120, shadowed over unshadowed, rings at least a fifth of their
 // radius in from the floor's edge, where the darkening thins): a function of u = (d / Range)^1.5 tan θ
 // alone, θ from the surface's normal to the light, 1 - 0.258 x^1.84 / (1 + x^1.84), x = max(u -
@@ -233,7 +250,6 @@ fn surface_light_through_width(light: Light) -> f32 {
 // studs up, the first's face crossing the floor: 0.98 of the unshadowed 8 studs out to 0.90 at 15,
 // rms 0.058 -> 0.027 over its floor, 0.012 -> 0.011 at 2 up; facing down 0.5 and 2 up, 0.0015 and
 // 0.006 either way; the rule at the face's nearest point gave 0.74 everywhere).
-const LIGHT_GRAZE_SPOT: f32 = 1.63;
 const LIGHT_GRAZE_SURFACE: f32 = 0.26;
 
 fn light_graze(range: f32, distance: f32, n_dot_l: f32, scale: f32) -> f32 {
@@ -336,8 +352,6 @@ fn local_light_share(index: u32, world_position: vec3<f32>, geometric_normal: ve
 			let apart = max(length(to_apex), 1e-4);
 			let facing = dot(geometric_normal, to_apex / apart);
 			strength *= select(1.0, light_graze(light.extra.y, apart, facing, LIGHT_GRAZE_SURFACE), facing > 0.0);
-		} else {
-			strength *= light_graze(light.extra.y, distance, dot(geometric_normal, l), select(1.0, LIGHT_GRAZE_SPOT, kind == 1u));
 		}
 	}
 	// a SurfaceLight's diffuse n·l (to the nearest point) is raised by the face's size over the
