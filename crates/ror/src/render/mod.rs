@@ -601,6 +601,19 @@ const FOG_END_LIMIT: f32 = 100000.0;
 /// from its centre, not its near face.
 pub(crate) const PART_SORT_BACK: f32 = 0.10;
 
+/// The point a part sorts by among what blends, before PART_SORT_BACK: its position, a SpecialMesh's moved with
+/// its Offset (`fixtures/draw-order.luau` "msort" in a Roblox client: a half-transparent Brick SpecialMesh plate
+/// drawn 5 studs nearer or further than its part by its Offset sorts 0.1 behind where it is drawn, a red square
+/// 0.05 nearer than the plate drawn over it and 0.15 under it, one at the part's middle under or over it). A
+/// MeshPart sorts by its position whatever its mesh (a quad 5 studs before the middle of its box, its pivot 10
+/// studs off: "msort" mquad, masym, mpivot, mbox from either end).
+fn sort_point(part: &Part) -> Vec3 {
+	match &part.geometry {
+		Geometry::Special { offset, .. } => part.cframe.transform_point3(*offset),
+		_ => Vec3::from(part.cframe.translation),
+	}
+}
+
 /// A MeshPart's InitialSize axis this thin or thinner is a flat mesh's: drawn flat, the mesh's own
 /// depth not stretched to the part's Size (a Roblox client, mesh-flat-axis: a game's quad mesh, its
 /// corners 1.3e-6 studs either side of its plane, on a part 100 studs deep draws flat with its decal as
@@ -5254,7 +5267,7 @@ impl Renderer {
 					casts_light_shadow: false,
 					shadow_cutout: false,
 					// with a posed skinned part, where its Bones put it (as the part sorts, below)
-					center: if mesh.bind.is_some() { world.transform_point3((mesh.drawn.0 + mesh.drawn.1) * 0.5) } else { Vec3::from(part.cframe.translation) },
+					center: if mesh.bind.is_some() { world.transform_point3((mesh.drawn.0 + mesh.drawn.1) * 0.5) } else { sort_point(part) },
 					bound: (Vec3::from(part.cframe.translation), 0.0),
 					drawn_bounds: culling::Bounds::new(mesh.drawn, world),
 					decal: true,
@@ -5423,11 +5436,7 @@ impl Renderer {
 			// moved 4 studs before a panel or SurfaceGui, its MeshPart 6 behind it, draws over it in
 			// Studio, and under it the other way round; a cutscene dragon's crown, its part
 			// before the portal, drew over the portal's window in ror)
-			let center = if mesh.bind.is_some() {
-				world.transform_point3((mesh.drawn.0 + mesh.drawn.1) * 0.5)
-			} else {
-				Vec3::from(part.cframe.translation)
-			};
+			let center = if mesh.bind.is_some() { world.transform_point3((mesh.drawn.0 + mesh.drawn.1) * 0.5) } else { sort_point(part) };
 			let mesh_bounds = mesh.bounds;
 			// a part's own texture's alpha counts only on a part transparent already (TEX_ALPHA_IGNORED); up to
 			// OPAQUE_TRANSPARENCY it draws like any part, a SpecialMesh's triangles depth-tested among themselves
@@ -10525,6 +10534,55 @@ mod blend_order_tests {
 		assert!(red_at(0.0, false), "the square in the open");
 		assert!(!red_at(0.0, true), "the square wholly behind the block");
 		assert!(red_at(5.0, true), "the square reaching past the block's edge, over it");
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A half-transparent Brick SpecialMesh plate drawn 5 studs nearer than its part by its Offset, with a red square
+	/// 1 stud behind the plate (4 nearer than the part): a Roblox client sorts the plate where it is drawn, so the
+	/// square shows under it, tinted by its gray (`fixtures/draw-order.luau` "msort" mspecial); a square just before
+	/// the plate shows over it, pure red.
+	#[test]
+	fn a_special_mesh_sorts_where_its_offset_draws_it() {
+		let state = std::env::temp_dir().join(format!("ror-special-sort-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(crate::render::test_gpu(), assets).expect("a renderer");
+		let white = state.join("white.png");
+		crate::output::write_png(&white, 8, 8, &[255u8; 4].repeat(64), false).unwrap();
+		let white = format!("file:///{}", white.display().to_string().replace('\\', "/"));
+		let red = Color3::new(1.0, 0.0, 0.0);
+		// (the square's depth)
+		let scene = |depth: f32| {
+			let mut model = ModelBuilder::new("Sort");
+			let plate = model.part(&PartSpec { name: "Plate".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, 20.0)), size: Vec3::new(16.0, 3.0, 0.2), color: [128, 128, 128], transparency: 0.5, cast_shadow: false, ..Default::default() });
+			model.child(plate, InstanceBuilder::new("SpecialMesh").with_property("MeshType", rbx_dom_weak::types::Enum::from_u32(6)).with_property("Offset", rbx_dom_weak::types::Vector3::new(0.0, 0.0, -5.0)));
+			let holder = model.part(&PartSpec { name: "Holder".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, depth)), size: Vec3::splat(0.2), transparency: 1.0, cast_shadow: false, ..Default::default() });
+			model.child(
+				holder,
+				InstanceBuilder::new("ParticleEmitter")
+					.with_property("Texture", ContentId::from(white.clone()))
+					.with_property("Color", ColorSequence { keypoints: vec![ColorSequenceKeypoint::new(0.0, red), ColorSequenceKeypoint::new(1.0, red)] })
+					.with_property("Size", NumberSequence { keypoints: vec![NumberSequenceKeypoint::new(0.0, 0.5, 0.0), NumberSequenceKeypoint::new(1.0, 0.5, 0.0)] })
+					.with_property("Lifetime", NumberRange::new(5.0, 5.0))
+					.with_property("Speed", NumberRange::new(0.0, 0.0))
+					.with_property("Rate", 2.0f32)
+					.with_property("LightEmission", 0.0f32)
+					.with_property("LightInfluence", 0.0f32),
+			);
+			crate::scene::extract::extract(&model.into_document())
+		};
+		const SIZE: (u32, u32) = (160, 120);
+		let spec = CameraSpec::LookAt { eye: [0.0, 0.0, 0.0], target: [0.0, 0.0, 1.0], fov: 30.0 };
+		let centre = |depth: f32| {
+			let view = ViewRequest { width: SIZE.0, height: SIZE.1, camera: spec.clone(), background: Background::Color([0.0, 0.0, 0.0]), bloom: false, ..Default::default() };
+			let (images, _) = renderer.render(&scene(depth), &[view]).unwrap();
+			let pixel = &images[0].rgba[((SIZE.1 / 2) * SIZE.0 + SIZE.0 / 2) as usize * 4..][..3];
+			[pixel[0], pixel[1], pixel[2]]
+		};
+		let (behind, before) = (centre(16.0), centre(14.95));
+		assert!(behind[0] > 100 && behind[1] > 15, "the square behind the plate drawn under it: {behind:?}");
+		assert!(before[0] > 150 && before[1] < 8, "the square before the plate drawn over it: {before:?}");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}
