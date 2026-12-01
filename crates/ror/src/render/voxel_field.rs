@@ -108,50 +108,68 @@ const KEPT: usize = 64;
 /// None when no light does; the lights' own in parallel, those already worked out kept ([`KEPT_SEEN`]).
 pub(super) fn visibility(fillers: &LocalFillers, lights: impl Iterator<Item = Option<(Vec3, f32)>>) -> Option<Visibility> {
 	use rayon::prelude::*;
-	use std::hash::{Hash, Hasher};
-	let lights: Vec<Option<(u64, Vec3, f32)>> = lights
+	struct LightQuery {
+		key: u64,
+		position: Vec3,
+		range: f32,
+		first: IVec3,
+		size: IVec3,
+		candidates: Vec<u32>,
+	}
+	let queries: Vec<Option<LightQuery>> = lights
 		.map(|light| {
 			light.filter(|_| !fillers.is_empty()).map(|(position, range)| {
-				let mut hasher = std::collections::hash_map::DefaultHasher::new();
-				(fillers.key, position.to_array().map(f32::to_bits), range.to_bits()).hash(&mut hasher);
-				(hasher.finish(), position, range)
-			})
-		})
-		.collect();
-	let kept: Vec<Option<std::sync::Arc<Seen>>> = {
-		let kept = KEPT_SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-		lights.iter().map(|light| light.and_then(|(key, _, _)| kept.iter().find(|(at, _)| *at == key).map(|(_, seen)| seen.clone()))).collect()
-	};
-	let seen: Vec<Option<std::sync::Arc<Seen>>> = lights
-		.par_iter()
-		.zip(kept)
-		.map(|(light, kept)| {
-			let (_, position, range) = (*light)?;
-			kept.or_else(|| {
 				// the voxels the light's injection reaches (the bake's 1.007 R), and one round them
 				let reach = 1.007 * range.max(0.0) + 4.0;
 				let first = ((position - reach) * 0.25).floor().as_ivec3();
 				let size = ((position + reach) * 0.25).floor().as_ivec3() - first + 1;
 				let dims = [size.x as usize, size.y as usize, size.z as usize];
+				let candidates = fillers.query(first.as_vec3() * 4.0, dims);
+				let key = fillers.light_key(&candidates, position, range);
+				LightQuery { key, position, range, first, size, candidates }
+			})
+		})
+		.collect();
+	let kept: Vec<Option<std::sync::Arc<Seen>>> = {
+		let kept = KEPT_SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		queries.iter().map(|query| query.as_ref().and_then(|q| kept.iter().find(|(at, _)| *at == q.key).map(|(_, seen)| seen.clone()))).collect()
+	};
+	let seen: Vec<Option<std::sync::Arc<Seen>>> = queries
+		.par_iter()
+		.zip(kept)
+		.map(|(query, kept)| {
+			let q = query.as_ref()?;
+			kept.or_else(|| {
+				let dims = [q.size.x as usize, q.size.y as usize, q.size.z as usize];
 				// (a voxel past the injection's reach takes no light, and the voxels nearer the light take nothing from it)
-				let through = fillers.transmission(first.as_vec3() * 4.0, dims, position, 1.007 * range.max(0.0) + 2.0 * 3f32.sqrt());
-				Some(std::sync::Arc::new(Seen { first, size, bytes: propagate(&through, first, dims, (position * 0.25).floor().as_ivec3()) }))
+				let bytes = if q.candidates.is_empty() {
+					vec![255u8; dims[0] * dims[1] * dims[2]]
+				} else {
+					let (through, any_blocked) = fillers.transmission_candidates(&q.candidates, q.first.as_vec3() * 4.0, dims, q.position, 1.007 * q.range.max(0.0) + 2.0 * 3f32.sqrt());
+					if any_blocked {
+						propagate(&through, q.first, dims, (q.position * 0.25).floor().as_ivec3())
+					} else {
+						vec![255u8; dims[0] * dims[1] * dims[2]]
+					}
+				};
+				Some(std::sync::Arc::new(Seen { first: q.first, size: q.size, bytes }))
 			})
 		})
 		.collect();
 	{
 		let mut kept = KEPT_SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-		for (light, seen) in lights.iter().zip(&seen) {
-			if let (Some((key, _, _)), Some(seen)) = (light, seen) {
-				kept.retain(|(at, _)| at != key);
-				kept.push((*key, seen.clone()));
+		for (query, seen) in queries.iter().zip(&seen) {
+			if let (Some(q), Some(seen)) = (query, seen) {
+				kept.retain(|(at, _)| *at != q.key);
+				kept.push((q.key, seen.clone()));
 			}
 		}
 		let over = kept.len().saturating_sub(KEPT);
 		kept.drain(..over);
 	}
+	let total_bytes: usize = seen.iter().flatten().map(|s| s.bytes.len()).sum();
 	let mut table = Vec::with_capacity(seen.len());
-	let mut bytes = Vec::new();
+	let mut bytes = Vec::with_capacity(total_bytes.next_multiple_of(4).max(4));
 	for seen in &seen {
 		match seen {
 			Some(seen) => {
@@ -161,46 +179,106 @@ pub(super) fn visibility(fillers: &LocalFillers, lights: impl Iterator<Item = Op
 			None => table.push([0, 0, 0, -1, 0, 0, 0, 0]),
 		}
 	}
-	table.iter().any(|entry| entry[3] >= 0).then_some(Visibility { table, bytes })
+	if !table.iter().any(|entry| entry[3] >= 0) {
+		return None;
+	}
+	// Pad to a u32 word boundary (at least 4 bytes) so Baker::bake uploads `bytes` directly without copying.
+	let padded = bytes.len().next_multiple_of(4).max(4);
+	bytes.resize(padded, 0);
+	Some(Visibility { table, bytes })
 }
 
 /// A light's visibility through the voxels from `first` (`dims` along X, Y, Z, index x + nx (z + nz y)) whose parts let
 /// `through` of it pass, from the voxel at `source` and its seven neighbours along +X, +Y and +Z, in bytes.
 fn propagate(through: &[f32], first: IVec3, [nx, ny, nz]: [usize; 3], source: IVec3) -> Vec<u8> {
-	let index = |p: IVec3| (p.x - first.x) as usize + nx * ((p.z - first.z) as usize + nz * (p.y - first.y) as usize);
 	let middle = source.as_vec3() + 0.5;
-	let outside = |p: IVec3| (source - p).max(IVec3::ZERO) + (p - source - 1).max(IVec3::ZERO);
-	// each voxel after those one step nearer the source along an axis: by how many steps it lies outside it
-	let mut order: Vec<(u32, u32)> = Vec::with_capacity(nx * ny * nz);
-	for y in 0..ny {
-		for z in 0..nz {
-			for x in 0..nx {
-				let p = first + IVec3::new(x as i32, y as i32, z as i32);
-				let o = outside(p);
-				order.push(((o.x + o.y + o.z) as u32, index(p) as u32));
-			}
-		}
-	}
-	order.sort_unstable();
-	let mut seen = vec![1.0f32; nx * ny * nz];
-	for &(steps, voxel) in &order {
-		if steps == 0 {
+	let count = nx * ny * nz;
+	let mut seen = vec![1.0f32; count];
+	let sx_lo = (source.x - first.x).clamp(0, nx as i32) as usize;
+	let sx_hi = (source.x + 2 - first.x).clamp(0, nx as i32) as usize;
+	let sy_lo = (source.y - first.y).clamp(0, ny as i32) as usize;
+	let sy_hi = (source.y + 2 - first.y).clamp(0, ny as i32) as usize;
+	let sz_lo = (source.z - first.z).clamp(0, nz as i32) as usize;
+	let sz_hi = (source.z + 2 - first.z).clamp(0, nz as i32) as usize;
+	// Every stepped neighbour must stay inside [0..n): holds whenever the 2x2x2 source box overlaps the grid.
+	assert!(sx_lo < sx_hi && sy_lo < sy_hi && sz_lo < sz_hi, "source {source} outside grid {first}..+{nx},{ny},{nz}");
+	let stride_z = nx;
+	let stride_y = nx * nz;
+	let wx: Vec<f32> = (0..nx).map(|x| ((first.x + x as i32) as f32 - middle.x).abs()).collect();
+	let wz: Vec<f32> = (0..nz).map(|z| ((first.z + z as i32) as f32 - middle.z).abs()).collect();
+	// Sweep outward from [s_lo..s_hi) along Y, Z and X so each voxel's nearer neighbours are already computed,
+	// summing axes in exact X -> Y -> Z order with sequential memory access and no sort allocation.
+	let y_bands: [(usize, usize, isize); 3] = [(sy_lo, sy_hi, 0), (sy_hi, ny, -1), (0, sy_lo, 1)];
+	let z_bands: [(usize, usize, isize); 3] = [(sz_lo, sz_hi, 0), (sz_hi, nz, -1), (0, sz_lo, 1)];
+	for (y_start, y_end, step_y) in y_bands {
+		if y_start >= y_end {
 			continue;
 		}
-		let voxel = voxel as usize;
-		let p = first + IVec3::new((voxel % nx) as i32, (voxel / (nx * nz)) as i32, ((voxel / nx) % nz) as i32);
-		let step = IVec3::select(p.cmpgt(source + 1), IVec3::splat(-1), IVec3::select(p.cmplt(source), IVec3::ONE, IVec3::ZERO));
-		let (mut sum, mut total) = (0.0f32, 0.0f32);
-		for axis in 0..3 {
-			if step[axis] != 0 {
-				let weight = (p[axis] as f32 - middle[axis]).abs();
-				let mut nearer = p;
-				nearer[axis] += step[axis];
-				sum += weight * seen[index(nearer)];
-				total += weight;
+		let y_len = y_end - y_start;
+		for yi in 0..y_len {
+			let y = if step_y > 0 { y_end - 1 - yi } else { y_start + yi };
+			let wy = ((first.y + y as i32) as f32 - middle.y).abs();
+			let y_off = y * stride_y;
+			let y_near_off = (y as isize + step_y) as usize * stride_y;
+			for (z_start, z_end, step_z) in z_bands {
+				if z_start >= z_end {
+					continue;
+				}
+				let z_len = z_end - z_start;
+				for zi in 0..z_len {
+					let z = if step_z > 0 { z_end - 1 - zi } else { z_start + zi };
+					let wz_val = wz[z];
+					let row_off = y_off + z * stride_z;
+					let z_near_off = y_off + (z as isize + step_z) as usize * stride_z;
+					let y_near_row = y_near_off + z * stride_z;
+					if step_y != 0 || step_z != 0 {
+						for x in sx_lo..sx_hi {
+							let v = row_off + x;
+							let (mut sum, mut total) = (0.0f32, 0.0f32);
+							if step_y != 0 {
+								sum += wy * seen[y_near_row + x];
+								total += wy;
+							}
+							if step_z != 0 {
+								sum += wz_val * seen[z_near_off + x];
+								total += wz_val;
+							}
+							seen[v] = through[v] * sum / total;
+						}
+					}
+					for x in sx_hi..nx {
+						let v = row_off + x;
+						let wx_val = wx[x];
+						let mut sum = wx_val * seen[v - 1];
+						let mut total = wx_val;
+						if step_y != 0 {
+							sum += wy * seen[y_near_row + x];
+							total += wy;
+						}
+						if step_z != 0 {
+							sum += wz_val * seen[z_near_off + x];
+							total += wz_val;
+						}
+						seen[v] = through[v] * sum / total;
+					}
+					for x in (0..sx_lo).rev() {
+						let v = row_off + x;
+						let wx_val = wx[x];
+						let mut sum = wx_val * seen[v + 1];
+						let mut total = wx_val;
+						if step_y != 0 {
+							sum += wy * seen[y_near_row + x];
+							total += wy;
+						}
+						if step_z != 0 {
+							sum += wz_val * seen[z_near_off + x];
+							total += wz_val;
+						}
+						seen[v] = through[v] * sum / total;
+					}
+				}
 			}
 		}
-		seen[voxel] = through[voxel] * sum / total;
 	}
 	seen.iter().map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8).collect()
 }
@@ -253,12 +331,10 @@ impl Baker {
 		let origin = extent.origin.to_array();
 		let info: [u32; 8] = [origin[0] as u32, origin[1] as u32, origin[2] as u32, u32::from(visibility.is_some()) | u32::from(soft) << 1, extent.size.x as u32, extent.size.y as u32, extent.size.z as u32, count];
 		let info = lease.buffer("voxel field info", wgpu::BufferUsages::UNIFORM, bytemuck::cast_slice(&info));
-		// (a word at least either way: a binding is never empty)
-		let (table, bytes): (&[[i32; 8]], &[u8]) = visibility.map_or((&[[0, 0, 0, -1, 0, 0, 0, 0]], &[]), |seen| (&seen.table, &seen.bytes));
-		let mut words = vec![0u32; bytes.len().div_ceil(4).max(1)];
-		bytemuck::cast_slice_mut::<u32, u8>(&mut words)[..bytes.len()].copy_from_slice(bytes);
+		// (a word at least either way: a binding is never empty; visibility.bytes is pre-padded to 4-byte alignment)
+		let (table, bytes): (&[[i32; 8]], &[u8]) = visibility.map_or((&[[0, 0, 0, -1, 0, 0, 0, 0]], &[0u8; 4]), |seen| (&seen.table, &seen.bytes));
 		let table = lease.buffer("voxel field visibility table", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(table));
-		let words = lease.buffer("voxel field visibility", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&words));
+		let words = lease.buffer("voxel field visibility", wgpu::BufferUsages::STORAGE, bytes);
 		let group = lease.device().create_bind_group(&wgpu::BindGroupDescriptor {
 			label: Some("voxel field"),
 			layout: &self.layout,
@@ -453,5 +529,77 @@ mod tests {
 	#[test]
 	fn too_large_a_box_reads_the_lights() {
 		assert_eq!(Extent::of((Vec3::splat(-2000.0), Vec3::splat(2000.0)), [(Vec3::ZERO, 5000.0)].into_iter()), None);
+	}
+
+	/// Outward band-ordered [`propagate`] must match the sorted-order reference byte-for-byte over varied box
+	/// sizes, source placements (interior, corners, faces) and transmission edge cases.
+	#[test]
+	fn propagate_outward_matches_sorted_reference_exact() {
+		fn reference_propagate(through: &[f32], first: IVec3, [nx, ny, nz]: [usize; 3], source: IVec3) -> Vec<u8> {
+			let index = |p: IVec3| (p.x - first.x) as usize + nx * ((p.z - first.z) as usize + nz * (p.y - first.y) as usize);
+			let middle = source.as_vec3() + 0.5;
+			let outside = |p: IVec3| (source - p).max(IVec3::ZERO) + (p - source - 1).max(IVec3::ZERO);
+			let mut order: Vec<(u32, u32)> = Vec::with_capacity(nx * ny * nz);
+			for y in 0..ny {
+				for z in 0..nz {
+					for x in 0..nx {
+						let p = first + IVec3::new(x as i32, y as i32, z as i32);
+						let o = outside(p);
+						order.push(((o.x + o.y + o.z) as u32, index(p) as u32));
+					}
+				}
+			}
+			order.sort_unstable();
+			let mut seen = vec![1.0f32; nx * ny * nz];
+			for &(steps, voxel) in &order {
+				if steps == 0 {
+					continue;
+				}
+				let voxel = voxel as usize;
+				let p = first + IVec3::new((voxel % nx) as i32, (voxel / (nx * nz)) as i32, ((voxel / nx) % nz) as i32);
+				let step = IVec3::select(p.cmpgt(source + 1), IVec3::splat(-1), IVec3::select(p.cmplt(source), IVec3::ONE, IVec3::ZERO));
+				let (mut sum, mut total) = (0.0f32, 0.0f32);
+				for axis in 0..3 {
+					if step[axis] != 0 {
+						let weight = (p[axis] as f32 - middle[axis]).abs();
+						let mut nearer = p;
+						nearer[axis] += step[axis];
+						sum += weight * seen[index(nearer)];
+						total += weight;
+					}
+				}
+				seen[voxel] = through[voxel] * sum / total;
+			}
+			seen.iter().map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8).collect()
+		}
+
+		let mut seed = 0x517c_c1b7u32;
+		let mut rand = || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed as f32 / u32::MAX as f32
+		};
+		for &(first, dims, source) in &[
+			(IVec3::new(-6, -4, -5), [13, 11, 12], IVec3::new(0, 1, -1)),
+			(IVec3::new(100, -50, 200), [8, 6, 9], IVec3::new(100, -50, 200)),
+			(IVec3::new(10, 20, 30), [7, 5, 6], IVec3::new(15, 23, 34)),
+			(IVec3::new(0, 0, 0), [2, 2, 2], IVec3::new(0, 0, 0)),
+			(IVec3::new(-3, -3, -3), [1, 1, 1], IVec3::new(-3, -3, -3)),
+			(IVec3::new(-2, -2, -2), [5, 5, 5], IVec3::new(-3, -2, 2)),
+		] {
+			let count = dims[0] * dims[1] * dims[2];
+			let through: Vec<f32> = (0..count)
+				.map(|i| match i % 7 {
+					0 => 1.0,
+					1 => 0.0,
+					2 => f32::MIN_POSITIVE,
+					_ => rand(),
+				})
+				.collect();
+			let fast = propagate(&through, first, dims, source);
+			let expected = reference_propagate(&through, first, dims, source);
+			assert_eq!(fast, expected, "first={first} dims={dims:?} source={source}");
+		}
 	}
 }

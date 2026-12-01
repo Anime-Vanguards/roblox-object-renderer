@@ -4995,6 +4995,7 @@ impl Renderer {
 			held,
 			missing: if moving { Vec::new() } else { stats.missing[missing_before..].to_vec() },
 			families: std::sync::OnceLock::new(),
+			local_fillers: Arc::new(std::sync::OnceLock::new()),
 		};
 		if none {
 			instances.clear();
@@ -6726,8 +6727,8 @@ impl Renderer {
 			let shadowed = |light: &LightData| light.shadow[1] > 0.0 && light.position[3] < 1.5;
 			let seen = (environment.soft_lighting() && lights.iter().any(shadowed)).then(|| {
 				let start = Instant::now();
-				let fillers = lightgrid::LocalFillers::new(scene);
-				let seen = voxel_field::visibility(&fillers, lights.iter().map(|light| shadowed(light).then(|| (Vec3::new(light.position[0], light.position[1], light.position[2]), light.color[3]))));
+				let fillers = prepared.casters().local_fillers.get_or_init(|| lightgrid::LocalFillers::new(scene));
+				let seen = voxel_field::visibility(fillers, lights.iter().map(|light| shadowed(light).then(|| (Vec3::new(light.position[0], light.position[1], light.position[2]), light.color[3]))));
 				stats.light_shadow_ms += start.elapsed().as_secs_f64() * 1000.0;
 				seen
 			});

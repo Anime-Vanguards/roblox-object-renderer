@@ -134,6 +134,9 @@ pub(super) struct PreparedGeometry {
 	/// The kinds of pipelines its draws take, in a view that draws by coverage and in one that does not
 	/// ([`PreparedGeometry::families`]): found when first asked for
 	pub families: std::sync::OnceLock<[super::DrawFamilies; 2]>,
+	/// Shadow-casting parts indexed for Soft local-light visibility (`lightgrid::LocalFillers`), built lazily
+	/// on the first Soft view with shadowed local lights and shared across views and LOD variants.
+	pub local_fillers: Arc<std::sync::OnceLock<super::lightgrid::LocalFillers>>,
 }
 
 impl PreparedGeometry {
@@ -179,6 +182,7 @@ impl PreparedGeometry {
 			held: 0,
 			missing: self.missing.clone(),
 			families: std::sync::OnceLock::new(),
+			local_fillers: self.local_fillers.clone(),
 		}
 	}
 }

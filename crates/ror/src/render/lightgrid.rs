@@ -355,6 +355,37 @@ impl Filler {
 		((low - self.half).max_element() > PAST || (high + self.half).min_element() < -PAST).then_some(false)
 	}
 
+	/// The share of each stud cell of the voxel at `corner` for a turned box (`Fill::Box`, `!self.aligned`),
+	/// using precomputed `up = self.inverse * Vec3A::Y`.
+	fn turned_box_cells(&self, corner: Vec3A, up: Vec3A) -> [f32; CELLS * CELLS] {
+		let mut cells = [0.0f32; CELLS * CELLS];
+		let cell = VOXEL / CELLS as f32;
+		let up_tiny = [up.x.abs() < 1e-6, up.y.abs() < 1e-6, up.z.abs() < 1e-6];
+		for k in 0..CELLS {
+			let z_off = (k as f32 + 0.5) * cell;
+			for i in 0..CELLS {
+				let start = self.inverse * (corner + Vec3A::new((i as f32 + 0.5) * cell, 0.0, z_off) - self.center);
+				let (mut t0, mut t1) = (0.0f32, VOXEL);
+				for axis in 0..3 {
+					if up_tiny[axis] {
+						if start[axis].abs() > self.half[axis] {
+							t1 = -1.0;
+						}
+					} else {
+						let a = (-self.half[axis] - start[axis]) / up[axis];
+						let b = (self.half[axis] - start[axis]) / up[axis];
+						t0 = t0.max(a.min(b));
+						t1 = t1.min(a.max(b));
+					}
+				}
+				if t1 > t0 {
+					cells[i + CELLS * k] = self.deep(t1 - t0);
+				}
+			}
+		}
+		cells
+	}
+
 	/// What an upright sheet fills of the voxel at `corner` across the whole cross-section: the share of the voxel's side
 	/// its middle line and height cover, `top` of it in the voxel its top edge stands in (SHEET for the sky's light, the
 	/// whole share for the sun's: [`SUN_SHEET`]). The light-grid fixture's
@@ -368,6 +399,11 @@ impl Filler {
 		let Some(sheet) = self.sheet else {
 			return 0.0;
 		};
+		let sheet_len = (sheet.to[0] - sheet.from[0]).hypot(sheet.to[1] - sheet.from[1]);
+		Self::sheet_share_with_len(sheet, corner, top, sheet_len)
+	}
+
+	fn sheet_share_with_len(sheet: Sheet, corner: Vec3A, top: f32, sheet_len: f32) -> f32 {
 		let height = (sheet.top.min(corner.y + VOXEL) - sheet.bottom.max(corner.y)).clamp(0.0, VOXEL) / VOXEL;
 		if height <= 0.0 {
 			return 0.0;
@@ -390,7 +426,7 @@ impl Filler {
 		if t1 <= t0 {
 			return 0.0;
 		}
-		let length = (t1 - t0) * (sheet.to[0] - sheet.from[0]).hypot(sheet.to[1] - sheet.from[1]);
+		let length = (t1 - t0) * sheet_len;
 		// the voxel its top edge stands in SHEET full, those it rises through above whole
 		let fill = if sheet.top <= corner.y + VOXEL + 1e-3 { top } else { 1.0 };
 		fill * (length / VOXEL).min(1.0) * height
@@ -481,10 +517,130 @@ pub fn filler_count(scene: &Scene) -> usize {
 /// sheet 0.4 thick and one layer tall leave them about open; a plate 0.4 thick across two layers darkens about half as
 /// much as within one, a MeshPart quad 0.001 thick on a layer's boundary nothing; plates of Transparency 0.25 to 0.9
 /// 0.72 / 0.47 / 0.29 / 0.23 / 0.08 of an opaque one's darkening).
+struct LocalFiller {
+	filler: Filler,
+	lo: Vec3A,
+	hi: Vec3A,
+	/// Precomputed `filler.inverse * Vec3A::Y`
+	up: Vec3A,
+	/// Half-voxel (2 studs) projected onto each local axis of the box, for OBB-vs-voxel-AABB culling
+	voxel_proj: Vec3A,
+	/// Precomputed sheet length (`hypot`) when `filler.sheet.is_some()`
+	sheet_length: f32,
+	/// Hash of this filler's exact geometry and opacity, for per-light visibility caching
+	hash: u64,
+}
+
+/// Coarse 2D X-Z spatial grid indexing [`LocalFiller`]s so each light visits only the fillers whose
+/// world AABB can overlap its voxel box.
+struct LocalGrid {
+	origin: [f32; 2],
+	dims: [usize; 2],
+	inv_cell: f32,
+	starts: Vec<u32>,
+	indices: Vec<u32>,
+	/// Fillers spanning too many cells or lying outside the clamped grid (and all fillers for small scenes)
+	overflow: Vec<u32>,
+}
+
+const LOCAL_GRID_CELL: f32 = 32.0;
+const LOCAL_GRID_MAX_SIDE: usize = 128;
+const LOCAL_GRID_MAX_CELLS_PER_FILLER: usize = 16;
+
+impl LocalGrid {
+	fn build(fillers: &[LocalFiller]) -> Self {
+		if fillers.len() <= 32 {
+			return Self {
+				origin: [0.0; 2],
+				dims: [0, 0],
+				inv_cell: 0.0,
+				starts: Vec::new(),
+				indices: Vec::new(),
+				overflow: (0..fillers.len() as u32).collect(),
+			};
+		}
+		// Compute bounds from compact fillers (ignoring huge baseplates/skyboxes that span > 256 studs)
+		// so one giant floor does not blow out the grid resolution for normal parts.
+		let (mut lo_x, mut hi_x) = (f32::INFINITY, f32::NEG_INFINITY);
+		let (mut lo_z, mut hi_z) = (f32::INFINITY, f32::NEG_INFINITY);
+		for lf in fillers {
+			let sx = lf.hi.x - lf.lo.x;
+			let sz = lf.hi.z - lf.lo.z;
+			if sx <= LOCAL_GRID_CELL * 8.0 && sz <= LOCAL_GRID_CELL * 8.0 && lf.lo.x.abs() < 1e6 && lf.lo.z.abs() < 1e6 {
+				lo_x = lo_x.min(lf.lo.x);
+				hi_x = hi_x.max(lf.hi.x);
+				lo_z = lo_z.min(lf.lo.z);
+				hi_z = hi_z.max(lf.hi.z);
+			}
+		}
+		if !lo_x.is_finite() || !lo_z.is_finite() {
+			return Self {
+				origin: [0.0; 2],
+				dims: [0, 0],
+				inv_cell: 0.0,
+				starts: Vec::new(),
+				indices: Vec::new(),
+				overflow: (0..fillers.len() as u32).collect(),
+			};
+		}
+		let span_x = (hi_x - lo_x).max(LOCAL_GRID_CELL);
+		let span_z = (hi_z - lo_z).max(LOCAL_GRID_CELL);
+		let cell = LOCAL_GRID_CELL.max(span_x / LOCAL_GRID_MAX_SIDE as f32).max(span_z / LOCAL_GRID_MAX_SIDE as f32);
+		let inv_cell = 1.0 / cell;
+		let ox = (lo_x * inv_cell).floor() * cell;
+		let oz = (lo_z * inv_cell).floor() * cell;
+		let nx = (((hi_x - ox) * inv_cell).floor() as usize + 1).clamp(1, LOCAL_GRID_MAX_SIDE);
+		let nz = (((hi_z - oz) * inv_cell).floor() as usize + 1).clamp(1, LOCAL_GRID_MAX_SIDE);
+		let cell_range = |lf: &LocalFiller| -> Option<(usize, usize, usize, usize)> {
+			let x0f = ((lf.lo.x - ox) * inv_cell).floor();
+			let x1f = ((lf.hi.x - ox) * inv_cell).floor();
+			let z0f = ((lf.lo.z - oz) * inv_cell).floor();
+			let z1f = ((lf.hi.z - oz) * inv_cell).floor();
+			if x0f < 0.0 || z0f < 0.0 || x1f >= nx as f32 || z1f >= nz as f32 {
+				return None;
+			}
+			let (x0, x1, z0, z1) = (x0f as usize, x1f as usize, z0f as usize, z1f as usize);
+			let count = (x1 - x0 + 1).saturating_mul(z1 - z0 + 1);
+			(count <= LOCAL_GRID_MAX_CELLS_PER_FILLER).then_some((x0, x1, z0, z1))
+		};
+		let mut starts = vec![0u32; nx * nz + 1];
+		let mut overflow = Vec::new();
+		for (idx, lf) in fillers.iter().enumerate() {
+			if let Some((x0, x1, z0, z1)) = cell_range(lf) {
+				for cz in z0..=z1 {
+					let base = cz * nx;
+					for cx in x0..=x1 {
+						starts[base + cx + 1] += 1;
+					}
+				}
+			} else {
+				overflow.push(idx as u32);
+			}
+		}
+		for i in 1..starts.len() {
+			starts[i] += starts[i - 1];
+		}
+		let mut next = starts.clone();
+		let mut indices = vec![0u32; *starts.last().unwrap() as usize];
+		for (idx, lf) in fillers.iter().enumerate() {
+			if let Some((x0, x1, z0, z1)) = cell_range(lf) {
+				for cz in z0..=z1 {
+					let base = cz * nx;
+					for cx in x0..=x1 {
+						let cell_idx = base + cx;
+						indices[next[cell_idx] as usize] = idx as u32;
+						next[cell_idx] += 1;
+					}
+				}
+			}
+		}
+		Self { origin: [ox, oz], dims: [nx, nz], inv_cell, starts, indices, overflow }
+	}
+}
+
 pub(super) struct LocalFillers {
-	fillers: Vec<Filler>,
-	/// What the fillers were made from, hashed (render::voxel_field keeps a light's visibility by it)
-	pub(super) key: u64,
+	fillers: Vec<LocalFiller>,
+	grid: LocalGrid,
 }
 
 /// How deep inside a voxel's layer a part closes it in full for a local light's voxels ([`LocalFillers`]).
@@ -500,8 +656,7 @@ const LOCAL_COVER: f32 = 0.5;
 impl LocalFillers {
 	pub(super) fn new(scene: &Scene) -> Self {
 		use std::hash::{Hash, Hasher};
-		let mut hasher = std::collections::hash_map::DefaultHasher::new();
-		let fillers = scene
+		let fillers: Vec<LocalFiller> = scene
 			.parts
 			.iter()
 			.filter(|part| part.cast_shadow && part.transparency < 1.0 && part.cframe.is_finite() && part.size.is_finite())
@@ -510,81 +665,321 @@ impl LocalFillers {
 			.filter(|part| !(matches!(part.geometry, Geometry::MeshPart { .. }) && part.collision.as_ref().is_some_and(|collision| collision.box_fidelity)))
 			.map(|part| {
 				let filler = Filler { depth: LOCAL_DEPTH, ..Filler::new(part, Fill::Box) };
+				let mut hasher = std::collections::hash_map::DefaultHasher::new();
 				for value in [filler.center.to_array(), filler.half.to_array(), filler.inverse.x_axis.to_array(), filler.inverse.y_axis.to_array(), filler.inverse.z_axis.to_array()].iter().flatten().chain([&filler.opacity]) {
 					value.to_bits().hash(&mut hasher);
 				}
-				filler
+				let lo = filler.center - filler.extent;
+				let hi = filler.center + filler.extent;
+				let up = filler.inverse * Vec3A::Y;
+				let abs_inv = filler.inverse.abs();
+				let voxel_proj = (abs_inv.x_axis + abs_inv.y_axis + abs_inv.z_axis) * (VOXEL * 0.5);
+				let sheet_length = filler.sheet.map_or(0.0, |sheet| (sheet.to[0] - sheet.from[0]).hypot(sheet.to[1] - sheet.from[1]));
+				LocalFiller { filler, lo, hi, up, voxel_proj, sheet_length, hash: hasher.finish() }
 			})
 			.collect();
-		LocalFillers { fillers, key: hasher.finish() }
+		let grid = LocalGrid::build(&fillers);
+		LocalFillers { fillers, grid }
 	}
 
 	pub(super) fn is_empty(&self) -> bool {
 		self.fillers.is_empty()
 	}
 
+	/// Indices of fillers whose world AABB can overlap the voxel box `[min, min + dims * VOXEL]`,
+	/// sorted in ascending original filler order without duplicates.
+	pub(super) fn query(&self, min: Vec3, dims: [usize; 3]) -> Vec<u32> {
+		let max = min + Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32) * VOXEL;
+		let overlaps = |lf: &LocalFiller| lf.hi.x >= min.x && lf.lo.x <= max.x && lf.hi.y >= min.y && lf.lo.y <= max.y && lf.hi.z >= min.z && lf.lo.z <= max.z;
+		let mut out = Vec::new();
+		for &idx in &self.grid.overflow {
+			if overlaps(&self.fillers[idx as usize]) {
+				out.push(idx);
+			}
+		}
+		let [nx, nz] = self.grid.dims;
+		if nx > 0 && nz > 0 {
+			let [ox, oz] = self.grid.origin;
+			let inv = self.grid.inv_cell;
+			let x0f = ((min.x - ox) * inv).floor();
+			let x1f = ((max.x - ox) * inv).floor();
+			let z0f = ((min.z - oz) * inv).floor();
+			let z1f = ((max.z - oz) * inv).floor();
+			if x1f >= 0.0 && z1f >= 0.0 && x0f < nx as f32 && z0f < nz as f32 {
+				let x0 = x0f.max(0.0) as usize;
+				let x1 = (x1f as usize).min(nx - 1);
+				let z0 = z0f.max(0.0) as usize;
+				let z1 = (z1f as usize).min(nz - 1);
+				for cz in z0..=z1 {
+					let base = cz * nx;
+					for cx in x0..=x1 {
+						let cell = base + cx;
+						let start = self.grid.starts[cell] as usize;
+						let end = self.grid.starts[cell + 1] as usize;
+						for &idx in &self.grid.indices[start..end] {
+							if overlaps(&self.fillers[idx as usize]) {
+								out.push(idx);
+							}
+						}
+					}
+				}
+			}
+		}
+		out.sort_unstable();
+		out.dedup();
+		out
+	}
+
+	/// Per-light visibility cache key: hashes only the light's position, range and the fillers that
+	/// overlap its voxel box, so moving parts elsewhere do not invalidate unaffected lights.
+	pub(super) fn light_key(&self, candidates: &[u32], position: Vec3, range: f32) -> u64 {
+		use std::hash::{Hash, Hasher};
+		let mut hasher = std::collections::hash_map::DefaultHasher::new();
+		(position.to_array().map(f32::to_bits), range.to_bits(), candidates.len()).hash(&mut hasher);
+		for &idx in candidates {
+			self.fillers[idx as usize].hash.hash(&mut hasher);
+		}
+		hasher.finish()
+	}
+
 	/// Each voxel's transmission (1 open) of the voxels from `min` (a multiple of the voxel), `dims` along X, Y and Z,
 	/// index x + nx (z + nz y), for those whose middle lies within `radius` of `centre` (the others 1).
+	#[cfg(test)]
 	pub(super) fn transmission(&self, min: Vec3, dims: [usize; 3], centre: Vec3, radius: f32) -> Vec<f32> {
+		let candidates = self.query(min, dims);
+		self.transmission_candidates(&candidates, min, dims, centre, radius).0
+	}
+
+	/// [`transmission`] restricted to pre-queried `candidates`, also reporting whether any voxel ended
+	/// up with transmission != 1.0.
+	pub(super) fn transmission_candidates(&self, candidates: &[u32], min: Vec3, dims: [usize; 3], centre: Vec3, radius: f32) -> (Vec<f32>, bool) {
 		let [nx, ny, nz] = dims;
 		let count = nx * ny * nz;
 		// per voxel: what the parts covering it let through, whether one covers all of its cross-section, else the
 		// cells' union cover (any depth) of those covering some
 		let mut through = vec![1.0f32; count];
 		let mut full = vec![false; count];
-		let mut open: std::collections::HashMap<usize, [f32; CELLS * CELLS]> = std::collections::HashMap::new();
+		let mut open: foldhash::HashMap<usize, [f32; CELLS * CELLS]> = foldhash::HashMap::with_hasher(Default::default());
 		let reach_sq = radius * radius;
-		for filler in &self.fillers {
+		let cell = VOXEL / CELLS as f32;
+		let overlap = |lo: f32, hi: f32, start: f32| (hi.min(start + cell) - lo.max(start)).clamp(0.0, cell) / cell;
+		for &idx in candidates {
+			let lf = &self.fillers[idx as usize];
+			let filler = &lf.filler;
 			let Some((first, last)) = reach(filler, min, dims) else {
 				continue;
 			};
-			// (a block whose sides lie along the world's, not a sheet: its cover and depth in a voxel from its box)
-			let plain = filler.aligned && filler.sheet.is_none();
-			let (lo, hi) = (filler.center - filler.extent, filler.center + filler.extent);
-			let anywhere = Filler { depth: 0.0, ..filler.clone() };
-			for y in first[1]..=last[1] {
-				for z in first[2]..=last[2] {
-					for x in first[0]..=last[0] {
-						let voxel = x + nx * (z + nz * y);
-						let at = corner(voxel, min, dims);
-						if (Vec3::from(at) + VOXEL * 0.5 - centre).length_squared() > reach_sq {
+			// AABB-vs-sphere reject against the clipped voxel-centre box (conservative margin for float rounding)
+			let bmin = Vec3::new(min.x + first[0] as f32 * VOXEL + VOXEL * 0.5, min.y + first[1] as f32 * VOXEL + VOXEL * 0.5, min.z + first[2] as f32 * VOXEL + VOXEL * 0.5);
+			let bmax = Vec3::new(min.x + last[0] as f32 * VOXEL + VOXEL * 0.5, min.y + last[1] as f32 * VOXEL + VOXEL * 0.5, min.z + last[2] as f32 * VOXEL + VOXEL * 0.5);
+			let nearest = centre.clamp(bmin, bmax);
+			if (nearest - centre).length_squared() > reach_sq + 1e-2 {
+				continue;
+			}
+			let (lo, hi) = (lf.lo, lf.hi);
+			if filler.aligned && filler.sheet.is_none() {
+				// Axis-aligned, non-sheet block: hoist Y depth/factor and Z cell overlaps out of the inner X loop.
+				for y in first[1]..=last[1] {
+					let at_y = min.y + y as f32 * VOXEL;
+					let dy = at_y + VOXEL * 0.5 - centre.y;
+					let dy2 = dy * dy;
+					if dy2 > reach_sq + 1e-2 {
+						continue;
+					}
+					let inside = hi.y.min(at_y + VOXEL) - lo.y.max(at_y);
+					if inside <= 1e-3 {
+						continue;
+					}
+					let deep = self::deep(inside);
+					let factor = 1.0 - filler.opacity * deep;
+					let y_off = nz * y;
+					for z in first[2]..=last[2] {
+						let at_z = min.z + z as f32 * VOXEL;
+						let dz = at_z + VOXEL * 0.5 - centre.z;
+						let dz2 = dz * dz;
+						if dy2 + dz2 > reach_sq + 1e-2 {
 							continue;
 						}
-						let deep = if plain {
-							let inside = hi.y.min(at.y + VOXEL) - lo.y.max(at.y);
-							if inside <= 1e-3 {
+						let across_z = (hi.z.min(at_z + VOXEL) - lo.z.max(at_z)).clamp(0.0, VOXEL) / VOXEL;
+						if across_z <= 0.0 {
+							continue;
+						}
+						let full_z = across_z >= 1.0;
+						let oz: [f32; CELLS] = std::array::from_fn(|k| overlap(lo.z, hi.z, at_z + k as f32 * cell));
+						let oz_sum = oz[0] + oz[1] + oz[2] + oz[3];
+						let row_off = nx * (z + y_off);
+						for x in first[0]..=last[0] {
+							let at_x = min.x + x as f32 * VOXEL;
+							let dx = at_x + VOXEL * 0.5 - centre.x;
+							if dx * dx + dy2 + dz2 > reach_sq {
 								continue;
 							}
-							let across = |axis: usize| (hi[axis].min(at[axis] + VOXEL) - lo[axis].max(at[axis])).clamp(0.0, VOXEL) / VOXEL;
-							if across(0) >= 1.0 && across(2) >= 1.0 {
+							let voxel = x + row_off;
+							if full[voxel] && through[voxel] == 0.0 {
+								continue;
+							}
+							let across_x = (hi.x.min(at_x + VOXEL) - lo.x.max(at_x)).clamp(0.0, VOXEL) / VOXEL;
+							if across_x >= 1.0 && full_z {
 								full[voxel] = true;
-								through[voxel] *= 1.0 - filler.opacity * self::deep(inside);
+								through[voxel] *= factor;
 								continue;
 							}
-							if across(0) <= 0.0 || across(2) <= 0.0 {
+							if across_x <= 0.0 || oz_sum <= 0.0 {
 								continue;
 							}
-							self::deep(inside)
-						} else {
-							0.0
-						};
-						// (a turned block covers a cell at any depth where it covers any of it: one look at its cells)
-						let deep_cells = (!plain).then(|| filler.cells(at, 0.0));
-						let cover = match deep_cells {
-							Some(cells) if filler.sheet.is_none() => cells.map(|share| if share > 0.0 { 1.0 } else { 0.0 }),
-							_ => anywhere.cells(at, 0.0),
-						};
-						let covered: f32 = cover.iter().sum();
-						if covered <= 0.0 {
+							let ox: [f32; CELLS] = std::array::from_fn(|i| overlap(lo.x, hi.x, at_x + i as f32 * cell));
+							if ox[0] + ox[1] + ox[2] + ox[3] <= 0.0 {
+								continue;
+							}
+							if !full[voxel] {
+								let entry = open.entry(voxel).or_insert([1.0; CELLS * CELLS]);
+								for (k, &zk) in oz.iter().enumerate() {
+									if zk == 0.0 {
+										continue;
+									}
+									let base = CELLS * k;
+									for (i, &xi) in ox.iter().enumerate() {
+										entry[base + i] *= 1.0 - (xi * zk).min(1.0);
+									}
+								}
+							}
+							through[voxel] *= factor;
+						}
+					}
+				}
+			} else if filler.aligned {
+				// Axis-aligned upright sheet: hoist Y overlap and Z cell overlaps, compute sheet_share once.
+				let sheet = filler.sheet.unwrap();
+				for y in first[1]..=last[1] {
+					let at_y = min.y + y as f32 * VOXEL;
+					let dy = at_y + VOXEL * 0.5 - centre.y;
+					let dy2 = dy * dy;
+					if dy2 > reach_sq + 1e-2 {
+						continue;
+					}
+					let inside = hi.y.min(at_y + VOXEL) - lo.y.max(at_y);
+					if inside <= 1e-3 {
+						continue;
+					}
+					let deep_val = self::deep(inside);
+					let y_off = nz * y;
+					for z in first[2]..=last[2] {
+						let at_z = min.z + z as f32 * VOXEL;
+						let dz = at_z + VOXEL * 0.5 - centre.z;
+						let dz2 = dz * dz;
+						if dy2 + dz2 > reach_sq + 1e-2 {
 							continue;
 						}
-						if !full[voxel] {
-							for (cell, share) in open.entry(voxel).or_insert([1.0; CELLS * CELLS]).iter_mut().zip(cover) {
-								*cell *= 1.0 - share.min(1.0);
+						let oz: [f32; CELLS] = std::array::from_fn(|k| overlap(lo.z, hi.z, at_z + k as f32 * cell));
+						let row_off = nx * (z + y_off);
+						for x in first[0]..=last[0] {
+							let at_x = min.x + x as f32 * VOXEL;
+							let dx = at_x + VOXEL * 0.5 - centre.x;
+							if dx * dx + dy2 + dz2 > reach_sq {
+								continue;
 							}
+							let voxel = x + row_off;
+							if full[voxel] && through[voxel] == 0.0 {
+								continue;
+							}
+							let ox: [f32; CELLS] = std::array::from_fn(|i| overlap(lo.x, hi.x, at_x + i as f32 * cell));
+							let mut box_any = [0.0f32; CELLS * CELLS];
+							let mut box_deep = [0.0f32; CELLS * CELLS];
+							for (k, &zk) in oz.iter().enumerate() {
+								if zk == 0.0 {
+									continue;
+								}
+								let base = CELLS * k;
+								for (i, &xi) in ox.iter().enumerate() {
+									let a = xi * zk;
+									box_any[base + i] = a;
+									box_deep[base + i] = a * deep_val;
+								}
+							}
+							let at = Vec3A::new(at_x, at_y, at_z);
+							let s = Filler::sheet_share_with_len(sheet, at, 0.0, lf.sheet_length);
+							let deep_sum: f32 = box_deep.iter().sum();
+							let deep_cells = if s > deep_sum / (CELLS * CELLS) as f32 { [s; CELLS * CELLS] } else { box_deep };
+							let any_sum: f32 = box_any.iter().sum();
+							let cover = if s > any_sum / (CELLS * CELLS) as f32 { [s; CELLS * CELLS] } else { box_any };
+							let covered: f32 = cover.iter().sum();
+							if covered <= 0.0 {
+								continue;
+							}
+							if !full[voxel] {
+								for (c, share) in open.entry(voxel).or_insert([1.0; CELLS * CELLS]).iter_mut().zip(cover) {
+									*c *= 1.0 - share.min(1.0);
+								}
+							}
+							let deep = (deep_cells.iter().sum::<f32>() / covered).min(1.0);
+							through[voxel] *= 1.0 - filler.opacity * deep;
 						}
-						let deep = deep_cells.map_or(deep, |cells| (cells.iter().sum::<f32>() / covered).min(1.0));
-						through[voxel] *= 1.0 - filler.opacity * deep;
+					}
+				}
+			} else {
+				// Turned block (or turned sheet): 3-axis OBB-vs-voxel-AABB reject, wholly-inside fast path,
+				// and single 16-ray pass (no duplicate cells() call for sheets).
+				let center_max = filler.center.abs().max_element();
+				for y in first[1]..=last[1] {
+					let at_y = min.y + y as f32 * VOXEL;
+					let dy = at_y + VOXEL * 0.5 - centre.y;
+					let dy2 = dy * dy;
+					if dy2 > reach_sq + 1e-2 {
+						continue;
+					}
+					let y_off = nz * y;
+					for z in first[2]..=last[2] {
+						let at_z = min.z + z as f32 * VOXEL;
+						let dz = at_z + VOXEL * 0.5 - centre.z;
+						let dz2 = dz * dz;
+						if dy2 + dz2 > reach_sq + 1e-2 {
+							continue;
+						}
+						let row_off = nx * (z + y_off);
+						for x in first[0]..=last[0] {
+							let at_x = min.x + x as f32 * VOXEL;
+							let dx = at_x + VOXEL * 0.5 - centre.x;
+							if dx * dx + dy2 + dz2 > reach_sq {
+								continue;
+							}
+							let voxel = x + row_off;
+							if full[voxel] && through[voxel] == 0.0 {
+								continue;
+							}
+							let at = Vec3A::new(at_x, at_y, at_z);
+							let abs_c = (filler.inverse * (at + Vec3A::splat(VOXEL * 0.5) - filler.center)).abs();
+							let margin = (at.abs().max_element().max(center_max) * 1e-5).max(1e-3);
+							if (abs_c - filler.half - lf.voxel_proj).max_element() > margin {
+								continue;
+							}
+							if filler.sheet.is_none() && (abs_c + lf.voxel_proj + Vec3A::splat(margin) - filler.half).max_element() < 0.0 {
+								full[voxel] = true;
+								through[voxel] *= 1.0 - filler.opacity;
+								continue;
+							}
+							let box_deep = filler.turned_box_cells(at, lf.up);
+							let (deep_cells, cover) = if let Some(sheet) = filler.sheet {
+								let box_any = box_deep.map(|share| if share > 0.0 { 1.0 } else { 0.0 });
+								let s = Filler::sheet_share_with_len(sheet, at, 0.0, lf.sheet_length);
+								let dc = if s > box_deep.iter().sum::<f32>() / (CELLS * CELLS) as f32 { [s; CELLS * CELLS] } else { box_deep };
+								let cov = if s > box_any.iter().sum::<f32>() / (CELLS * CELLS) as f32 { [s; CELLS * CELLS] } else { box_any };
+								(dc, cov)
+							} else {
+								let cov = box_deep.map(|share| if share > 0.0 { 1.0 } else { 0.0 });
+								(box_deep, cov)
+							};
+							let covered: f32 = cover.iter().sum();
+							if covered <= 0.0 {
+								continue;
+							}
+							if !full[voxel] {
+								for (c, share) in open.entry(voxel).or_insert([1.0; CELLS * CELLS]).iter_mut().zip(cover) {
+									*c *= 1.0 - share.min(1.0);
+								}
+							}
+							let deep = (deep_cells.iter().sum::<f32>() / covered).min(1.0);
+							through[voxel] *= 1.0 - filler.opacity * deep;
+						}
 					}
 				}
 			}
@@ -594,7 +989,8 @@ impl LocalFillers {
 				through[voxel] = 1.0;
 			}
 		}
-		through
+		let any_blocked = through.iter().any(|&v| v != 1.0);
+		(through, any_blocked)
 	}
 }
 
@@ -2429,6 +2825,127 @@ mod tests {
 				assert!(state.change.none(), "step {step}: the grid moved whole kept what it propagated");
 				assert_eq!((state.origin, state.dims), (expected.origin, expected.dims), "step {step}");
 				assert!(state.values == expected.values && state.sun == expected.sun, "step {step}: the kept propagation differs from the grid built anew");
+			}
+		}
+	}
+
+	/// `LocalFillers::transmission` (spatial grid, hoisted loops, OBB culling, single-pass sheets) must match
+	/// the plain unindexed reference bit-for-bit across aligned blocks, rotated blocks, aligned & rotated
+	/// upright sheets, overlapping transparent parts, and coordinates far from the origin.
+	#[test]
+	fn local_fillers_fast_matches_reference_bit_for_bit() {
+		fn reference_transmission(fillers: &[LocalFiller], min: Vec3, dims: [usize; 3], centre: Vec3, radius: f32) -> Vec<f32> {
+			let [nx, ny, nz] = dims;
+			let count = nx * ny * nz;
+			let mut through = vec![1.0f32; count];
+			let mut full = vec![false; count];
+			let mut open: std::collections::HashMap<usize, [f32; CELLS * CELLS]> = std::collections::HashMap::new();
+			let reach_sq = radius * radius;
+			for lf in fillers {
+				let filler = &lf.filler;
+				let Some((first, last)) = reach(filler, min, dims) else {
+					continue;
+				};
+				let plain = filler.aligned && filler.sheet.is_none();
+				let (lo, hi) = (filler.center - filler.extent, filler.center + filler.extent);
+				let anywhere = Filler { depth: 0.0, ..filler.clone() };
+				for y in first[1]..=last[1] {
+					for z in first[2]..=last[2] {
+						for x in first[0]..=last[0] {
+							let voxel = x + nx * (z + nz * y);
+							let at = corner(voxel, min, dims);
+							if (Vec3::from(at) + VOXEL * 0.5 - centre).length_squared() > reach_sq {
+								continue;
+							}
+							let deep = if plain {
+								let inside = hi.y.min(at.y + VOXEL) - lo.y.max(at.y);
+								if inside <= 1e-3 {
+									continue;
+								}
+								let across = |axis: usize| (hi[axis].min(at[axis] + VOXEL) - lo[axis].max(at[axis])).clamp(0.0, VOXEL) / VOXEL;
+								if across(0) >= 1.0 && across(2) >= 1.0 {
+									full[voxel] = true;
+									through[voxel] *= 1.0 - filler.opacity * super::deep(inside);
+									continue;
+								}
+								if across(0) <= 0.0 || across(2) <= 0.0 {
+									continue;
+								}
+								super::deep(inside)
+							} else {
+								0.0
+							};
+							let deep_cells = (!plain).then(|| filler.cells(at, 0.0));
+							let cover = match deep_cells {
+								Some(cells) if filler.sheet.is_none() => cells.map(|share| if share > 0.0 { 1.0 } else { 0.0 }),
+								_ => anywhere.cells(at, 0.0),
+							};
+							let covered: f32 = cover.iter().sum();
+							if covered <= 0.0 {
+								continue;
+							}
+							if !full[voxel] {
+								for (cell, share) in open.entry(voxel).or_insert([1.0; CELLS * CELLS]).iter_mut().zip(cover) {
+									*cell *= 1.0 - share.min(1.0);
+								}
+							}
+							let deep = deep_cells.map_or(deep, |cells| (cells.iter().sum::<f32>() / covered).min(1.0));
+							through[voxel] *= 1.0 - filler.opacity * deep;
+						}
+					}
+				}
+			}
+			for (voxel, cells) in open {
+				if !full[voxel] && 1.0 - cells.iter().sum::<f32>() / ((CELLS * CELLS) as f32) < LOCAL_COVER {
+					through[voxel] = 1.0;
+				}
+			}
+			through
+		}
+
+		let mut seed = 0x9e37_79b9u32;
+		let mut rand = || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed as f32 / u32::MAX as f32
+		};
+		for origin in [Vec3::ZERO, Vec3::new(12_000.0, -400.0, -8_000.0)] {
+			let mut parts = Vec::new();
+			// Large baseplate (hits overflow list)
+			parts.push(Arc::new(block(origin + Vec3::new(-300.0, -4.0, -300.0), origin + Vec3::new(300.0, 0.0, 300.0))));
+			// 80 mixed parts: aligned blocks, aligned sheets, turned blocks, turned sheets, transparent plates
+			for idx in 0..80 {
+				let pos = origin + Vec3::new((rand() - 0.5) * 80.0, (rand() - 0.5) * 32.0, (rand() - 0.5) * 80.0);
+				let (size, rot) = match idx % 5 {
+					0 => (Vec3::new(0.5 + rand() * 14.0, 0.05 + rand() * 12.0, 0.5 + rand() * 14.0), glam::Quat::IDENTITY),
+					1 => (Vec3::new(0.3 + rand() * 2.0, 6.0 + rand() * 12.0, 4.0 + rand() * 16.0), glam::Quat::IDENTITY),
+					2 => (
+						Vec3::new(0.4 + rand() * 12.0, 0.4 + rand() * 12.0, 0.4 + rand() * 12.0),
+						glam::Quat::from_euler(glam::EulerRot::YXZ, rand() * std::f32::consts::TAU, rand() * std::f32::consts::PI, rand() * std::f32::consts::PI),
+					),
+					3 => (Vec3::new(0.4 + rand() * 1.5, 5.0 + rand() * 12.0, 5.0 + rand() * 16.0), glam::Quat::from_rotation_y(rand() * std::f32::consts::TAU)),
+					_ => (Vec3::new(10.0 + rand() * 10.0, 10.0 + rand() * 10.0, 10.0 + rand() * 10.0), glam::Quat::from_euler(glam::EulerRot::XYZ, 0.4, 0.7, 0.2)),
+				};
+				let mut part = block(Vec3::ZERO, size);
+				part.cframe = Affine3A::from_rotation_translation(rot, pos);
+				part.transparency = if idx % 3 == 0 { rand() * 0.95 } else { 0.0 };
+				parts.push(Arc::new(part));
+			}
+			let scene = Scene { parts, ..Default::default() };
+			let lf = LocalFillers::new(&scene);
+			for &(offset, radius) in &[(Vec3::new(1.5, 3.0, -2.5), 26.0), (Vec3::new(-18.0, 8.0, 14.0), 18.0), (Vec3::ZERO, 0.0)] {
+				let centre = origin + offset;
+				let first = ((centre - (radius + 4.0)) * 0.25).floor();
+				let last = ((centre + (radius + 4.0)) * 0.25).floor();
+				let dims = [(last.x - first.x) as usize + 1, (last.y - first.y) as usize + 1, (last.z - first.z) as usize + 1];
+				let min = first * VOXEL;
+				let fast = lf.transmission(min, dims, centre, radius);
+				let expected = reference_transmission(&lf.fillers, min, dims, centre, radius);
+				assert_eq!(fast.len(), expected.len());
+				for (i, (a, b)) in fast.iter().zip(&expected).enumerate() {
+					assert_eq!(a.to_bits(), b.to_bits(), "origin {origin} offset {offset} radius {radius} voxel {i}: fast={a} ref={b}");
+				}
 			}
 		}
 	}
