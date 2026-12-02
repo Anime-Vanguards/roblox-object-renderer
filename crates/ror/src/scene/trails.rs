@@ -67,14 +67,16 @@ fn sequence(instance: &Instance, name: &str, fallback: f32) -> Vec<(f32, f32, f3
 	}
 }
 
-/// A Trail instance, or `None` when it is missing an attachment or an attachment is not drawn.
+/// A Trail instance, or `None` when it is missing an attachment or an attachment has no place.
+///
+/// Its attachments need not be in the world: a Roblox client's trail goes on from attachments whose
+/// part is out of the world as from ones in it (a 0.747 client on its exact frame clock, a part with both
+/// attachments parented out for 30 frames while it moved on: the trail the same as its twin's in the
+/// world, still growing, in two sessions; `fixtures/playback-timing.luau` "parentout3").
 pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &mut Vec<String>) -> Option<Trail> {
 	let path = document.path_of(referent);
 	let attachment = |name: &str| -> Option<(Ref, Affine3A)> {
 		let target = props::reference(instance, name)?;
-		if !super::beams::drawn(document, target) {
-			return None;
-		}
 		Some((target, super::beams::world_cframe(document, target)?))
 	};
 	let (Some((attachment0, cframe0)), Some((attachment1, cframe1))) = (attachment("Attachment0"), attachment("Attachment1")) else {

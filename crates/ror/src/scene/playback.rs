@@ -561,10 +561,11 @@ fn world_spans(document: &Document, parents: &[(Ref, Vec<(f32, Ref)>)], start: f
 }
 
 /// Whether a client runs nothing of an instance of `class` out of the world, and starts it afresh back in
-/// ([`Timeline::in_world`]): emitters, trails, beams and the legacy Fire, Smoke and Sparkles (ForceField and
-/// Explosion not measured).
+/// ([`Timeline::in_world`]): emitters, trails, beams and the legacy Fire, Smoke and Sparkles; an Explosion
+/// goes off again ([`Timeline::goes_off_entering`]). A ForceField back in fades in as a new one does
+/// ([`Resolved::forcefield_onset`]).
 fn world_runs(class: &str) -> bool {
-	matches!(class, "ParticleEmitter" | "Trail" | "Beam" | "Fire" | "Smoke" | "Sparkles")
+	matches!(class, "ParticleEmitter" | "Trail" | "Beam" | "Fire" | "Smoke" | "Sparkles" | "Explosion")
 }
 
 fn descendants(document: &Document, referent: Ref) -> Vec<Ref> {
@@ -1587,6 +1588,20 @@ impl Timeline {
 		self
 	}
 
+	/// An Explosion goes off each time it enters the world, as when it is first parented there, and once
+	/// for what went off with it in a frame (a Roblox client, 0.747 on its exact frame clock: Explosions
+	/// parented out 6 frames after going off were gone in the next capture, and back in 14 and 54 frames
+	/// later went off again, as one first parented in then did; `fixtures/playback-timing.luau`
+	/// "parentout3"). Out of the world it is gone ([`Timeline::in_world`]).
+	fn goes_off_entering(mut self, spans: &[(f32, bool)]) -> Self {
+		for pair in spans.windows(2) {
+			if !pair[0].1 && pair[1].1 && !self.emits.iter().any(|burst| (burst.at - pair[1].0).abs() < 1e-5) {
+				self.emits.push(Burst::at(pair[1].0, 1));
+			}
+		}
+		self
+	}
+
 	fn last_clear(&self, t: f32) -> Option<f32> {
 		let index = self.clears.partition_point(|&time| time <= t + 1e-6);
 		(index > 0).then(|| self.clears[index - 1])
@@ -2578,10 +2593,11 @@ impl Playback {
 			let class = instance.class.as_str();
 			if matches!(class, "ParticleEmitter" | "Trail" | "Beam" | "Fire" | "Smoke" | "Sparkles" | "ForceField" | "Explosion") {
 				let timeline = timelines.entry(instance.referent()).or_default();
-				// an Explosion is not switched on: it goes off (below); a ForceField shows while Visible
+				// an Explosion is not switched on: it goes off (below); a ForceField's systems run on and it
+				// shows while Visible, fading in when shown after the start ([`Resolved::forcefield_onset`])
 				let on = match class {
 					"Explosion" => false,
-					"ForceField" => props::bool(instance, "Visible", true),
+					"ForceField" => true,
 					_ => props::bool(instance, "Enabled", true),
 				};
 				if on {
@@ -2759,7 +2775,9 @@ impl Playback {
 		// the world and back ([`Timeline::in_world`])
 		for (referent, spans) in world_spans(document, &parents, start, timelines.keys().copied().filter(|&referent| document.dom.get_by_ref(referent).is_some_and(|instance| world_runs(instance.class.as_str())))) {
 			if let Some(timeline) = timelines.get_mut(&referent) {
-				*timeline = std::mem::take(timeline).in_world(&spans).sorted(start);
+				let moved = std::mem::take(timeline).in_world(&spans);
+				let explosion = document.dom.get_by_ref(referent).is_some_and(|instance| instance.class == "Explosion");
+				*timeline = if explosion { moved.goes_off_entering(&spans) } else { moved }.sorted(start);
 			}
 		}
 		for (_, _, events) in &mut refs {
@@ -3334,6 +3352,46 @@ impl Resolved<'_> {
 		let _ = self.apply_history_timed(document, scene);
 	}
 
+	/// The share of its opacity a ForceField shows at `time` when it was shown after the playback's start
+	/// (parented into the world, or set Visible, whichever came last), `None` for anything else: a Roblox
+	/// client fades a ForceField in as a whole, its shield, rings and stars alike, one first parented in,
+	/// one parented out and back and one set Visible again alike (0.747 on its exact frame clock,
+	/// `fixtures/playback-timing.luau` "parentout3": its light 0.006 / 0.067 / 0.218 / 0.484 / 0.753 /
+	/// 0.964 / 1.0 of its twin's 12 / 25 / 40 / 60 / 80 / 100 / 150 frames after, two sessions within
+	/// 0.006). Its systems' opacity times smoothstep((t + 0.055) / 1.895) gives that light through ror's
+	/// blending and bloom (a shield's light grows as about the 1.4th power of its opacity) within 0.025 at
+	/// 18 moments, 0.013 rms.
+	fn forcefield_onset(&self, document: &Document, referent: Ref, time: f32) -> Option<f32> {
+		const FROM: f32 = -0.055;
+		const SPAN: f32 = 1.895;
+		if document.dom.get_by_ref(referent).is_none_or(|instance| instance.class != "ForceField") {
+			return None;
+		}
+		let start = -self.playback.prewarm;
+		// the start of its present run in the world and of its present run of Visible
+		let mut since = f32::NEG_INFINITY;
+		for (_, spans) in world_spans(document, &self.parents, start, std::iter::once(referent)) {
+			for pair in spans.windows(2) {
+				if !pair[0].1 && pair[1].1 && pair[1].0 <= time + 1e-6 {
+					since = since.max(pair[1].0);
+				}
+			}
+		}
+		if let Some(channel) = self.channel(referent, "Visible") {
+			let visible = |t: f32| channel.at(t).or_else(|| channel.initial.clone()).and_then(|value| value.as_bool()).unwrap_or(true);
+			for &(at, _) in &channel.events {
+				if at <= time + 1e-6 && at > start && !visible(at - 1e-4) && visible(at) {
+					since = since.max(at);
+				}
+			}
+		}
+		if since <= start {
+			return None;
+		}
+		let x = ((time - since - FROM) / SPAN).clamp(0.0, 1.0);
+		Some(x * x * (3.0 - 2.0 * x))
+	}
+
 	/// Exact anchor for one Trail attachment at `time`: when the attachment rides a moving track
 	/// without an overriding `CFrame` property channel, computes its time-invariant local transform
 	/// relative to `tracks[index].pose(t)` directly from `document` (and `movers.part_in_track` for
@@ -3614,6 +3672,15 @@ impl Resolved<'_> {
 			let Some(referent) = emitter.referent else {
 				return;
 			};
+			// (only legacy effects' systems have a mount)
+			if emitter.mount.is_some()
+				&& let Some(shown) = self.forcefield_onset(document, referent, time)
+			{
+				for key in &mut emitter.transparency {
+					key.1 = 1.0 - shown * (1.0 - key.1);
+					key.2 *= shown;
+				}
+			}
 			let base_timeline = self.timelines.get(&referent).unwrap_or(&empty_timeline);
 			// a legacy effect's system follows its mount (an Explosion's stays where it went off)
 			let parent = emitter.mount.unwrap_or_else(|| document.dom.get_by_ref(referent).map(|instance| instance.parent()).unwrap_or_else(Ref::none));
@@ -5591,6 +5658,114 @@ mod tests {
 		let oldest = |name: &str| scene.particles.iter().filter(|emitter| emitter.path.contains(name)).flat_map(|emitter| emitter.births.iter().flatten()).map(|birth| birth.age).fold(0.0f32, f32::max);
 		assert!(oldest("RefFire") > frame(60), "twin: {}", oldest("RefFire"));
 		assert!(oldest("OutFire") <= frame(50) + 1e-3 && oldest("OutFire") > 0.0, "taken out: {}", oldest("OutFire"));
+	}
+
+	/// A trail goes on from attachments whose part is out of the world (a Roblox client: as its twin's in the
+	/// world, still growing; `fixtures/playback-timing.luau` "parentout3")
+	#[test]
+	fn trails_go_on_from_attachments_out_of_the_world() {
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::Variant;
+		let mut model = ModelBuilder::new("Fx");
+		let holder = model.child(model.model, InstanceBuilder::new("Model").with_name("Holder"));
+		let mover = model.child(holder, InstanceBuilder::new("Part").with_name("Mover").with_property("CFrame", crate::scene::build::cframe(Affine3A::IDENTITY)).with_property("Anchored", true));
+		let a0 = model.child(mover, InstanceBuilder::new("Attachment").with_name("A0").with_property("CFrame", crate::scene::build::cframe(Affine3A::from_translation(Vec3::new(0.0, 0.5, 0.0)))));
+		let a1 = model.child(mover, InstanceBuilder::new("Attachment").with_name("A1").with_property("CFrame", crate::scene::build::cframe(Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)))));
+		let still = model.part(&PartSpec { name: "Still".into(), cframe: Affine3A::from_translation(Vec3::new(4.0, 0.0, 0.0)), ..PartSpec::default() });
+		model.child(still, InstanceBuilder::new("Trail").with_name("Ribbon").with_property("Attachment0", Variant::Ref(a0)).with_property("Attachment1", Variant::Ref(a1)).with_property("Lifetime", 10.0f32).with_property("MinLength", 0.0f32).with_property("Enabled", true));
+		let mut document = model.into_document();
+		let frame = |index: u32| index as f32 / 60.0;
+		let motion = vec![Motion { target: "Fx.Holder.Mover".into(), keys: vec![MotionKey { at: 0.0, cframe: vec![0.0, 0.0, 0.0], ..Default::default() }, MotionKey { at: frame(90), cframe: vec![-15.0, 0.0, 0.0], ..Default::default() }], ..Default::default() }];
+		let actions = vec![
+			Action { at: frame(30), target: "Fx.Holder.Mover".into(), parent: Some("".into()), ..Default::default() },
+			Action { at: frame(60), target: "Fx.Holder.Mover".into(), parent: Some("Fx.Holder".into()), ..Default::default() },
+		];
+		// out of the world (45 frames: 7.5 studs on) and back (75 frames)
+		for (at, reach) in [(45, -7.5f32), (75, -12.5)] {
+			let playback = Playback { time: frame(at), actions: actions.clone(), motion: motion.clone(), ..Default::default() };
+			let resolved = playback.resolve(&document).unwrap();
+			let undo = resolved.apply_state(&mut document).unwrap();
+			let mut scene = crate::scene::extract::extract(&document);
+			resolved.apply_history(&document, &mut scene);
+			undo.restore(&mut document);
+			let trail = scene.trails.iter().find(|trail| trail.path.ends_with("Ribbon")).unwrap_or_else(|| panic!("frame {at}: no trail"));
+			let (low, high) = trail.points.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), point| (low.min(point.position0.x), high.max(point.position0.x)));
+			assert!((low - reach).abs() < 0.1 && high.abs() < 0.1 && trail.points.windows(2).all(|pair| !pair[1].starts_strip), "frame {at}: {low}..{high}");
+		}
+	}
+
+	/// A ForceField shown after the start fades in, its opacity by smoothstep over 1.9 s, whether it was parented
+	/// in or set Visible; an Explosion goes off each time it enters the world and is gone out of it (a Roblox
+	/// client, `fixtures/playback-timing.luau` "parentout3")
+	#[test]
+	fn forcefields_fade_in_when_shown_and_explosions_go_off_entering_the_world() {
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::Vector3;
+		let mut model = crate::scene::build::ModelBuilder::new("Fx");
+		for (name, x) in [("Ref", 0.0f32), ("Back", 16.0), ("Vis", 32.0)] {
+			let rig = model.child(model.model, InstanceBuilder::new("Model").with_name(format!("{name}Rig")));
+			model.child(rig, InstanceBuilder::new("Part").with_name("Torso").with_property("CFrame", crate::scene::build::cframe(Affine3A::from_translation(Vec3::new(x, 0.0, 0.0)))).with_property("Size", Vector3::new(2.0, 2.0, 1.0)).with_property("Anchored", true));
+			model.child(rig, InstanceBuilder::new("Humanoid"));
+			model.child(rig, InstanceBuilder::new("ForceField").with_name(format!("{name}Field")));
+		}
+		for name in ["Once", "Again"] {
+			model.child(model.model, InstanceBuilder::new("Explosion").with_name(name).with_property("Position", Vector3::new(0.0, -20.0, 0.0)));
+		}
+		let mut document = model.into_document();
+		let frame = |index: u32| index as f32 / 60.0;
+		let parent = |at: u32, target: &str, to: &str| Action { at: frame(at), target: target.into(), parent: Some(to.into()), ..Default::default() };
+		let visible = |at: u32, on: bool| Action { at: frame(at), target: "Fx.VisRig.VisField".into(), set: BTreeMap::from([("Visible".to_string(), serde_json::Value::Bool(on))]), ..Default::default() };
+		let actions = vec![
+			parent(20, "Fx.BackRig.BackField", ""),
+			parent(50, "Fx.BackRig.BackField", "Fx.BackRig"),
+			visible(20, false),
+			visible(50, true),
+			parent(0, "Fx.Once", ""),
+			parent(0, "Fx.Again", ""),
+			parent(120, "Fx.Once", "Fx"),
+			parent(120, "Fx.Again", "Fx"),
+			parent(126, "Fx.Again", ""),
+			parent(140, "Fx.Again", "Fx"),
+		];
+		let scene_at = |document: &mut Document, at: u32| {
+			let playback = Playback { time: frame(at), actions: actions.clone(), ..Default::default() };
+			let resolved = playback.resolve(document).unwrap();
+			let undo = resolved.apply_state(document).unwrap();
+			let mut scene = crate::scene::extract::extract(document);
+			resolved.apply_history(document, &mut scene);
+			undo.restore(document);
+			scene
+		};
+		// each ForceField's shown share: its systems' opacity against the one shown throughout
+		let opacity = |scene: &Scene, field: &str| -> Option<f32> {
+			let emitters: Vec<_> = scene.particles.iter().filter(|emitter| emitter.path.contains(&format!("{field}#"))).collect();
+			(!emitters.is_empty()).then(|| emitters.iter().map(|emitter| emitter.transparency.iter().map(|key| 1.0 - key.1).fold(0.0f32, f32::max)).fold(0.0f32, f32::max))
+		};
+		let smoothstep = |seconds: f32| {
+			let x = ((seconds + 0.055) / 1.895).clamp(0.0, 1.0);
+			x * x * (3.0 - 2.0 * x)
+		};
+		// hidden while out and while not Visible
+		let scene = scene_at(&mut document, 30);
+		assert!(opacity(&scene, "RefField").is_some() && opacity(&scene, "BackField").is_none() && opacity(&scene, "VisField").is_none());
+		for at in [62u32, 80, 110, 150, 200] {
+			let scene = scene_at(&mut document, at);
+			let whole = opacity(&scene, "RefField").unwrap();
+			let shown = smoothstep(frame(at - 50));
+			for field in ["BackField", "VisField"] {
+				let share = opacity(&scene, field).unwrap_or(0.0) / whole;
+				assert!((share - shown).abs() < 1e-3, "{field} {} frames after it was shown: {share}, the client's {shown}", at - 50);
+			}
+		}
+		// the explosions' particles' ages: Once from frame 120, Again from 140 (gone at 130, out)
+		let ages = |scene: &Scene, name: &str| -> Vec<f32> { scene.particles.iter().filter(|emitter| emitter.path.contains(&format!("{name}#"))).flat_map(|emitter| emitter.births.iter().flatten()).map(|birth| birth.age).collect() };
+		let scene = scene_at(&mut document, 130);
+		assert!(ages(&scene, "Once").iter().any(|age| (age - frame(10)).abs() < 1e-3), "{:?}", ages(&scene, "Once"));
+		assert!(ages(&scene, "Again").is_empty(), "{:?}", ages(&scene, "Again"));
+		let scene = scene_at(&mut document, 150);
+		let again = ages(&scene, "Again");
+		assert!(!again.is_empty() && again.iter().all(|age| *age <= frame(10) + 1e-3), "{again:?}");
 	}
 
 	/// A particle is drawn while its age is under its Lifetime, an age reaching it gone; frozen, a spawning
