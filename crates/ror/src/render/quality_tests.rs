@@ -188,8 +188,8 @@ fn faces_turned_from_the_sun_take_its_back_light_past_the_focus_radius() {
 	let half = draw_at(None, Some(4), 0.5);
 	assert!(half > 10.0 && half < lit - 15.0, "EnvironmentDiffuseScale 0.5: about half the light ({half} against {lit})");
 	assert!(draw_at(None, Some(4), 1.0) < 1.0, "EnvironmentDiffuseScale 1: none");
-	// under Soft with PrioritizeLightingQuality false every part (a client's `chunk` and `kinds` at 14, 17 and 21)
-	for quality in [Some(21), Some(14)] {
+	// under Soft with PrioritizeLightingQuality false every part at 21, without a level too (a client's `chunk` and `kinds`)
+	for quality in [None, Some(21), Some(14)] {
 		let soft = draw_lit(Some(near), quality, 0.0, true);
 		assert!((soft - lit).abs() < 1.0, "Soft with PrioritizeLightingQuality false, level {quality:?}: lit within the radius ({soft} against {lit})");
 	}
@@ -287,6 +287,74 @@ fn a_level_draws_its_samples() {
 	assert_eq!([None, Some(21), Some(18), Some(17), Some(16), Some(1)].map(|quality| at(quality, 4, true)), [4, 4, 4, 2, 1, 1]);
 	assert_eq!(at(Some(17), 4, false), 4);
 	assert_eq!((at(Some(21), 1, true), at(Some(17), 1, true)), (1, 1));
+}
+
+/// A view without a level draws level 21 under its scene's LightingStyle and PrioritizeLightingQuality, as a Roblox client
+/// at 21 does, which is what `--quality 21` draws: with PrioritizeLightingQuality true as before (Realistic's switches are
+/// [`Quality::top`]'s); under Realistic with it false local lights per pixel only to 284 studs; under Soft with it false no
+/// sun shadow maps.
+#[test]
+fn a_view_without_a_level_draws_21_under_its_scenes_lighting() {
+	use crate::quality::Quality;
+	for (soft, prioritize) in [(false, true), (true, true), (false, false), (true, false)] {
+		let environment = crate::scene::Environment { lighting_style: if soft { crate::scene::environment::LIGHTING_STYLE_SOFT } else { 0 }, prioritize_lighting_quality: prioritize, ..Default::default() };
+		let without = view_quality(&ViewRequest::default(), &environment);
+		assert_eq!(without, view_quality(&ViewRequest { quality: Some(21), ..Default::default() }, &environment), "soft {soft}, prioritize {prioritize}");
+		assert_eq!(without, Quality::new(21, soft, prioritize));
+	}
+	let realistic = |prioritize: bool| crate::scene::Environment { prioritize_lighting_quality: prioritize, ..Default::default() };
+	assert_eq!(view_quality(&ViewRequest::default(), &realistic(true)), Quality::top());
+	assert_eq!(view_quality(&ViewRequest::default(), &realistic(false)).light_reach, 284.0);
+}
+
+/// The same in the picture: the floor 2 studs past a 4-stud block on the side away from the sun (26 degrees up) lies in
+/// the block's sharp shadow where the sun's shadow maps are drawn; under Soft with PrioritizeLightingQuality false a view
+/// without a level draws none, and the voxel sun leaves that floor as lit as open floor
+/// (`the_voxel_sun_reads_six_studs_out_within_the_focus_chunks`). Under Realistic with it false a shadowed PointLight
+/// 400 studs from the camera lights the floor from its voxels, where with it true its shadow map darkens the floor under a
+/// plate (`a_quality_level_lights_per_pixel_only_to_its_reach`).
+#[test]
+fn a_view_without_a_level_follows_prioritize_lighting_quality() {
+	let views = Views::new();
+	let mut model = ModelBuilder::new("DefaultLevel");
+	model.part(&PartSpec { name: "Floor".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)), size: Vec3::new(240.0, 1.0, 240.0), color: [200; 3], material: 272, ..Default::default() });
+	model.part(&PartSpec { name: "Low".into(), cframe: Affine3A::from_translation(Vec3::new(-38.0, 2.0, -38.0)), size: Vec3::splat(4.0), color: [200; 3], material: 272, ..Default::default() });
+	let mut scene = crate::scene::extract::extract(&model.into_document());
+	let environment = &mut scene.environment;
+	(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale) = (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0);
+	(environment.clock_time, environment.geographic_latitude, environment.brightness) = (16.2, 38.0, 2.0);
+	environment.sky = Some(views.sky([0, 0, 0]));
+	let bearing = Vec3::new(-SUN.x, 0.0, -SUN.z).normalize();
+	let behind = Vec3::new(-38.0, 0.0, -38.0) + bearing * (2.0 * (bearing.x.abs() + bearing.z.abs()) + 2.0);
+	let open = Vec3::new(40.0, 0.0, 40.0);
+	let floor = |scene: &Scene, point: Vec3, quality: Option<u32>| views.level(scene, view(point + Vec3::new(0.0, 40.0, 0.05), point, 2.0 * (0.5f32 / 40.0).atan().to_degrees(), quality));
+	let lit = floor(&scene, open, None);
+	assert!(lit > 60.0, "open floor in the sun ({lit})");
+	let shaded = floor(&scene, behind, None);
+	assert!(shaded < 0.3 * lit, "Realistic with PrioritizeLightingQuality true: the block's shadow ({shaded} against {lit})");
+	scene.environment.lighting_style = crate::scene::environment::LIGHTING_STYLE_SOFT;
+	assert!((floor(&scene, behind, None) - shaded).abs() < 1.0, "Soft with it true: the shadow maps as under Realistic");
+	scene.environment.prioritize_lighting_quality = false;
+	let soft = floor(&scene, behind, None);
+	assert!((soft - lit).abs() < 1.5, "Soft with it false: no shadow maps, the voxel sun alone ({soft} against {lit})");
+	assert!((soft - floor(&scene, behind, Some(21))).abs() < 0.01, "as at --quality 21");
+
+	let mut model = ModelBuilder::new("DefaultLights");
+	model.part(&PartSpec { name: "Floor".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)), size: Vec3::new(60.0, 1.0, 60.0), color: [255; 3], material: 272, ..Default::default() });
+	model.part(&PartSpec { name: "Plate".into(), cframe: Affine3A::from_translation(Vec3::new(5.0, 4.0, 0.0)), size: Vec3::new(6.0, 0.4, 6.0), color: [255; 3], material: 272, ..Default::default() });
+	let carrier = model.part(&PartSpec { name: "Lamp".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 8.0, 0.0)), size: Vec3::splat(0.2), transparency: 1.0, cast_shadow: false, ..Default::default() });
+	model.child(carrier, rbx_dom_weak::InstanceBuilder::new("PointLight").with_property("Shadows", true).with_property("Range", 16.0f32).with_property("Brightness", 2.0f32));
+	let mut scene = crate::scene::extract::extract(&model.into_document());
+	let environment = &mut scene.environment;
+	(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale, environment.brightness) = (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0, 0.0);
+	environment.sky = Some(views.sky([0, 0, 0]));
+	// the floor 400 studs straight under the camera: in the plate's shadow, the other side
+	let under = |scene: &Scene, x: f32| views.level(scene, view(Vec3::new(x, 400.0, -0.05), Vec3::new(x, 0.0, 0.0), 0.4, None));
+	let (shade, open) = (under(&scene, 10.0), under(&scene, -10.0));
+	assert!(open > 40.0 && shade < 0.15 * open, "PrioritizeLightingQuality true: per pixel, the plate's shadow ({shade} against {open})");
+	scene.environment.prioritize_lighting_quality = false;
+	let (shade, open) = (under(&scene, 10.0), under(&scene, -10.0));
+	assert!(open > 40.0 && shade > 0.9 * open, "false: from the voxels past 284 studs, the shadow lit like the other side ({shade} and {open})");
 }
 
 /// The glow by level, as a Roblox client's frames show it (fixtures/quality-levels.luau `glow`, levels 3, 5, 6, 8, 11 and

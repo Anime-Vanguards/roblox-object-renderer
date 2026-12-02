@@ -224,7 +224,7 @@ pub struct ViewRequest {
 	/// scene's LightingStyle and PrioritizeLightingQuality): the sun's shadow maps to the level's reach and
 	/// the light grid's voxel sun past it, the share of the emitters' Rate it makes, and (without `lod`)
 	/// each MeshPart at its level of detail and none of the parts the level's view distance and size cull
-	/// leave out. `None`: level 21, every mesh at full detail and every part drawn.
+	/// leave out. `None`: level 21 under the scene's Lighting, every mesh at full detail and every part drawn.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub quality: Option<u32>,
 }
@@ -845,9 +845,10 @@ fn grid_sun_for(scene: &Scene, views: &[ViewRequest], bounds: Option<(Vec3, Vec3
 	views.iter().any(past).then_some(sun)
 }
 
-/// The graphics quality a view draws at: its `quality` level under the scene's Lighting, level 21 without one.
+/// The graphics quality a view draws at: its `quality` level, level 21 without one, under the scene's Lighting (its
+/// LightingStyle and PrioritizeLightingQuality, as a Roblox client at that level draws them).
 pub(crate) fn view_quality(request: &ViewRequest, environment: &crate::scene::Environment) -> crate::quality::Quality {
-	request.quality.map_or_else(crate::quality::Quality::top, |level| crate::quality::Quality::for_environment(level, environment))
+	crate::quality::Quality::for_environment(request.quality.unwrap_or(crate::quality::TOP), environment)
 }
 
 /// Which terms the shadings below the high-quality one leave out ([`quality_shading`], mesh.wgsl `shading_tier`):

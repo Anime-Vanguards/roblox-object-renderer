@@ -3,8 +3,8 @@
 //! session) with `fixtures/quality-levels.luau`, under `LightingStyle` Realistic or Soft and
 //! `PrioritizeLightingQuality` true or false.
 //!
-//! A view asks for a level with `ViewRequest::quality` (`--quality`); without one it draws as level 21,
-//! everything at its best and nothing culled. [`Quality`] holds every switch the level moves. The renderer
+//! A view asks for a level with `ViewRequest::quality` (`--quality`); without one it draws level 21 under the scene's
+//! Lighting, as a client at 21 draws it, with nothing culled. [`Quality`] holds every switch the level moves. The renderer
 //! follows the sun's shadow maps' reach and the voxel sun past it, local lights' per-pixel reach, the shading's
 //! tiers (per pixel round the focus, high quality round the camera), the built-in glow, BloomEffect, ambient
 //! occlusion, anti-aliasing, SunRays and DepthOfField, Glass refraction, the view distance and size cull
@@ -304,7 +304,8 @@ impl Quality {
 		}
 	}
 
-	/// Level 21 under Realistic and PrioritizeLightingQuality true: what every view draws without a level.
+	/// Level 21 under Realistic and PrioritizeLightingQuality true. A view without a level draws level 21 under its
+	/// scene's Lighting ([`Quality::for_environment`]), which is this one under those.
 	pub fn top() -> Self {
 		Self::new(TOP, false, true)
 	}

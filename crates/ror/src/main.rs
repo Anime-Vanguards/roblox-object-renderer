@@ -560,7 +560,7 @@ struct RenderArgs {
 	/// quality levels", under the scene's LightingStyle and PrioritizeLightingQuality): the sun's shadow maps
 	/// to the level's reach and the light grid's voxel sun past it, the share of the emitters' Rate it makes
 	/// and, without --lod, the meshes' levels of detail and the level's view distance and size cull (a
-	/// client's, not Studio's edit quality's). Without it every view draws level 21, every part at full detail
+	/// client's, not Studio's edit quality's). Without it every view draws level 21 (under the scene's Lighting too), every part at full detail
 	#[arg(long, value_name = "1-21", value_parser = clap::value_parser!(u32).range(1..=21))]
 	quality: Option<u32>,
 	/// Draw what the parts collide with, not what they show: each MeshPart and union as its saved
@@ -771,7 +771,7 @@ struct VideoArgs {
 	/// quality levels", under the scene's LightingStyle and PrioritizeLightingQuality): the sun's shadow maps
 	/// to the level's reach and the light grid's voxel sun past it, the share of the emitters' Rate it makes
 	/// and, without --lod, the meshes' levels of detail and the level's view distance and size cull (a
-	/// client's, not Studio's edit quality's). Without it every frame draws level 21, every part at full detail
+	/// client's, not Studio's edit quality's). Without it every frame draws level 21 (under the scene's Lighting too), every part at full detail
 	#[arg(long, value_name = "1-21", value_parser = clap::value_parser!(u32).range(1..=21))]
 	quality: Option<u32>,
 	/// MSAA samples (1 or 4)
