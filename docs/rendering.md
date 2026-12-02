@@ -17,6 +17,8 @@ Core modules: `crates/ror/src/scene/` (loading and extraction), `crates/ror/src/
 
 **Not rendered:** `Workspace.Terrain` smooth terrain, water, and grass. Layered clothing renders as its raw authored mesh rather than fitted to the character.
 
+**Shapes:** A `SpecialMesh` of `MeshType` `Cylinder` draws the `Cylinder` part of its mesh's box (the part's `Size` times `Scale`): along X, round at the smaller of that box's Y and Z, so in a 10 x 10 x 1 part it is a bar 1 stud across. Measured in a Roblox client (0.747) with `fixtures/special-cylinders.luau`.
+
 ## Color and tone-mapping pipeline
 
 Shared rules in `shaders/common.wgsl`:

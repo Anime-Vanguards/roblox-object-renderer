@@ -4429,8 +4429,14 @@ impl Renderer {
 						(self.load_mesh(uri)?, Affine3A::from_translation(*offset) * Affine3A::from_scale(*scale), true)
 					}
 					kind::SPHERE => (primitive(Primitive::Sphere), Affine3A::from_translation(*offset) * Affine3A::from_scale(size * abs_scale), false),
-					// along X, like Part cylinders (specialmesh-sizes: its top view is a rectangle)
-					kind::CYLINDER => (primitive(Primitive::Cylinder), Affine3A::from_translation(*offset) * Affine3A::from_scale(size * abs_scale), false),
+					// a Part Cylinder of the mesh's box: along X, round at the smaller of its Y and Z (specialmesh-sizes: its top
+					// view is a rectangle; fixtures/special-cylinders.luau in a Roblox client, 0.747: a 10 x 10 x 1 part draws
+					// a bar 1 across, Size 4 x 2 x 6 at Scale (1, 2, 0.5) one 3 across, as the Part Cylinder 4 x 4 x 3 beside it)
+					kind::CYLINDER => {
+						let scaled = size * abs_scale;
+						let diameter = scaled.y.min(scaled.z);
+						(primitive(Primitive::Cylinder), Affine3A::from_translation(*offset) * Affine3A::from_scale(Vec3::new(scaled.x, diameter, diameter)), false)
+					}
 					kind::WEDGE => (primitive(Primitive::Wedge), Affine3A::from_translation(*offset) * Affine3A::from_scale(size * abs_scale), false),
 					kind::HEAD => {
 						// Studio's head mesh, sized by the part's smaller horizontal extent and its height
@@ -9015,6 +9021,42 @@ mod joint_and_fallback_tests {
 		// a union whose asset cannot be loaded draws nothing
 		let union = draw("Part", &|part| part.geometry = Geometry::Union { asset: Some("rbxassetid://1".into()), mesh_data: None, initial_size: Vec3::splat(4.0), use_part_color: true });
 		assert_eq!(at(&union, 1.2), [0, 0, 0], "a union whose data fails");
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A SpecialMesh Cylinder draws the Part Cylinder of its mesh's box (Size times Scale): along X, round at the
+	/// smaller of that box's Y and Z, not stretched to it (fixtures/special-cylinders.luau in a Roblox client).
+	#[test]
+	fn a_cylinder_special_mesh_is_round_at_its_boxs_smaller_side() {
+		let state = std::env::temp_dir().join(format!("ror-special-cylinder-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let environment = crate::scene::Environment { brightness: 0.0, ambient: Vec3::splat(0.7), outdoor_ambient: Vec3::ZERO, environment_diffuse_scale: 0.0, environment_specular_scale: 0.0, global_shadows: false, ..Default::default() };
+		// 64 pixels across 14.1 studs at the part's centre, 40 studs off along `axis`
+		let size = 64u32;
+		let draw = |part_size: Vec3, scale: Vec3, eye: [f32; 3]| -> Vec<[u8; 3]> {
+			let mut model = crate::scene::build::ModelBuilder::new("Special");
+			model.part(&crate::scene::build::PartSpec { name: "Part".into(), size: part_size, color: [255, 255, 255], cast_shadow: false, ..Default::default() });
+			let mut scene = crate::scene::extract::extract(&model.into_document());
+			scene.environment = environment.clone();
+			Arc::make_mut(&mut scene.parts[0]).geometry = Geometry::Special { mesh_type: crate::scene::extract::mesh_type::CYLINDER, mesh: None, scale, offset: Vec3::ZERO };
+			let request = ViewRequest { width: size, height: size, camera: CameraSpec::LookAt { eye, target: [0.0; 3], fov: 20.0 }, background: Background::Color([0.0; 3]), bloom: false, ..Default::default() };
+			let (images, _) = renderer.render(&scene, std::slice::from_ref(&request)).unwrap();
+			images[0].rgba.chunks(4).map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect()
+		};
+		// the pixel `up` studs above the view's centre (at the part's depth)
+		let above = |image: &[[u8; 3]], up: f32| image[((size as f32 * 0.5 - up * size as f32 / 14.1) as usize * size as usize) + size as usize / 2][0];
+		// a 10 x 10 x 1 part seen from the front: a bar 1 stud across, not the 10-stud square
+		let bar = draw(Vec3::new(10.0, 10.0, 1.0), Vec3::ONE, [0.0, 0.0, -40.0]);
+		assert!(above(&bar, 0.0) > 100, "the bar's middle: {}", above(&bar, 0.0));
+		assert_eq!(above(&bar, 3.0), 0, "3 studs over a bar 1 across");
+		// 4 x 2 x 6 at Scale (1, 2, 0.5), end-on: the box 4 x 4 x 3, round 3 across
+		let round = draw(Vec3::new(4.0, 2.0, 6.0), Vec3::new(1.0, 2.0, 0.5), [40.0, 0.0, 0.0]);
+		assert!(above(&round, 1.2) > 100, "inside the circle 3 across: {}", above(&round, 1.2));
+		assert_eq!(above(&round, 1.8), 0, "past the circle 3 across, inside the box's Y of 4");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}
