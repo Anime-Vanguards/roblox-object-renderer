@@ -37,16 +37,21 @@ const MAX_PARTICLES: usize = 4096;
 /// at 1.8e-5 to 2.8e-5 studs a second that the client never draws, and ror drew them.
 const SLOWEST_ORIENTED: f32 = 1e-4;
 
-/// A Random flipbook's phase for each of an emitter's first 128 particles, in 120ths of a step (its
-/// particle `index`: [`flipbook`]): a Roblox client steps particle `index` at floor(age · FlipbookFramerate
-/// + phase), the phase the same for that index in every emitter and session (0.747 on the sim's exact
+/// A Random flipbook's phase for each of an emitter's first 256 particles, in 120ths of a step (its
+/// particle `index`: [`flipbook`]): a Roblox client steps particle `index` at floor(age · FlipbookFramerate +
+/// phase), the phase the same for that index in every emitter and session (0.747 on the sim's exact
 /// 60-frames-a-second clock, `fixtures/playback-timing.luau` "random": 64 emitters at once per index,
 /// framerate 1, each index in two sessions alike to the 60th of a step; a held-out session of fresh
-/// emitters and other indices alike). No generator of them was found (xorshift and sine hashes,
-/// mt19937, minstd, PCG streams): the middles of the measured 60ths are kept, and 0 where a particle
+/// emitters and other indices alike). The middles of the measured 60ths are kept, and 0 where a particle
 /// stepped as if its phase were none (indices 9, 11 and 118: a step at a whole frame shows the step
-/// before, as an unblended Loop's does). Past them the phase is the particle's own random draw.
-const RANDOM_PHASES: [u8; 128] = [
+/// before, as an unblended Loop's does). Indices 128-255 are their own, not 0-127's again (in two
+/// sessions, 128 indices alike to the 60th); a particle's other random draws leave its phase as it is
+/// (emitters with a random Lifetime, Speed and SpreadAngle step indices 0-3 and 128-131 at these). The
+/// phases are not random: consecutive indices lie about 29/60 of a step apart and every other one
+/// within a few 60ths, but no generator gives them (xorshift, murmur, Wang, PCG and other hashes of the
+/// index with any 17-bit salt, read as top, low or modular bits; xorshift and sine hashes, mt19937,
+/// minstd and PCG streams). Past index 255 the phase is the particle's own random draw.
+const RANDOM_PHASES: [u8; 256] = [
 	51, 97, 35, 13, 71, 117, 53, 17, 75, 0, 57, 0, 57, 115, 51, 3, //
 	61, 119, 55, 23, 79, 17, 75, 27, 83, 21, 79, 79, 9, 73, 3, 81, //
 	13, 77, 7, 101, 33, 95, 27, 105, 37, 99, 31, 53, 113, 47, 107, 87, //
@@ -55,6 +60,14 @@ const RANDOM_PHASES: [u8; 128] = [
 	115, 55, 113, 91, 29, 89, 27, 5, 63, 3, 61, 101, 33, 99, 31, 15, //
 	67, 13, 65, 49, 101, 47, 99, 83, 15, 81, 13, 9, 69, 113, 51, 21, //
 	79, 3, 63, 79, 17, 61, 0, 89, 29, 73, 11, 85, 23, 69, 5, 97, //
+	35, 81, 17, 35, 91, 17, 75, 45, 103, 29, 85, 95, 33, 89, 27, 107, //
+	43, 101, 39, 43, 101, 39, 95, 55, 113, 49, 107, 53, 105, 47, 99, 65, //
+	117, 59, 111, 1, 53, 117, 47, 13, 65, 7, 59, 73, 21, 81, 31, 83, //
+	33, 93, 41, 81, 29, 89, 39, 91, 41, 101, 49, 33, 95, 41, 105, 43, //
+	107, 53, 117, 41, 103, 49, 113, 51, 115, 61, 3, 105, 47, 119, 61, 117, //
+	59, 9, 73, 113, 55, 5, 69, 3, 67, 17, 81, 63, 3, 77, 17, 75, //
+	15, 87, 29, 71, 11, 83, 25, 81, 23, 95, 37, 21, 89, 19, 87, 25, //
+	93, 23, 91, 29, 97, 27, 95, 33, 101, 31, 99, 101, 43, 99, 41, 105, //
 ];
 
 /// Marsaglia's xorshift32 (shifts 13, 17, 5): a Random flipbook's frame is this of its particle's key
@@ -540,8 +553,13 @@ fn flipbook(emitter: &ParticleEmitter, age: f32, lifetime: f32, index: u64, rng:
 		// bits that is (n mod 16) xor (n / 16 mod 16) xor (index / 2 mod 16): an emitter's first particle
 		// runs 0, 1, 2, 3... as Studio's swirl frames near 1 s did (particle-random-frames), its later
 		// ones another order (the twelfth 0, 1, 3, 2, 6, 7, 5, 4, 12, 12, 15, 15 at 0-11 frames). The
-		// phase is the same for an index in every emitter ([`RANDOM_PHASES`]); with
-		// FlipbookStartRandom from a random step (its form not measured)
+		// phase is the same for an index in every emitter ([`RANDOM_PHASES`]). FlipbookStartRandom adds
+		// a whole random step from 0 to count - 1 to each particle's and keeps its phase (8 x 8 sheets
+		// at framerates 60, 20 and 7.5 followed frame by frame, 56 particles at each of indices 0-2 in two
+		// sessions: every one the sheet's own sequence that many steps on, shifts 0-62). Cross-faded, a
+		// particle blends the step's frame into the next one's by the step's fraction, the same phase
+		// (2 x 2 red, green, blue and white sheets frozen 0-63 frames old at indices 0 and 3, framerates
+		// 1 and 2, two sessions alike: each pixel the stored values' mix within 0.013)
 		3 => {
 			let phase = match RANDOM_PHASES.get(index as usize) {
 				Some(&sixtieths) => sixtieths as f32 / 120.0,
@@ -2052,6 +2070,76 @@ mod tests {
 		let _ = std::fs::remove_dir_all(&state);
 	}
 
+	/// Two partly transparent frames of different colours cross-fade weighed by their alphas, as a white
+	/// frame and a transparent one do (a Roblox client half way between them over black, 0.747,
+	/// `fixtures/playback-timing.luau` "crossfade2", two sessions alike: red into blue at alphas 255 / 255,
+	/// 128 / 128, 255 / 64 and 64 / 255 read (130, 0, 130), (49, 0, 49), (132, 0, 14) and (14, 0, 132))
+	#[test]
+	fn cross_fades_of_two_colours_weigh_each_frame_by_its_alpha() {
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use glam::Affine3A;
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::{ContentId, Enum, NumberRange, NumberSequence, NumberSequenceKeypoint};
+		let state = std::env::temp_dir().join(format!("ror-particle-crossfade2-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = super::super::Renderer::new(gpu, assets).expect("a renderer");
+		let constant = |value: f32| NumberSequence { keypoints: vec![NumberSequenceKeypoint::new(0.0, value, 0.0), NumberSequenceKeypoint::new(1.0, value, 0.0)] };
+		let (width, height, fov, distance) = (320u32, 120u32, 40.0f32, 30.0f32);
+		// (red's alpha, blue's alpha, where, the client's red and blue)
+		let cases: [(u8, u8, Vec3, [f32; 2]); 4] = [(255, 255, Vec3::new(7.5, 0.0, 0.0), [130.0, 130.0]), (128, 128, Vec3::new(2.5, 0.0, 0.0), [49.0, 49.0]), (255, 64, Vec3::new(-2.5, 0.0, 0.0), [132.0, 14.0]), (64, 255, Vec3::new(-7.5, 0.0, 0.0), [14.0, 132.0])];
+		let mut model = ModelBuilder::new("Fade");
+		model.part(&PartSpec { name: "Wall".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, 30.0)), size: Vec3::new(200.0, 100.0, 1.0), color: [0, 0, 0], cast_shadow: false, ..Default::default() });
+		for (index, &(red, blue, at, _)) in cases.iter().enumerate() {
+			// a 2 x 2 sheet: the left frames red at one alpha, the right ones blue at another
+			let rgba: Vec<u8> = (0..64 * 64).flat_map(|texel| if texel % 64 < 32 { [255, 0, 0, red] } else { [0, 0, 255, blue] }).collect();
+			let path = state.join(format!("sheet-{index}.png"));
+			crate::output::write_png(&path, 64, 64, &rgba, false).unwrap();
+			let uri = format!("file:///{}", path.display().to_string().replace('\\', "/"));
+			let holder = model.part(&PartSpec { name: "Holder".into(), cframe: Affine3A::from_translation(at), size: Vec3::splat(0.2), transparency: 1.0, cast_shadow: false, ..Default::default() });
+			model.child(
+				holder,
+				InstanceBuilder::new("ParticleEmitter")
+					.with_property("Texture", ContentId::from(uri))
+					.with_property("Size", constant(1.5))
+					.with_property("Lifetime", NumberRange::new(0.3, 0.3))
+					.with_property("Speed", NumberRange::new(0.0, 0.0))
+					.with_property("Rate", 0.0f32)
+					.with_property("LightEmission", 0.0f32)
+					.with_property("LightInfluence", 0.0f32)
+					.with_property("Brightness", 1.0f32)
+					.with_property("FlipbookLayout", Enum::from_u32(1))
+					.with_property("FlipbookMode", Enum::from_u32(1))
+					.with_property("FlipbookBlendFrames", true),
+			);
+		}
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		// 0.05 s old: half way from the first frame to the second
+		for emitter in scene.particles.iter_mut() {
+			emitter.bursts = vec![(0.05, 1)];
+		}
+		scene.environment = crate::scene::Environment { brightness: 0.0, ambient: Vec3::ZERO, outdoor_ambient: Vec3::ZERO, environment_diffuse_scale: 0.0, environment_specular_scale: 0.0, global_shadows: false, ..Default::default() };
+		let spec = super::super::CameraSpec::LookAt { eye: [0.0, 0.0, -distance], target: [0.0; 3], fov };
+		let project = spec.place(None, width, height).view_projection(width as f32 / height as f32);
+		let view = super::super::ViewRequest { width, height, camera: spec, background: super::super::Background::Sky, ..Default::default() };
+		let (images, _) = renderer.render(&scene, &[view]).unwrap();
+		for &(red, blue, at, client) in &cases {
+			let clip = project * at.extend(1.0);
+			let (x, y) = (((clip.x / clip.w * 0.5 + 0.5) * width as f32) as usize, ((0.5 - clip.y / clip.w * 0.5) * height as f32) as usize);
+			let mut sum = [0.0f32; 2];
+			for dy in 0..5 {
+				for dx in 0..5 {
+					let pixel = ((y + dy - 2) * width as usize + x + dx - 2) * 4;
+					sum[0] += images[0].rgba[pixel] as f32 / 25.0;
+					sum[1] += images[0].rgba[pixel + 2] as f32 / 25.0;
+				}
+			}
+			assert!((sum[0] - client[0]).abs() <= 2.0 && (sum[1] - client[1]).abs() <= 2.0, "red at {red} into blue at {blue}: {sum:?}, the client's {client:?}");
+		}
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
 	/// WindAffectsDrag: Drag pulls the velocity towards Workspace.GlobalWind, the velocity relative to it
 	/// decaying as the speed does (a Roblox client's particles at rest under GlobalWind 20 studs a second
 	/// along X, measured at 0.969 and 1.985 s; fixtures/particle-probes.luau "wind")
@@ -2201,12 +2289,66 @@ mod tests {
 			let drawn: Vec<u32> = (0..client.len()).map(|frames| flipbook(&sheet, frames as f32 / 60.0, 5.0, index, &mut Rng::new(1, 1)).0).collect();
 			assert_eq!(drawn, client, "particle {index} of a {layout} sheet at {framerate} frames a second");
 		}
+		// past index 127 each particle has its own phase too (8 x 8 sheets at framerate 1, 0-63 frames old;
+		// two sessions alike): the first step at 52, 2, 59 and 8 frames, the second for 165 at 62
+		let runs = |parts: &[(u32, usize)]| -> Vec<u32> { parts.iter().flat_map(|&(frame, count)| std::iter::repeat_n(frame, count)).collect() };
+		let past: [(u64, Vec<u32>); 4] = [(130, runs(&[(33, 52), (0, 12)])), (165, runs(&[(18, 2), (51, 60), (16, 2)])), (202, runs(&[(5, 59), (36, 5)])), (255, runs(&[(31, 8), (62, 56)]))];
+		for (index, client) in past {
+			let sheet = ParticleEmitter { flipbook_layout: 3, flipbook_mode: 3, flipbook_blend_frames: false, flipbook_framerate: (1.0, 1.0), lifetime: (5.0, 5.0), ..emitter() };
+			for seed in 1..4 {
+				let drawn: Vec<u32> = (0..client.len()).map(|frames| flipbook(&sheet, frames as f32 / 60.0, 5.0, index, &mut Rng::new(seed, 1)).0).collect();
+				assert_eq!(drawn, client, "particle {index} of an 8 x 8 sheet at framerate 1 (seed {seed})");
+			}
+		}
 		// an emitter's twelfth particle twelve frames old, and so on (P25's coded sheets: one emitter caught
 		// at 0-11 frames, a particle each): 0, 1, 3, 2, 6, 7, 5, 4, 12, 12, 15, 15 at 60, 0, 1, 0, 0, 0, 1, 0... at 30
 		for (framerate, client) in [(60.0, [0, 1, 3, 2, 6, 7, 5, 4, 12, 12, 15, 15]), (30.0, [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0])] {
 			let sheet = ParticleEmitter { flipbook_layout: 2, flipbook_mode: 3, flipbook_blend_frames: false, flipbook_framerate: (framerate, framerate), lifetime: (5.0, 5.0), ..emitter() };
 			let drawn: Vec<u32> = (0..12u64).map(|k| flipbook(&sheet, k as f32 / 60.0, 5.0, k, &mut Rng::new(1, 1)).0).collect();
 			assert_eq!(drawn, client, "{framerate} frames a second");
+		}
+	}
+
+	/// A Random sheet with FlipbookStartRandom runs its particle's own sequence a whole number of steps on,
+	/// at the same phase; cross-faded it blends a step's frame into the next by the step's fraction (a Roblox
+	/// client's coded 8 x 8 sheets followed frame by frame, and 2 x 2 red, green, blue and white sheets
+	/// frozen 0-63 frames old, two sessions alike; fixtures/playback-timing.luau "random")
+	#[test]
+	fn random_sheets_start_whole_steps_on_and_cross_fade_by_the_step() {
+		// (framerate, the client's frames of a first particle at 0, 1, 2... frames old)
+		let started: [(f32, &[u32]); 3] = [
+			(60.0, &[23, 54, 21, 52, 27, 58, 25, 56, 31, 62, 29, 60, 4, 37, 6, 39, 0, 33, 2, 35, 12, 45, 14, 47]),
+			(20.0, &[11, 11, 40, 40, 40, 9, 9, 9, 46, 46, 46, 15, 15, 15, 44, 44, 44, 13, 13, 13, 19, 19, 19, 50]),
+			(7.5, &[13, 13, 13, 13, 13, 19, 19, 19, 19, 19, 19, 19, 19, 50, 50, 50, 50, 50, 50, 50, 50, 17, 17, 17]),
+		];
+		for (framerate, client) in started {
+			let plain = ParticleEmitter { flipbook_layout: 3, flipbook_mode: 3, flipbook_framerate: (framerate, framerate), lifetime: (5.0, 5.0), ..emitter() };
+			let start = ParticleEmitter { flipbook_start_random: true, ..plain.clone() };
+			let sequence = |sheet: &ParticleEmitter, seed: u64, shift: f32| -> Vec<u32> { (0..client.len()).map(|frames| flipbook(sheet, frames as f32 / 60.0 + shift / framerate, 5.0, 0, &mut Rng::new(seed, 1)).0).collect() };
+			// the client's: the plain sequence some whole steps on, under the sheet's 64
+			assert!((0..64).any(|steps| sequence(&plain, 1, steps as f32) == client), "{framerate}: {client:?}");
+			// ror's: likewise, a step drawn per particle
+			for seed in 1..6 {
+				let drawn = sequence(&start, seed, 0.0);
+				assert!((0..64).any(|steps| sequence(&plain, seed, steps as f32) == drawn), "{framerate}, seed {seed}: {drawn:?}");
+			}
+		}
+		// (index, framerate, age in frames, the client's frame, next and blend)
+		type Blended = (u64, f32, u32, (u32, u32, f32));
+		let blended: [Blended; 8] = [
+			(0, 1.0, 8, (0, 1, 0.560)),
+			(0, 1.0, 17, (0, 1, 0.714)),
+			(0, 1.0, 44, (1, 2, 0.159)),
+			(0, 1.0, 57, (1, 2, 0.376)),
+			(3, 2.0, 5, (1, 0, 0.275)),
+			(3, 2.0, 13, (1, 0, 0.544)),
+			(3, 2.0, 33, (0, 3, 0.203)),
+			(3, 2.0, 45, (0, 3, 0.612)),
+		];
+		for (index, framerate, frames, (frame, next, blend)) in blended {
+			let sheet = ParticleEmitter { flipbook_layout: 1, flipbook_mode: 3, flipbook_blend_frames: true, flipbook_framerate: (framerate, framerate), lifetime: (5.0, 5.0), ..emitter() };
+			let drawn = flipbook(&sheet, frames as f32 / 60.0, 5.0, index, &mut Rng::new(1, 1));
+			assert!(drawn.0 == frame && drawn.1 == next && (drawn.2 - blend).abs() < 0.01, "particle {index} at {frames} frames: {drawn:?}, the client's {frame} -> {next} at {blend}");
 		}
 	}
 
