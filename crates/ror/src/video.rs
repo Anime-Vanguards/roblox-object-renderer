@@ -1355,9 +1355,10 @@ impl<'a> Builder<'a> {
 				if index == 2 && helpers == 0 && remaining >= EARLY_HELPERS_MIN_REMAINING {
 					let ms = second.min(started.elapsed().as_secs_f64() * 1000.0);
 					let (free, others) = (crate::available_memory(), PRODUCING.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(1));
-					let roomy = others == 0 && free.is_some_and(|free| free > EARLY_HELPERS_FREE);
+					let roomy = early_helpers_roomy(free, others);
 					if std::env::var_os("ROR_PROFILE").is_some() {
-						eprintln!("profile: the producer's second and third frames {ms:.1} ms or more; {} GB free, {others} other clips making scenes: {}", free.map_or(0, |free| free >> 30), if roomy { "helpers now" } else { "helpers only as the draws wait" });
+						let free = free.map_or("free memory not known".to_string(), |free| format!("{} GB free", free >> 30));
+						eprintln!("profile: the producer's second and third frames {ms:.1} ms or more; {free}, {others} other clips making scenes: {}", if roomy { "helpers now" } else { "helpers only as the draws wait" });
 					}
 					if ms > EARLY_HELPERS_FROM_MS && roomy {
 						for _ in 0..((ms / EARLY_HELPERS_PACE_MS).ceil() as usize).min(EARLY_HELPERS).min(most) {
@@ -1595,7 +1596,7 @@ const SCENES_AHEAD: usize = 8;
 /// [`EARLY_HELPERS_PACE_MS`] of the quicker one's time, up to [`EARLY_HELPERS`] ([`Builder::produce`]): a cosmetic's take
 /// 2-4 ms and start none.
 /// Only with more than [`EARLY_HELPERS_FREE`] of memory free and no other clip making scenes in this
-/// process: their documents sooner cost a map sim ~200 MB more at its peak.
+/// process ([`early_helpers_roomy`]): their documents sooner cost a map sim ~200 MB more at its peak.
 const EARLY_HELPERS_FROM_MS: f64 = 5.0;
 /// The pace the draws take a clip's scenes at, about: the early helpers are as many as make scenes come that fast.
 const EARLY_HELPERS_PACE_MS: f64 = 2.5;
@@ -1604,6 +1605,16 @@ const EARLY_HELPERS_FREE: u64 = 8 << 30;
 /// Minimum frames still left after frame 2 before spawning early helper threads (avoids re-parsing
 /// and re-resolving large playbacks on short sparse `--times` sheets).
 const EARLY_HELPERS_MIN_REMAINING: usize = 16;
+
+/// Whether a clip has room for its early helpers: no other clip is making scenes in this process, and more
+/// than [`EARLY_HELPERS_FREE`] of memory is free. Where free memory is not known (`free` none: off Windows,
+/// [`crate::available_memory`]) memory holds them back no more than it holds a job back there (docs/service.md
+/// "Memory admission and concurrency limits": no floors, queues or caps), so a clip there starts them by its frames' times alone;
+/// taken as short of memory, it never started one, and its producer made every scene alone until the draws
+/// ran dry.
+fn early_helpers_roomy(free: Option<u64>, others: usize) -> bool {
+	others == 0 && free.is_none_or(|free| free > EARLY_HELPERS_FREE)
+}
 
 /// Clips making scenes in this process now (the service's jobs side by side).
 static PRODUCING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3436,6 +3447,20 @@ fn draw_text(image: &mut [u8], image_width: u32, left: u32, top: u32, text: &str
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A clip's early helpers wait for memory only where free memory is known: where it is not (off
+	/// Windows) the frames' times and the other clips decide, so a clip there gets its helpers too.
+	#[test]
+	fn early_helpers_start_where_free_memory_is_not_known() {
+		// known: more than the room they want, and no other clip making scenes
+		assert!(early_helpers_roomy(Some(EARLY_HELPERS_FREE + 1), 0));
+		assert!(!early_helpers_roomy(Some(EARLY_HELPERS_FREE), 0));
+		assert!(!early_helpers_roomy(Some(0), 0));
+		assert!(!early_helpers_roomy(Some(u64::MAX), 1));
+		// not known: memory holds nothing back, another clip still does
+		assert!(early_helpers_roomy(None, 0));
+		assert!(!early_helpers_roomy(None, 1));
+	}
 
 	#[test]
 	fn a_clip_whose_lighting_alone_changes_still_emits() {
