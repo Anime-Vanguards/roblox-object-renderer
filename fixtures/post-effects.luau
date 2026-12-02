@@ -1,6 +1,6 @@
 -- Post effects (notes/render.md "Post effects", "Fog"): each group on its own, 20,000 studs from the next,
 -- so a camera on one sees nothing of another. Context.Group builds one group alone ("blur", "rays", "fog",
--- "dof", "halo"); without it, all of them. Every part is anchored, casts no shadow and is lit by a flat
+-- "dof", "halo", "sweep"); without it, all of them. Every part is anchored, casts no shadow and is lit by a flat
 -- Ambient alone (Lighting Brightness, OutdoorAmbient and the environment scales 0): white SmoothPlastic
 -- shows x = 2 c^2 2^EV.
 --
@@ -23,6 +23,9 @@
 -- "halo" (x 80000): the same camera; three lanes, each a white and a black in-focus tile 20 studs out
 --   before a gray slab 60, 200 or 400 studs out: the halo an in-focus outline leaves on a blurred
 --   background.
+-- "sweep" (x 100000): the same camera; an 8 x 5 grid of cells at the depths Context.Depths gives, each with
+--   dots and a square of known pixel sizes (or one alone: Context.Layout), before a black or gray backdrop
+--   (Context.Backdrop): DepthOfFieldEffect's share, disc and resolve by distance, read from a client's passes.
 --
 -- Measured in a Roblox client (0.747, quality level 21, 1644 x 1116, lossless frames) against ror's render
 -- of the same place from the camera the client returned. Returns each group's items: name, centre and
@@ -204,6 +207,46 @@ return function(Context)
 					local Size = Vector3.new(0.1 * Tan * 20, 0.2 * Tan * 20, 0.05)
 					Block(`tile{Depth}_{Index}`, Position, Size, Color)
 					Item(Entry, `tile{Depth}_{Index}`, Position - Vector3.new(0, 0, 0.025), Size, { kind = "tile", depth = 20, before = Depth, white = Index == 1 })
+				end
+			end
+		end
+	end
+
+	-- sweep: a 1 px and a 3 px dot and a 48 px square per cell of an 8 x 5 grid, each cell at its own depth
+	-- (Context.Depths, at most 40, left to right and top to bottom), sized and placed in pixels of a 1644 x 1116
+	-- view through 50 degrees, before a backdrop 5,000 studs out (black Neon, or SmoothPlastic of the gray
+	-- Context.Backdrop, 0-255). Context.Layout "dots" or "squares" puts one 3 px dot or one 48 px square
+	-- alone in the middle of each cell instead.
+	do
+		local Center = Vector3.new(100000, 0, 0)
+		local Entry = Group("sweep", Center)
+		if Entry then
+			local Gray = Context and Context.Backdrop
+			-- parts stop at 2,048 studs a side: the backdrop in tiles
+			for X = -2, 2 do
+				for Y = -1, 1 do
+					Block(`Backdrop{X}{Y}`, Center + Vector3.new(X * 2000, Y * 2000, 5000), Vector3.new(2000, 2000, 1), if Gray then Color3.fromRGB(Gray, Gray, Gray) else Black, if Gray then nil else Enum.Material.Neon)
+				end
+			end
+			local Focal = 558 / math.tan(math.rad(25))
+			local Features = { { "dot1", -70, 1 }, { "dot3", -30, 3 }, { "square", 45, 48 } }
+			if Context and Context.Layout == "dots" then
+				Features = { { "dot3", 0, 3 } }
+			elseif Context and Context.Layout == "squares" then
+				Features = { { "square", 0, 48 } }
+			end
+			for Index, Depth in (Context and Context.Depths) or {} do
+				if Index > 40 then
+					break
+				end
+				local Column, Row = (Index - 1) % 8, (Index - 1) // 8
+				local U, V = math.floor((Column + 0.5) * 205.5) + 0.5, math.floor((Row + 0.5) * 223.2) + 0.5
+				for _, Feature in Features do
+					local Name, Offset, Pixels = Feature[1], Feature[2], Feature[3]
+					local Position = Center + Vector3.new((822 - (U + Offset)) / Focal, (558 - V) / Focal, 1) * Depth
+					local Side = Pixels * Depth / Focal
+					Block(`{Name}_{Index}`, Position, Vector3.new(Side, Side, math.max(0.001 * Depth, 0.001)), White)
+					Item(Entry, `{Name}_{Index}`, Position, Vector3.new(Side, Side, 0), { kind = Name, depth = Depth, pixels = Pixels, u = U + Offset, v = V })
 				end
 			end
 		end
