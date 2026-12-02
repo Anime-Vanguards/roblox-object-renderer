@@ -133,6 +133,9 @@ fn dof_radius(share: f32) -> f32 {
 
 fn premultiplied_radiance(texel: vec4<f32>) -> vec3<f32> {
 	// the scene target holds premultiplied √x
+	if (texel.a == 1.0) {
+		return texel.rgb * texel.rgb;
+	}
 	let straight = select(vec3<f32>(0.0), texel.rgb / texel.a, texel.a > 1e-5);
 	return straight * straight * texel.a;
 }
@@ -153,16 +156,20 @@ fn fs_dof_down(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	let bounds = vec2<i32>(textureDimensions(source));
 	let size = vec2<f32>(bounds);
 	let origin = vec2<i32>(input.clip.xy) * factor - factor / 2;
+	let near = post.blur.x > 0.5;
 	var light = vec3<f32>(0.0);
-	var share = 0.0;
+	var extreme = select(0.0, 1e10, near);
 	for (var y = 0; y < factor * 2; y++) {
+		let wy = dof_tap(y, factor);
+		let py = clamp(origin.y + y, 0, bounds.y - 1);
 		for (var x = 0; x < factor * 2; x++) {
-			let pixel = clamp(origin + vec2<i32>(x, y), vec2<i32>(0), bounds - 1);
-			light += premultiplied_radiance(textureLoad(source, pixel, 0)) * dof_tap(x, factor) * dof_tap(y, factor);
-			share = max(share, dof_share(dof_distance(pixel, size)));
+			let pixel = vec2<i32>(clamp(origin.x + x, 0, bounds.x - 1), py);
+			light += premultiplied_radiance(textureLoad(source, pixel, 0)) * dof_tap(x, factor) * wy;
+			let d = dof_distance(pixel, size);
+			extreme = select(max(extreme, d), min(extreme, d), near);
 		}
 	}
-	return vec4<f32>(light, share);
+	return vec4<f32>(light, dof_share(extreme));
 }
 
 // The disc: each texel gathers the texels within its own radius whose own radius reaches it (the smaller of the
@@ -217,11 +224,15 @@ const DOF_NEAR_SPREAD = vec2<f32>(1.42, 1.68);
 fn fs_dof_resolve(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	let pixel = vec2<i32>(input.clip.xy);
 	let size = vec2<f32>(textureDimensions(source));
-	let sharp = premultiplied_radiance(textureLoad(source, pixel, 0));
+	let near = post.blur.x > 0.5;
 	let own = saturate(1.5 * dof_share(dof_distance(pixel, size)));
+	let sharp = premultiplied_radiance(textureLoad(source, pixel, 0));
+	if (!near && own <= 0.0) {
+		return vec4<f32>(sqrt(max(sharp, vec3<f32>(0.0))), 1.0);
+	}
 	let blurred = textureSampleLevel(level_mid, post_sampler, input.clip.xy / size, 0.0);
 	// before the field the blur also spreads over what lies round it, by the near disc's share there
-	let spread = select(0.0, pow(saturate(DOF_NEAR_SPREAD.x * blurred.a), DOF_NEAR_SPREAD.y), post.blur.x > 0.5);
+	let spread = select(0.0, pow(saturate(DOF_NEAR_SPREAD.x * blurred.a), DOF_NEAR_SPREAD.y), near && blurred.a > 0.0);
 	let color = mix(sharp, blurred.rgb, max(own * own, spread));
 	return vec4<f32>(sqrt(max(color, vec3<f32>(0.0))), 1.0);
 }
@@ -235,5 +246,54 @@ fn fs_post_over(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	let below = textureLoad(source, pixel, 0);
 	let layer = textureSampleLevel(level_mid, post_sampler, input.clip.xy / (vec2<f32>(textureDimensions(level_mid)) * max(post.texels.x, 1.0)), 0.0);
 	return vec4<f32>(layer.rgb + below.rgb * (1.0 - layer.a), layer.a + below.a * (1.0 - layer.a));
+}
+
+// Exact f32 -> f16 round-toward-zero matching hardware Rgba16Float render-target writes.
+fn f32_to_f16_rtz(x: f32) -> u32 {
+	let b = bitcast<u32>(x);
+	let sign = (b >> 16u) & 0x8000u;
+	let abs_b = b & 0x7FFFFFFFu;
+	if (abs_b >= 0x38800000u && abs_b < 0x47800000u) {
+		return sign | ((abs_b - 0x38000000u) >> 13u);
+	}
+	if (abs_b < 0x33800000u) {
+		return sign;
+	}
+	if (abs_b < 0x38800000u) {
+		let exp = abs_b >> 23u;
+		let mant = (abs_b & 0x007FFFFFu) | 0x00800000u;
+		return sign | (mant >> (126u - exp));
+	}
+	return pack2x16float(vec2<f32>(x, 0.0)) & 0xFFFFu;
+}
+
+fn pack_f16_rtz(v: vec2<f32>) -> u32 {
+	return f32_to_f16_rtz(v.x) | (f32_to_f16_rtz(v.y) << 16u);
+}
+
+fn f16_round(v: vec4<f32>) -> vec4<f32> {
+	return vec4<f32>(unpack2x16float(pack_f16_rtz(v.xy)), unpack2x16float(pack_f16_rtz(v.zw)));
+}
+
+// Composites up to three late transparent layers (`level_mid`, `level_wide`, `level_near`, with
+// per-layer texel scales in `texels.xyz`; 0 disables a slot) in one pass, matching separate
+// `Rgba16Float` `fs_post_over` passes bit-for-bit via intermediate f16 rounding.
+@fragment
+fn fs_post_over_batch(input: FullscreenOutput) -> @location(0) vec4<f32> {
+	let pixel = vec2<i32>(input.clip.xy);
+	var acc = textureLoad(source, pixel, 0);
+	let l0 = textureSampleLevel(level_mid, post_sampler, input.clip.xy / (vec2<f32>(textureDimensions(level_mid)) * max(post.texels.x, 1.0)), 0.0);
+	acc = vec4<f32>(l0.rgb + acc.rgb * (1.0 - l0.a), l0.a + acc.a * (1.0 - l0.a));
+	if (post.texels.y > 0.0) {
+		acc = f16_round(acc);
+		let l1 = textureSampleLevel(level_wide, post_sampler, input.clip.xy / (vec2<f32>(textureDimensions(level_wide)) * max(post.texels.y, 1.0)), 0.0);
+		acc = vec4<f32>(l1.rgb + acc.rgb * (1.0 - l1.a), l1.a + acc.a * (1.0 - l1.a));
+	}
+	if (post.texels.z > 0.0) {
+		acc = f16_round(acc);
+		let l2 = textureSampleLevel(level_near, post_sampler, input.clip.xy / (vec2<f32>(textureDimensions(level_near)) * max(post.texels.z, 1.0)), 0.0);
+		acc = vec4<f32>(l2.rgb + acc.rgb * (1.0 - l2.a), l2.a + acc.a * (1.0 - l2.a));
+	}
+	return acc;
 }
 

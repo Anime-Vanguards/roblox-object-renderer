@@ -2591,7 +2591,8 @@ impl DevicePipelines {
 		let frame_layout = pipelines.frame_layout.clone();
 		let post = {
 			let maker = maker.clone();
-			Lazy::new(move || post::PostPipelines::new(maker.clone(), pipelines::COMMON, pipelines::FULLSCREEN))
+			let compute = gpu.adapter_info.device_type != wgpu::DeviceType::Cpu && gpu.adapter.get_texture_format_features(HDR_FORMAT).allowed_usages.contains(wgpu::TextureUsages::STORAGE_BINDING);
+			Lazy::new(move || post::PostPipelines::new(maker.clone(), pipelines::COMMON, pipelines::FULLSCREEN, compute))
 		};
 		let beams = {
 			let (maker, frame_layout) = (maker.clone(), frame_layout.clone());
@@ -7251,19 +7252,23 @@ impl Renderer {
 			}
 			_ => Vec::new(),
 		};
-		let mut late_steps: Vec<u8> = far_steps.clone();
+		let mut late_steps: Vec<u8> = far_steps
+			.iter()
+			.zip(&transparent)
+			.filter(|(_, (_, item))| !matches!(item, Blended::Legacy(_)) && !matches!(item, Blended::Part(draw) if draw.glass))
+			.map(|(&step, _)| step)
+			.collect();
 		late_steps.sort_unstable_by(|a, b| b.cmp(a));
 		late_steps.dedup();
-		if late_steps.is_empty() {
-			late_steps.push(0);
-		}
-		let late_layers: Vec<(u8, Option<wgpu::TextureView>, wgpu::TextureView)> = if depth_of_field.is_some() && scene_depth.is_some() {
+		// Share a single MSAA target across all late transparent layers (each pass clears and resolves it).
+		let late_msaa: Option<wgpu::TextureView> = (depth_of_field.is_some() && scene_depth.is_some() && !late_steps.is_empty() && samples > 1)
+			.then(|| target("late msaa", HDR_FORMAT, samples, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()));
+		let late_layers: Vec<(u8, wgpu::TextureView)> = if depth_of_field.is_some() && scene_depth.is_some() {
 			late_steps
 				.iter()
 				.map(|&step| {
-					let msaa = (samples > 1).then(|| target("late msaa", HDR_FORMAT, samples, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()));
 					let layer = target("late layer", HDR_FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
-					(step, msaa, layer)
+					(step, layer)
 				})
 				.collect()
 		} else {
@@ -7273,7 +7278,7 @@ impl Renderer {
 		// what the bloom and the resolve read: the scene, or the scene through the depth of field
 		let scene_view = match (depth_of_field, &scene_depth) {
 			(Some(focus), Some(scene_depth)) => {
-				let late: Vec<(f32, &wgpu::TextureView)> = late_layers.iter().map(|(step, _, layer)| (*step as f32 / post::FAR_STEPS as f32, layer)).collect();
+				let late: Vec<(f32, &wgpu::TextureView)> = late_layers.iter().map(|(step, layer)| (*step as f32 / post::FAR_STEPS as f32, layer)).collect();
 				let index = dof_passes.depth_of_field(lease, &lit_view, scene_depth, (render_width, render_height), focus, &camera, &self.defaults.no_bloom, &late);
 				dof_passes.view(index).clone()
 			}
@@ -7729,13 +7734,13 @@ impl Renderer {
 		}
 		// what blends, into its layers for the depth of field, the farthest-blurred first, depth-tested
 		// against the scene (and the depth its cut-out parts write, kept from layer to layer)
-		let steps: Vec<u8> = late_layers.iter().map(|(step, _, _)| *step).collect();
+		let steps: Vec<u8> = late_layers.iter().map(|(step, _)| *step).collect();
 		let late_draws = layer_draws(&far_steps, transparent.len(), &steps);
-		for (index, ((_, msaa, layer), draws)) in late_layers.iter().zip(&late_draws).enumerate() {
+		for (index, ((_, layer), draws)) in late_layers.iter().zip(&late_draws).enumerate() {
 			let last = index + 1 == late_layers.len();
-			let (view, resolve_target) = match msaa {
-				Some(msaa) => (msaa, Some(layer)),
-				None => (layer, None),
+			let (view, resolve_target, store) = match &late_msaa {
+				Some(msaa) => (msaa, Some(layer), wgpu::StoreOp::Discard),
+				None => (layer, None, wgpu::StoreOp::Store),
 			};
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 				label: Some("late transparent"),
@@ -7743,7 +7748,7 @@ impl Renderer {
 					view,
 					depth_slice: None,
 					resolve_target,
-					ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+					ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store },
 				})],
 				depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
 					view: &depth_view,

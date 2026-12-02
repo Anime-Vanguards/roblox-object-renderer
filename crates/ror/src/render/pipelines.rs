@@ -279,7 +279,7 @@ impl Maker {
 
 	/// The pipeline kept in `slot`, made by `make` when nothing drew with it yet (`label`: its name in
 	/// a profile, [`making`]).
-	pub fn once<'a>(&self, slot: &'a OnceLock<wgpu::RenderPipeline>, label: &dyn std::fmt::Debug, make: impl FnOnce() -> wgpu::RenderPipeline) -> &'a wgpu::RenderPipeline {
+	pub fn once<'a, T>(&self, slot: &'a OnceLock<T>, label: &dyn std::fmt::Debug, make: impl FnOnce() -> T) -> &'a T {
 		slot.get_or_init(|| {
 			let _making = making(&self.made, label);
 			make()
