@@ -29,6 +29,8 @@
 --   lean      floors under tilted slabs, leaning sheets, Torso SpecialMeshes and rows of upright sheets whose tops
 --             stand 1 to 6 studs over the layer they rise from
 --   depth     closed boxes 8 to 128 studs tall: how much OutdoorAmbient reaches their floors
+--   slant     floors under rows of sheets 4 studs tall leaning off upright by -45 to 90 degrees, 0.05, 0.5 and 2 thick,
+--             under the sun alone straight along -X (from far above, past the shadow maps) and OutdoorAmbient alone
 --
 -- Measured in a Roblox client (0.747) at 1600 x 900 and 1024 x 1024 (region on), the job writing each arm's Lighting
 -- and, at identity 4, its LightingStyle (a ClockTime write, even of the value it holds, makes the client clear its
@@ -406,6 +408,31 @@ return function(Context)
 		Layout.arms = {
 			{ name = "outdoor", lighting = { OutdoorAmbient = { 178, 178, 178 } } },
 			{ name = "sun", lighting = { ClockTime = 16.2, GeographicLatitude = 38, Brightness = 2 } },
+		}
+	elseif Phase == "slant" then
+		-- white floors 40 studs square 48 apart under rows of six sheets 4 x 24 (one in the middle of each column of voxels
+		-- along X) centred 10 studs up and leaning off upright about Z by -45 to 90 degrees (positive: the top towards -X and
+		-- the sun; 0 is "lean"'s top12 row, 90 a closed roof of plates), 0.05 thick in row 0, 0.5 in row 64 and 2 in row 128;
+		-- each floor seen straight down from under the row (OutdoorAmbient alone), each row from 900 up, 5 degrees off upright
+		-- (the sun alone 50 degrees up along -X, past the shadow maps, and OutdoorAmbient alone)
+		local Leans = { -45, -20, 0, 10, 20, 30, 45, 60, 75, 90 }
+		for Row, Thick in { 0.05, 0.5, 2 } do
+			for Column, Lean in Leans do
+				local X, Z = 48 * (Column - 1) + 20, 64 * (Row - 1)
+				local Name = `t{math.round(Thick * 100)}-{if Lean < 0 then "m" else ""}{math.abs(Lean)}`
+				table.insert(Layout.views, Down(Name, X, Z, 7.5, 90))
+				Box(`Floor-{Name}`, Vector3.new(X, -0.5, Z), Vector3.new(40, 1, 40))
+				for I = -3, 2 do
+					Box(`Sheet-{Name}-{I}`, CFrame.new(X + I * 4 + 2, 10, Z) * CFrame.Angles(0, 0, math.rad(Lean)), Vector3.new(Thick, 4, 24))
+				end
+			end
+		end
+		for _, Row in { 0, 64, 128 } do
+			table.insert(Layout.views, { name = `row{Row}`, eye = { 236, 900, Row - 79 }, target = { 236, 0, Row }, fov = 30 })
+		end
+		Layout.arms = {
+			{ name = "outdoor", lighting = { OutdoorAmbient = { 178, 178, 178 } } },
+			{ name = "sun", lighting = { GeographicLatitude = 23.5, Brightness = 2 } },
 		}
 	elseif Phase == "depth" then
 		-- closed boxes of Parts 2 thick, 48 x 48 inside, their floors' tops at 0 and their roofs' undersides 8 to 128

@@ -8,6 +8,8 @@
 -- block and a 0.05 plate; a wall of frames and a plate facing up with a roof over half of it; billboards in the
 -- open, under a roof, over a block and before a wall.
 -- Context.Phase "backlit": frames on slabs 0.05 to 6 studs deep turned 120 and 150 degrees from the sun.
+-- Context.Phase "tilt": frames on thin slabs (0.05 and 0.5 deep) turned 100 to 170 degrees from the sun, on a voxel's
+-- corner and in its middle.
 -- Context.Phase "sky": frames and a billboard facing each of the six axes, lit by the sky alone.
 -- Context.Phase "lights": frames on boards beside a PointLight (with and without Shadows), a SpotLight, a
 -- SurfaceLight and a light behind the board, and billboards beside, before and over a PointLight, in the dark.
@@ -281,6 +283,22 @@ return function(Context)
 				local Center = Vector3.new((Index - 1) * 60, 20, 300 + Row * 60)
 				-- (capture tags take no dots: the depth in hundredths)
 				local Name = `back{Angle}-{math.round(Depth * 100)}`
+				local Probes = Slab(Name, Center, Normal, Vector3.new(12, 2, Depth))
+				local Eye, Target, Fov = Look(Center, (Normal + Across * 0.3).Unit, 30, 30)
+				Capture(`L-{Name}`, SUN_ENVS, Eye, Target, Fov, Probes)
+			end
+		end
+	elseif Phase == "tilt" then
+		-- "backlit"'s thin slabs turned 100 to 170 degrees from the sun (leaning 7 to 45 degrees off upright under a sun
+		-- 46.7 degrees up), centred on a light-grid voxel's corner as "backlit"'s are and in a voxel's middle
+		local SUN_ENVS = { "sun-gs", "sun" }
+		local Across = Vector3.yAxis:Cross(Sun).Unit
+		for Row, Case in { { 0.05, 0 }, { 0.05, 2 }, { 0.5, 0 } } do
+			local Depth, Offset = Case[1], Case[2]
+			for Index, Angle in { 100, 110, 120, 130, 140, 150, 160, 170 } do
+				local Normal = (Sun * math.cos(math.rad(Angle)) + Across * math.sin(math.rad(Angle))).Unit
+				local Center = Vector3.new((Index - 1) * 60, 20, 600 + Row * 60) + Vector3.one * Offset
+				local Name = `tilt{Angle}-{math.round(Depth * 100)}{if Offset > 0 then "m" else ""}`
 				local Probes = Slab(Name, Center, Normal, Vector3.new(12, 2, Depth))
 				local Eye, Target, Fov = Look(Center, (Normal + Across * 0.3).Unit, 30, 30)
 				Capture(`L-{Name}`, SUN_ENVS, Eye, Target, Fov, Probes)
