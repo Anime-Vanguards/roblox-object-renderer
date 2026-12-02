@@ -55,6 +55,25 @@
 --   `Smoke-<case>` and `Sparkles-<case>` for cases ref, out and late, 9 studs apart along y -20, switched off in
 --   the file (a job switches them on, parents `out` out and back, switches `late` on when `out` is back, and
 --   freezes them with TimeScale 0).
+-- "random2" (x 14000, seen from -Z at 40 studs): `phase-<n>`, a 16 x 16 grid 1.5 studs apart (x + 30) of unblended
+--   Random 8 x 8 sheets (`Context.Sheet8Texture`, each frame's index in bright and dim patches) at framerate 1, Size
+--   0.6: a job advances each quarter's 64 emitters to one particle index (Emit then Clear) and freezes them 0-63
+--   frames old, four indices a capture; `start-<row>-<column>`, 9 rows of 8 such sheets at framerates 60 (rows 1-4),
+--   20 (5-8) and 7.5 (9), FlipbookStartRandom but rows 4 and 8, all emitting in one frame and followed frame by
+--   frame; `X1-<k>` and `X2-<k>`, cross-faded Random 2 x 2 sheets of red, green, blue and white frames
+--   (`Context.RgbwTexture`, Size 0.45) at framerates 1 and 2, cell k frozen k frames old.
+-- "crossfade2" (x 13000, seen from -Z at 30 studs): cross-faded 2 x 2 OneShot sheets living 0.3 s, Size 3, of
+--   `Context.CrossPatchesTexture` (each frame 4 x 4 uniform patches, each patch's four frames a colour and an alpha:
+--   red, green, blue, white, black, yellow and grey at alphas 0-255), `black` over the backdrop, `add`
+--   (LightEmission 1) beside it and `white` before `bg`, a white square 3 studs behind; frozen 0-17 frames old.
+-- "parentout3" (x 15000, seen from -Z at 90 studs): white Trails (Lifetime 10, MinLength 0) between two
+--   attachments on a part `<name>-mover` (in a Model `<name>-holder`) that a job moves along -X at 10 studs a
+--   second for 90 frames, the Trail on a still part beside it (`ta-ref`, `ta-out`: the mover parented out at
+--   frame 30 and back at 60, `ta-one`: A0 alone) or on the mover (`ta-tout`: the Trail out and back); ForceFields
+--   on rigs of an invisible Torso and Head and a Humanoid, `ff-ref` in throughout, `ff-out` out at 20 and back at
+--   50, `ff-new` first parented in at 50, `ff-vis` Visible false at 20 and true at 50; Explosions (BlastPressure 0,
+--   NoCraters) a job makes at the parts `<name>-at` 24 studs apart under them, `ex-ref` in at 260, `ex-out` in at
+--   260, out at 266 and back at 280, `ex-late` in at 260, out at 266, back at 320, `ex-new` first in at 280.
 -- "parentout" (x 7000, seen from -Z): Rate 10 emitters of 0.3-stud squares leaving up at 30 studs a second,
 --   switched off in the file: `po-ref` (a job switches it on), `po-out-back` (switched on, then parented
 --   out of the world and back), `po-emit-out` (Rate 0: emitted while out of the world), `po-model` (its
@@ -389,6 +408,125 @@ return function(Context)
 				Effect.Enabled = false
 				Effect.Parent = Part
 			end
+		end
+	end
+
+	-- random2: Random sheets past particle 127, with FlipbookStartRandom, and cross-faded
+	do
+		local Center = Vector3.new(14000, 0, 0)
+		local Model = Group("random2", Center, { eye = { 14000, 0, -40 }, target = { 14000, 0, 0 }, fov = 40 })
+		Block(Model, "Backdrop", CFrame.new(Center + Vector3.new(0, 0, 30)), Vector3.new(200, 120, 1), Color3.new(0, 0, 0), Enum.Material.Neon)
+		local Sheet8 = {
+			Size = Constant(0.6),
+			Lifetime = NumberRange.new(5, 5),
+			Texture = Context.Sheet8Texture or SQUARE,
+			FlipbookLayout = Enum.ParticleFlipbookLayout.Grid8x8,
+			FlipbookMode = Enum.ParticleFlipbookMode.Random,
+			FlipbookFramerate = NumberRange.new(1, 1),
+			FlipbookBlendFrames = false,
+		}
+		for Index = 1, 256 do
+			local Column, Row = (Index - 1) % 16, (Index - 1) // 16
+			Emitter(Anchor(Model, `phase-{Index}-anchor`, Center + Vector3.new(30 + (7.5 - Column) * 1.5, (7.5 - Row) * 1.5, 0)), `phase-{Index}`, Sheet8)
+		end
+		for Row = 1, 9 do
+			for Column = 1, 8 do
+				local Framerate = if Row <= 4 then 60 elseif Row <= 8 then 20 else 7.5
+				Emitter(Anchor(Model, `start-{Row}-{Column}-anchor`, Center + Vector3.new(13 - (Column - 1) * 1.5, 7 - (Row - 1) * 1.5, 0)), `start-{Row}-{Column}`, {
+					Size = Constant(0.6),
+					Lifetime = NumberRange.new(5, 5),
+					Texture = Context.Sheet8Texture or SQUARE,
+					FlipbookLayout = Enum.ParticleFlipbookLayout.Grid8x8,
+					FlipbookMode = Enum.ParticleFlipbookMode.Random,
+					FlipbookFramerate = NumberRange.new(Framerate, Framerate),
+					FlipbookStartRandom = Row ~= 4 and Row ~= 8,
+				})
+			end
+		end
+		for Set, Name in { "X1", "X2" } do
+			for Index = 0, 63 do
+				local Row, Column = Index // 8, Index % 8
+				Emitter(Anchor(Model, `{Name}-{Index}-anchor`, Center + Vector3.new(-1 - (Set - 1) * 10 - Column * 1.25, 7 - Row * 1.25, 0)), `{Name}-{Index}`, {
+					Size = Constant(0.45),
+					Lifetime = NumberRange.new(5, 5),
+					Texture = Context.RgbwTexture or SQUARE,
+					FlipbookLayout = Enum.ParticleFlipbookLayout.Grid2x2,
+					FlipbookMode = Enum.ParticleFlipbookMode.Random,
+					FlipbookFramerate = NumberRange.new(Set, Set),
+					FlipbookBlendFrames = true,
+				})
+			end
+		end
+	end
+
+	-- crossfade2: two partly transparent frames of different colours cross-faded
+	do
+		local Center = Vector3.new(13000, 0, 0)
+		local Model = Group("crossfade2", Center, { eye = { 13000, 0, -30 }, target = { 13000, 0, 0 }, fov = 40 })
+		Block(Model, "Backdrop", CFrame.new(Center + Vector3.new(0, 0, 30)), Vector3.new(200, 120, 1), Color3.new(0, 0, 0), Enum.Material.Neon)
+		for _, Case in { { "black", 9, 0 }, { "white", 0, 0 }, { "add", -9, 1 } } do
+			Emitter(Anchor(Model, `{Case[1]}-anchor`, Center + Vector3.new(Case[2], 2, 0)), Case[1], {
+				Size = Constant(3),
+				Lifetime = NumberRange.new(0.3, 0.3),
+				Texture = Context.CrossPatchesTexture or SQUARE,
+				LightEmission = Case[3],
+				FlipbookLayout = Enum.ParticleFlipbookLayout.Grid2x2,
+				FlipbookMode = Enum.ParticleFlipbookMode.OneShot,
+				FlipbookBlendFrames = true,
+			})
+		end
+		Emitter(Anchor(Model, "bg-anchor", Center + Vector3.new(0, 2, 3)), "bg", { Size = Constant(3.5), Lifetime = NumberRange.new(20, 20) })
+	end
+
+	-- parentout3: a trail whose attachments leave the world, ForceFields and Explosions parented out and back
+	do
+		local Center = Vector3.new(15000, 0, 0)
+		local Model = Group("parentout3", Center, { eye = { 15000, 0, -90 }, target = { 15000, 0, 0 }, fov = 40 })
+		Block(Model, "Backdrop", CFrame.new(Center + Vector3.new(0, 0, 40)), Vector3.new(400, 300, 1), Color3.new(0, 0, 0), Enum.Material.Neon)
+		for Index, Name in { "ta-ref", "ta-out", "ta-one", "ta-tout" } do
+			local Holder = Instance.new("Model")
+			Holder.Name = `{Name}-holder`
+			Holder.Parent = Model
+			local Start = Center + Vector3.new(16, 20 - (Index - 1) * 2.5, 0)
+			local Mover = Block(Holder, `{Name}-mover`, CFrame.new(Start), Vector3.new(0.2, 0.2, 0.2), nil, nil, 1)
+			local A0 = Instance.new("Attachment")
+			A0.Name = "A0"
+			A0.Position = Vector3.new(0, 0.5, 0)
+			A0.Parent = Mover
+			local A1 = Instance.new("Attachment")
+			A1.Name = "A1"
+			A1.Position = Vector3.new(0, -0.5, 0)
+			A1.Parent = Mover
+			local Still = Block(Model, `{Name}-still`, CFrame.new(Start + Vector3.new(4, 0, 0)), Vector3.new(0.2, 0.2, 0.2), nil, nil, 1)
+			local T = Instance.new("Trail")
+			T.Name = Name
+			T.Attachment0, T.Attachment1 = A0, A1
+			T.Lifetime = 10
+			T.MinLength = 0
+			T.LightEmission, T.LightInfluence, T.Brightness = 0, 0, 1
+			T.FaceCamera = true
+			T.Enabled = false
+			T.Parent = if Name == "ta-tout" then Mover else Still
+		end
+		for Index, Name in { "ff-ref", "ff-out", "ff-new", "ff-vis" } do
+			local Rig = Instance.new("Model")
+			Rig.Name = `{Name}-rig`
+			local Position = Center + Vector3.new(24 - (Index - 1) * 16, 0, 0)
+			Block(Rig, "Torso", CFrame.new(Position), Vector3.new(2, 2, 1), nil, nil, 1)
+			Block(Rig, "Head", CFrame.new(Position + Vector3.new(0, 1.5, 0)), Vector3.new(2, 1, 1), nil, nil, 1)
+			local Humanoid = Instance.new("Humanoid")
+			Humanoid.RequiresNeck = false
+			Humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+			Humanoid.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+			Humanoid.Parent = Rig
+			Rig.Parent = Model
+			local Field = Instance.new("ForceField")
+			Field.Name = Name
+			Field.Parent = Rig
+		end
+		-- where a job's Explosions go off (an Explosion in the model would go off as it loads)
+		for Index, Name in { "ex-ref", "ex-out", "ex-late", "ex-new" } do
+			Block(Model, `{Name}-at`, CFrame.new(Center + Vector3.new(36 - (Index - 1) * 24, -22, 0)), Vector3.new(0.2, 0.2, 0.2), nil, nil, 1)
 		end
 	end
 
