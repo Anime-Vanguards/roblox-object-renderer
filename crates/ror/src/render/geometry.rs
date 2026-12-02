@@ -206,8 +206,12 @@ fn corner(x: f32, y: f32, z: f32) -> Vec3 {
 	Vec3::new(x, y, z) * 0.5
 }
 
-/// Per `Enum.NormalId` (Right, Top, Back, Left, Bottom, Front): the face normal, and the directions
-/// of a decal's +u (right) and +v (down) on it as seen from outside. Shared with the decal shader.
+/// Per `Enum.NormalId` (Right, Top, Back, Left, Bottom, Front): the face normal, and the right and
+/// down directions (as seen from outside) along which the box's and the Ball's face grids are laid
+/// out. A decal's +u (right) and +v (down), the decal shader's `FACE_RIGHT` / `FACE_DOWN`
+/// (shaders/common.wgsl), are these on the four sides and turned half round on Top and Bottom, where
+/// a client puts a Decal's or Texture's top towards +Z and its right towards -X on Top, +X on Bottom
+/// (fixtures/decal-faces.luau); the grids keep this order, so the shapes' triangles stay as they were.
 pub const FACE_BASIS: [[[f32; 3]; 3]; 6] = [
 	[[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0]],
 	[[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],

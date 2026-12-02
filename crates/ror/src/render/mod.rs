@@ -8898,6 +8898,71 @@ mod decal_uv_tests {
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}
+
+	/// Which way a Decal's and a Texture's image runs on each face of a block (fixtures/decal-faces.luau in a
+	/// Roblox 0.747 client): an image in four colours (red top left, green top right, blue bottom left, yellow
+	/// bottom right) seen head-on reads upright on the four sides with the view's up along +Y, and turned half
+	/// round on Top and Bottom with the view's up along -Z (its top points to +Z on both).
+	#[test]
+	fn decals_and_textures_face_each_side_as_a_client_shows_them() {
+		let state = std::env::temp_dir().join(format!("ror-decal-faces-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let side = 64u32;
+		let quadrant = |x: u32, y: u32| match (x >= side / 2, y >= side / 2) {
+			(false, false) => [255, 0, 0, 255],
+			(true, false) => [0, 255, 0, 255],
+			(false, true) => [0, 0, 255, 255],
+			(true, true) => [255, 255, 0, 255],
+		};
+		let rgba: Vec<u8> = (0..side * side).flat_map(|index| quadrant(index % side, index / side)).collect();
+		let mut image = ror_image::Image::from_rgba8(side, side, rgba);
+		ror_image::generate_mips_with(&mut image, ror_image::MipFilter::Triangle, true);
+		let path = state.join("quadrants.tex");
+		assert!(texture_files::write(&path, &image, TextureUse::Color));
+		let uri = "rbxassetid://464646";
+		let key = transcode::image_key(uri);
+		let texture = renderer.textures.get_or_load(&(content_key(&key), TextureUse::Color), || texture_files::open(&path, &key).ok_or_else(|| anyhow!("the texture file"))).unwrap();
+		let environment = crate::scene::Environment { brightness: 0.0, ambient: Vec3::splat(0.7), outdoor_ambient: Vec3::ZERO, environment_diffuse_scale: 0.0, environment_specular_scale: 0.0, global_shadows: false, ..Default::default() };
+		// the colours at the view's upper left, upper right, lower left and lower right of the face's middle
+		let expected = ["rgby", "ybgr", "rgby", "rgby", "ybgr", "rgby"];
+		let name = |pixel: &[u8]| match (pixel[0] > 60, pixel[1] > 60, pixel[2] > 60) {
+			(true, false, false) => 'r',
+			(false, true, false) => 'g',
+			(false, false, true) => 'b',
+			(true, true, false) => 'y',
+			_ => '?',
+		};
+		let size = 64u32;
+		for tiled in [false, true] {
+			for (face, want) in expected.iter().enumerate() {
+				let normal = Vec3::from(geometry::FACE_BASIS[face][0]);
+				let up = if normal.y.abs() > 0.5 { Vec3::NEG_Z } else { Vec3::Y };
+				let right = up.cross(normal);
+				let eye = normal * 10.0;
+				let components = [eye.x, eye.y, eye.z, right.x, up.x, normal.x, right.y, up.y, normal.y, right.z, up.z, normal.z];
+				let request = ViewRequest { width: size, height: size, camera: CameraSpec::CFrame { components, fov: 70.0, near: None }, background: Background::Color([0.0; 3]), bloom: false, ..Default::default() };
+				let mut model = crate::scene::build::ModelBuilder::new("Block");
+				model.part(&crate::scene::build::PartSpec { name: "Block".into(), size: Vec3::splat(4.0), color: [40, 40, 40], cast_shadow: false, ..Default::default() });
+				let mut scene = crate::scene::extract::extract(&model.into_document());
+				scene.environment = environment.clone();
+				// a Texture of one tile the face's size shows the image as the Decal does
+				let tiling = tiled.then_some(crate::scene::Tiling { studs_per_tile_u: 4.0, studs_per_tile_v: 4.0, offset_studs_u: 0.0, offset_studs_v: 0.0 });
+				Arc::make_mut(&mut scene.parts[0]).decals.push(crate::scene::Decal { face: face as u32, texture: uri.into(), color: Vec3::ONE, transparency: 0.0, z_index: 1, tiling, uv_offset: [0.0; 2], uv_scale: [1.0; 2] });
+				let (images, _) = renderer.render(&scene, std::slice::from_ref(&request)).unwrap();
+				// the face spans 2 / (8 tan 35°) of the half view, about 11 pixels each way: read 5 pixels out
+				let at = |x: u32, y: u32| name(&images[0].rgba[((y * size + x) * 4) as usize..][..3]);
+				let (low, high) = (size / 2 - 5, size / 2 + 4);
+				let got: String = [at(low, low), at(high, low), at(low, high), at(high, high)].into_iter().collect();
+				assert_eq!(got, *want, "{} on face {face} (Enum.NormalId order)", if tiled { "a Texture" } else { "a Decal" });
+			}
+		}
+		drop(texture);
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
 }
 
 #[cfg(test)]

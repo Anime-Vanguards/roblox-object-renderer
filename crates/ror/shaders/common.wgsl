@@ -389,11 +389,12 @@ const SURFACE_FACE = array<u32, 9>(0u, 1u, 2u, 3u, 4u, 5u, 5u, 2u, 3u);
 // Glue / Weld, Inlet, Universal); reading the second copy keeps filtering inside identical tiles
 const SURFACE_ATLAS_TILES: f32 = 16.0;
 
-// per Enum.NormalId: face normal, decal +u (right) and +v (down) in the part's space; matches
-// render::geometry::FACE_BASIS
+// per Enum.NormalId: face normal, decal +u (right) and +v (down) in the part's space: render::geometry::FACE_BASIS
+// on the sides, turned half round on Top and Bottom, the image's top towards +Z on both (fixtures/decal-faces.luau in a
+// Roblox 0.747 client: Decals and Textures alike)
 const FACE_NORMAL = array<vec3<f32>, 6>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 0.0, -1.0));
-const FACE_RIGHT = array<vec3<f32>, 6>(vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(-1.0, 0.0, 0.0));
-const FACE_DOWN = array<vec3<f32>, 6>(vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, -1.0, 0.0));
+const FACE_RIGHT = array<vec3<f32>, 6>(vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(-1.0, 0.0, 0.0));
+const FACE_DOWN = array<vec3<f32>, 6>(vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(0.0, -1.0, 0.0));
 
 const PI: f32 = 3.14159265359;
 // colour textures' albedo relative to their decode, a part's colour being 1 (a client's scene target: MeshPart textures,
