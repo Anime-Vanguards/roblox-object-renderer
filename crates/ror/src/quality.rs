@@ -60,7 +60,8 @@ pub struct Quality {
 	/// (through the light grid's voxel sun). A cluster is the parts whose middles share a 128 x 64 x 128-stud cell of the
 	/// world, by the box round them all, and a part's box distance is its cluster's: 0 (every part) at levels 1-5, 5
 	/// studs at 6, 19.5 at 7, 39 at 8, 66.5 at 9 ... 525.5 at 18, 599.5 from 19 (the shadow maps' reach from 9 to 17);
-	/// under PrioritizeLightingQuality false 0 through 9, 3 at 10 ... 51 at 13, then about the maps' reach under false.
+	/// under PrioritizeLightingQuality false 0 through 9, 3 at 10 ... 51 at 13, then about the maps' reach under false;
+	/// under LightingStyle Soft with it false 0 at every level, where no level draws the maps.
 	pub back_light_radius: f32,
 	/// The glow (the built-in one round Neon and bright light, or the BloomEffects'): 0 none at levels 1-5, 1 at 6-11 the
 	/// chain from an eighth of the picture, 2 from 12 the whole chain (render/bloom.rs `Bloom::eighth`).
@@ -273,7 +274,10 @@ impl Quality {
 			light_reach,
 			shading_radius,
 			lit_radius: lit_radius(level, prioritize),
-			back_light_radius: back_light_radius(level, prioritize),
+			// under Soft with PrioritizeLightingQuality false every face turned from the sun takes its back light, round the focus
+			// too (R-DEFAULT-LIGHTING, a client at 21 in three sessions: the `chunk` balls' far sides 128-130 of 255 where
+			// Realistic with false and Soft with true leave them at 1; `kinds`' shapes alike)
+			back_light_radius: if soft && !prioritize { 0.0 } else { back_light_radius(level, prioritize) },
 			glow: match level {
 				0..=5 => 0,
 				6..=11 => 1,
@@ -484,6 +488,8 @@ mod tests {
 					assert!(Quality::new(level, false, prioritize).back_light_radius >= Quality::new(level - 1, false, prioritize).back_light_radius);
 				}
 			}
+			// under Soft with it false every part, at every level
+			assert_eq!(Quality::new(level, true, false).back_light_radius, 0.0, "level {level}");
 		}
 		// glow none at 1-5, from an eighth of the picture at 6-11, whole from 12, BloomEffects from 6, AO from 20, MSAA 1 / 2 /
 		// 4, refraction and SunRays from 16

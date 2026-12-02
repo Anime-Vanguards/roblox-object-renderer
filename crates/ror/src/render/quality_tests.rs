@@ -153,7 +153,7 @@ fn faces_turned_from_the_sun_take_its_back_light_past_the_focus_radius() {
 	let away = -SUN;
 	let focus = plate + away * 40.0;
 	let eye = plate + away * 50.0;
-	let draw_at = |other: Option<Vec3>, quality: Option<u32>, diffuse: f32| {
+	let draw_lit = |other: Option<Vec3>, quality: Option<u32>, diffuse: f32, soft_false: bool| {
 		let mut model = ModelBuilder::new("Backs");
 		// the plate's top faces away from the sun
 		let up = away;
@@ -168,8 +168,12 @@ fn faces_turned_from_the_sun_take_its_back_light_past_the_focus_radius() {
 		(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale) = (Vec3::ZERO, Vec3::ZERO, diffuse, 0.0);
 		(environment.clock_time, environment.geographic_latitude, environment.brightness, environment.global_shadows) = (16.2, 38.0, 2.0, false);
 		environment.sky = Some(views.sky([0, 0, 0]));
+		if soft_false {
+			(environment.lighting_style, environment.prioritize_lighting_quality) = (crate::scene::environment::LIGHTING_STYLE_SOFT, false);
+		}
 		views.level(&scene, view(eye, focus, 2.0 * (3.0f32 / 50.0).atan().to_degrees(), quality))
 	};
+	let draw_at = |other: Option<Vec3>, quality: Option<u32>, diffuse: f32| draw_lit(other, quality, diffuse, false);
 	let draw = |other: Option<Vec3>, quality: Option<u32>| draw_at(other, quality, 0.0);
 	let lit = draw(None, Some(4));
 	assert!(lit > 60.0, "level 4: the face turned from the sun takes its back light ({lit})");
@@ -184,6 +188,11 @@ fn faces_turned_from_the_sun_take_its_back_light_past_the_focus_radius() {
 	let half = draw_at(None, Some(4), 0.5);
 	assert!(half > 10.0 && half < lit - 15.0, "EnvironmentDiffuseScale 0.5: about half the light ({half} against {lit})");
 	assert!(draw_at(None, Some(4), 1.0) < 1.0, "EnvironmentDiffuseScale 1: none");
+	// under Soft with PrioritizeLightingQuality false every part (a client's `chunk` and `kinds` at 14, 17 and 21)
+	for quality in [Some(21), Some(14)] {
+		let soft = draw_lit(Some(near), quality, 0.0, true);
+		assert!((soft - lit).abs() < 1.0, "Soft with PrioritizeLightingQuality false, level {quality:?}: lit within the radius ({soft} against {lit})");
+	}
 }
 
 /// The light grid's voxel sun where a level draws no shadow maps (level 4, the sun 26 degrees up), as a Roblox client
