@@ -577,6 +577,7 @@ fn specialized_voice_mix_is_bit_identical_to_reference_catmull_rom() {
 					from: 0.0,
 					to: 1.0,
 					play: Play {
+						ears: false,
 						sound_id: "id".into(),
 						gain: 0.37,
 						speed: if looped { 1.25 } else { 1.0 },
@@ -774,7 +775,7 @@ fn a_placed_voice_mixes_by_its_envelope() {
 	let mono = Source::whole_from(48_000, 1, vec![0.25; 48_000]);
 	let stereo = Source::whole_from(48_000, 2, [0.25f32, 0.125].repeat(48_000));
 	let spatial = Spatial { position: [5.0, 0.0, 0.0], mode: RollOff::Inverse, min: 10.0, max: 100.0, scale: 1.0, doppler: None };
-	let play = Play { sound_id: "id".into(), gain: 0.5, speed: 1.0, position: 0.0, looped: false, playback_region: None, loop_region: None, spatial: Some(spatial) };
+	let play = Play { ears: false, sound_id: "id".into(), gain: 0.5, speed: 1.0, position: 0.0, looped: false, playback_region: None, loop_region: None, spatial: Some(spatial) };
 	let span = Span { voice: 1, from: 0.0, to: 1.0, play };
 	let envelope = vec![Point { time: 0.0, left: 0.25, right: 0.75 }];
 	for (source, want) in [(&mono, (0.25 * 0.5 * 0.25, 0.25 * 0.5 * 0.75)), (&stereo, (0.375 * 0.5 * 0.25, 0.375 * 0.5 * 0.75))] {
@@ -1179,6 +1180,7 @@ fn spatial_and_flat_mix_are_bit_identical_to_reference_scalar() {
 								from: 0.0,
 								to: 1.0,
 								play: Play {
+									ears: false,
 									sound_id: "id".into(),
 									gain: 0.43,
 									speed: if looped { 1.37 } else { 1.13 },
@@ -1809,6 +1811,7 @@ fn voice_mix_fuzz_extreme_parameters_bit_identical() {
 			from: if rng.usize(5) == 0 { rng.extreme_f64() } else { 0.0 },
 			to: if rng.usize(5) == 0 { rng.extreme_f64() } else { 10.0 },
 			play: Play {
+				ears: false,
 				sound_id: shared_id.clone(),
 				gain: if rng.usize(5) == 0 { rng.extreme_f64() } else { 0.5 },
 				speed: if rng.usize(3) == 0 { rng.extreme_f64() } else { 0.5 + rng.unit_f64() * 3.0 },
@@ -2278,3 +2281,73 @@ fn audio_read_log_bench() {
 	println!("READ_LOG_MS={:.4} BEST_MS={:.4} COUNT={check}", times[times.len() / 2], times[0]);
 }
 
+
+/// An AudioPlayer's voice heard through emitters and listeners (ree's audio graph: rows with `ears`, `groupVolume` 0) plays at its
+/// volume with each ear's share from its rows: a mono source as the shares say, a stereo one summed at √½ (a 0.747 client's
+/// downmix, agsl kit spatial.luau); a reader that knows no ears hears it at gain 0. The effects named on rows are said once.
+#[test]
+fn an_audio_player_voice_with_ears_plays_its_shares() {
+	let rows: Vec<Row> = serde_json::from_value(serde_json::json!([
+		{"time": 0.0, "event": "play", "voice": 1, "soundId": "id", "volume": 0.5, "groupVolume": 0.0, "playbackSpeed": 1.0, "timePosition": 0.0, "looped": true, "ears": [0.0, 0.6], "effects": ["AudioFilter", "AudioReverb"]},
+		{"time": 0.0, "event": "play", "voice": 2, "soundId": "id", "volume": 0.5, "groupVolume": 1.5, "playbackSpeed": 1.0, "timePosition": 0.0, "looped": true, "effects": ["AudioFilter"]},
+		{"time": 0.5, "event": "set", "voice": 1, "soundId": "id", "volume": 0.5, "groupVolume": 0.0, "playbackSpeed": 1.0, "timePosition": 0.5, "looped": true, "ears": [0.4, 0.2], "effects": ["AudioFilter", "AudioReverb"]}
+	]))
+	.unwrap();
+	let mut log = spans(&rows, Version::Two);
+	ears(&rows, &mut log);
+	assert_eq!(log.warnings, ["events.json: 2 voices play through effects this ror does not mix (AudioFilter, AudioReverb): heard without them"]);
+	let spatial = log.spans.iter().find(|span| span.voice == 1).unwrap();
+	assert!(spatial.play.ears && spatial.play.spatial.is_none() && spatial.play.gain == 0.5, "{:?}", spatial.play);
+	let flat = log.spans.iter().find(|span| span.voice == 2).unwrap();
+	assert!(!flat.play.ears && (flat.play.gain - 0.75).abs() < 1e-12);
+	let (mono, stereo) = &log.ears[&1];
+	assert_eq!((mono[0].left, mono[0].right), (0.0, 0.6));
+	let half = std::f32::consts::FRAC_1_SQRT_2;
+	assert!((stereo[0].right - 0.6 * half).abs() < 1e-6);
+	// the change ramps over one mixer block from the row's moment
+	assert_eq!(mono.len(), 3);
+	assert!((mono[2].time - (0.5 + RAMP)).abs() < 1e-12 && (mono[2].left, mono[2].right) == (0.4, 0.2));
+	let clip = Clip { start: 0.0, speed: 1.0, frames: 48_000 };
+	let mono_source = Source::whole_from(48_000, 1, vec![0.25; 48_000]);
+	let stereo_source = Source::whole_from(48_000, 2, [0.25f32, 0.125].repeat(48_000));
+	for (source, envelope, sum) in [(&mono_source, mono, 0.25f32), (&stereo_source, stereo, 0.375 * half)] {
+		// every span of the voice (the row at 0.5 s starts another), each with the voice's envelope, as the mix gives them
+		let mut block = vec![0.0f32; clip.frames * 2];
+		for span in log.spans.iter().filter(|span| span.voice == 1) {
+			let mut voice = Voice::new(span, source, &clip);
+			voice.envelope = Some(envelope);
+			voice.mix(&mut block, 0, &clip);
+		}
+		let at = |frame: usize| (block[frame * 2], block[frame * 2 + 1]);
+		let (left, right) = at(12_000);
+		assert!(left.abs() < 1e-6 && (right - sum * 0.5 * 0.6).abs() < 1e-5, "{:?}", at(12_000));
+		let (left, right) = at(36_000);
+		assert!((left - sum * 0.5 * 0.4).abs() < 1e-5 && (right - sum * 0.5 * 0.2).abs() < 1e-5, "{:?}", at(36_000));
+	}
+	// a log without ears or effects: nothing added, nothing said
+	let file: LogFile = serde_json::from_slice(FIXTURE).unwrap();
+	let mut plain = spans(&file.sounds, Version::Two);
+	ears(&file.sounds, &mut plain);
+	assert!(plain.ears.is_empty() && plain.warnings.is_empty() && plain.spans.iter().all(|span| !span.play.ears));
+}
+
+/// The fast reader and serde's read `ears` and `effects` alike (a row with them is not one the fast reader gives up on)
+#[test]
+fn the_fast_reader_reads_ears_and_effects() {
+	let text = br#"{"output": [], "soundVersion": 2, "sounds": [
+{"time":0.0,"frame":1,"event":"play","voice":1,"local":false,"sound":"Workspace.Music","soundId":"rbxassetid://1","volume":0.5,"groupVolume":0.0,"playbackSpeed":1.0,"timePosition":0.25,"looped":true,"playbackRegion":null,"loopRegion":null,"ears":[0.125,0.75],"effects":["AudioFilter"]},
+{"time":0.5,"frame":31,"event":"stop","voice":1,"local":false,"sound":"Workspace.Music","soundId":"rbxassetid://1","volume":0.5,"groupVolume":0.0,"playbackSpeed":1.0,"timePosition":0.75,"looped":true,"playbackRegion":null,"loopRegion":null,"ears":[0.125,0.75]}
+]}"#;
+	let dir = scratch("ears");
+	let file = dir.join("events.json");
+	std::fs::write(&file, text).unwrap();
+	let log = read_log(&file).unwrap().unwrap();
+	let serde: LogFile = serde_json::from_slice(text).unwrap();
+	assert_eq!(serde.sounds[0].ears, Some([0.125, 0.75]));
+	assert_eq!(serde.sounds[0].effects.as_deref(), Some(&["AudioFilter".to_string()][..]));
+	assert_eq!(log.spans.len(), 1);
+	assert!(log.spans[0].play.ears);
+	assert_eq!((log.ears[&1].0[0].left, log.ears[&1].0[0].right), (0.125, 0.75));
+	assert_eq!(log.warnings.len(), 1, "{:?}", log.warnings);
+	let _ = std::fs::remove_dir_all(&dir);
+}

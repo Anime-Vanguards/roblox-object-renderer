@@ -518,6 +518,10 @@ pub(crate) struct Row {
 	/// SoundService's DopplerScale and DistanceFactor (Doppler only where a row has one of them: 1 and 3.33 for the other)
 	doppler_scale: Option<f64>,
 	distance_factor: Option<f64>,
+	/// An AudioPlayer's voice heard through emitters and listeners (ree's audio graph): each ear's share of the source
+	ears: Option<[f64; 2]>,
+	/// The effects on an AudioPlayer voice's paths that this mix does not play (classes)
+	effects: Option<Vec<String>>,
 }
 
 struct RowSeed<'a> {
@@ -551,6 +555,8 @@ impl<'de> DeserializeSeed<'de> for RowSeed<'_> {
 			RollOffScale,
 			DopplerScale,
 			DistanceFactor,
+			Ears,
+			Effects,
 			Ignore,
 		}
 		impl<'de> Deserialize<'de> for Field {
@@ -586,6 +592,8 @@ impl<'de> DeserializeSeed<'de> for RowSeed<'_> {
 							"rollOffScale" => Field::RollOffScale,
 							"dopplerScale" => Field::DopplerScale,
 							"distanceFactor" => Field::DistanceFactor,
+							"ears" => Field::Ears,
+							"effects" => Field::Effects,
 							_ => Field::Ignore,
 						})
 					}
@@ -627,6 +635,8 @@ impl<'de> DeserializeSeed<'de> for RowSeed<'_> {
 				let mut roll_off_scale: Option<f64> = None;
 				let mut doppler_scale: Option<f64> = None;
 				let mut distance_factor: Option<f64> = None;
+				let mut ears: Option<[f64; 2]> = None;
+				let mut effects: Option<Vec<String>> = None;
 
 				while let Some(field) = map.next_key::<Field>()? {
 					match field {
@@ -665,6 +675,8 @@ impl<'de> DeserializeSeed<'de> for RowSeed<'_> {
 						Field::RollOffScale => roll_off_scale = map.next_value()?,
 						Field::DopplerScale => doppler_scale = map.next_value()?,
 						Field::DistanceFactor => distance_factor = map.next_value()?,
+						Field::Ears => ears = map.next_value()?,
+						Field::Effects => effects = map.next_value()?,
 						Field::Ignore => {
 							let _ = map.next_value::<IgnoredAny>()?;
 						}
@@ -692,6 +704,8 @@ impl<'de> DeserializeSeed<'de> for RowSeed<'_> {
 					roll_off_scale,
 					doppler_scale,
 					distance_factor,
+					ears,
+					effects,
 				})
 			}
 		}
@@ -715,6 +729,9 @@ pub(crate) enum Version {
 /// What a voice plays from a moment on.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Play {
+	/// An AudioPlayer's voice heard through emitters and listeners (rows with `ears`): its gain is the player's volume and
+	/// each ear's share comes from its rows ([`Log::ears`]); a stereo source is heard as its channels summed at √½
+	pub ears: bool,
 	pub sound_id: SoundId,
 	/// The Sound's Volume times its group's
 	pub gain: f64,
@@ -895,10 +912,12 @@ impl Row {
 	}
 
 	fn play(&self, version: Version) -> Play {
+		let ears = version == Version::Two && self.ears.is_some();
 		Play {
-			spatial: if version == Version::Two { self.spatial() } else { None },
+			ears,
+			spatial: if version == Version::Two && !ears { self.spatial() } else { None },
 			sound_id: self.sound_id.clone(),
-			gain: (self.volume * self.group_volume).max(0.0),
+			gain: if ears { self.volume.max(0.0) } else { (self.volume * self.group_volume).max(0.0) },
 			speed: self.playback_speed,
 			// a version 1 log has no position: its plays start at 0 (a resume among them)
 			position: if version == Version::One { 0.0 } else { self.time_position },
@@ -928,6 +947,9 @@ pub(crate) struct Log {
 	pub envelopes: HashMap<u64, Envelope>,
 	/// Each moving placed voice's Doppler drift ([`drifts`]); none for a voice whose pitch never moved
 	pub drifts: HashMap<u64, Vec<DriftPoint>>,
+	/// Each AudioPlayer voice heard through emitters and listeners: its ears' shares from its rows ([`ears`]), for a mono
+	/// source and for a stereo one (its channels summed at √½, as a 0.747 client mixes it down)
+	pub ears: HashMap<u64, (Envelope, Envelope)>,
 }
 
 impl Log {
@@ -1643,6 +1665,33 @@ impl<'a> FastParser<'a> {
 		}
 	}
 
+	/// An array of plain strings (`effects`): None on anything else (the serde reader takes it then)
+	fn parse_str_array(&mut self) -> Option<Vec<String>> {
+		self.expect(b'[')?;
+		self.skip_ws();
+		let mut out = Vec::new();
+		if self.peek() == Some(b']') {
+			self.pos += 1;
+			return Some(out);
+		}
+		loop {
+			let raw = self.parse_raw_unescaped_str()?;
+			out.push(std::str::from_utf8(raw).ok()?.to_string());
+			self.skip_ws();
+			match self.peek()? {
+				b',' => {
+					self.pos += 1;
+					self.skip_ws();
+				}
+				b']' => {
+					self.pos += 1;
+					return Some(out);
+				}
+				_ => return None,
+			}
+		}
+	}
+
 	fn parse_row(&mut self, skip_sound: bool, interner: &mut FastInterner<'a>) -> Option<Row> {
 		self.expect(b'{')?;
 		self.skip_ws();
@@ -1667,6 +1716,8 @@ impl<'a> FastParser<'a> {
 		let mut roll_off_scale: Option<f64> = None;
 		let mut doppler_scale: Option<f64> = None;
 		let mut distance_factor: Option<f64> = None;
+		let mut ears: Option<[f64; 2]> = None;
+		let mut effects: Option<Vec<String>> = None;
 
 		if self.peek() == Some(b'}') {
 			return None;
@@ -1678,6 +1729,7 @@ impl<'a> FastParser<'a> {
 			self.skip_ws();
 			match key.len() {
 				4 if key == b"time" => time = Some(self.parse_f64()?),
+				4 if key == b"ears" => ears = self.parse_opt_f64_array::<2>()?,
 				5 => match key[0] {
 					b'f' if key == b"frame" => frame = self.parse_opt_u64()?,
 					b'e' if key == b"event" => event = Some(self.parse_event()?),
@@ -1714,6 +1766,7 @@ impl<'a> FastParser<'a> {
 						sound_id = Some(interner.intern(raw)?);
 					}
 					b'e' if key == b"emitter" => emitter = self.parse_opt_emitter()?,
+					b'e' if key == b"effects" => effects = Some(self.parse_str_array()?),
 					_ => {
 						if key.iter().any(|&b| b >= 0x80) && std::str::from_utf8(key).is_err() {
 							return None;
@@ -1801,6 +1854,8 @@ impl<'a> FastParser<'a> {
 						roll_off_scale,
 						doppler_scale,
 						distance_factor,
+						ears,
+						effects,
 					});
 				}
 				_ => return None,
@@ -2059,6 +2114,9 @@ pub(crate) fn read_log(path: &Path) -> Result<Option<Log>> {
 	};
 	let mut read = spans(&log.sounds, version);
 	place(&log.sounds, &log.listener, &mut read);
+	if version == Version::Two {
+		ears(&log.sounds, &mut read);
+	}
 	Ok(Some(read))
 }
 
@@ -2105,6 +2163,67 @@ pub(crate) fn place(rows: &[Row], listener: &[ListenerRow], log: &mut Log) {
 	log.envelopes = envelopes_by_voice(&by_voice, &listener);
 	if any_doppler {
 		log.drifts = drifts_by_voice(rows, &by_voice, &listener);
+	}
+}
+
+/// The envelopes of `log`'s AudioPlayer voices heard through emitters and listeners (rows with `ears`, ree's audio graph): each
+/// row's shares from its moment, a change ramped over one mixer block as a placed voice's is; and one warning naming the effects
+/// on AudioPlayer voices' paths that this mix plays without (a filter, a reverb, ...).
+pub(crate) fn ears(rows: &[Row], log: &mut Log) {
+	let mut effects: Vec<&str> = Vec::new();
+	let mut through = HashSet::new();
+	for row in rows {
+		if let Some(names) = &row.effects {
+			through.insert(row.voice.unwrap_or(0));
+			for name in names {
+				if !effects.contains(&name.as_str()) {
+					effects.push(name.as_str());
+				}
+			}
+		}
+	}
+	if !effects.is_empty() {
+		effects.sort_unstable();
+		log.warnings.push(format!("events.json: {} voices play through effects this ror does not mix ({}): heard without them", through.len(), effects.join(", ")));
+	}
+	if !rows.iter().any(|row| row.ears.is_some()) {
+		return;
+	}
+	let half = std::f64::consts::FRAC_1_SQRT_2;
+	for (voice, rows) in group_by_voice(rows) {
+		if !rows.iter().any(|row| row.ears.is_some()) {
+			continue;
+		}
+		let (mut mono, mut stereo): (Envelope, Envelope) = (Vec::new(), Vec::new());
+		let mut last: Option<[f64; 2]> = None;
+		for (index, row) in rows.iter().enumerate() {
+			let target = match row.event {
+				EventKind::Play | EventKind::Resume | EventKind::Set => row.ears.unwrap_or([0.0, 0.0]),
+				_ => {
+					last = None;
+					continue;
+				}
+			};
+			let fresh = matches!(row.event, EventKind::Play | EventKind::Resume) || last.is_none();
+			let point = |at: f64, [left, right]: [f64; 2], scale: f64| Point { time: at, left: (left * scale) as f32, right: (right * scale) as f32 };
+			match last.filter(|_| !fresh) {
+				Some(before) => {
+					let until = rows.get(index + 1).map_or(f64::INFINITY, |next| next.time).min(row.time + RAMP);
+					mono.push(point(row.time, before, 1.0));
+					mono.push(point(until, target, 1.0));
+					stereo.push(point(row.time, before, half));
+					stereo.push(point(until, target, half));
+				}
+				None => {
+					mono.push(point(row.time, target, 1.0));
+					stereo.push(point(row.time, target, half));
+				}
+			}
+			last = Some(target);
+		}
+		if !mono.is_empty() {
+			log.ears.insert(voice, (mono, stereo));
+		}
 	}
 }
 
@@ -2552,7 +2671,7 @@ pub(crate) fn spans(rows: &[Row], version: Version) -> Log {
 		warnings.push(format!("events.json: {count} sound rows of event {event:?}, which this ror does not know, skipped"));
 	}
 	spans.sort_by(|a, b| a.from.total_cmp(&b.from).then(a.voice.cmp(&b.voice)));
-	Log { spans, warnings, envelopes: HashMap::new(), drifts: HashMap::new() }
+	Log { spans, warnings, envelopes: HashMap::new(), drifts: HashMap::new(), ears: HashMap::new() }
 }
 
 /// The stretch of the recording a clip plays, as frames of the mix: frame `n` is the recording's moment
@@ -2794,7 +2913,7 @@ impl<'a> Voice<'a> {
 		}
 		let looped = play.looped && self.loop_end > self.loop_start;
 		let out = &mut block[(start - first) * 2..(end - first) * 2];
-		if let Some(envelope) = self.envelope.filter(|envelope| !envelope.is_empty() && play.spatial.is_some()) {
+		if let Some(envelope) = self.envelope.filter(|envelope| !envelope.is_empty() && (play.spatial.is_some() || play.ears)) {
 			match (self.source.channels == 1, looped) {
 				(true, false) => self.mix_spatial::<true, false>(out, start, clip, envelope),
 				(true, true) => self.mix_spatial::<true, true>(out, start, clip, envelope),
@@ -4854,6 +4973,8 @@ fn prepare(request: Request, cancel: &AtomicBool) -> Prepared {
 				if span.play.spatial.is_some() {
 					voice.envelope = log.envelopes.get(&span.voice).map(Vec::as_slice);
 					voice.drift = log.drifts.get(&span.voice).map(Vec::as_slice);
+				} else if span.play.ears {
+					voice.envelope = log.ears.get(&span.voice).map(|(mono, stereo)| if source.channels == 1 { mono.as_slice() } else { stereo.as_slice() });
 				}
 				if voice.from < voice.to {
 					heard.insert(span.voice);
