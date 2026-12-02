@@ -316,7 +316,7 @@ pub const FAR_STEPS: u32 = 6;
 /// dof_radius have it for the opaque scene (focus: FocusDistance, InFocusRadius, FarIntensity, NearIntensity): the
 /// client's share (min(L, 500) - (FocusDistance + InFocusRadius + 0.5)) / min(L, 500), squared, times FarIntensity.
 pub fn far_blur_share(focus: [f32; 4], distance: f32) -> f32 {
-	let reach = distance.min(500.0).max(1e-3);
+	let reach = distance.clamp(1e-3, 500.0);
 	let share = ((reach - (focus[0] + focus[1] + 0.5)) / reach).clamp(0.0, 1.0);
 	share * share * focus[2]
 }
