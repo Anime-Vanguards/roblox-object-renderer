@@ -35,8 +35,11 @@ pub use trails::Trail;
 
 /// Parts up to this Transparency draw as opaque ones, ambient occlusion included (ao-transparency:
 /// 0.005 and 0.01 as 0; 0.015 blends), and only those and Glass take Highlights
-/// (vfx-highlight-transparent: 0.01 highlighted, 0.015 not).
-pub const OPAQUE_TRANSPARENCY: f32 = 0.0125;
+/// (vfx-highlight-transparent: 0.01 highlighted, 0.015 not). Anything past it is transparent: in a Roblox
+/// 0.747 client a flat MeshPart whose vertex alpha fades from 255 in its middle to 0 at its rim is a solid
+/// disc at 0, 0.005 and 0.01 and a soft glow from 0.0101 up, Neon or Plastic, one- or two-sided; a texture
+/// at alpha 64 the same, and an untextured card blends with the wall behind it from 0.0101.
+pub const OPAQUE_TRANSPARENCY: f32 = 0.01;
 
 /// Where a part's Transparency cuts its shadows (docs/rendering.md "Shadows and Transparency"): below
 /// it the sun's and local lights' full shadow, from it up none, whatever the Material (the engine,

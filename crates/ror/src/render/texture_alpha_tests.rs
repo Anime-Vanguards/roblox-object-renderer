@@ -129,22 +129,7 @@ impl Drop for Kit {
 #[test]
 fn a_parts_own_texture_alpha_is_coverage_only_past_opaque_transparency() {
 	let kit = Kit::new("colour");
-	let size = 32u32;
-	let request = ViewRequest { width: size, height: size, camera: CameraSpec::LookAt { eye: [0.0, 0.0, -10.0], target: [0.0; 3], fov: 20.0 }, background: Background::Color([0.0; 3]), bloom: false, ..Default::default() };
-	let draw = |kind: Kind, texture: Option<&str>, transparency: f32| -> [f32; 3] {
-		let mut model = ModelBuilder::new("Model");
-		if let Some(texture) = texture {
-			kit.card(&mut model, kind, Some(texture), transparency, Affine3A::IDENTITY, false);
-		}
-		model.part(&PartSpec { name: "Wall".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, 3.0)), size: Vec3::new(20.0, 20.0, 1.0), color: [40, 150, 40], material: 272, cast_shadow: false, ..Default::default() });
-		let mut scene = crate::scene::extract::extract(&model.into_document());
-		let environment = &mut scene.environment;
-		(environment.brightness, environment.ambient, environment.outdoor_ambient) = (0.0, Vec3::splat(0.7), Vec3::ZERO);
-		(environment.environment_diffuse_scale, environment.environment_specular_scale, environment.global_shadows) = (0.0, 0.0, false);
-		let pixels = kit.render(&scene, &request);
-		let index = ((size / 2 * size + size / 2) * 3) as usize;
-		[pixels[index], pixels[index + 1], pixels[index + 2]]
-	};
+	let draw = |kind: Kind, texture: Option<&str>, transparency: f32| middle(&kit, texture.map(|texture| (kind, Some(texture), transparency)));
 	let same = |label: &str, got: [f32; 3], want: [f32; 3]| assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() <= 2.0), "{label}: {got:?}, expected {want:?}");
 	let wall = draw(Kind::MeshPart, None, 0.0);
 	let (zero, half, opaque) = (kit.map(0, 0), kit.map(128, 128), kit.map(255, 255));
@@ -160,6 +145,47 @@ fn a_parts_own_texture_alpha_is_coverage_only_past_opaque_transparency() {
 			same(&format!("{name}, alpha 0 at Transparency {transparency}"), draw(kind, Some(&zero), transparency), wall);
 		}
 		same(&format!("{name}, alpha 128 at Transparency 0.5"), draw(kind, Some(&half), 0.5), draw(kind, Some(&opaque), 0.75));
+	}
+}
+
+/// The middle pixel of a view of `card` (`Kit::card`'s kind, texture and Transparency, or none) before a green
+/// wall 3 studs behind it, under flat light.
+fn middle(kit: &Kit, card: Option<(Kind, Option<&str>, f32)>) -> [f32; 3] {
+	let size = 32u32;
+	let request = ViewRequest { width: size, height: size, camera: CameraSpec::LookAt { eye: [0.0, 0.0, -10.0], target: [0.0; 3], fov: 20.0 }, background: Background::Color([0.0; 3]), bloom: false, ..Default::default() };
+	let mut model = ModelBuilder::new("Model");
+	if let Some((kind, texture, transparency)) = card {
+		kit.card(&mut model, kind, texture, transparency, Affine3A::IDENTITY, false);
+	}
+	model.part(&PartSpec { name: "Wall".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, 3.0)), size: Vec3::new(20.0, 20.0, 1.0), color: [40, 150, 40], material: 272, cast_shadow: false, ..Default::default() });
+	let mut scene = crate::scene::extract::extract(&model.into_document());
+	let environment = &mut scene.environment;
+	(environment.brightness, environment.ambient, environment.outdoor_ambient) = (0.0, Vec3::splat(0.7), Vec3::ZERO);
+	(environment.environment_diffuse_scale, environment.environment_specular_scale, environment.global_shadows) = (0.0, 0.0, false);
+	let pixels = kit.render(&scene, &request);
+	let index = ((size / 2 * size + size / 2) * 3) as usize;
+	[pixels[index], pixels[index + 1], pixels[index + 2]]
+}
+
+/// A part is opaque up to Transparency 0.01 and transparent from just past it: a MeshPart's vertex alpha 0 and
+/// a texture's alpha 0 show the part at 0.01 and the wall behind it at 0.0101 and 0.011 (a Roblox 0.747 client:
+/// a flat Neon card whose vertex alpha fades out from its middle is a solid disc at 0.01 and a soft glow from
+/// 0.0101 up, Plastic and one-sided alike, and a texture at alpha 64 the same). ror drew both opaque up to
+/// 0.0125, so such a glow card at 0.011 was a solid disc.
+#[test]
+fn a_part_is_transparent_just_past_transparency_0_01() {
+	let kit = Kit::new("cut");
+	let same = |label: &str, got: [f32; 3], want: [f32; 3]| assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() <= 2.0), "{label}: {got:?}, expected {want:?}");
+	let wall = middle(&kit, None);
+	let zero = kit.map(0, 0);
+	let cases: [(&str, Kind, Option<&str>); 3] = [("vertex alpha 0", Kind::Clear, None), ("a MeshPart's texture at alpha 0", Kind::MeshPart, Some(&zero)), ("a SpecialMesh's texture at alpha 0", Kind::SpecialMesh, Some(&zero))];
+	for (name, kind, texture) in cases {
+		let solid = middle(&kit, Some((kind, texture, 0.0)));
+		assert!((solid[0] - wall[0]).abs() > 30.0, "{name}: the card drawn {solid:?} over the wall {wall:?}");
+		same(&format!("{name} at Transparency 0.01"), middle(&kit, Some((kind, texture, 0.01))), solid);
+		for transparency in [0.0101, 0.011, 0.012] {
+			same(&format!("{name} at Transparency {transparency}"), middle(&kit, Some((kind, texture, transparency))), wall);
+		}
 	}
 }
 
