@@ -35,9 +35,36 @@ fn plain(path: &Path) -> PathBuf {
 	crate::output::plain_path(path)
 }
 
-/// Resolves a candidate checkout directory or `.../cli/rur.mjs` path to its rur checkout root.
+/// A path as rur names itself by it (its cli/paths.mjs `ROOT`, the path Node loaded rur.mjs from: absolute,
+/// `..` taken out, then symbolic links resolved). rur's service has its ports from that name and answers
+/// `/health` with it ([`direct::ports`], `direct::owns`), so a checkout named any other way finds no
+/// service and every atlas goes through Node. Windows' absolute path ([`plain`]) has no `..` already;
+/// elsewhere `std::path::absolute` keeps it, and the checkout beside ror's is found through one
+/// (`<ror>/../roblox-ui-renderer`).
+fn named(path: &Path) -> PathBuf {
+	let path = plain(path);
+	#[cfg(not(windows))]
+	{
+		let mut direct = PathBuf::new();
+		for component in path.components() {
+			match component {
+				std::path::Component::CurDir => {}
+				std::path::Component::ParentDir => {
+					direct.pop();
+				}
+				other => direct.push(other),
+			}
+		}
+		std::fs::canonicalize(&direct).unwrap_or(direct)
+	}
+	#[cfg(windows)]
+	path
+}
+
+/// Resolves a candidate checkout directory or `.../cli/rur.mjs` path to its rur checkout root, named as
+/// rur names itself ([`named`]).
 fn checkout_root(path: &Path) -> Option<PathBuf> {
-	let candidate = plain(path);
+	let candidate = named(path);
 	if candidate.join("cli").join("rur.mjs").is_file() {
 		return Some(candidate);
 	}
@@ -1797,6 +1824,42 @@ mod tests {
 		assert_eq!(Slot::take().0, index, "a free slot is taken again");
 	}
 
+	/// A checkout is named as rur names itself however it was found: the one beside ror's is found through
+	/// `..`, and rur's service is looked for by the name (its ports, its `/health` answer), so with the `..`
+	/// kept no service was ever found off Windows and every atlas went through Node.
+	#[test]
+	fn a_located_checkout_is_named_as_rur_names_itself() {
+		let root = std::env::temp_dir().join(format!("ror-rur-named-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&root);
+		let checkout = root.join("workspace").join("roblox-object-renderer");
+		let rur = root.join("workspace").join("roblox-ui-renderer");
+		std::fs::create_dir_all(&checkout).unwrap();
+		std::fs::create_dir_all(rur.join("cli")).unwrap();
+		std::fs::write(rur.join("cli").join("rur.mjs"), "").unwrap();
+		// Node's name for it: off Windows the real path (the temporary folder is behind a symbolic link on macOS)
+		let name = if cfg!(windows) { plain(&rur) } else { rur.canonicalize().unwrap() };
+		let direct = |path: &Path| !path.components().any(|component| matches!(component, std::path::Component::ParentDir | std::path::Component::CurDir));
+
+		// beside ror's checkout
+		let beside = locate_with_diagnosed(None, None, Some(checkout.clone()), None, None).unwrap().unwrap();
+		assert!(direct(&beside), "{}", beside.display());
+		assert_eq!(beside, name);
+		// ROR_RUR and RUR_HOME given through `..` and `.`, as a directory or as cli/rur.mjs
+		let through = checkout.join("..").join(".").join("roblox-ui-renderer");
+		assert_eq!(locate_with_diagnosed(Some(through.clone().into_os_string()), None, None, None, None), Ok(Some(name.clone())));
+		assert_eq!(locate_with_diagnosed(None, Some(through.join("cli").join("rur.mjs").into_os_string()), None, None, None), Ok(Some(name.clone())));
+		// through a symbolic link, as Node resolves the path it loads rur.mjs from
+		#[cfg(unix)]
+		{
+			let link = root.join("link");
+			std::os::unix::fs::symlink(&rur, &link).unwrap();
+			assert_eq!(locate_with_diagnosed(Some(link.clone().into_os_string()), None, None, None, None), Ok(Some(name.clone())));
+			assert_eq!(locate_with_diagnosed(None, Some(link.join("cli").join("rur.mjs").into_os_string()), None, None, None), Ok(Some(name.clone())));
+		}
+
+		let _ = std::fs::remove_dir_all(&root);
+	}
+
 	#[test]
 	fn locate_checks_ror_rur_rur_home_sibling_and_path_in_order() {
 		let root = std::env::temp_dir().join(format!("ror-rur-locate-{}", std::process::id()));
@@ -1805,7 +1868,8 @@ mod tests {
 			let dir = root.join(name);
 			std::fs::create_dir_all(dir.join("cli")).unwrap();
 			std::fs::write(dir.join("cli").join("rur.mjs"), "").unwrap();
-			plain(&dir)
+			// (as rur names itself: the temporary folder is behind a symbolic link on macOS)
+			named(&dir)
 		};
 		let env_ror = make("from-ror-rur");
 		let env_home = make("from-rur-home");
