@@ -9731,8 +9731,10 @@ mod lighting_style_tests {
 		let _ = std::fs::remove_dir_all(&state);
 	}
 
-	/// A white cube on a white floor under Ambient alone, seen straight down. The light-grid
-	/// fixture's "contacts" in the engine (0.747): LightingStyle Soft darkens it by 0.874 of Realistic's darkening.
+	/// A white cube on a white floor under an amber Ambient alone, seen straight down. The light-grid fixture's
+	/// "contacts" in a 0.747 client (its scene target and final occlusion, 2026-12-02): LightingStyle Soft darkens each
+	/// channel by a share of Realistic's darkening that falls with the channel's light, 1 - 0.383 x^0.569 (x its light in
+	/// the scene target's units): red here 0.61, green 0.82, blue 0.92 (P11's single 0.874 for all).
 	#[test]
 	fn soft_lighting_style_darkens_contacts_less() {
 		let state = std::env::temp_dir().join(format!("ror-soft-occlusion-test-{}", std::process::id()));
@@ -9747,39 +9749,48 @@ mod lighting_style_tests {
 			}
 			let mut scene = crate::scene::extract::extract(&model.into_document());
 			let environment = &mut scene.environment;
-			(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale, environment.brightness) = (Vec3::splat(0.5), Vec3::ZERO, 0.0, 0.0, 0.0);
+			(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale, environment.brightness) = (Vec3::new(1.0, 0.5, 0.25), Vec3::ZERO, 0.0, 0.0, 0.0);
 			environment.global_shadows = false;
 			environment.lighting_style = if soft { crate::scene::environment::LIGHTING_STYLE_SOFT } else { 0 };
 			scene
 		};
 		// straight down over the cube: the floor round it and its top, as lit as the open floor but for the occlusion
 		let view = |linear_scale: f32| ViewRequest { width: 64, height: 64, camera: CameraSpec::LookAt { eye: [0.0, 12.0, -0.05], target: [0.0; 3], fov: 40.0 }, background: Background::Color([0.0, 0.0, 1.0]), bloom: false, linear_scale: Some(linear_scale), ..Default::default() };
-		// each pixel's radiance (green's): without the tone curve the image is the square root of the exposed radiance
-		// times the view's scale
-		let draw = |soft: bool, cube: bool, linear_scale: f32| -> Vec<f32> {
+		// each pixel's radiance, channel by channel: without the tone curve the image is the square root of the exposed
+		// radiance times the view's scale
+		let draw = |soft: bool, cube: bool, linear_scale: f32, channel: usize| -> Vec<f32> {
 			let (images, _) = renderer.render(&scene(soft, cube), &[view(linear_scale)]).unwrap();
-			images[0].rgba.chunks(4).map(|pixel| (pixel[1] as f32 / 255.0).powi(2)).collect()
+			images[0].rgba.chunks(4).map(|pixel| (pixel[channel] as f32 / 255.0).powi(2)).collect()
 		};
-		// read in radiance, the open floor near the top of the 8 bits: through the tone curve the darkening is 1 to 4
-		// levels of 255 and Soft's smaller share of it is lost in the rounding (a GPU read 0.82 of Realistic's, the
-		// software adapter 0.78, the two a level apart on a tenth of the pixels)
-		let floor = draw(false, false, 1.0).iter().sum::<f32>() / (64 * 64) as f32;
-		assert!(floor > 0.001 && floor < 1.0, "the open floor's radiance read unclipped ({floor})");
-		let linear_scale = 0.8 / floor;
-		let (open, realistic, soft) = (draw(false, false, linear_scale), draw(false, true, linear_scale), draw(true, true, linear_scale));
-		assert!(open.iter().all(|&open| (0.7..0.9).contains(&open)), "the open floor near the top of the range");
-		// over the pixels Realistic's occlusion darkens by 2 % or more
-		let (mut darkened, mut by_realistic, mut by_soft) = (0, 0.0, 0.0);
-		for ((open, realistic), soft) in open.iter().zip(&realistic).zip(&soft) {
-			if open - realistic > 0.02 * open {
-				darkened += 1;
-				by_realistic += open - realistic;
-				by_soft += open - soft;
+		// read in radiance, each channel's open floor near the top of the 8 bits (through the tone curve the darkening is a
+		// few levels of 255 and Soft's smaller share of it would be lost in the rounding)
+		let mut shares = [0.0f32; 3];
+		for (channel, share) in shares.iter_mut().enumerate() {
+			// first at a quarter of the scale (red's open floor is about 2)
+			let floor = draw(false, false, 0.25, channel).iter().sum::<f32>() / (64 * 64) as f32;
+			assert!(floor > 0.0002 && floor < 0.95, "channel {channel}: the open floor's radiance read unclipped ({floor})");
+			let linear_scale = 0.8 * 0.25 / floor;
+			let (open, realistic, soft) = (draw(false, false, linear_scale, channel), draw(false, true, linear_scale, channel), draw(true, true, linear_scale, channel));
+			assert!(open.iter().all(|&open| (0.7..0.9).contains(&open)), "channel {channel}: the open floor near the top of the range");
+			// over the pixels Realistic's occlusion darkens by 2 % or more
+			let (mut darkened, mut by_realistic, mut by_soft) = (0, 0.0, 0.0);
+			for ((open, realistic), soft) in open.iter().zip(&realistic).zip(&soft) {
+				if open - realistic > 0.02 * open {
+					darkened += 1;
+					by_realistic += open - realistic;
+					by_soft += open - soft;
+				}
 			}
+			assert!(darkened > 20, "channel {channel}: Realistic darkens the cube's foot ({darkened} pixels)");
+			*share = by_soft / by_realistic;
 		}
-		assert!(darkened > 20, "Realistic darkens the cube's foot ({darkened} pixels)");
-		let ratio = by_soft / by_realistic;
-		assert!((0.8..0.95).contains(&ratio), "Soft darkens it {ratio} as much");
+		// the floor's light per channel: Ambient² x 1.9815 over the scene target's 1.9375
+		let law = |light: f32| 1.0 - 0.383 * (light * 1.9815 / 1.9375).powf(0.569);
+		for (channel, ambient) in [1.0f32, 0.5, 0.25].into_iter().enumerate() {
+			let expected = law(ambient * ambient);
+			assert!((shares[channel] - expected).abs() < 0.05, "channel {channel}: Soft darkens it {} as much, the client {expected}", shares[channel]);
+		}
+		assert!(shares[0] < shares[1] && shares[1] < shares[2], "the brighter a channel the less Soft darkens it: {shares:?}");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}

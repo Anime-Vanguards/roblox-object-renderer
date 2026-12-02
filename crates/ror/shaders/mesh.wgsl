@@ -46,12 +46,17 @@ var<private> glass_mirror: vec3<f32>;
 // (the light-grid fixture's "sky": the engine's is the closed grid's grey, LIGHT_GRID_SKY_CLOSED's colour)
 const LIGHT_GRID_SPECULAR_FLOOR: f32 = 0.12;
 const LIGHT_GRID_SPECULAR_CLOSED: vec3<f32> = LIGHT_GRID_SKY_CLOSED * 1.4;
-// how much of Realistic's ambient occlusion LightingStyle Soft keeps (the light-grid fixture's "contacts" in the
-// engine, 0.747, a ball, a cube, a plate and a wall's foot on a floor under each style: the darkening's ratio in
-// radiance 0.874 under Ambient alone and OutdoorAmbient alone at every depth of it; the sky's light alone 0.88 / 0.80 /
-// 0.74 in red / green / blue under the default sky, green's taken)
-const SOFT_OCCLUSION: f32 = 0.874;
-const SOFT_SKY_OCCLUSION: f32 = 0.80;
+// How much of Realistic's ambient occlusion LightingStyle Soft keeps, channel by channel: 1 - SOFT_OCCLUSION_SCALE x^
+// SOFT_OCCLUSION_POWER of its darkening, x the channel's light the occlusion darkens (the flat ambient's and the sky's
+// together, unoccluded, exposed) in the client's scene-target units (SCENE_LIGHT). A 0.747 client's scene target and final
+// occlusion under each style (RenderDoc, 2026-12-02; the light-grid fixture's "contacts": Ambient, OutdoorAmbient, the
+// sky, Ambient with the sky, at EV -1, 0 and +1): one law of the channel's own light, its exposure counted, the terms'
+// sum when both light it, the surface's colour in it (a white part keeps less than a grey floor under one Ambient);
+// 0.47 of a scene-target step off a client's pixels held out, against 1.93 for P11's single 0.874 / 0.80.
+const SOFT_OCCLUSION_SCALE: f32 = 0.383;
+const SOFT_OCCLUSION_POWER: f32 = 0.569;
+// exposed radiance per unit of a client scene target's light (√(light / 4) in its 10 bits; mesh.wgsl EXPOSED_CAP / 4)
+const SCENE_LIGHT: f32 = 1.9375;
 
 @group(1) @binding(0) var color_map: texture_2d<f32>;
 @group(1) @binding(1) var normal_map: texture_2d<f32>;
@@ -1076,23 +1081,13 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	// Transparency 0 but takes none itself (ao-sees: a bar half a stud in front of a Glass tile leaves
 	// it at 1.01 of its unoccluded light where ror's halo dimmed it to 0.76)
 	var occlusion = 1.0;
-	var sky_occlusion = 1.0;
 	if (occluded && shading != SHADING_GLASS) {
 		// its square: the client's surfaces show the square of its occlusion (flat light at 8 to 145 studs,
 		// 0.2 % off where it darkens by a third)
 		occlusion = textureSampleLevel(ambient_occlusion, linear_sampler, input.clip.xy * frame.viewport.zw, 0.0).r;
 		occlusion *= occlusion;
-		sky_occlusion = occlusion;
-		// LightingStyle Soft (frame.counts.w bit 2) darkens by less: SOFT_OCCLUSION of Realistic's darkening of the flat
-		// ambient, SOFT_SKY_OCCLUSION of the sky's light
-		if ((frame.counts.w & 2u) != 0u) {
-			sky_occlusion = 1.0 - SOFT_SKY_OCCLUSION * (1.0 - occlusion);
-			occlusion = 1.0 - SOFT_OCCLUSION * (1.0 - occlusion);
-		}
 	}
-	// (in a ViewportFrame's world never less than frame.ambient.w in each channel, whatever the colour, as a Roblox client
-	// shows a frame's surfaces: render::environment::viewport_floor; 0 elsewhere)
-	color += max(surface.albedo * flat_ambient * occlusion, vec3<f32>(frame.ambient.w));
+	let flat_light = surface.albedo * flat_ambient;
 	// the sky specular keeps 0.12 of itself where the grid is closed; with GlobalShadows on the open grid
 	// leaves it what it leaves OutdoorAmbient (ibl-near: spheres of every kind from 3 and 150 studs read
 	// 0.989 of their sky specular with GlobalShadows on, with and without a Sky; 0.12 + 0.88 · 0.986 =
@@ -1129,7 +1124,17 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	if (sky_loss < 1.0) {
 		sky_kd = (1.0 - surface.metalness) * (vec3<f32>(1.0) - sky_specular * sky_fresnel * sky_loss);
 	}
-	let sky_diffuse = sky_kd * surface.albedo * sky_irradiance * (frame.environment.x * sky_occlusion);
+	// LightingStyle Soft (frame.counts.w bit 2) darkens each channel by less, the more light the occlusion darkens there
+	var occluded_by = vec3<f32>(occlusion);
+	if ((frame.counts.w & 2u) != 0u && occlusion < 1.0) {
+		let light = (flat_light + sky_kd * surface.albedo * sky_irradiance * frame.environment.x) * (frame.environment.z / SCENE_LIGHT);
+		let share = clamp(1.0 - SOFT_OCCLUSION_SCALE * pow(light, vec3<f32>(SOFT_OCCLUSION_POWER)), vec3<f32>(0.0), vec3<f32>(1.0));
+		occluded_by = 1.0 - share * (1.0 - occlusion);
+	}
+	// (in a ViewportFrame's world never less than frame.ambient.w in each channel, whatever the colour, as a Roblox client
+	// shows a frame's surfaces: render::environment::viewport_floor; 0 elsewhere)
+	color += max(flat_light * occluded_by, vec3<f32>(frame.ambient.w));
+	let sky_diffuse = sky_kd * surface.albedo * sky_irradiance * (frame.environment.x * occluded_by);
 	color += sky_diffuse;
 
 	let r = reflect(-v, n);
