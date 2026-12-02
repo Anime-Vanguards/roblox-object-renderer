@@ -65,6 +65,7 @@ Public builds render clouds using a generic volumetric shader (`shaders/clouds.w
 
 - **Bloom (`render::post`, `shaders/bloom.wgsl`):** Reproduces both the always-on baseline bloom and `BloomEffect` with the passes a client draws: half-size levels down and back up from the scene clamped at `7.75`, as many of them as the effect's `Size` and the picture's size give.
 - **Other post effects (`shaders/post.wgsl`):** `ColorCorrection`, `ColorGrading` (`TonemapperPreset`), `Blur`, `DepthOfField`, and `SunRays` attached under `Lighting` or `Camera`.
+- **`DepthOfField` (`render::post`, `fs_dof_*`):** Measured from the passes a Roblox client (0.747) draws. A pixel's blur goes by its distance from the camera: behind the field by `(min(L, 500) - (FocusDistance + InFocusRadius + 0.5)) / min(L, 500)`, a disc of that share squared times `FarIntensity` times 17.4 px at a 1116 px tall picture, drawn at half size; in front of it by `(min(FocusDistance - InFocusRadius, 200) + 0.5 - L) / L`, one disc of about 9 px (3.4 px at `NearIntensity` 0.25 or less) drawn at a quarter size, which also spreads over what lies around it. Each side is laid over the sharp picture by `saturate(1.5 · share)²`.
 
 ## GUIs
 

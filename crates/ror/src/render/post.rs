@@ -1,7 +1,8 @@
 //! Image-space post effects (shaders/post.wgsl, sun_rays.wgsl; notes/render.md "Post effects"):
-//! DepthOfFieldEffect blurs the scene's radiance before the bloom, BlurEffect the scene with its glow at a
-//! quarter of the picture's size, SunRaysEffect adds to it from a quarter of the resolution. The depth of field's
-//! blurs run on a level boxed down until their sigma is at most [`MAX_SIGMA`] texels and are read back bilinearly,
+//! DepthOfFieldEffect blurs the scene's radiance before the bloom (discs at a half and a quarter of the picture's
+//! size, as a Roblox client's passes draw them), BlurEffect the scene with its glow at a quarter of the picture's
+//! size, SunRaysEffect adds to it from a quarter of the resolution. The Gaussians of what blends under a depth of
+//! field run on a level boxed down until their sigma is at most [`MAX_SIGMA`] texels and are read back bilinearly,
 //! so no pass takes many taps a pixel however large the render (long passes can reset the driver).
 
 use bytemuck::{Pod, Zeroable};
@@ -22,10 +23,18 @@ const REFERENCE_HEIGHT: f32 = 1116.0;
 const BLUR_RADII: [(f32, u32); 4] = [(1.0, 2), (1.5, 4), (3.0, 6), (5.0, 10)];
 const BLUR_RADIUS_LARGEST: u32 = 14;
 
-/// DepthOfFieldEffect's largest blur and its middle level (sigma px at 1116 px; post-depth: the far
-/// checkers stop growing at 6.1-6.6 px).
-const DOF_SIGMA: f32 = 6.6;
-const DOF_MID_SIGMA: f32 = 3.0;
+/// DepthOfFieldEffect's largest disc: its radius in render pixels at 1116 px (the client's far disc reaches half its
+/// light 8.72 texels of its half-size level out at share 1 and FarIntensity 1, the radius going as share² ·
+/// FarIntensity: 5.43 / 6.59 / 7.89 / 8.23 / 8.43 texels at shares 0.80 / 0.88 / 0.96 / 0.98 / 0.99, 5.83 / 3.84 /
+/// 2.26 at 0.96 and FarIntensity 0.75 / 0.5 / 0.25).
+const DOF_RADIUS: f32 = 17.44;
+/// The Gaussian (texels of the field's level) its disc is smoothed by: the client's small blurs before and after it.
+const DOF_SMOOTHING: f32 = 1.0;
+/// The near disc's radius in texels of its level, whatever the share and the picture's size: of a quarter-size level
+/// for a NearIntensity over 0.25 (the client's isolated dots reach half their light 8.3-9.9 px out at NearIntensity
+/// 0.5 and 1 alike, at shares 0 to 1, at 1644 x 1116 and at 2466 x 1674 alike), of a half-size one for 0.25 (3.2-3.5
+/// px). The far disc grows with the picture (15.8 px at 1116 px, 23.7 at 1674).
+const DOF_NEAR_RADIUS: [f32; 2] = [2.25, 1.7];
 
 /// SunRaysEffect in open sky: what it adds per unit Intensity by the angle from the sun
 /// ([`SUN_RAYS_ANGLES`] degrees), relative to Spread 1 at 6 degrees, per Spread (post-sunrays-sky,
@@ -98,8 +107,10 @@ pub struct SunRaysUniform {
 enum Pass {
 	Down,
 	Blur,
-	Radiance,
-	Dof,
+	/// DepthOfFieldEffect: the scene at its level with each texel's share, the disc, and back over the sharp scene
+	DofDown,
+	DofBokeh,
+	DofResolve,
 	/// A premultiplied layer (the level binding) over the source
 	Over,
 	/// BlurEffect: the scene at a quarter of its size, and back with the blurred level laid over it
@@ -118,7 +129,7 @@ pub struct PostPipelines {
 	/// pass of its is made
 	modules: [std::sync::OnceLock<wgpu::ShaderModule>; 2],
 	/// Each [`Pass`]'s pipeline, made the first time an effect draws with it
-	pipelines: [std::sync::OnceLock<wgpu::RenderPipeline>; 8],
+	pipelines: [std::sync::OnceLock<wgpu::RenderPipeline>; 9],
 	sampler: wgpu::Sampler,
 }
 
@@ -176,8 +187,9 @@ impl PostPipelines {
 			let entry = match pass {
 				Pass::Down => "fs_post_down",
 				Pass::Blur => "fs_post_blur",
-				Pass::Radiance => "fs_post_radiance",
-				Pass::Dof => "fs_post_dof",
+				Pass::DofDown => "fs_dof_down",
+				Pass::DofBokeh => "fs_dof_bokeh",
+				Pass::DofResolve => "fs_dof_resolve",
 				Pass::Over => "fs_post_over",
 				Pass::BlurDown => "fs_post_blur_down",
 				Pass::BlurOut => "fs_post_blur_out",
@@ -300,12 +312,13 @@ pub fn blur(effects: &[PostEffect], (width, height): (u32, u32)) -> Option<Blur>
 /// The steps what blends takes its far blur in (render::mod: one layer each that a frame uses).
 pub const FAR_STEPS: u32 = 6;
 
-/// The far blur at a view depth as a share of the largest, as post.wgsl's dof_sigmas has it for the
-/// opaque scene (focus: FocusDistance, InFocusRadius, FarIntensity, NearIntensity).
-pub fn far_blur_share(focus: [f32; 4], depth: f32) -> f32 {
-	let c = ((depth - (focus[0] + focus[1])) / depth.max(1e-3)).clamp(0.0, 1.0);
-	let t = ((c - 0.08) / 0.92).clamp(0.0, 1.0);
-	t * t * (3.0 - 2.0 * t) * focus[2].sqrt()
+/// The far blur at a distance from the camera as a share of the largest disc, as post.wgsl's dof_share and
+/// dof_radius have it for the opaque scene (focus: FocusDistance, InFocusRadius, FarIntensity, NearIntensity): the
+/// client's share (min(L, 500) - (FocusDistance + InFocusRadius + 0.5)) / min(L, 500), squared, times FarIntensity.
+pub fn far_blur_share(focus: [f32; 4], distance: f32) -> f32 {
+	let reach = distance.min(500.0).max(1e-3);
+	let share = ((reach - (focus[0] + focus[1] + 0.5)) / reach).clamp(0.0, 1.0);
+	share * share * focus[2]
 }
 
 /// The scene's DepthOfFieldEffect (the first one).
@@ -423,62 +436,79 @@ impl<'a> PostPasses<'a> {
 		output
 	}
 
-	/// The field alone: the scene target `color` (premultiplied √x, `size` render pixels) blurred by its
-	/// `depth`, into a new target of the same kind; returns its index.
+	/// One side of the field (behind it, or before it with `near`) on the scene target `color` (premultiplied √x,
+	/// `size` render pixels) by its `depth`, as the client draws it: the scene at a half of its size (a quarter for a
+	/// NearIntensity over 0.25) with each texel's largest share, the disc, a Gaussian of a texel, and the level over
+	/// the sharp scene by saturate(1.5 share)² of each pixel's own share; into a new target of the same kind, its
+	/// index.
 	#[allow(clippy::too_many_arguments)]
-	fn field(&mut self, lease: &Lease, color: &wgpu::TextureView, depth: &wgpu::TextureView, size: (u32, u32), focus: [f32; 4], near_plane: f32, filler: &wgpu::TextureView) -> usize {
-		let scale = size.1 as f32 / REFERENCE_HEIGHT;
-		let factor = (scale.floor() as u32).clamp(1, 8);
-		let working = (size.0.div_ceil(factor), size.1.div_ceil(factor));
-		let lens = [near_plane, DOF_SIGMA * scale, DOF_MID_SIGMA * scale, DOF_SIGMA * scale];
-		// the layers: each pixel's membership of the middle, widest and near layer with its radiance (the
-		// middle one's plain, the others' times the membership)
-		let layer = |which: f32| PostUniform { blur: [0.0, 0.0, 0.0, which], focus, lens, texels: [0.0, 0.0, factor as f32, 0.0] };
-		let mut layers = Vec::new();
-		for (which, label) in [(0.0, "dof middle"), (1.0, "dof widest"), (2.0, "dof near")] {
-			let target = self.target(lease, label, working, HDR_FORMAT);
-			self.pass(lease, self.pipelines.pipeline(Pass::Radiance), color, layer(which), filler, filler, depth, target);
-			layers.push(self.views[target].clone());
+	fn field(&mut self, lease: &Lease, color: &wgpu::TextureView, depth: &wgpu::TextureView, size: (u32, u32), focus: [f32; 4], lens: [f32; 3], near: bool, filler: &wgpu::TextureView) -> usize {
+		let intensity = if near { focus[3] } else { focus[2] };
+		// the level's texel and the disc's radius in its texels (the far one's at share 1); under NearIntensity 0.25
+		// the near disc is taken to shrink with it (not measured)
+		let (factor, largest, radius): (u32, f32, f32) = match (near, intensity > 0.25) {
+			(false, _) => {
+				let largest = DOF_RADIUS * size.1 as f32 / REFERENCE_HEIGHT / 2.0;
+				(2, largest, largest * intensity)
+			}
+			(true, true) => (4, DOF_NEAR_RADIUS[0], DOF_NEAR_RADIUS[0]),
+			(true, false) => (2, DOF_NEAR_RADIUS[1] * intensity / 0.25, DOF_NEAR_RADIUS[1] * intensity / 0.25),
+		};
+		let level = (size.0.div_ceil(factor), size.1.div_ceil(factor));
+		// rings at most 1.5 texels apart
+		let rings = (radius / 1.5).ceil().clamp(1.0, 16.0);
+		let uniform = PostUniform { blur: [near as u32 as f32, intensity, rings, 0.0], focus, lens: [lens[0], lens[1], lens[2], largest], texels: [factor as f32, 0.0, 0.0, 0.0] };
+		let down = self.target(lease, "dof level", level, HDR_FORMAT);
+		self.pass(lease, self.pipelines.pipeline(Pass::DofDown), color, uniform, filler, filler, depth, down);
+		let down = self.views[down].clone();
+		let mut level_index = self.target(lease, "dof disc", level, HDR_FORMAT);
+		self.pass(lease, self.pipelines.pipeline(Pass::DofBokeh), &down, uniform, &down, filler, depth, level_index);
+		for direction in [0.0, 1.0] {
+			let target = self.target(lease, "dof disc", level, HDR_FORMAT);
+			let input = self.views[level_index].clone();
+			self.pass(lease, self.pipelines.pipeline(Pass::Blur), &input, PostUniform { blur: [DOF_SMOOTHING, direction, 3.0, 0.0], ..Default::default() }, filler, filler, depth, target);
+			level_index = target;
 		}
-		let (mid, mid_texels) = self.gaussian(lease, &layers[0], working, DOF_MID_SIGMA * scale / factor as f32, filler, depth, "dof level");
-		let (wide, wide_texels) = self.gaussian(lease, &layers[1], working, DOF_SIGMA * scale / factor as f32, filler, depth, "dof level");
-		let (near, near_texels) = self.gaussian(lease, &layers[2], working, DOF_SIGMA * scale / factor as f32, filler, depth, "dof level");
+		let blurred = self.views[level_index].clone();
 		let output = self.target(lease, "dof", size, HDR_FORMAT);
-		let uniform = PostUniform { focus, lens, texels: [mid_texels * factor as f32, wide_texels * factor as f32, 0.0, near_texels * factor as f32], ..Default::default() };
-		let (mid, wide, near) = (self.views[mid].clone(), self.views[wide].clone(), self.views[near].clone());
-		self.pass_near(lease, self.pipelines.pipeline(Pass::Dof), color, uniform, [&mid, &wide, &near], depth, output);
+		self.pass(lease, self.pipelines.pipeline(Pass::DofResolve), color, uniform, &blurred, filler, depth, output);
 		output
 	}
 
-	/// DepthOfFieldEffect on `color` (the scene's premultiplied √x, opaque) by the opaque scene's
-	/// `depth`, into a new target of the same kind; `late` (what blends: layers of the same kind over
-	/// transparent black, each with its far blur as a share of the largest, farthest first) is blurred
-	/// by that share and laid over the field's far image in turn, the field's near blur taken after over
-	/// all of it; returns its index.
+	/// DepthOfFieldEffect on `color` (the scene's premultiplied √x, opaque) by the opaque scene's `depth` seen from
+	/// `camera`, into a new target of the same kind: the far side, then `late` (what blends: layers of the same kind
+	/// over transparent black, each with its far blur as a share of the largest disc, farthest first) blurred by
+	/// that share and laid over it in turn, then the near side over all of it; returns its index.
 	#[allow(clippy::too_many_arguments)]
-	pub fn depth_of_field(&mut self, lease: &Lease, color: &wgpu::TextureView, depth: &wgpu::TextureView, size: (u32, u32), focus: [f32; 4], near_plane: f32, filler: &wgpu::TextureView, late: &[(f32, &wgpu::TextureView)]) -> usize {
-		if late.is_empty() {
-			return self.field(lease, color, depth, size, focus, near_plane, filler);
-		}
+	pub fn depth_of_field(&mut self, lease: &Lease, color: &wgpu::TextureView, depth: &wgpu::TextureView, size: (u32, u32), focus: [f32; 4], camera: &super::camera::Camera, filler: &wgpu::TextureView, late: &[(f32, &wgpu::TextureView)]) -> usize {
+		let lens = [camera.near, (camera.fov.to_radians() * 0.5).tan(), size.0 as f32 / size.1.max(1) as f32];
 		let scale = size.1 as f32 / REFERENCE_HEIGHT;
-		let mut current = self.field(lease, color, depth, size, [focus[0], focus[1], focus[2], 0.0], near_plane, filler);
+		let mut current = None;
+		if focus[2] > 0.0 {
+			current = Some(self.field(lease, color, depth, size, focus, lens, false, filler));
+		}
 		for (share, layer) in late {
 			let (level, texels) = if *share > 0.0 {
-				let (index, texels) = self.gaussian(lease, layer, size, share * DOF_SIGMA * scale, filler, depth, "late level");
+				// a disc of a radius has a Gaussian's spread of half of it
+				let (index, texels) = self.gaussian(lease, layer, size, share * DOF_RADIUS * 0.5 * scale, filler, depth, "late level");
 				(self.views[index].clone(), texels)
 			} else {
 				((*layer).clone(), 1.0)
 			};
-			let below = self.views[current].clone();
+			let below = current.map_or_else(|| color.clone(), |index| self.views[index].clone());
 			let over = self.target(lease, "dof and what blends", size, HDR_FORMAT);
 			self.pass(lease, self.pipelines.pipeline(Pass::Over), &below, PostUniform { texels: [texels, 0.0, 0.0, 0.0], ..Default::default() }, &level, filler, depth, over);
-			current = over;
+			current = Some(over);
 		}
-		if focus[3] > 0.0 {
-			let combined = self.views[current].clone();
-			current = self.field(lease, &combined, depth, size, [focus[0], focus[1], 0.0, focus[3]], near_plane, filler);
+		if focus[3] > 0.0 && focus[0] - focus[1] > -0.5 {
+			let below = current.map_or_else(|| color.clone(), |index| self.views[index].clone());
+			current = Some(self.field(lease, &below, depth, size, focus, lens, true, filler));
 		}
-		current
+		current.unwrap_or_else(|| {
+			// nothing to blur (both intensities 0, or the near edge behind the camera): the scene as it is
+			self.views.push(color.clone());
+			self.views.len() - 1
+		})
 	}
 
 	/// SunRaysEffect: what the rays add to the scene's radiance, at a quarter of the view's `size`
@@ -543,7 +573,9 @@ mod tests {
 		assert_eq!(super::far_blur_share(cutscene, 100.0), 0.0, "in focus");
 		assert!(super::far_blur_share(cutscene, 160.0) < 0.15, "just past the field's far edge");
 		let default = [0.05, 10.0, 0.75, 0.75];
-		assert!((super::far_blur_share(default, 1e6) - 0.75f32.sqrt()).abs() < 1e-3, "the largest, times √FarIntensity");
+		// distances past 500 studs blur as 500 does: ((500 - 10.55) / 500)² · 0.75
+		assert!((super::far_blur_share(default, 1e6) - 0.7187).abs() < 1e-3, "the share at 500 studs, squared, times FarIntensity");
+		assert_eq!(super::far_blur_share(default, 1e6), super::far_blur_share(default, 500.0));
 		assert!(super::far_blur_share(default, 50.0) > super::far_blur_share(default, 20.0));
 	}
 

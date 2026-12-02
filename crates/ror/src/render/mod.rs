@@ -7246,7 +7246,7 @@ impl Renderer {
 						Blended::Particles(draw) | Blended::Legacy(draw) => draw.center,
 						Blended::Gui(draw) => draw.center,
 					};
-					(post::far_blur_share(focus, camera.depth(center)) * post::FAR_STEPS as f32).round() as u8
+					(post::far_blur_share(focus, (center - camera.eye).length()) * post::FAR_STEPS as f32).round() as u8
 				}).collect()
 			}
 			_ => Vec::new(),
@@ -7274,7 +7274,7 @@ impl Renderer {
 		let scene_view = match (depth_of_field, &scene_depth) {
 			(Some(focus), Some(scene_depth)) => {
 				let late: Vec<(f32, &wgpu::TextureView)> = late_layers.iter().map(|(step, _, layer)| (*step as f32 / post::FAR_STEPS as f32, layer)).collect();
-				let index = dof_passes.depth_of_field(lease, &lit_view, scene_depth, (render_width, render_height), focus, camera.near, &self.defaults.no_bloom, &late);
+				let index = dof_passes.depth_of_field(lease, &lit_view, scene_depth, (render_width, render_height), focus, &camera, &self.defaults.no_bloom, &late);
 				dof_passes.view(index).clone()
 			}
 			_ => lit_view.clone(),

@@ -136,3 +136,56 @@ fn depth_of_field_layers_draw_what_each_step_holds() {
 		assert_eq!(super::layer_draws(&far_steps, count, &steps), looked, "round {round}");
 	}
 }
+
+/// DepthOfFieldEffect as a Roblox client draws it (0.747, its passes' targets; fixtures/post-effects.luau "sweep"):
+/// behind the field a disc of 17.4 px · share² · FarIntensity at 1116 px, the share by the distance from the camera
+/// held at 500 studs (a 3 px dot 400 studs out under FarIntensity 1 reaches half its light 15.8 px out, under 0.25
+/// 4.5 px); before it the share's edge stops 200 studs out, so a near-only field focused at 300 leaves a square 250
+/// studs out sharp and blurs one 60 studs out over its fixed disc (the client's edge ramps ~20 px).
+#[test]
+fn depth_of_field_blurs_by_distance_and_holds_its_edges_as_the_client_does() {
+	let post = Post::new();
+	let focal = 558.0 / 25f32.to_radians().tan();
+	// a white square `pixels` wide at `depth` studs on the view's axis, before a black backdrop 3,000 studs out
+	let draw = |depth: f32, pixels: f32, effects: Vec<PostEffect>| {
+		let mut model = ModelBuilder::new("Field");
+		model.part(&PartSpec { name: "Backdrop".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, 3000.0)), size: Vec3::new(2000.0, 2000.0, 1.0), color: [0; 3], material: 288, cast_shadow: false, ..Default::default() });
+		let side = pixels * depth / focal;
+		model.part(&PartSpec { name: "Square".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, depth)), size: Vec3::new(side, side, 0.001 * depth), color: [255; 3], material: 272, cast_shadow: false, ..Default::default() });
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		scene.environment = Environment { effects, fog_end: 1e9, ..flat(1.0) };
+		post.draw(&scene, CameraSpec::LookAt { eye: [0.0, 0.0, 0.0], target: [0.0, 0.0, 10.0], fov: 50.0 }).0
+	};
+	let field = |far: f32, focus: f32, radius: f32, near: f32| vec![PostEffect::DepthOfField { far_intensity: far, focus_distance: focus, in_focus_radius: radius, near_intensity: near }];
+	let (middle_x, middle_y) = (WIDTH / 2, HEIGHT / 2);
+	// a 3 px dot's radius (px) where its light round it falls under half of its middle's, over the backdrop's own
+	// light (the default sky's haze that far out)
+	let reach = |depth: f32, effects: Vec<PostEffect>| {
+		let image = draw(depth, 3.0, effects);
+		let ring = |r: usize| (0..64).map(|k| {
+			let angle = k as f32 / 64.0 * std::f32::consts::TAU;
+			let (x, y) = (middle_x as f32 + angle.cos() * r as f32, middle_y as f32 + angle.sin() * r as f32);
+			image[y as usize * WIDTH + x as usize]
+		}).sum::<f32>() / 64.0;
+		let backdrop = ring(60);
+		let peak = ring(0).max(ring(1)) - backdrop;
+		(0..40).find(|&r| ring(r) - backdrop < 0.5 * peak).unwrap_or(40)
+	};
+	let wide = reach(400.0, field(1.0, 20.0, 0.0, 0.0));
+	assert!((14..=17).contains(&wide), "FarIntensity 1, 400 studs: half the light {wide} px out, the client 15.8");
+	let narrow = reach(400.0, field(0.25, 20.0, 0.0, 0.0));
+	assert!((3..=6).contains(&narrow), "FarIntensity 0.25, 400 studs: {narrow} px, the client 4.5");
+	// past 500 studs the share holds
+	assert_eq!(reach(900.0, field(1.0, 20.0, 0.0, 0.0)), reach(2000.0, field(1.0, 20.0, 0.0, 0.0)));
+	// a 48 px square's edge on the middle row: the pixels between a tenth and nine tenths of its light
+	let ramp = |depth: f32, effects: Vec<PostEffect>| {
+		let image = draw(depth, 48.0, effects);
+		let row = &image[middle_y * WIDTH..(middle_y + 1) * WIDTH];
+		let (inside, outside) = (row[middle_x], row[middle_x + 80]);
+		row[middle_x..middle_x + 80].iter().filter(|&&value| value < inside - 0.1 * (inside - outside) && value > outside + 0.1 * (inside - outside)).count()
+	};
+	let sharp = ramp(250.0, Vec::new());
+	assert_eq!(ramp(250.0, field(0.0, 300.0, 10.0, 1.0)), sharp, "a near-only field focused at 300 leaves 250 studs sharp");
+	let near = ramp(60.0, field(0.0, 300.0, 10.0, 1.0));
+	assert!(near >= sharp + 8, "and blurs 60 studs: an edge ramp of {near} px against {sharp}");
+}
