@@ -668,6 +668,57 @@ mod tests {
 	use super::super::camera::CameraSpec;
 	use super::super::{Renderer, ViewRequest};
 
+	/// The light-grid fixture's "contacts" (fixtures/light-grid.luau) seen straight down from 30 studs through 50 degrees
+	/// under Ambient alone, as a strip 160 pixels wide and a client's 1,116 tall, so that its rows are the client's: the
+	/// occlusion down the middle across the wall's foot, where the wall is seen almost edge on and the normals made from
+	/// the depth lie between the wall's and the floor's. A 0.747 client's own final occlusion there (its compute pass's
+	/// result, RenderDoc, 2026-12-02, two sessions alike); ror read 4-10 of 255 over it on the crease's darkest rows with
+	/// the faces' own normals.
+	#[test]
+	fn a_crease_takes_the_normals_its_depth_makes() {
+		const CLIENT: [(usize, f32); 17] = [
+			(230, 233.0), (231, 229.0), (232, 224.0), (233, 217.0), (234, 209.0), (235, 201.0), (236, 190.0), (237, 191.0), (238, 177.0),
+			(239, 174.0), (240, 176.0), (241, 180.0), (242, 185.0), (243, 190.0), (244, 195.0), (245, 199.0), (246, 204.0),
+		];
+		let state = std::env::temp_dir().join(format!("ror-ao-crease-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let mut model = crate::scene::build::ModelBuilder::new("Contacts");
+		let grey = [200; 3];
+		let part = |name: &str, at: Vec3, size: Vec3, color: [u8; 3], shape: Option<u32>| crate::scene::build::PartSpec { name: name.into(), cframe: Affine3A::from_translation(at), size, color, shape, ..Default::default() };
+		model.part(&part("Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(60.0, 1.0, 60.0), grey, None));
+		model.part(&part("Wall", Vec3::new(0.0, 4.0, 10.5), Vec3::new(30.0, 8.0, 1.0), grey, None));
+		model.part(&part("Ball", Vec3::new(-8.0, 2.0, 0.0), Vec3::splat(4.0), [255; 3], Some(0)));
+		model.part(&part("Cube", Vec3::new(0.0, 2.0, 0.0), Vec3::splat(4.0), [255; 3], None));
+		model.part(&part("Plate", Vec3::new(8.0, 3.0, 0.0), Vec3::new(6.0, 0.5, 6.0), [255; 3], None));
+		model.part(&part("Pole", Vec3::new(0.0, 4.0, 6.0), Vec3::new(1.0, 8.0, 1.0), [255; 3], None));
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		let environment = &mut scene.environment;
+		(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale, environment.brightness) = (Vec3::splat(0.5), Vec3::ZERO, 0.0, 0.0, 0.0);
+		environment.global_shadows = false;
+		let (width, height) = (160usize, 1116usize);
+		let draw = |linear_scale: f32| -> Vec<f32> {
+			let request = ViewRequest { width: width as u32, height: height as u32, camera: CameraSpec::LookAt { eye: [0.0, 30.0, 1.95], target: [0.0, 0.0, 2.0], fov: 50.0 }, bloom: false, linear_scale: Some(linear_scale), ..Default::default() };
+			let (images, _) = renderer.render(&scene, std::slice::from_ref(&request)).unwrap();
+			// the middle column's red: the square root of the exposed radiance times the scale
+			(0..height).map(|y| images[0].rgba[(y * width + width / 2) * 4] as f32).collect()
+		};
+		// the open floor near the top of the 8 bits (its rows at the bottom of the strip, 12 studs from every part)
+		let open = draw(1.0)[1100];
+		assert!(open > 1.0, "the open floor reads ({open})");
+		let column = draw((240.0 / open).powi(2));
+		let floor = column[1100];
+		assert!((235.0..=245.0).contains(&floor), "the open floor near the top of the range ({floor})");
+		// the occlusion: its square takes the flat ambient, so a pixel's square root of radiance over the open floor's
+		let worst = CLIENT.iter().map(|&(row, client)| (column[row] / floor * 255.0 - client).abs()).fold(0.0f32, f32::max);
+		let rows: Vec<_> = CLIENT.iter().map(|&(row, client)| format!("{row}: {:.0} (client {client})", column[row] / floor * 255.0)).collect();
+		assert!(worst <= 3.0, "the occlusion across the wall's foot is a client's within 3 of 255 (worst {worst}): {rows:?}");
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
 	/// A clip's kept occlusion is its frames drawn whole, as those of an adapter that keeps none.
 	#[test]
 	fn a_clip_s_kept_occlusion_is_its_frames_drawn_whole() {

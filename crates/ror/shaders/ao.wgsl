@@ -63,7 +63,12 @@ fn linear_depth(depth: f32) -> f32 {
 }
 
 // The half-resolution depth and normal: the farthest of the 2 x 2 pixels a pixel down and right of the
-// half-resolution pixel's own, with its normal
+// half-resolution pixel's own, and the normal made from the depth there, as a client makes it ("Gen Normals"): along
+// each axis the difference to the next pixel or from the one before, whichever changes less in depth, so that at a
+// crease the two axes may each keep to another face and the normal lies between the faces' (95 % of a client's
+// half-resolution normals on the occlusion-contacts shelves, 94 % on the lattice's near views). Where both neighbours
+// along an axis lie across a step (more than SLIVER_STEP of the depth: a sliver a pixel wide, such as a wall seen
+// through a gap) a client's normal is not that rule's; ror keeps the face's own there.
 struct AoHalf {
 	@location(0) depth: vec4<f32>,
 	@location(1) normal: vec4<f32>,
@@ -92,8 +97,40 @@ fn fs_ao_half(input: FullscreenOutput) -> AoHalf {
 	if (farthest > 0.0) {
 		output.depth.x = half_float(max(device_depth(ao.forward.w / farthest), 0.0));
 		output.normal = textureLoad(normals, chosen, 0);
+		let size = vec2<f32>(textureDimensions(depths));
+		let p = surface_point(chosen, size).xyz;
+		let across = one_side(p, surface_point(min(chosen + vec2<i32>(1, 0), last), size), surface_point(max(chosen - vec2<i32>(1, 0), vec2<i32>(0)), size));
+		let up = one_side(p, surface_point(max(chosen - vec2<i32>(0, 1), vec2<i32>(0)), size), surface_point(min(chosen + vec2<i32>(0, 1), last), size));
+		let n = cross(across, up);
+		let limit = SLIVER_STEP * dot(p, ao.forward.xyz);
+		if (dot(n, n) > 0.0 && abs(dot(across, ao.forward.xyz)) < limit && abs(dot(up, ao.forward.xyz)) < limit) {
+			output.normal = vec4<f32>(normalize(n), 1.0);
+		}
 	}
 	return output;
+}
+
+const SLIVER_STEP: f32 = 0.02;
+
+// a full-resolution pixel's surface point from the camera (w 0: no surface)
+fn surface_point(q: vec2<i32>, size: vec2<f32>) -> vec4<f32> {
+	let d = textureLoad(depths, q, 0).x;
+	if (d <= 0.0) {
+		return vec4<f32>(0.0);
+	}
+	return vec4<f32>(ray(vec2<f32>(q) + 0.5, size) * (ao.forward.w / d), 1.0);
+}
+
+// the difference from `p` to the next pixel's point along an axis (`after`) or from the one before's (`before`),
+// whichever changes less in depth (a missing one: the other; neither: none)
+fn one_side(p: vec3<f32>, after: vec4<f32>, before: vec4<f32>) -> vec3<f32> {
+	if (after.w == 0.0 && before.w == 0.0) {
+		return vec3<f32>(0.0);
+	}
+	if (before.w == 0.0 || (after.w != 0.0 && abs(dot(after.xyz - p, ao.forward.xyz)) < abs(dot(p - before.xyz, ao.forward.xyz)))) {
+		return after.xyz - p;
+	}
+	return p - before.xyz;
 }
 
 const PHASES: i32 = 8;
