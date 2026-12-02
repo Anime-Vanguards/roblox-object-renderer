@@ -6,7 +6,8 @@
 //! transmission, 1 above everything and outside the grid; it stores 1 - (1 - L)^4. A part fills a
 //! voxel by the share of the voxel's horizontal cross-section it covers inside the voxel's layer
 //! (any thickness) for blocks, by volume for balls, cylinders and wedges, times 1 - Transparency; an
-//! upright sheet by the share of the voxel's side it covers (`Filler::sheet_share`); a SpecialMesh as
+//! upright sheet by the share of the voxel's side it covers (`Filler::sheet_share`), a leaning one by the larger of that and
+//! the share of the cross-section it covers seen from above, by area ([`Slant`]); a SpecialMesh as
 //! the shape it draws in its mesh's box. Parts side by side add up (their union, kept per stud of the
 //! cross-section). MeshParts, FileMesh SpecialMeshes, unions and parts without CastShadow do not count.
 //! Surfaces read it trilinearly between voxel centres 6 studs along their normal (shaders/mesh.wgsl).
@@ -148,20 +149,213 @@ struct Filler {
 	/// A box whose axes lie along the world's: its world box is exact.
 	aligned: bool,
 	/// A box standing as an upright sheet: thinner than a voxel across one horizontal axis and taller than it is
-	/// thick (its height's world span, its middle line's ends in X and Z).
+	/// thick (its height's world span, its middle line's ends in X and Z); or leaning off upright ([`Filler::leaning`]).
 	sheet: Option<Sheet>,
+	/// A sheet leaning off upright seen from above.
+	slant: Option<Slant>,
 	/// How deep inside a voxel's layer a block counts in full: 0 at any depth (the sky's and the sun's grid), else
 	/// that share of its depth there (a shadowed local light's voxels: [`LocalFillers`]).
 	depth: f32,
 }
 
-/// An upright sheet as the grid sees it ([`Filler::sheet_share`]).
+/// An upright or leaning sheet as the grid sees it ([`Filler::sheet_share`]).
 #[derive(Clone, Copy)]
 struct Sheet {
 	bottom: f32,
 	top: f32,
 	from: [f32; 2],
 	to: [f32; 2],
+	/// A leaning sheet's middle line moves this far along X and Z per stud of height from `middle` (0 upright).
+	lean: [f32; 2],
+	middle: f32,
+}
+
+/// A sheet leaning off upright seen from above ([`Filler::cells`]): its level axis and the level direction it leans along
+/// (unit, in X and Z), and its section across the level axis (a rectangle leaning `sin` / `cos` off upright). It covers
+/// each stud cell of a voxel by the area its footprint within the voxel's layer covers (any depth counting in full, as a
+/// block's), not by the vertical lines through the cells' middles a turned block takes: the light-grid fixture's "slant"
+/// in a Roblox client (0.747, 2026-12-02), rows of sheets 4 x 24 through the layer from 8 to 12, one in the middle of each
+/// column of voxels, leaning 45, 60 and 75 degrees leave the floor at 159, 117 and 45 of 255 when 0.05 thick and 142, 81
+/// and 0 when 0.5 thick: voxels filled by (4 sin + t cos) / 4 (0.72, 0.87 and 0.97; 0.80, 0.93 and 1), each within 2.5
+/// of 255; the cells' middles closed them all or left them open. The sun takes the same fill (its "row" views from far
+/// above: the floors under and past the rows).
+#[derive(Clone, Copy)]
+struct Slant {
+	middle: Vec3A,
+	along: [f32; 2],
+	across: [f32; 2],
+	half_along: f32,
+	half_up: f32,
+	half_thick: f32,
+	sin: f32,
+	cos: f32,
+}
+
+impl Slant {
+	fn new(rotation: Mat3A, size: Vec3, center: Vec3A) -> Option<Self> {
+		let along = (0..3).find(|&axis| rotation.col(axis).y.abs() < 1e-4)?;
+		let (a, b) = ((along + 1) % 3, (along + 2) % 3);
+		let (thick, up) = if size[a] <= size[b] { (a, b) } else { (b, a) };
+		let rise = rotation.col(up) * rotation.col(up).y.signum();
+		let sin = rise.x.hypot(rise.z);
+		let level = rotation.col(along);
+		let length = level.x.hypot(level.z);
+		(sin > 1e-6 && length > 1e-6).then(|| Slant {
+			middle: center,
+			along: [level.x / length, level.z / length],
+			across: [rise.x / sin, rise.z / sin],
+			half_along: size[along] * 0.5,
+			half_up: size[up] * 0.5,
+			half_thick: size[thick] * 0.5,
+			sin,
+			cos: rise.y,
+		})
+	}
+
+	/// The share of each stud cell of the voxel at `corner` its part covers seen from above within the voxel's layer (any
+	/// depth counting in full, as for blocks): its section cut to the layer, swept along its level axis, by area.
+	fn cells(&self, corner: Vec3A) -> [f32; CELLS * CELLS] {
+		let mut cells = [0.0f32; CELLS * CELLS];
+		// the section's corners (across, up), cut to the layer's heights: what it spans across
+		let mut section = Polygon::default();
+		for (up, thick) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+			let (u, t) = (up * self.half_up, thick * self.half_thick);
+			section.push([u * self.sin + t * self.cos, self.middle.y + u * self.cos - t * self.sin]);
+		}
+		let section = section.cut(|point| point[1] - corner.y).cut(|point| corner.y + VOXEL - point[1]);
+		if section.count == 0 {
+			return cells;
+		}
+		let (low, high) = section.points().iter().fold((f32::MAX, f32::MIN), |(low, high), point| (low.min(point[0]), high.max(point[0])));
+		if high - low <= 1e-6 {
+			return cells;
+		}
+		// the footprint's rectangle against each cell's square
+		let cell = VOXEL / CELLS as f32;
+		let along = |point: [f32; 2]| (point[0] - self.middle.x) * self.along[0] + (point[1] - self.middle.z) * self.along[1];
+		let across = |point: [f32; 2]| (point[0] - self.middle.x) * self.across[0] + (point[1] - self.middle.z) * self.across[1];
+		// (the rectangle's own box first: most of a turned sheet's voxels it reaches lie beside it)
+		let reach_x = self.along[0].abs() * self.half_along + self.across[0].abs() * (high - low) * 0.5;
+		let reach_z = self.along[1].abs() * self.half_along + self.across[1].abs() * (high - low) * 0.5;
+		let mid = (low + high) * 0.5;
+		let (centre_x, centre_z) = (self.middle.x + self.across[0] * mid, self.middle.z + self.across[1] * mid);
+		if centre_x + reach_x <= corner.x || centre_x - reach_x >= corner.x + VOXEL || centre_z + reach_z <= corner.z || centre_z - reach_z >= corner.z + VOXEL {
+			return cells;
+		}
+		// each cell corner's place along and across the rectangle, once a voxel (cell (i, k)'s corners are (i, k), (i + 1, k),
+		// (i + 1, k + 1) and (i, k + 1) of the (CELLS + 1)^2)
+		const SIDE: usize = CELLS + 1;
+		let mut places = [[0.0f32; 2]; SIDE * SIDE];
+		for k in 0..SIDE {
+			for i in 0..SIDE {
+				let point = [corner.x + i as f32 * cell, corner.z + k as f32 * cell];
+				places[i + SIDE * k] = [along(point), across(point)];
+			}
+		}
+		// how a cell's corners spread across the rectangle (its sides' projections, nearer and farther)
+		let spread = {
+			let (a, b) = ((self.across[0] * cell).abs(), (self.across[1] * cell).abs());
+			(a.min(b), a.max(b))
+		};
+		for k in 0..CELLS {
+			for i in 0..CELLS {
+				let at = [i + SIDE * k, i + 1 + SIDE * k, i + 1 + SIDE * (k + 1), i + SIDE * (k + 1)];
+				// a cell wholly inside the rectangle, or wholly past one of its sides, needs no cut
+				let (mut inside, mut past) = (true, false);
+				for (axis, from, to) in [(0, -self.half_along, self.half_along), (1, low, high)] {
+					let values = at.map(|index| places[index][axis]);
+					inside &= values.iter().all(|&v| v >= from && v <= to);
+					past |= values.iter().all(|&v| v < from) || values.iter().all(|&v| v > to);
+				}
+				if past {
+					continue;
+				}
+				if inside {
+					cells[i + CELLS * k] = 1.0;
+					continue;
+				}
+				// a cell the sheet's ends leave whole: its share between the two lines along the sheet in closed form
+				let level = at.map(|index| places[index][0]);
+				if level.iter().all(|&v| v >= -self.half_along && v <= self.half_along) {
+					let nearest = at.map(|index| places[index][1]).into_iter().fold(f32::MAX, f32::min);
+					cells[i + CELLS * k] = (between(high - nearest, spread) - between(low - nearest, spread)).clamp(0.0, 1.0);
+					continue;
+				}
+				let (x, z) = (corner.x + i as f32 * cell, corner.z + k as f32 * cell);
+				let mut square = Polygon::default();
+				for point in [[x, z], [x + cell, z], [x + cell, z + cell], [x, z + cell]] {
+					square.push(point);
+				}
+				let cut = square
+					.cut(|point| along(point) + self.half_along)
+					.cut(|point| self.half_along - along(point))
+					.cut(|point| across(point) - low)
+					.cut(|point| high - across(point));
+				cells[i + CELLS * k] = cut.area() / (cell * cell);
+			}
+		}
+		cells
+	}
+}
+
+/// The share of a square lying within `t` of its nearest corner across a direction its sides project onto by `near` and
+/// `far` (the square's side times the direction's components, smaller and larger): the width across it rises over `near`,
+/// holds to `far` and falls to `near + far`.
+fn between(t: f32, (near, far): (f32, f32)) -> f32 {
+	let t = t.clamp(0.0, near + far);
+	if t <= near {
+		if near > 0.0 { t * t / (2.0 * near * far) } else { 0.0 }
+	} else if t <= far {
+		(near * 0.5 + t - near) / far
+	} else {
+		1.0 - (near + far - t) * (near + far - t) / (2.0 * near * far)
+	}
+}
+
+/// A small convex polygon in a plane (at most 8 corners: a square cut by four lines).
+#[derive(Clone, Copy, Default)]
+struct Polygon {
+	points: [[f32; 2]; 8],
+	count: usize,
+}
+
+impl Polygon {
+	fn push(&mut self, point: [f32; 2]) {
+		self.points[self.count] = point;
+		self.count += 1;
+	}
+
+	fn points(&self) -> &[[f32; 2]] {
+		&self.points[..self.count]
+	}
+
+	/// What lies where `distance` is not negative (Sutherland-Hodgman).
+	fn cut(&self, distance: impl Fn([f32; 2]) -> f32) -> Polygon {
+		let mut cut = Polygon::default();
+		for index in 0..self.count {
+			let (point, next) = (self.points[index], self.points[(index + 1) % self.count]);
+			let (a, b) = (distance(point), distance(next));
+			if a >= 0.0 {
+				cut.push(point);
+			}
+			if (a >= 0.0) != (b >= 0.0) {
+				let t = a / (a - b);
+				cut.push([point[0] + (next[0] - point[0]) * t, point[1] + (next[1] - point[1]) * t]);
+			}
+		}
+		cut
+	}
+
+	fn area(&self) -> f32 {
+		let points = self.points();
+		let twice: f32 = (0..points.len())
+			.map(|index| {
+				let (p, q) = (points[index], points[(index + 1) % points.len()]);
+				p[0] * q[1] - q[0] * p[1]
+			})
+			.sum();
+		twice.abs() * 0.5
+	}
 }
 
 impl Filler {
@@ -194,12 +388,15 @@ impl Filler {
 				let (across, along) = if size[a] <= size[b] { (a, b) } else { (b, a) };
 				(size[across] < VOXEL && size[up] > size[across]).then(|| {
 					let reach = rotation.col(along) * half[along];
-					Sheet { bottom: center.y - half[up], top: center.y + half[up], from: [center.x - reach.x, center.z - reach.z], to: [center.x + reach.x, center.z + reach.z] }
+					Sheet { bottom: center.y - half[up], top: center.y + half[up], from: [center.x - reach.x, center.z - reach.z], to: [center.x + reach.x, center.z + reach.z], lean: [0.0; 2], middle: center.y }
 				})
-			});
+			})
+			.or_else(|| matches!(fill, Fill::Box).then(|| Self::leaning(rotation, size, center, half)).flatten());
+		let slant = sheet.and_then(|sheet| (sheet.lean != [0.0; 2]).then(|| Slant::new(rotation, size, center)).flatten());
 		Filler {
 			fill,
 			sheet,
+			slant,
 			depth: 0.0,
 			opacity: 1.0 - part.transparency.clamp(0.0, 1.0),
 			size,
@@ -209,6 +406,32 @@ impl Filler {
 			extent: rotation.abs() * half,
 			aligned: matches!(fill, Fill::Box) && (0..3).all(|column| rotation.col(column).abs().max_element() > 0.9999),
 		}
+	}
+
+	/// A box leaning off upright as a sheet: one axis level, the thinner of its others under a voxel (and no longer than
+	/// the level one), the third taller than it is thick and not lying flat.
+	fn leaning(rotation: Mat3A, size: Vec3, center: Vec3A, half: Vec3A) -> Option<Sheet> {
+		let along = (0..3).find(|&axis| rotation.col(axis).y.abs() < 1e-4)?;
+		let (a, b) = ((along + 1) % 3, (along + 2) % 3);
+		let (across, up) = if size[a] <= size[b] { (a, b) } else { (b, a) };
+		if !(size[across] < VOXEL && size[up] > size[across] && size[across] <= size[along]) {
+			return None;
+		}
+		let rise = rotation.col(up) * rotation.col(up).y.signum();
+		if rise.y < 1e-3 {
+			return None;
+		}
+		let reach = rotation.col(along) * half[along];
+		// (its height counts its thickness too)
+		let height = half[up] * rise.y + half[across] * rotation.col(across).y.abs();
+		Some(Sheet {
+			bottom: center.y - height,
+			top: center.y + height,
+			from: [center.x - reach.x, center.z - reach.z],
+			to: [center.x + reach.x, center.z + reach.z],
+			lean: [rise.x / rise.y, rise.z / rise.y],
+			middle: center.y,
+		})
 	}
 
 	/// The share of each stud cell of the voxel at `corner` (its minimum) the part fills, cell
@@ -236,6 +459,7 @@ impl Filler {
 					}
 				}
 			}
+			Fill::Box if self.slant.is_some() => cells = self.slant.unwrap().cells(corner),
 			Fill::Box => {
 				// a vertical line through each cell's centre, across the layer, against the turned box
 				let up = self.inverse * Vec3A::Y;
@@ -402,7 +626,11 @@ impl Filler {
 	/// (beside the next layer's 0.83), none with it 2 over (the share the top's voxel takes, 0.70, then 0.85, then 1; the
 	/// whole share from the first stud over it closed the floor at 13). Its "walls" and lg-specular: down the face of an
 	/// 80 x 40 x 0.5-stud wall (0.5 to 2 thick, 20 or 40 tall) OutdoorAmbient falls as in front of a wall whose voxels
-	/// are full.
+	/// are full. A sheet leaning off upright takes the same share of the voxel's side, its middle line taken at heights
+	/// through the layer and its height counting its thickness: the fixture's "slant" in a Roblox client (0.747, 2026-12-02),
+	/// rows of sheets 4 x 24 through the layer from 8 to 12 leaning 10, 20 and 30 degrees, leave the floor at 162, 165.1 and
+	/// 170.3 of 255 when 0.05 thick and 160, 162 and 166.4 when 0.5 thick (upright 160.8): 0.70 of (4 cos + t sin) / 4, the
+	/// numbers within 1 of 255; past about 40 degrees the share seen from above is larger ([`Slant`]).
 	fn sheet_share(&self, corner: Vec3A, top: f32) -> f32 {
 		let Some(sheet) = self.sheet else {
 			return 0.0;
@@ -415,29 +643,30 @@ impl Filler {
 	/// [`Filler::sheet_share`] with the sheet's length known; `rise` 0 takes the whole share in every voxel the sheet rises
 	/// through over its top edge's.
 	fn sheet_share_with_len(sheet: Sheet, corner: Vec3A, top: f32, rise: f32, sheet_len: f32) -> f32 {
-		let height = (sheet.top.min(corner.y + VOXEL) - sheet.bottom.max(corner.y)).clamp(0.0, VOXEL) / VOXEL;
+		let (low, high) = (sheet.bottom.max(corner.y), sheet.top.min(corner.y + VOXEL));
+		let height = (high - low).clamp(0.0, VOXEL) / VOXEL;
 		if height <= 0.0 {
 			return 0.0;
 		}
-		// the middle line clipped to the voxel's square (Liang-Barsky)
-		let (mut t0, mut t1) = (0.0f32, 1.0f32);
-		for (axis, low) in [(0, corner.x), (1, corner.z)] {
-			let (start, delta) = (sheet.from[axis], sheet.to[axis] - sheet.from[axis]);
-			if delta.abs() < 1e-6 {
-				if start < low || start > low + VOXEL {
-					return 0.0;
+		// the middle line clipped to the voxel's square (Liang-Barsky): the share of the voxel's side it covers
+		let along = |shift: f32| -> f32 {
+			let (mut t0, mut t1) = (0.0f32, 1.0f32);
+			for (axis, low) in [(0, corner.x), (1, corner.z)] {
+				let start = sheet.from[axis] + shift * sheet.lean[axis];
+				let delta = sheet.to[axis] - sheet.from[axis];
+				if delta.abs() < 1e-6 {
+					if start < low || start > low + VOXEL {
+						return 0.0;
+					}
+					continue;
 				}
-				continue;
+				let a = (low - start) / delta;
+				let b = (low + VOXEL - start) / delta;
+				t0 = t0.max(a.min(b));
+				t1 = t1.min(a.max(b));
 			}
-			let a = (low - start) / delta;
-			let b = (low + VOXEL - start) / delta;
-			t0 = t0.max(a.min(b));
-			t1 = t1.min(a.max(b));
-		}
-		if t1 <= t0 {
-			return 0.0;
-		}
-		let length = (t1 - t0) * sheet_len;
+			if t1 <= t0 { 0.0 } else { ((t1 - t0) * sheet_len / VOXEL).min(1.0) }
+		};
 		// the voxel its top edge stands in `top` full, rising to whole as the top edge stands `rise` studs over it
 		let over = sheet.top - (corner.y + VOXEL);
 		let fill = if over <= 1e-3 {
@@ -447,7 +676,13 @@ impl Filler {
 		} else {
 			top + (1.0 - top) * over / rise
 		};
-		fill * (length / VOXEL).min(1.0) * height
+		if sheet.lean == [0.0; 2] {
+			return fill * along(0.0) * height;
+		}
+		// a leaning sheet's middle line at heights through the voxel's layer, each slice's share by its height
+		let slice = (high - low) / LEAN_SLICES as f32;
+		let side = (0..LEAN_SLICES).map(|k| along(low + (k as f32 + 0.5) * slice - sheet.middle)).sum::<f32>() * slice / VOXEL;
+		fill * side
 	}
 }
 
@@ -458,6 +693,9 @@ struct Tune {
 	sun_power: f32,
 	sun_sheet: f32,
 }
+
+/// How many heights through a voxel's layer a leaning sheet's share is taken at ([`Filler::sheet_share_with_len`]).
+const LEAN_SLICES: usize = 8;
 
 fn tune() -> &'static Tune {
 	static TUNE: std::sync::OnceLock<Tune> = std::sync::OnceLock::new();
@@ -682,7 +920,11 @@ impl LocalFillers {
 			// a MeshPart that collides as its box (CollisionFidelity Box) holds nothing back
 			.filter(|part| !(matches!(part.geometry, Geometry::MeshPart { .. }) && part.collision.as_ref().is_some_and(|collision| collision.box_fidelity)))
 			.map(|part| {
-				let filler = Filler { depth: LOCAL_DEPTH, ..Filler::new(part, Fill::Box) };
+				let mut filler = Filler { depth: LOCAL_DEPTH, ..Filler::new(part, Fill::Box) };
+				// (a sheet leaning off upright is a turned box to a local light's voxels)
+				if filler.slant.is_some() || filler.sheet.is_some_and(|sheet| sheet.lean != [0.0; 2]) {
+					(filler.sheet, filler.slant) = (None, None);
+				}
 				let mut hasher = std::collections::hash_map::DefaultHasher::new();
 				for value in [filler.center.to_array(), filler.half.to_array(), filler.inverse.x_axis.to_array(), filler.inverse.y_axis.to_array(), filler.inverse.z_axis.to_array()].iter().flatten().chain([&filler.opacity]) {
 					value.to_bits().hash(&mut hasher);
@@ -1358,7 +1600,7 @@ fn full(fillers: &[Filler], (keys, ranges): (Vec<u8>, Vec<std::ops::Range<usize>
 /// The sun's light through the grid built anew ([`propagate_sun`]) and, with `keep`, what propagates it again
 /// only where it changes ([`SunDetail`]).
 fn sun_anew(fillers: &[Filler], filled: &[Vec<(u32, f32)>], transmission: &[f32], (min, dims): (Vec3, [usize; 3]), sun: Vec3, keep: bool) -> (Vec<u8>, Option<SunDetail>) {
-	let own = sun_differs(fillers).then(|| sun_own(fillers, filled, (min, dims)));
+	let own = sun_differs(fillers).then(|| sun_own(fillers, filled, transmission, (min, dims)));
 	let through = own.as_ref().map_or(transmission, |own| own.transmission.as_slice());
 	let mut light = keep.then(|| vec![0.0f32; through.len()]);
 	let values = propagate_sun(through, dims, sun, light.as_deref_mut());
@@ -1401,12 +1643,32 @@ fn sun_differs(fillers: &[Filler]) -> bool {
 }
 
 /// The transmissions the sun's light passes through where they differ from the sky's ([`sun_differs`]): the sheets'
-/// voxels taken again for the sun, the other fillers' as the sky's (`filled`).
-fn sun_own(fillers: &[Filler], filled: &[Vec<(u32, f32)>], (min, dims): (Vec3, [usize; 3])) -> SunOwn {
+/// voxels taken again for the sun ([`sun_voxels`]), the other fillers' as the sky's (`filled`); the sky's transmissions
+/// (`sky`) themselves where no sheet's share changes.
+fn sun_own(fillers: &[Filler], filled: &[Vec<(u32, f32)>], sky: &[f32], (min, dims): (Vec3, [usize; 3])) -> SunOwn {
 	let top = tune().sun_sheet;
-	let sheets: Vec<Option<Vec<(u32, f32)>>> = fillers.par_iter().map(|filler| filler.sheet.is_some().then(|| voxels(filler, min, dims, top))).collect();
-	let transmission = combine(fillers, &sun_lists(&sheets, filled), (min, dims), top);
+	let sheets: Vec<Option<Vec<(u32, f32)>>> = fillers.par_iter().zip(filled).map(|(filler, sky)| filler.sheet.is_some().then(|| sun_voxels(filler, sky, min, dims))).collect();
+	// (the same shares make the same cells for each voxel, so the same transmissions)
+	let same = sheets.iter().zip(filled).all(|(sheet, sky)| sheet.as_ref().is_none_or(|sheet| sheet.len() == sky.len() && sheet.iter().zip(sky).all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits())));
+	let transmission = if same { sky.to_vec() } else { combine(fillers, &sun_lists(&sheets, filled), (min, dims), top) };
 	SunOwn { transmission, sheets }
+}
+
+/// A sheet's voxels for the sun from its voxels for the sky (`sky`, [`voxels`] with the sky's top share): the sun's share of
+/// the voxel the top stands in is never below the sky's, so a voxel takes the side's share for the sun where that passes
+/// the sky's (spread over the cells as [`Filler::cells`] spreads it) and keeps the sky's elsewhere, its cells not taken
+/// again; as [`voxels`] with the sun's top share.
+fn sun_voxels(filler: &Filler, sky: &[(u32, f32)], min: Vec3, dims: [usize; 3]) -> Vec<(u32, f32)> {
+	let top = tune().sun_sheet;
+	if top < tune().sheet {
+		return voxels(filler, min, dims, top);
+	}
+	sky.iter()
+		.map(|&(voxel, share)| {
+			let side = filler.sheet_share(corner(voxel as usize, min, dims), top);
+			(voxel, if side > share { [side; CELLS * CELLS].iter().sum::<f32>() / (CELLS * CELLS) as f32 } else { share })
+		})
+		.collect()
 }
 
 /// Each filler's voxels for the sun: a sheet's own, the others' the sky's.
@@ -1594,7 +1856,7 @@ fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>])
 /// sky voxels; a sheet's own for the sun), `filled` already the sky's new lists: the voxels whose transmission changed.
 fn own_again(fillers: &[Filler], changed: &[usize], affected: &[u32], own: &mut SunOwn, filled: &[Vec<(u32, f32)>], (min, dims): (Vec3, [usize; 3])) -> Vec<u32> {
 	let top = tune().sun_sheet;
-	let fresh: Vec<Option<Vec<(u32, f32)>>> = changed.par_iter().map(|&number| fillers[number].sheet.is_some().then(|| voxels(&fillers[number], min, dims, top))).collect();
+	let fresh: Vec<Option<Vec<(u32, f32)>>> = changed.par_iter().map(|&number| fillers[number].sheet.is_some().then(|| sun_voxels(&fillers[number], &filled[number], min, dims))).collect();
 	let mut voxels: Vec<u32> = changed.iter().zip(&fresh).flat_map(|(&number, sheet)| own.sheets[number].iter().chain(sheet).flatten().map(|&(voxel, _)| voxel)).chain(affected.iter().copied()).collect();
 	voxels.sort_unstable();
 	voxels.dedup();
@@ -2175,6 +2437,55 @@ mod tests {
 		assert!((a_stud_over - 0.417).abs() < 0.02, "sheets a stud over the layer: {a_stud_over} below, 0.417 in the client");
 		assert!(over(14.0) < 0.01, "sheets 2 studs over the layer: {} below", over(14.0));
 		assert!((over(11.0) - 0.924).abs() < 0.01, "sheets 3 studs tall: {} below, 0.924 in the client", over(11.0));
+	}
+
+	/// The light-grid fixture's "slant" in a Roblox client (0.747, 2026-12-02): rows of sheets 4 x 24, one in the middle of
+	/// each column of voxels, through the layer from 8 to 12 and leaning off upright, leave the floor under them as voxels
+	/// filled by the larger of the share of the voxel's side they cover (their height in it, thickness and all, 0.70 of it
+	/// in the voxel their top stands in, as upright) and the share of its cross-section they cover seen from above:
+	/// 0.05 thick leaning 30 / 45 / 60 degrees 170 / 159 / 117 of 255 (open 181, upright 161), 0.5 thick 166 / 142 / 81;
+	/// both sides alike (-45 as 45). ror took a turned box by its stud cells' middles alone: 176 at 30 degrees, closed at 60.
+	#[test]
+	fn a_leaning_sheet_fills_by_its_side_or_from_above() {
+		let below = |lean: f32, thick: f32| -> f32 {
+			let parts = (-3..3)
+				.map(|i| {
+					let mut sheet = block(Vec3::new(-thick / 2.0, -2.0, -12.0), Vec3::new(thick / 2.0, 2.0, 12.0));
+					sheet.cframe = Affine3A::from_rotation_translation(glam::Quat::from_rotation_z(lean.to_radians()), Vec3::new(4.0 * i as f32 + 2.0, 10.0, 0.0));
+					Arc::new(sheet)
+				})
+				.collect();
+			at(&build(&Scene { parts, ..Default::default() }).unwrap(), Vec3::new(2.0, 6.0, 2.0))
+		};
+		let side = |lean: f32, thick: f32| SHEET * (4.0 * lean.to_radians().cos() + thick * lean.to_radians().sin()) / 4.0;
+		let above = |lean: f32, thick: f32| (4.0 * lean.to_radians().sin() + thick * lean.to_radians().cos()) / 4.0;
+		for (lean, thick, share) in [(30.0, 0.05, side(30.0, 0.05)), (30.0, 0.5, side(30.0, 0.5)), (45.0, 0.05, above(45.0, 0.05)), (-45.0, 0.5, above(45.0, 0.5)), (60.0, 0.5, above(60.0, 0.5))] {
+			let expected = 1.0 - share.powi(4);
+			let got = below(lean, thick);
+			assert!((got - expected).abs() < 0.01, "sheets {thick} thick leaning {lean}: {got} below, {expected} for voxels {share} full");
+		}
+	}
+
+	/// The fixture's "slant" under the sun 50 degrees up along -X, seen from far above (past the shadow maps): the floor
+	/// under the row of sheets 0.05 thick leaning 10 degrees is as dark as under the upright row (26 and 55 of 255 between
+	/// the middle sheets, open 211), where ror's cells' middles left it in the sun.
+	#[test]
+	fn a_leaning_sheet_shades_the_sun_as_an_upright_one() {
+		let shade = |lean: f32| -> f32 {
+			let mut parts: Vec<Arc<Part>> = (-3..3)
+				.map(|i| {
+					let mut sheet = block(Vec3::new(-0.025, -2.0, -12.0), Vec3::new(0.025, 2.0, 12.0));
+					sheet.cframe = Affine3A::from_rotation_translation(glam::Quat::from_rotation_z(lean.to_radians()), Vec3::new(4.0 * i as f32 + 2.0, 10.0, 0.0));
+					Arc::new(sheet)
+				})
+				.collect();
+			parts.push(Arc::new(block(Vec3::new(-20.0, -1.0, -20.0), Vec3::new(20.0, 0.0, 20.0))));
+			let mut scene = Scene { parts, ..Default::default() };
+			(scene.environment.clock_time, scene.environment.geographic_latitude) = (14.667, 23.5);
+			sun_read(&build(&scene).unwrap(), Vec3::new(4.0, 6.0, 0.0))
+		};
+		let (upright, leaning) = (shade(0.0), shade(10.0));
+		assert!(upright < 0.3 && leaning < 0.3, "the floor under the rows: upright {upright}, leaning 10 degrees {leaning}");
 	}
 
 	/// The light-grid fixture's "shapes" in the engine (0.747), floors under 24 x 4 x 24 parts drawn by SpecialMeshes, 10 studs
