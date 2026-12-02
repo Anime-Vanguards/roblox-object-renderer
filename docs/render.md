@@ -51,6 +51,7 @@ Tip: Appending `#lod=N` to a mesh URI forces LOD level `N` from that mesh file's
 - `--msaa 1|4`: multisample antialiasing level.
 - `--background sky|transparent|#rrggbb`: background mode.
 - `--no-bloom`: disable bloom post-processing.
+- `--no-billboards` (job JSON: `"noBillboards"`): leave out every `BillboardGui`, the tags, counters and name plates a game floats over its world, for a clean shot of a map. `SurfaceGui`s stay, as they are drawn on parts (signs, a moon); one GUI or part goes with `--parent "<path>="`.
 
 ## Game LODs and culling (`--lod`)
 

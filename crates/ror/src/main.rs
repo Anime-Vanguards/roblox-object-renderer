@@ -539,6 +539,10 @@ struct RenderArgs {
 	/// Disable Studio's built-in bloom
 	#[arg(long)]
 	no_bloom: bool,
+	/// Leave out every BillboardGui: the tags, counters and name plates a game floats over its world (a
+	/// beauty shot); SurfaceGuis stay
+	#[arg(long)]
+	no_billboards: bool,
 	/// Also write which part is in front at every pixel: <view>.ids.png (the part's index + 1 in
 	/// red, green and blue, low byte first; 0 for none) and parts.json (each part's path, class,
 	/// material, transparency)
@@ -1165,6 +1169,7 @@ fn render(mut args: RenderArgs) -> Result<()> {
 		cost: None,
 		relative_to: std::env::current_dir().ok(),
 		alone: args.alone.filter(|_| args.ids),
+		no_billboards: args.no_billboards,
 	};
 	let run_in_process = || -> Result<serde_json::Value> {
 		ror::work_here();
@@ -2059,6 +2064,7 @@ fn cost(mut args: CostArgs) -> Result<()> {
 		}),
 		relative_to: std::env::current_dir().ok(),
 		alone: None,
+		no_billboards: false,
 	};
 	let run_in_process = || -> Result<serde_json::Value> {
 		let gpu = Arc::new(Gpu::new()?);

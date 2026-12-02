@@ -91,6 +91,9 @@ pub struct Job {
 	/// With `ids`: how much of this instance (dotted path from the file's root) each view shows ([`Alone`]).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub alone: Option<String>,
+	/// Leave out every BillboardGui, the labels a game floats over its world (`--no-billboards`).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub no_billboards: bool,
 }
 
 /// How much of an instance a view shows (`--alone`): its parts' pixels in the view, and drawn with nothing else.
@@ -934,6 +937,18 @@ pub fn relieve(renderer: &Renderer, scenes: &SceneCache, goal: u64) -> u64 {
 	}
 }
 
+/// `--no-billboards`: the scene without its BillboardGuis, its SurfaceGuis and ScreenGuis kept (a game's map
+/// floats tags, counters and name plates over its world; a sign or a moon drawn on a part is a SurfaceGui).
+fn without_billboards(scene: Arc<Scene>) -> Arc<Scene> {
+	let billboard = |gui: &scene::guis::Gui| matches!(gui.kind, scene::guis::GuiKind::Billboard(_));
+	if !scene.guis.iter().any(billboard) {
+		return scene;
+	}
+	let mut scene = scene.as_ref().clone();
+	scene.guis.retain(|gui| !billboard(gui));
+	Arc::new(scene)
+}
+
 fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &Job, gpu: Option<&crate::budget::GpuGate>) -> Result<JobResult> {
 	let start = Instant::now();
 	let mut timings = Timings::default();
@@ -1100,6 +1115,7 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &Job, gpu: Option
 		}
 		None => scene,
 	};
+	let scene = if job.no_billboards { without_billboards(scene) } else { scene };
 	timings.load_ms = start.elapsed().as_secs_f64() * 1000.0;
 	timings.scene_cached = cached;
 
@@ -1326,6 +1342,20 @@ mod tests {
 	use super::*;
 	use std::time::SystemTime;
 
+	/// `--no-billboards` leaves out a scene's BillboardGuis and keeps its SurfaceGuis.
+	#[test]
+	fn no_billboards_keeps_surface_guis() {
+		let mut model = crate::scene::build::ModelBuilder::new("Model");
+		let part = model.part(&crate::scene::build::PartSpec { name: "Sign".into(), ..Default::default() });
+		let size = rbx_dom_weak::types::UDim2::new(rbx_dom_weak::types::UDim::new(4.0, 0), rbx_dom_weak::types::UDim::new(1.0, 0));
+		model.child(part, rbx_dom_weak::InstanceBuilder::new("BillboardGui").with_property("Size", size));
+		model.child(part, rbx_dom_weak::InstanceBuilder::new("SurfaceGui"));
+		let scene = Arc::new(scene::extract::extract(&model.into_document()));
+		let kinds = |scene: &Scene| scene.guis.iter().map(|gui| matches!(gui.kind, scene::guis::GuiKind::Billboard(_))).collect::<Vec<_>>();
+		assert_eq!(kinds(&scene).len(), 2, "the scene draws both");
+		assert_eq!(kinds(&without_billboards(scene)), [false], "the SurfaceGui alone stays");
+	}
+
 	/// A map lends the model the materials it is drawn in: a place's MaterialService, else, for a place
 	/// without one, the pre-2022 set the engine loads it with; a map model has none to lend.
 	#[test]
@@ -1426,6 +1456,7 @@ mod tests {
 				cost: None,
 				relative_to: relative_to.map(Path::to_path_buf),
 				alone: None,
+				no_billboards: false,
 			}
 		};
 		let gpu = crate::render::test_gpu();
@@ -1532,6 +1563,7 @@ mod tests {
 				cost: None,
 				relative_to: None,
 				alone: None,
+				no_billboards: false,
 			};
 			let result = run(&renderer, &scenes, &job).unwrap();
 			(result.parts, std::fs::read(result.views[0].file.as_ref().unwrap()).unwrap())
@@ -1582,6 +1614,7 @@ mod tests {
 			cost: None,
 			relative_to: None,
 			alone: Some(alone.into()),
+			no_billboards: false,
 		};
 		let result = run(&renderer, &SceneCache::default(), &job("Model.Subject")).unwrap();
 		let [front, back] = [result.views[0].alone.unwrap(), result.views[1].alone.unwrap()];
@@ -1685,6 +1718,7 @@ mod tests {
 				cost: None,
 				relative_to: None,
 				alone: None,
+				no_billboards: false,
 			};
 			let result = run(&renderer, &scenes, &job).unwrap();
 			std::fs::read(result.views[0].file.as_ref().unwrap()).unwrap()
@@ -1891,6 +1925,7 @@ mod tests {
 			playback_overlay: None,
 			playback_time: None,
 			alone: None,
+			no_billboards: false,
 			collision: None,
 			cost: Some(std::mem::take(&mut cost)),
 			relative_to: None,
@@ -2104,6 +2139,7 @@ mod tests {
 			cost: None,
 			relative_to: None,
 			alone: Some("Model.Block".into()),
+			no_billboards: false,
 		};
 		assert!(VIEWS > view_window(VIEWS), "the long job draws in windows");
 		let scenes = SceneCache::default();
