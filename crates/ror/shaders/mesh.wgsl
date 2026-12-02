@@ -1069,7 +1069,7 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	let n_dot_v = max(dot(n, v), 1e-4);
 	// flat ambient: no Fresnel or view dependence (ambient-cubes), the full albedo on metals whatever
 	// the sky specular (material-swatches; ibl-scale: what it adds is the same at every s).
-	let flat_ambient = max(frame.ambient.rgb, frame.outdoor_ambient.rgb * (sky_open * frame.light_grid_scale.w));
+	let flat_ambient = flat_ambient_light(input.world_position, geometric_normal, sky_open);
 	// Studio's screen-space ambient occlusion darkens the flat ambient and the sky's diffuse light,
 	// not the sun or local lights (ao-gap: identical profiles under Ambient, OutdoorAmbient and the
 	// sky's light, none under the sun or a PointLight), nor Glass, which occludes what is behind it at

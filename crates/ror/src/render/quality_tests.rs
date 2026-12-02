@@ -220,6 +220,57 @@ fn the_voxel_sun_reads_six_studs_out_within_the_focus_chunks() {
 	assert!((beside - open).abs() < 1.5, "2 studs past the 4-stud block: {beside} against {open} unshadowed");
 }
 
+/// A Roblox client keeps the sky's grid only in the square 512 studs either side of the multiple of 128 nearest the camera
+/// along X and Z (fixtures/light-grid.luau "region"): a plate's underside under OutdoorAmbient alone reads closed from a
+/// camera under it, and open from one 800 studs off along X looking at the same spot.
+#[test]
+fn the_sky_grid_holds_only_round_the_camera() {
+	let views = Views::new();
+	let mut model = ModelBuilder::new("Region");
+	model.part(&PartSpec { name: "Plate".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)), size: Vec3::new(2000.0, 1.0, 600.0), color: [200; 3], material: 272, ..Default::default() });
+	let mut scene = crate::scene::extract::extract(&model.into_document());
+	let environment = &mut scene.environment;
+	(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale) = (Vec3::ZERO, Vec3::ONE, 0.0, 0.0);
+	(environment.brightness, environment.global_shadows) = (0.0, true);
+	environment.sky = Some(views.sky([0, 0, 0]));
+	let under = |eye: Vec3, spot: Vec3| views.level(&scene, view(eye, spot, 2.0, None));
+	let near = under(Vec3::new(20.0, -30.0, 0.05), Vec3::new(20.0, -1.0, 0.0));
+	assert!(near < 5.0, "the underside from a camera under it: {near} (closed)");
+	// from 800 studs along X the camera's square runs from 256 to 1,280: the spot past it reads open, one within it closed
+	let far = under(Vec3::new(800.0, -30.0, 0.05), Vec3::new(20.0, -1.0, 0.0));
+	assert!(far > 100.0, "the same spot from a camera 800 studs off along X: {far} (open)");
+	let within = under(Vec3::new(800.0, -30.0, 0.05), Vec3::new(700.0, -1.0, 0.0));
+	assert!(within < 5.0, "a spot 700 studs along from that camera: {within} (closed)");
+}
+
+/// Where the grid lets through part of the sky a Roblox client adds OutdoorAmbient over Ambient by that part,
+/// A + v max(O - A, 0) (fixtures/light-grid.luau "edge", across a roof's edge under Ambient 100 or 60 and OutdoorAmbient
+/// 178): a floor under a row of sheets (v 0.76) lit by both reads brighter than by either alone, and an open floor as the
+/// brighter of the two.
+#[test]
+fn ambient_and_outdoor_ambient_mix_by_the_grid() {
+	let views = Views::new();
+	let mut model = ModelBuilder::new("Mix");
+	model.part(&PartSpec { name: "Floor".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)), size: Vec3::new(200.0, 1.0, 48.0), color: [200; 3], material: 272, ..Default::default() });
+	for i in -3..3 {
+		model.part(&PartSpec { name: format!("Sheet{i}"), cframe: Affine3A::from_translation(Vec3::new(4.0 * i as f32 + 2.0, 10.0, 0.0)), size: Vec3::new(0.5, 4.0, 24.0), color: [200; 3], material: 272, ..Default::default() });
+	}
+	let mut scene = crate::scene::extract::extract(&model.into_document());
+	let environment = &mut scene.environment;
+	(environment.environment_diffuse_scale, environment.environment_specular_scale, environment.brightness, environment.global_shadows) = (0.0, 0.0, 0.0, true);
+	environment.sky = Some(views.sky([0, 0, 0]));
+	let floor = |scene: &Scene, x: f32| views.level(scene, view(Vec3::new(x, 7.0, 0.05), Vec3::new(x, 0.0, 0.0), 20.0, None));
+	let lit = |ambient: f32, outdoor: f32, x: f32| {
+		let mut scene = scene.clone();
+		(scene.environment.ambient, scene.environment.outdoor_ambient) = (Vec3::splat(ambient), Vec3::splat(outdoor));
+		floor(&scene, x)
+	};
+	let (a, o, both) = (lit(0.4, 0.0, 0.0), lit(0.0, 0.7, 0.0), lit(0.4, 0.7, 0.0));
+	assert!(both > a.max(o) + 4.0, "under the sheets: Ambient {a}, OutdoorAmbient {o}, both {both}");
+	let (a, o, both) = (lit(0.4, 0.0, 60.0), lit(0.0, 0.7, 60.0), lit(0.4, 0.7, 60.0));
+	assert!((both - a.max(o)).abs() < 0.5, "open: Ambient {a}, OutdoorAmbient {o}, both {both}");
+}
+
 /// Anti-aliasing by level: none at 1-16, 2 samples at 17 (4 on a device without 2), 4 from 18, as `msaa` asks no more.
 #[test]
 fn a_level_draws_its_samples() {

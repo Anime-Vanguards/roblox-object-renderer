@@ -110,14 +110,42 @@ const LIGHT_GRID_SKY_CLOSED: vec3<f32> = vec3<f32>(0.104, 0.100, 0.092);
 // how far along the normal a surface reads the grid (lg-height, lg-walls: 6 studs)
 const LIGHT_GRID_OFFSET: f32 = 6.0;
 
+// A Roblox client keeps the sky's grid in a square of 8 x 8 chunks of 128 studs round the camera: 512 studs either side
+// of the multiple of 128 nearest the camera along X and Z, at every height (fixtures/light-grid.luau "region": a plate's
+// underside reads closed only within it, from cameras 350 to 6,000 studs below; the square steps 128 studs at a time as the
+// camera moves along X, its middle the nearest multiple of 128 in 27 of 30 settled steps, a chunk behind in the others,
+// whatever Camera.Focus does). Past it a surface reads the open sky.
+const LIGHT_GRID_SKY_CHUNK: f32 = 128.0;
+const LIGHT_GRID_SKY_HALF: f32 = 512.0;
+
+fn light_grid_sky_kept(point: vec3<f32>) -> bool {
+	let middle = floor(frame.camera_position.xz / LIGHT_GRID_SKY_CHUNK + 0.5) * LIGHT_GRID_SKY_CHUNK;
+	let from_middle = point.xz - middle;
+	return all(from_middle >= vec2<f32>(-LIGHT_GRID_SKY_HALF)) && all(from_middle < vec2<f32>(LIGHT_GRID_SKY_HALF));
+}
+
 // the light grid at a surface: trilinear between voxel centres, 6 studs along the normal; 1 without
-// a grid
+// a grid and past the client's square round the camera
 fn light_grid_visibility(position: vec3<f32>, normal: vec3<f32>) -> f32 {
-	if (frame.light_grid.w < 0.5) {
+	let point = position + normal * LIGHT_GRID_OFFSET;
+	if (frame.light_grid.w < 0.5 || !light_grid_sky_kept(point)) {
 		return 1.0;
 	}
-	let uvw = (position + normal * LIGHT_GRID_OFFSET - frame.light_grid.xyz) * frame.light_grid_scale.xyz;
+	let uvw = (point - frame.light_grid.xyz) * frame.light_grid_scale.xyz;
 	return textureSampleLevel(light_grid, linear_sampler, uvw, 0.0).r;
+}
+
+// Ambient and OutdoorAmbient where the grid sees `sky_open` of the sky: OutdoorAmbient over Ambient by as much as the grid
+// lets through, A + v max(O - A, 0) per channel (fixtures/light-grid.luau "edge": a floor across a roof's edge under
+// Ambient 100 or 60 with OutdoorAmbient 178 reads that within 0.003 of its open radiance at every point, the largest of the
+// two terms up to 0.18 under it; where the grid is open or closed alike), OutdoorAmbient at the open grid's share
+// (frame.light_grid_scale.w: 0.986 with GlobalShadows on) within the client's square round the camera and whole past it
+// ("region": a plate's top 0.985 of itself within it, 1.0 past it)
+fn flat_ambient_light(position: vec3<f32>, normal: vec3<f32>, sky_open: f32) -> vec3<f32> {
+	let open = select(1.0, frame.light_grid_scale.w, light_grid_sky_kept(position + normal * LIGHT_GRID_OFFSET));
+	// (A + v max(O - A, 0) as max(A, O v + A (1 - v)): with Ambient black, or the grid open or closed, the old max(A, O v)
+	// to the bit)
+	return max(frame.ambient.rgb, frame.outdoor_ambient.rgb * (sky_open * open) + frame.ambient.rgb * (1.0 - sky_open));
 }
 
 // A Roblox client keeps the grid's sun in chunks of 128 x 64 x 128 studs round Camera.Focus: the four along each axis
