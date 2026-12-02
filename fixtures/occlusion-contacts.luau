@@ -6,6 +6,7 @@
 --   crates    crates stacked and turned on a floor before that wall, slats 0.15 studs apart
 --   lattice   a fence of slats 0.2 wide and 0.35 apart, one layer 0.5 studs before another and 1.5 before a wall
 --   stairs    steps 0.5 studs high between two walls of niches, seen along and across
+--   cards     thin cards over one another at a few degrees (crossing pairs, open books, shingles), as hair spikes
 --
 -- Context.Seed (1 by default) picks the arrangement; Context.Control "open" builds the same number of parts as one
 -- plain wall and floor without contacts, so what differs there is not the occlusion. Every phase stands alone round
@@ -188,6 +189,43 @@ return function(Context)
 		Look("down", Vector3.new(0, 26, -30), Vector3.new(0, 4, -4), 50)
 		Look("far", Vector3.new(2, 12, 34), Vector3.new(0, 9, -10), 28)
 		Look("wall", Vector3.new(0, 10, 0), Vector3.new(9, 9, -6), 60)
+	elseif Phase == "cards" then
+		-- thin cards over one another at a few degrees, as a character's hair spikes overlap: pairs crossing at 2-15
+		-- degrees (0.06 and 0.2 thick), open books 3-45 degrees off flat, and shingles 0.08-0.16 apart, in the open
+		if Open then
+			Plain(60)
+		else
+			local Angles = { 2, 4, 8, 15 }
+			for Index, Angle in Angles do
+				local X = -13.5 + (Index - 1) * 9
+				for Row, Thick in { 0.06, 0.2 } do
+					local At = Vector3.new(X, 13 - Row * 6, 0)
+					local Turn = math.rad(Angle) / 2
+					Box(CFrame.new(At) * CFrame.Angles(0, Turn, 0), Vector3.new(1.4, 4.5, Thick))
+					Box(CFrame.new(At + Vector3.new(0.35, 0.8, 0)) * CFrame.Angles(0, -Turn, 0), Vector3.new(1.1, 4.5, Thick))
+				end
+			end
+			for Index, Angle in { 3, 8, 20, 45 } do
+				local At = Vector3.new(-13.5 + (Index - 1) * 9, -1, 0)
+				local Fold = math.rad(Angle)
+				for Side = -1, 1, 2 do
+					local Along = Vector3.new(Side * math.cos(Fold), 0, math.sin(Fold))
+					Box(CFrame.new(At + Along * 1.2) * CFrame.Angles(0, -Side * Fold, 0), Vector3.new(2.4, 4, 0.06))
+				end
+			end
+			for Index, Tilt in { 3, 6, 3, 6 } do
+				local X = -13.5 + (Index - 1) * 9
+				local Thick = if Index <= 2 then 0.06 else 0.2
+				for Card = 0, 3 do
+					Box(CFrame.new(X + Card * 0.2, -10.5 + Card * 1.5, 0) * CFrame.Angles(-math.rad(Tilt), 0, 0), Vector3.new(1.6, 3, Thick))
+				end
+			end
+		end
+		Look("front", Vector3.new(0, 2, 30), Vector3.new(0, 2, 0), 50)
+		Look("pairs", Vector3.new(-9, 10, 9), Vector3.new(-9, 10, 0), 60)
+		Look("books", Vector3.new(0, -1, 9), Vector3.new(0, -1, 0), 70)
+		Look("shingles", Vector3.new(-9, -8, 6), Vector3.new(-9, -8, 0), 60)
+		Look("slant", Vector3.new(10, 6, 12), Vector3.new(0, 4, 0), 45)
 	end
 	Root.Parent = workspace
 	return Layout
