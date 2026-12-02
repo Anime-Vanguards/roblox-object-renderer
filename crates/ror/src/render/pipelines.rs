@@ -13,8 +13,12 @@ pub const BLOOM_SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a
 pub const EIGHTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// The sun's blurred shadow moments (shadow_blur.wgsl), read with textureLoad
+/// SurfaceLights' blurred shadow moments (shadow_blur.wgsl) and the empty moments bound where no sun casts, read with
+/// textureLoad
 pub const SUN_MOMENTS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+/// The sun's blurred shadow moments (shadow_blur.wgsl), read with textureLoad: 16-bit floats, as a Roblox client keeps
+/// them (render::SUN_WARP)
+pub const SUN_ATLAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Point and spot lights' shadow moments (shadow_blur.wgsl `fs_point_shadow_cols`): E[w], E[w²]
 pub const POINT_MOMENTS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
 pub const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -776,8 +780,8 @@ impl Pipelines {
 			Key::LightShadow => self.shadow_pipeline(back),
 			Key::SunDepth => self.sun_depth_pipeline(None),
 			Key::SunDepthFront => self.sun_depth_pipeline(back),
-			Key::SunMoments => self.sun_pass("sun moments", &self.sun_moments_layout, "fs_sun_moments"),
-			Key::SunBlur => self.sun_pass("sun blur", &self.sun_blur_layout, "fs_sun_blur"),
+			Key::SunMoments => self.blur_pass("sun moments", &self.sun_moments_layout, "fs_sun_moments", SUN_ATLAS_FORMAT),
+			Key::SunBlur => self.blur_pass("sun blur", &self.sun_blur_layout, "fs_sun_blur", SUN_ATLAS_FORMAT),
 			Key::SurfaceShadowRows => self.sun_pass("surface shadow rows", &self.surface_shadow_rows_layout, "fs_surface_shadow_rows"),
 			Key::SurfaceShadowCols => self.sun_pass("surface shadow cols", &self.sun_blur_layout, "fs_surface_shadow_cols"),
 			Key::AoResolve => self.ao_resolve_pipeline(),

@@ -29,16 +29,19 @@ fn sun_moments_at(region: vec4<f32>, rect: vec4<f32>, uv: vec2<f32>) -> vec4<f32
 }
 
 // Chebyshev's bound on the lit share of a receiver at warped depth `depth` behind the moments (mean,
-// mean square); the variance is at least `least` of the depth squared (Studio's leak near occluders,
-// shadow-gap; the cascade's own: render::SunCascade::least_variance)
+// mean square); the variance is at least `least` (render::SUN_LEAST_VARIANCE, in the warped depth's own units: a
+// receiver near the middle of its cascade's depth range leaks most, one near either end hardly)
 fn chebyshev(moments: vec2<f32>, depth: f32, least: f32) -> f32 {
 	if (depth <= moments.x) {
 		return 1.0;
 	}
-	let variance = max(moments.y - moments.x * moments.x, least * depth * depth);
+	let variance = max(moments.y - moments.x * moments.x, least);
 	let d = depth - moments.x;
 	return variance / (variance + d * d);
 }
+
+// Studs of depth a cascade's maps hold beyond its sphere either way (render::SUN_DEPTH_MARGIN)
+const SUN_DEPTH_MARGIN: f32 = 31.75;
 
 fn shadow_factor(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
 	if (frame.sun_direction.w < 0.5) {
@@ -70,8 +73,9 @@ fn shadow_factor(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
 	let clip = frame.shadow_cascades[cascade] * vec4<f32>(world_position, 1.0);
 	let uv = vec2<f32>(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
 	let moments = sun_moments_at(region, frame.shadow_rects[cascade], uv);
-	// the receiver's depth as the moments warp it: -1 at the sphere's sunward side, +1 at the far one
-	let z = clamp(-dot(world_position - sphere.xyz, frame.sun_direction.xyz) / sphere.w, -1.0, 1.0);
+	// the receiver's depth as the moments warp it: -1 at the sunward end of the cascade's depth range, +1 at the far
+	// one (its radius and SUN_DEPTH_MARGIN either side of its centre)
+	let z = clamp(-dot(world_position - sphere.xyz, frame.sun_direction.xyz) / (sphere.w + SUN_DEPTH_MARGIN), -1.0, 1.0);
 	let exponent = frame.shadow.y;
 	let lit = min(chebyshev(moments.xy, exp(exponent * z), region.w), chebyshev(moments.zw, -exp(-exponent * z), region.w));
 	// Studio darkens what the bound lets through (its leak reduction): lit shares up to frame.shadow.w

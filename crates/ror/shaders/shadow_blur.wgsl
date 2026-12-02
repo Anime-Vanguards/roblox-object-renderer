@@ -5,10 +5,11 @@
 // can reach through the blur (render::SunPlace), from targets that hold no more.
 
 struct SunBlur {
-	// x the Gaussian's sigma (texels), y taps on each side, z the warp exponent c, w unused
+	// x the Gaussian's sigma (texels; 0: the binomial row), y taps on each side (render::SunCascade::blur; [1, 4, 1] / 6
+	// for one), z the warp exponent c, w unused
 	params: vec4<f32>,
-	// x the depth pass's far plane (studs), y its eye's distance from the cascade's centre, z the
-	// cascade's radius, w unused
+	// x the depth pass's far plane (studs), y its eye's distance from the cascade's centre, z half the
+	// cascade's depth range (its radius and render::SUN_DEPTH_MARGIN), w unused
 	depth: vec4<f32>,
 	// x the cascade's side (texels), y unused, zw the square's texel the row target's first texel holds
 	region: vec4<f32>,
@@ -23,8 +24,8 @@ struct SunBlur {
 @group(0) @binding(3) var light_depth_array: texture_depth_2d_array;
 
 // The warped moments of a depth (0..1 over the depth pass's range): relative to the cascade's
-// sphere, -1 at its sunward side and +1 at the far one; casters in front of the sphere flatten onto
-// its sunward side (Studio's "pancaking")
+// centre, -1 at its depth range's sunward end and +1 at the far one; casters in front of it flatten onto
+// its sunward end (Studio's "pancaking")
 fn warped_moments(depth: f32) -> vec4<f32> {
 	let z = clamp((depth * blur.depth.x - blur.depth.y) / blur.depth.z, -1.0, 1.0);
 	let positive = exp(blur.params.z * z);
@@ -32,9 +33,21 @@ fn warped_moments(depth: f32) -> vec4<f32> {
 	return vec4<f32>(positive, positive * positive, negative, negative * negative);
 }
 
-fn gaussian(offset: i32) -> f32 {
+// The weight of the tap `offset` texels out, as a Roblox client blurs its maps (read from its targets): [1, 4, 1] for
+// one tap a side, the binomial row of 2 taps + 1 (C(2 taps, taps + offset)) without a sigma, else the Gaussian
+fn sun_tap(offset: i32, taps: i32) -> f32 {
+	if (taps == 1) {
+		return select(1.0, 4.0, offset == 0);
+	}
 	let sigma = blur.params.x;
-	return exp(-0.5 * f32(offset * offset) / (sigma * sigma));
+	if (sigma > 0.0) {
+		return exp(-0.5 * f32(offset * offset) / (sigma * sigma));
+	}
+	var weight = 1.0;
+	for (var k = 0; k < offset + taps; k++) {
+		weight *= f32(2 * taps - k) / f32(k + 1);
+	}
+	return weight;
 }
 
 @fragment
@@ -45,7 +58,7 @@ fn fs_sun_moments(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	var sum = vec4<f32>(0.0);
 	var weights = 0.0;
 	for (var offset = -taps; offset <= taps; offset++) {
-		let weight = gaussian(offset);
+		let weight = sun_tap(offset, taps);
 		let depth = textureLoad(sun_depth, vec2<i32>(clamp(texel.x + offset, 0, last), texel.y), 0);
 		sum += weight * warped_moments(depth);
 		weights += weight;
@@ -63,7 +76,7 @@ fn fs_sun_blur(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	var sum = vec4<f32>(0.0);
 	var weights = 0.0;
 	for (var offset = -taps; offset <= taps; offset++) {
-		let weight = gaussian(offset);
+		let weight = sun_tap(offset, taps);
 		sum += weight * textureLoad(sun_rows, vec2<i32>(texel.x, clamp(texel.y + offset, 0, last)) - rows, 0);
 		weights += weight;
 	}
