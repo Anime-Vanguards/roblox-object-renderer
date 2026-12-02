@@ -12,6 +12,10 @@
 -- every Context.Spacing (25) studs, whose long shadows show by their blur which cascade draws them.
 -- Context.Phase "plates": the floor under a grid of 6-stud plates 1.5 and 5 studs up, whose shadows show
 -- from far off where the last cascade ends and how much each cascade leaks under a plate.
+-- Context.Phase "leaks": rows of plates 1-8 studs over the floor out to 640 studs.
+-- Context.Phase "gap": floating boards turned from the sun with thin plates close in front of them and a square plate
+-- far out along the sun, at Context.Scale (1) and Context.Origin: what each cascade lets through under a plate and where
+-- a shadow's edge lies across a turned board (below).
 --
 -- Measured in a Roblox client (0.747, quality level 21, LightingStyle Realistic) under ClockTime 16.2,
 -- GeographicLatitude 38, Brightness 2, Ambient 0.3 grey, OutdoorAmbient black and EnvironmentDiffuseScale
@@ -93,6 +97,73 @@ return function(Context)
 		end
 		Root.Parent = workspace
 		return { layout = Layout, plates = { spacing = Spacing, count = Count, heights = { 1.5, 5 } } }
+	end
+	if Phase == "gap" then
+		-- floating white boards turned Context.Tilts (45, 60, 75) degrees from facing the sun, each row's boards
+		-- side by side across the sun (the calibration experiment shadow-gap's, scaled by Context.Scale, at
+		-- Context.Origin): each of the first five with a thin plate parallel to it over its upper half, the plate's
+		-- sun-side face 0.08, 0.15, 0.3, 0.6 or 1.2 studs (x Scale) in front of the board along the rays (its lower
+		-- edge shadows a band below it: what the shadow lets through so close); the sixth under a square plate
+		-- 6 x Scale studs out along the rays, square to them, whose shadow covers the board's upper half on one
+		-- side: its lower edge crosses the board along the across axis (where a normal offset moves it, by the
+		-- offset x tan of the turn) and its side edge runs up the board (where it doesn't). One camera per row,
+		-- 14 x Scale studs away, 30 degrees further from the sun than the boards' normal, looking up under the
+		-- plates' edges; a whole row is in the cascade its distance picks
+		local Scale = Context.Scale or 1
+		local Origin = Context.Origin and Vector3.new(Context.Origin[1], Context.Origin[2], Context.Origin[3]) or Vector3.new(0, 20, 0)
+		local Tilts = Context.Tilts or { 45, 60, 75 }
+		local Gaps = { 0.08, 0.15, 0.3, 0.6, 1.2 }
+		local Towards = Vector3.new(Sun.X, 0, Sun.Z).Unit
+		local Across = Towards:Cross(Vector3.yAxis).Unit
+		local Up = (Vector3.yAxis - Sun * Sun.Y).Unit
+		local Thickness = 0.02 * Scale
+		local Side = 2.4 * Scale
+		local Rows = {}
+		for Row, Tilt in Tilts do
+			local Centre = Origin + Across * ((Row - (#Tilts + 1) / 2) * 24 * Scale)
+			local Turn = math.rad(Tilt)
+			local Normal = Sun * math.cos(Turn) - Up * math.sin(Turn)
+			local Rise = Sun * math.sin(Turn) + Up * math.cos(Turn)
+			local Boards = {}
+			for Column = 1, #Gaps + 1 do
+				local Board = Centre + Across * ((Column - 3) * 2.8 * Scale)
+				local Label = `t{Tilt}c{Column}`
+				local Gap = Gaps[Column]
+				Block(`{Label}-board`, Vector3.new(Side, Side, 0.2 * Scale), CFrame.fromMatrix(Board - Normal * 0.1 * Scale, -Across, Rise, Normal), { Color = Color3.new(1, 1, 1) })
+				local Entry = { column = Column, board = { Board.X, Board.Y, Board.Z } }
+				if Gap then
+					-- the plate's sun-side face Gap x Scale in front of the board along the rays
+					local Perpendicular = Gap * Scale * math.cos(Turn) - Thickness
+					if Perpendicular > 0 then
+						Block(`{Label}-plate`, Vector3.new(Side, Side / 2, Thickness), CFrame.fromMatrix(Board + Rise * Side / 4 + Normal * (Perpendicular + Thickness / 2), -Across, Rise, Normal), { Color = Color3.fromRGB(160, 160, 160) })
+					end
+					Entry.gap = Gap * Scale
+					Entry.perpendicular = Perpendicular
+				else
+					-- a square plate square to the rays 6 x Scale studs out, its lower edge on the ray through the
+					-- board's middle and its side edge on the ray through the board's middle line (towards +Column)
+					local Square = 4 * Scale
+					local Middle = Board + Sun * 6 * Scale + Up * Square / 2 + Across * Square / 2
+					Block(`{Label}-blocker`, Vector3.new(Square, Square, 0.2 * Scale), CFrame.fromMatrix(Middle, Across, Up), { Color = Color3.fromRGB(40, 40, 40) })
+					Entry.blocker = 6 * Scale
+				end
+				table.insert(Boards, Entry)
+			end
+			local View = math.rad(Tilt + 30)
+			local Direction = (Sun * math.cos(View) - Up * math.sin(View)).Unit
+			local Eye = Centre + Direction * 14 * Scale
+			table.insert(Rows, {
+				tilt = Tilt,
+				centre = { Centre.X, Centre.Y, Centre.Z },
+				normal = { Normal.X, Normal.Y, Normal.Z },
+				rise = { Rise.X, Rise.Y, Rise.Z },
+				across = { Across.X, Across.Y, Across.Z },
+				eye = { Eye.X, Eye.Y, Eye.Z },
+				boards = Boards,
+			})
+		end
+		Root.Parent = workspace
+		return { layout = Layout, gap = { scale = Scale, side = Side, thickness = Thickness, fov = 50, rows = Rows } }
 	end
 	if Phase == "posts" then
 		local Spacing = Context.Spacing or 25
