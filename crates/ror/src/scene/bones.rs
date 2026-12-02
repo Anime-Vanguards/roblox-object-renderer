@@ -14,6 +14,9 @@
 //! is its parent's (the part's CFrame, or the parent Bone's world CFrame) times its own CFrame:
 //! `Bone.Transform`, the animation offset, is not saved in files (a client composes CFrame ·
 //! Transform: ktransform; recordings carry it in the Bones' motion).
+//!
+//! A dynamic head (a skinned mesh with FACS data) also takes its face from a FaceControls
+//! ([`face_controls`]; render::skinning poses the mesh's face bones from it).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,11 +27,90 @@ use rbx_dom_weak::types::{Ref, Variant};
 use super::load::Document;
 use super::props;
 
-/// The Bones a skinned MeshPart can use.
+/// The Bones a skinned MeshPart can use, and the face its FaceControls asks for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Skeleton {
 	/// World CFrame of each Bone by name.
 	pub bones: HashMap<String, Affine3A>,
+	/// The part's FaceControls values in [`FACE_CONTROLS`] order ([`face_controls`]); `None` without
+	/// one, or with every value 0 (the neutral face, as without one).
+	pub face: Option<[f32; FACE_CONTROLS.len()]>,
+}
+
+/// FaceControls' properties in `Enum.FacsActionUnit` order, each with the code a mesh's FACS data
+/// names its pose by. A Roblox client (0.747) agrees: `EditableMesh:GetFacsPose` of each unit is the
+/// pose of its code's column (Studio's dynamic head, E18).
+pub const FACE_CONTROLS: [(&str, &str); 50] = [
+	("ChinRaiserUpperLip", "c_CRUL"),
+	("ChinRaiser", "c_CR"),
+	("FlatPucker", "c_FP"),
+	("Funneler", "c_FN"),
+	("LowerLipSuck", "c_LLS"),
+	("LipPresser", "c_LP"),
+	("LipsTogether", "c_LPT"),
+	("MouthLeft", "c_ML"),
+	("MouthRight", "c_MR"),
+	("Pucker", "c_PK"),
+	("UpperLipSuck", "c_ULS"),
+	("LeftCheekPuff", "l_CHP"),
+	("LeftDimpler", "l_DM"),
+	("LeftLipCornerDown", "l_LCD"),
+	("LeftLowerLipDepressor", "l_LLD"),
+	("LeftLipCornerPuller", "l_LCP"),
+	("LeftLipStretcher", "l_LS"),
+	("LeftUpperLipRaiser", "l_ULR"),
+	("RightCheekPuff", "r_CHP"),
+	("RightDimpler", "r_DM"),
+	("RightLipCornerDown", "r_LCD"),
+	("RightLowerLipDepressor", "r_LLD"),
+	("RightLipCornerPuller", "r_LCP"),
+	("RightLipStretcher", "r_LS"),
+	("RightUpperLipRaiser", "r_ULR"),
+	("JawDrop", "c_JD"),
+	("JawLeft", "c_JL"),
+	("JawRight", "c_JR"),
+	("Corrugator", "c_COR"),
+	("LeftBrowLowerer", "l_BL"),
+	("LeftOuterBrowRaiser", "l_OBR"),
+	("LeftNoseWrinkler", "l_NW"),
+	("LeftInnerBrowRaiser", "l_IBR"),
+	("RightBrowLowerer", "r_BL"),
+	("RightOuterBrowRaiser", "r_OBR"),
+	("RightInnerBrowRaiser", "r_IBR"),
+	("RightNoseWrinkler", "r_NW"),
+	("EyesLookDown", "c_ELD"),
+	("EyesLookLeft", "c_ELL"),
+	("EyesLookUp", "c_ELU"),
+	("EyesLookRight", "c_ELR"),
+	("LeftCheekRaiser", "l_CHR"),
+	("LeftEyeUpperLidRaiser", "l_EULR"),
+	("LeftEyeClosed", "l_EC"),
+	("RightCheekRaiser", "r_CHR"),
+	("RightEyeUpperLidRaiser", "r_EULR"),
+	("RightEyeClosed", "r_EC"),
+	("TongueDown", "c_TD"),
+	("TongueOut", "c_TO"),
+	("TongueUp", "c_TU"),
+];
+
+/// The index in [`FACE_CONTROLS`] of a FACS control code.
+pub fn face_control(code: &str) -> Option<usize> {
+	FACE_CONTROLS.iter().position(|(_, known)| *known == code)
+}
+
+/// The face a skinned MeshPart's FaceControls asks for: its first FaceControls child's values, by
+/// child order and whatever its name, each held in 0 to 1 as a client holds what a script sets. A
+/// Roblox client (0.747, E18): a FaceControls named otherwise poses the face, one under the part's
+/// Model or a second under the part does not; files keep no values (not serialized), so a file's
+/// FaceControls is the neutral face until a playback sets them. `None` when every value is 0.
+pub fn face_controls(document: &Document, part: Ref) -> Option<[f32; FACE_CONTROLS.len()]> {
+	let instance = document.dom.get_by_ref(part)?;
+	let face = instance.children().iter().filter_map(|&child| document.dom.get_by_ref(child)).find(|child| child.class == "FaceControls")?;
+	let values = FACE_CONTROLS.map(|(name, _)| {
+		let value = props::f32(face, name, 0.0);
+		if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) }
+	});
+	values.iter().any(|&value| value != 0.0).then_some(values)
 }
 
 /// A part joined to another: the joint's precedence (WeldConstraints over welds over Motor6Ds and
@@ -112,8 +194,19 @@ impl Skeletons {
 	}
 
 	/// The skeleton of a MeshPart: the Bones under it, overridden by those under the parts joined
-	/// to it. `None` when there are none.
+	/// to it, and the face its FaceControls asks for ([`face_controls`]). `None` when there are
+	/// neither.
 	pub fn for_part(&mut self, document: &Document, part: Ref) -> Option<Arc<Skeleton>> {
+		let bones = self.bones_for_part(document, part);
+		let Some(face) = face_controls(document, part) else {
+			return bones;
+		};
+		let mut skeleton = bones.as_deref().cloned().unwrap_or_default();
+		skeleton.face = Some(face);
+		Some(Arc::new(skeleton))
+	}
+
+	fn bones_for_part(&mut self, document: &Document, part: Ref) -> Option<Arc<Skeleton>> {
 		let joined = self.joined.get_or_insert_with(|| Arc::new(joints(document)));
 		// lowest precedence first: the MeshPart's own Bones, then its joined parts of the same Model:
 		// Motor6Ds, then welds, then WeldConstraints, each kind in joint order
@@ -303,6 +396,57 @@ mod tests {
 			undo.restore(&mut document);
 		}
 		assert!(held >= 4, "only {held} moments kept the joints");
+	}
+
+	/// A skinned part's face (super::face_controls) is its first FaceControls child's, whatever its name,
+	/// each value held in 0 to 1 (a client reads back 1 after JawDrop = 2); a second one, one under the
+	/// part's Model and one with every value 0 give none (a client: the neutral face). Files keep no
+	/// values: a clip's moments read what its playback sets, its reused walks too.
+	#[test]
+	fn a_skinned_parts_first_face_controls_is_its_face() {
+		use crate::scene::playback::{Action, Playback};
+		let mut model = ModelBuilder::new("Test");
+		let root = model.model;
+		let part = mesh_part(&mut model, root, Vec3::ZERO, true);
+		model.child(root, InstanceBuilder::new("FaceControls").with_name("FaceControls"));
+		model.child(part, InstanceBuilder::new("FaceControls").with_name("Face"));
+		model.child(part, InstanceBuilder::new("FaceControls").with_name("FaceControls"));
+		let mut document = model.into_document();
+		let index = |name: &str| super::FACE_CONTROLS.iter().position(|(known, _)| *known == name).unwrap();
+		let face = |scene: &Scene| scene.parts.iter().find(|part| part.path.ends_with("Body")).and_then(|part| part.skeleton.as_ref()).and_then(|skeleton| skeleton.face);
+		assert_eq!(face(&extract::extract(&document)), None);
+		let set = |at: f32, target: &str, name: &str, value: f32| Action { at, target: target.into(), set: [(name.to_string(), serde_json::json!(value))].into(), ..Default::default() };
+		let playback = Playback {
+			actions: vec![
+				set(0.5, "Test.Body.Face", "JawDrop", 2.0),
+				set(0.5, "Test.Body.FaceControls", "LeftEyeClosed", 1.0),
+				set(0.5, "Test.FaceControls", "Pucker", 1.0),
+				set(1.0, "Test.Body.Face", "Pucker", 0.25),
+				set(2.0, "Test.Body.Face", "JawDrop", 0.0),
+				set(2.0, "Test.Body.Face", "Pucker", -1.0),
+			],
+			..Default::default()
+		};
+		let mut reuse = None;
+		for time in [0.0f32, 0.75, 1.5, 0.25, 2.5, 1.25, 0.6] {
+			let resolved = playback.resolve_at(&document, time).unwrap();
+			let reuse = reuse.get_or_insert_with(|| extract::RootReuse::new(&document, &resolved.touched()));
+			let undo = resolved.apply_state(&mut document).unwrap();
+			let reused = extract::extract_reusing(&document, reuse, &undo);
+			assert!(reused == extract::extract(&document), "at {time} s");
+			let expected = match time {
+				t if t < 0.5 => None,
+				t if t >= 2.0 => None,
+				t => {
+					let mut values = [0.0; super::FACE_CONTROLS.len()];
+					values[index("JawDrop")] = 1.0;
+					values[index("Pucker")] = if t >= 1.0 { 0.25 } else { 0.0 };
+					Some(values)
+				}
+			};
+			assert_eq!(face(&reused), expected, "at {time} s");
+			undo.restore(&mut document);
+		}
 	}
 
 	/// What changes the joints found ([`super::Joints::hold`]): a joint's Part0 or Part1, a joint or an instance above

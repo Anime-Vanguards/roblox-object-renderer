@@ -665,7 +665,7 @@ impl Key {
 			self.number(*surface as u64);
 		}
 		self.optional(skeleton.as_ref(), |key, skeleton| {
-			let crate::scene::Skeleton { bones } = skeleton.as_ref();
+			let crate::scene::Skeleton { bones, face } = skeleton.as_ref();
 			let mut bones: Vec<_> = bones.iter().collect();
 			bones.sort_by_key(|(name, _)| *name);
 			key.number(bones.len() as u64);
@@ -673,6 +673,7 @@ impl Key {
 				key.text(name);
 				key.frame(*frame);
 			}
+			key.optional(face.as_ref(), |key, face| key.floats(face));
 		});
 		self.optional(*body_part, |key, part| key.number(part as u64));
 		self.number(*in_character as u64);
@@ -1216,8 +1217,9 @@ mod tests {
 		let mut base = scene();
 		Arc::make_mut(&mut base.parts[0]).reflectance = 0.0;
 		changed(&base, |scene| Arc::make_mut(&mut scene.parts[0]).reflectance = -0.0);
-		Arc::make_mut(&mut base.parts[0]).skeleton = Some(Arc::new(Skeleton { bones: [("Bone".into(), Affine3A::IDENTITY)].into() }));
+		Arc::make_mut(&mut base.parts[0]).skeleton = Some(Arc::new(Skeleton { bones: [("Bone".into(), Affine3A::IDENTITY)].into(), face: None }));
 		changed(&base, |scene| Arc::make_mut(Arc::make_mut(&mut scene.parts[0]).skeleton.as_mut().unwrap()).bones.get_mut("Bone").unwrap().translation.x += 1.0);
+		changed(&base, |scene| Arc::make_mut(Arc::make_mut(&mut scene.parts[0]).skeleton.as_mut().unwrap()).face = Some([0.5; crate::scene::bones::FACE_CONTROLS.len()]));
 		assert_eq!(key(&base, 1.0, true), key(&base.clone(), 1.0, true));
 	}
 

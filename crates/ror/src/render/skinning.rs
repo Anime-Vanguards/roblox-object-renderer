@@ -16,6 +16,9 @@
 //! there): those draw the cached bind mesh at no cost. Other poses are skinned once per (mesh, part
 //! scale, pose) and cached; the copy shares the bind mesh's index buffer. A live scene's parts
 //! (`Scene::live`) each keep one buffer instead, written over when their pose changes.
+//!
+//! A dynamic head's FaceControls ([`crate::scene::bones::face_controls`]) poses the face bones of its
+//! mesh's FACS data first, in mesh space ([`facs`]), and its Bones' pose applies over that.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,6 +34,8 @@ use super::Renderer;
 use super::geometry::{self, Vertex};
 use super::resources::{Cache, GpuMesh, LoadError, LoadOutcome, PooledVertexBuffer, StampProof, Weighed};
 use crate::scene::{Geometry, Part, Skeleton};
+
+mod facs;
 
 /// Pool of reusable `VERTEX | COPY_DST` buffers for single-use posed skinned meshes (avoids
 /// per-frame `create_buffer_init` allocations during clip rendering; `queue.write_buffer` is
@@ -107,6 +112,8 @@ pub struct SkinSource {
 	used_bits: Vec<u64>,
 	/// Whether any of them has no weight (it lands on the world origin, even in the bind pose).
 	unweighted: bool,
+	/// The mesh's FACS data (a dynamic head), when it has some this reads.
+	facs: Option<facs::Facs>,
 	bytes: u64,
 	pub(super) proof: StampProof,
 }
@@ -266,6 +273,31 @@ fn bone_matrices(bones: &[SkinBone], skeleton: &Skeleton, part: &Affine3A, mesh_
 		.collect()
 }
 
+/// Folds the face a FaceControls asks for into the bones' `matrices` ([`bone_matrices`]): the mesh's
+/// skeleton in the part's space, as its Bones pose it (each bind position scaled to the part, its
+/// rotation kept), each face bone moved by its FACS pose ([`facs::deformations`]), the pose's move
+/// scaled to the part per axis and its turn kept. A face bone takes that pose alone: its Bones (its
+/// own, and those above it) no longer move it; a bone the FACS data does not name keeps its Bones'
+/// pose over the face's. A Roblox client (0.747, E18): a head 3 times its size opens its mouth 3
+/// times as far; on one stretched 1.6, 1, 1.3 a lip corner keeps the curl it has unstretched; a jaw
+/// Bone moved and turned 18 degrees, or a DynamicHead Bone moved, changes nothing while JawDrop is 1
+/// (and moves the jaw while every value is 0).
+fn face_matrices(matrices: &mut [Affine3A], facs: &facs::Facs, face: &[f32; crate::scene::bones::FACE_CONTROLS.len()], bones: &[SkinBone], mesh_scale: MeshScale) {
+	let mut poses = facs.poses(face, bones.len());
+	for pose in poses.iter_mut().flatten() {
+		pose.translation *= mesh_scale.scale;
+	}
+	let binds: Vec<Affine3A> = bones.iter().map(|bone| Affine3A::from_mat3_translation(bone.bind.matrix3.into(), (mesh_scale.scale * (bone.bind.translation - mesh_scale.centre)).into())).collect();
+	let parents: Vec<Option<usize>> = bones.iter().map(|bone| bone.parent).collect();
+	for (index, (matrix, deformation)) in matrices.iter_mut().zip(facs::deformations(&binds, &parents, &poses)).enumerate() {
+		if facs.names(index) {
+			*matrix = deformation;
+		} else if deformation != Affine3A::IDENTITY {
+			*matrix *= deformation;
+		}
+	}
+}
+
 impl Renderer {
 	/// The mesh to draw for a part (`drawn` from `part_mesh`): a posed copy when its Bones deform its
 	/// skinned mesh, else `drawn` unchanged. `live`: the part's index in a live scene (`Scene::live`).
@@ -304,7 +336,10 @@ impl Renderer {
 		let Some(mesh_scale) = MeshScale::of(local).filter(|_| !source.bones.is_empty()) else {
 			return Ok((None, stable));
 		};
-		let matrices = bone_matrices(&source.bones, skeleton, &part.cframe, mesh_scale);
+		let mut matrices = bone_matrices(&source.bones, skeleton, &part.cframe, mesh_scale);
+		if let (Some(facs), Some(face)) = (&source.facs, &skeleton.face) {
+			face_matrices(&mut matrices, facs, face, &source.bones, mesh_scale);
+		}
 		if matrices.iter().all(is_identity) && !source.unweighted {
 			return Ok((None, stable));
 		}
@@ -476,7 +511,7 @@ impl Renderer {
 		};
 		let Some(skinning) = mesh.skinning.as_ref().filter(|skinning| !skinning.bones.is_empty() && skinning.joints.len() == mesh.vertex_count()) else {
 			return Ok(LoadOutcome {
-				value: SkinSource { vertices: Vec::new(), joints: Vec::new(), weights: Vec::new(), bones: Vec::new(), used: Vec::new(), used_bits: Vec::new(), unweighted: false, bytes: 64, proof },
+				value: SkinSource { vertices: Vec::new(), joints: Vec::new(), weights: Vec::new(), bones: Vec::new(), used: Vec::new(), used_bits: Vec::new(), unweighted: false, facs: None, bytes: 64, proof },
 				keep,
 				offline_fallback: false,
 			});
@@ -499,10 +534,11 @@ impl Renderer {
 		let count = skinning.bones.len();
 		let bones: Vec<SkinBone> =
 			skinning.bones.iter().map(|bone| SkinBone { name: bone.name.clone(), bind: bind_cframe(bone), parent: bone.parent.map(usize::from).filter(|&parent| parent < count) }).collect();
-		let bytes = (std::mem::size_of_val(cpu.vertices.as_slice()) + skinning.joints.len() * 24 + used.len() * 4 + used_bits.len() * 8) as u64;
+		let facs = mesh.facs.as_deref().and_then(|blob| facs::Facs::parse(blob, bones.iter().map(|bone| bone.name.as_str())));
+		let bytes = (std::mem::size_of_val(cpu.vertices.as_slice()) + skinning.joints.len() * 24 + used.len() * 4 + used_bits.len() * 8) as u64 + facs.as_ref().map_or(0, facs::Facs::bytes);
 		let unweighted = used.iter().any(|&index| skinning.weights.get(index as usize).is_some_and(|weights| weights.iter().sum::<f32>() <= 0.0));
 		Ok(LoadOutcome {
-			value: SkinSource { vertices: cpu.vertices, joints: skinning.joints.clone(), weights: skinning.weights.clone(), bones, used, used_bits, unweighted, bytes, proof },
+			value: SkinSource { vertices: cpu.vertices, joints: skinning.joints.clone(), weights: skinning.weights.clone(), bones, used, used_bits, unweighted, facs, bytes, proof },
 			keep,
 			offline_fallback: false,
 		})
@@ -623,8 +659,9 @@ mod tests {
 
 	use glam::{Affine3A, Quat, Vec3, Vec3A};
 
-	use super::{MeshScale, SkinBone, SkinSource, Vertex, bone_matrices, is_identity, skin};
+	use super::{MeshScale, SkinBone, SkinSource, Vertex, bone_matrices, face_matrices, facs, is_identity, skin};
 	use crate::scene::Skeleton;
+	use crate::scene::bones::FACE_CONTROLS;
 
 	fn vertex(position: [f32; 3], normal: [f32; 3]) -> Vertex {
 		Vertex { position, normal, uv: [0.0; 2], tangent: [1.0, 0.0, 0.0, 1.0], color: [255; 4] }
@@ -645,13 +682,14 @@ mod tests {
 			used,
 			used_bits: Vec::new(),
 			unweighted: false,
+			facs: None,
 			bytes: 0,
 			proof: super::StampProof::Remote,
 		}
 	}
 
 	fn skeleton(bones: &[(&str, Affine3A)]) -> Skeleton {
-		Skeleton { bones: bones.iter().map(|(name, world)| (name.to_string(), *world)).collect::<HashMap<_, _>>() }
+		Skeleton { bones: bones.iter().map(|(name, world)| (name.to_string(), *world)).collect::<HashMap<_, _>>(), face: None }
 	}
 
 	fn close(a: [f32; 3], b: [f32; 3]) -> bool {
@@ -659,6 +697,57 @@ mod tests {
 	}
 
 	const UNSCALED: MeshScale = MeshScale { scale: Vec3A::ONE, centre: Vec3A::ZERO };
+
+	/// [`chain`] whose Tip is a face bone: JawDrop moves it 0.5 down, Pucker turns it a quarter about Z.
+	fn face_chain(vertices: Vec<Vertex>) -> SkinSource {
+		let count = vertices.len();
+		let mut source = chain(vertices, vec![[1, 0, 0, 0]; count], vec![[1.0, 0.0, 0.0, 0.0]; count]);
+		let values = [[0.0, -0.5, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 90.0]];
+		source.facs = facs::Facs::parse(&facs::blob(&["Tip"], &["c_JD", "c_PK"], &[], &[], &values, true), ["Root", "Tip"].into_iter());
+		source
+	}
+
+	fn face(name: &str) -> [f32; FACE_CONTROLS.len()] {
+		let mut face = [0.0; FACE_CONTROLS.len()];
+		face[FACE_CONTROLS.iter().position(|(known, _)| *known == name).unwrap()] = 1.0;
+		face
+	}
+
+	/// A FaceControls poses its mesh's face bones in the part's space, the move scaled with the mesh (a
+	/// client: a head 3 times its size opens its mouth 3 times as far), and a face bone takes that pose
+	/// alone: its Bone, moved, no longer moves it (a client: a jaw Bone moved and turned changes nothing
+	/// under JawDrop 1); a bone the face does not name keeps its Bone's pose.
+	#[test]
+	fn a_face_poses_its_face_bones_and_not_their_bones() {
+		let part = Affine3A::from_translation(Vec3::new(5.0, 0.0, 0.0));
+		let scale = MeshScale { scale: Vec3A::splat(2.0), centre: Vec3A::ZERO };
+		let mut source = face_chain(vec![vertex([0.0, 2.0, 0.0], [1.0, 0.0, 0.0]), vertex([0.0, 0.5, 0.0], [1.0, 0.0, 0.0])]);
+		source.joints[1] = [0, 0, 0, 0];
+		// the Root's Bone raised 1 stud, the Tip's moved 3 studs along X
+		let bones = skeleton(&[("Root", part * Affine3A::from_translation(Vec3::Y)), ("Tip", part * Affine3A::from_translation(Vec3::new(3.0, 2.0, 0.0)))]);
+		let mut matrices = bone_matrices(&source.bones, &bones, &part, scale);
+		face_matrices(&mut matrices, source.facs.as_ref().unwrap(), &face("JawDrop"), &source.bones, scale);
+		let skinned = skin(&source, &matrices, scale, Vec3A::ZERO);
+		// the tip's vertex: 4 studs up in the part, 1 down (0.5 scaled by 2); stored back in mesh space
+		assert!(close(skinned[0].position, [0.0, 1.5, 0.0]), "{:?}", skinned[0].position);
+		// the root's vertex goes with the root's Bone: 1 stud up in the part
+		assert!(close(skinned[1].position, [0.0, 1.0, 0.0]), "{:?}", skinned[1].position);
+	}
+
+	/// On a mesh stretched to its part the face's turns stay turns, as its Bones' do (a client: a head
+	/// stretched 1.6, 1, 1.3 keeps a lip corner's curl).
+	#[test]
+	fn a_stretched_face_keeps_its_turns() {
+		let part = Affine3A::IDENTITY;
+		let scale = MeshScale { scale: Vec3A::new(2.0, 1.0, 1.0), centre: Vec3A::ZERO };
+		let source = face_chain(vec![vertex([1.0, 1.0, 0.0], [1.0, 0.0, 0.0])]);
+		let mut matrices = bone_matrices(&source.bones, &skeleton(&[]), &part, scale);
+		face_matrices(&mut matrices, source.facs.as_ref().unwrap(), &face("Pucker"), &source.bones, scale);
+		let skinned = skin(&source, &matrices, scale, Vec3A::ZERO);
+		// 2 studs right of the tip in the part, turned a quarter: 2 studs above it (stretched with the
+		// mesh it would be 1)
+		assert!(close(skinned[0].position, [0.0, 3.0, 0.0]), "{:?}", skinned[0].position);
+	}
 
 	#[test]
 	fn bind_pose_is_identity() {
