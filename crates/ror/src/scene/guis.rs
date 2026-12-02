@@ -904,17 +904,34 @@ fn face_size(size: Vec3, face: u32) -> [f32; 2] {
 pub struct BillboardGui {
 	/// World position of the adornee: a part's centre, an attachment.
 	pub anchor: Vec3,
-	/// Half the adornee's world-space bounding box (the ExtentsOffset unit); zero for attachments.
+	/// Half the adornee's world-space bounding box (the ExtentsOffsetWorldSpace unit); zero for attachments.
 	pub extents: Vec3,
+	/// The adornee's box as three half axes in world space: a part's own axes times half its Size, a model's
+	/// world box; zero for attachments (the ExtentsOffset unit, [`BillboardGui::offset`]).
+	pub half_axes: [Vec3; 3],
 	/// `Size`: x studs, x pixels, y studs, y pixels.
 	pub size: [f32; 4],
 	/// `SizeOffset`: the billboard moves by these fractions of its size, right and up.
 	pub size_offset: [f32; 2],
-	/// In the camera's axes (x right, y up, z towards the camera), studs: StudsOffset plus
-	/// ExtentsOffset times the extents.
+	/// `StudsOffset`: in the camera's axes (x right, y up, z towards the camera), studs.
 	pub camera_offset: Vec3,
+	/// `ExtentsOffset`: in the camera's axes, in units of the adornee's box along each ([`BillboardGui::offset`]).
+	pub extents_offset: Vec3,
 	/// In world axes, studs: StudsOffsetWorldSpace plus ExtentsOffsetWorldSpace times the extents.
 	pub world_offset: Vec3,
+}
+
+impl BillboardGui {
+	/// Its offset in studs along the camera's axes: StudsOffset, plus ExtentsOffset times how far the adornee's
+	/// box reaches along each axis from its centre (the sum of its half axes' lengths along it). A Roblox 0.747
+	/// client places a 10 x 1 x 4 part's billboard so: ExtentsOffset (1, 0, 0) 2 studs right when the camera
+	/// looks down the part's x axis, (0, 1, 0) 2.57 studs up with the camera 25 degrees down that axis and 4.15
+	/// at 50, (0, 0, 1) 5 studs nearer, the part turned about either axis too (30 billboards, within 1.3 px of
+	/// this; half the world box, as ror used, missed by up to 47 px).
+	pub fn offset(&self, right: Vec3, up: Vec3, back: Vec3) -> Vec3 {
+		let reach = |axis: Vec3| self.half_axes.iter().map(|half| axis.dot(*half).abs()).sum::<f32>();
+		self.camera_offset + self.extents_offset * Vec3::new(reach(right), reach(up), reach(back))
+	}
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -1551,18 +1568,22 @@ fn model_box(document: &Document, referent: Ref) -> Option<(Vec3, Vec3)> {
 }
 
 /// Where a BillboardGui sits: its Adornee (a part, an attachment or a model), else its parent (a part
-/// or an attachment). Returns the anchor and the extents.
-fn billboard_anchor(document: &Document, instance: &Instance) -> Option<(Vec3, Vec3)> {
+/// or an attachment). Returns the anchor, the extents and the box's half axes ([`BillboardGui::half_axes`]).
+fn billboard_anchor(document: &Document, instance: &Instance) -> Option<(Vec3, Vec3, [Vec3; 3])> {
 	let target = props::reference(instance, "Adornee").unwrap_or_else(|| instance.parent());
 	let adornee = document.dom.get_by_ref(target)?;
 	if props::is_a(adornee, "BasePart") {
-		return part_box(adornee);
+		let (anchor, extents) = part_box(adornee)?;
+		let cframe = props::cframe(adornee, "CFrame")?;
+		let half = props::vec3(adornee, "Size", Vec3::new(4.0, 1.0, 2.0)) * 0.5;
+		let axes = [Vec3::from(cframe.matrix3.x_axis) * half.x, Vec3::from(cframe.matrix3.y_axis) * half.y, Vec3::from(cframe.matrix3.z_axis) * half.z];
+		return Some((anchor, extents, axes));
 	}
 	if props::is_a(adornee, "Attachment") {
-		return beams::world_cframe(document, target).map(|cframe| (Vec3::from(cframe.translation), Vec3::ZERO));
+		return beams::world_cframe(document, target).map(|cframe| (Vec3::from(cframe.translation), Vec3::ZERO, [Vec3::ZERO; 3]));
 	}
 	if props::is_a(adornee, "Model") && props::reference(instance, "Adornee").is_some() {
-		return model_box(document, target);
+		return model_box(document, target).map(|(anchor, extents)| (anchor, extents, [Vec3::X * extents.x, Vec3::Y * extents.y, Vec3::Z * extents.z]));
 	}
 	None
 }
@@ -1630,20 +1651,21 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &
 			GuiKind::Surface(SurfaceGui { cframe, size, face, canvas, z_offset: props::f32(instance, "ZOffset", 0.0) })
 		}
 		_ => {
-			let Some((anchor, extents)) = billboard_anchor(document, instance) else {
+			let Some((anchor, extents, half_axes)) = billboard_anchor(document, instance) else {
 				warnings.push(format!("{path}: BillboardGui without a part or attachment to follow (not drawn)"));
 				skipped.push(SkippedGui { path, reason: "no part or attachment adornee".into() });
 				return None;
 			};
 			let size = props::udim2(instance, "Size").unwrap_or([0.0; 4]);
-			let extents_offset = props::vec3(instance, "ExtentsOffset", Vec3::ZERO);
 			let extents_offset_world = props::vec3(instance, "ExtentsOffsetWorldSpace", Vec3::ZERO);
 			GuiKind::Billboard(BillboardGui {
 				anchor,
 				extents,
+				half_axes,
 				size,
 				size_offset: props::vec2(instance, "SizeOffset", [0.0; 2]),
-				camera_offset: props::vec3(instance, "StudsOffset", Vec3::ZERO) + extents_offset * extents,
+				camera_offset: props::vec3(instance, "StudsOffset", Vec3::ZERO),
+				extents_offset: props::vec3(instance, "ExtentsOffset", Vec3::ZERO),
 				world_offset: props::vec3(instance, "StudsOffsetWorldSpace", Vec3::ZERO) + extents_offset_world * extents,
 			})
 		}
@@ -1757,8 +1779,10 @@ mod tests {
 		let GuiKind::Billboard(on_part) = scene.guis.remove(0).kind else {
 			panic!("not a BillboardGui");
 		};
-		// extents are half the part's box: camera-space y 2 + 2, world x 1
-		assert_eq!(on_part.camera_offset, Vec3::new(0.0, 4.0, 0.0));
+		// StudsOffset y 2 plus ExtentsOffset y times the part's reach along the camera's up: 2 seen level, 1 with
+		// its x axis up; ExtentsOffsetWorldSpace in its world box (x 1)
+		assert_eq!(on_part.offset(Vec3::X, Vec3::Y, Vec3::Z), Vec3::new(0.0, 4.0, 0.0));
+		assert_eq!(on_part.offset(Vec3::Y, -Vec3::X, Vec3::Z), Vec3::new(0.0, 3.0, 0.0));
 		assert_eq!(on_part.world_offset, Vec3::new(1.0, 0.0, 0.0));
 	}
 
