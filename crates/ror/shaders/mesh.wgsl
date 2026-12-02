@@ -1051,7 +1051,8 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	// the geometric normal of the side drawn (double-sided meshes show both)
 	let geometric_normal = normalize(input.world_normal) * select(-1.0, 1.0, front_facing);
 	// OutdoorAmbient only as far as the light grid sees the sky (Ambient everywhere: lightgrid)
-	let sky_open = light_grid_visibility(input.world_position, geometric_normal);
+	let light_grid_sky_sample = light_grid_sky(input.world_position, geometric_normal);
+	let sky_open = light_grid_sky_sample.x;
 	// past the sun's shadow maps the sun reaches as far as the grid lets it through
 	let shadow = sun_shade(input.world_position, geometric_normal) * cloud_sun(input.world_position);
 	let sun = direct_light(surface, n, v, frame.sun_direction.xyz, frame.sun_color.rgb * (shadow * SURFACE_SUN), 0.0, bare);
@@ -1074,7 +1075,7 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	let n_dot_v = max(dot(n, v), 1e-4);
 	// flat ambient: no Fresnel or view dependence (ambient-cubes), the full albedo on metals whatever
 	// the sky specular (material-swatches; ibl-scale: what it adds is the same at every s).
-	let flat_ambient = flat_ambient_light(input.world_position, geometric_normal, sky_open);
+	let flat_ambient = flat_ambient_light(light_grid_sky_sample);
 	// Studio's screen-space ambient occlusion darkens the flat ambient and the sky's diffuse light,
 	// not the sun or local lights (ao-gap: identical profiles under Ambient, OutdoorAmbient and the
 	// sky's light, none under the sun or a PointLight), nor Glass, which occludes what is behind it at

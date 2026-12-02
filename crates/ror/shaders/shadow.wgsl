@@ -129,27 +129,34 @@ fn light_grid_sky_kept(point: vec3<f32>) -> bool {
 }
 
 // the light grid at a surface: trilinear between voxel centres, 6 studs along the normal; 1 without
-// a grid and past the client's square round the camera
-fn light_grid_visibility(position: vec3<f32>, normal: vec3<f32>) -> f32 {
-	let point = position + normal * LIGHT_GRID_OFFSET;
-	if (frame.light_grid.w < 0.5 || !light_grid_sky_kept(point)) {
-		return 1.0;
+// a grid and past the client's square round the camera. Returns (sky_open, open_share) so the square
+// test runs once per shaded pixel for both sky visibility and flat_ambient_light.
+fn light_grid_sky(position: vec3<f32>, normal: vec3<f32>) -> vec2<f32> {
+	if (frame.light_grid.w < 0.5 && frame.light_grid_scale.w == 1.0) {
+		return vec2<f32>(1.0, 1.0);
 	}
-	let uvw = (point - frame.light_grid.xyz) * frame.light_grid_scale.xyz;
-	return textureSampleLevel(light_grid, linear_sampler, uvw, 0.0).r;
+	let point = position + normal * LIGHT_GRID_OFFSET;
+	if (!light_grid_sky_kept(point)) {
+		return vec2<f32>(1.0, 1.0);
+	}
+	var sky_open = 1.0;
+	if (frame.light_grid.w >= 0.5) {
+		let uvw = (point - frame.light_grid.xyz) * frame.light_grid_scale.xyz;
+		sky_open = textureSampleLevel(light_grid, linear_sampler, uvw, 0.0).r;
+	}
+	return vec2<f32>(sky_open, frame.light_grid_scale.w);
 }
 
-// Ambient and OutdoorAmbient where the grid sees `sky_open` of the sky: OutdoorAmbient over Ambient by as much as the grid
+// Ambient and OutdoorAmbient where the grid sees `sky.x` of the sky: OutdoorAmbient over Ambient by as much as the grid
 // lets through, A + v max(O - A, 0) per channel (fixtures/light-grid.luau "edge": a floor across a roof's edge under
 // Ambient 100 or 60 with OutdoorAmbient 178 reads that within 0.003 of its open radiance at every point, the largest of the
 // two terms up to 0.18 under it; where the grid is open or closed alike), OutdoorAmbient at the open grid's share
-// (frame.light_grid_scale.w: 0.986 with GlobalShadows on) within the client's square round the camera and whole past it
-// ("region": a plate's top 0.985 of itself within it, 1.0 past it)
-fn flat_ambient_light(position: vec3<f32>, normal: vec3<f32>, sky_open: f32) -> vec3<f32> {
-	let open = select(1.0, frame.light_grid_scale.w, light_grid_sky_kept(position + normal * LIGHT_GRID_OFFSET));
+// (`sky.y`: frame.light_grid_scale.w, 0.986 with GlobalShadows on, within the client's square round the camera and 1 past it;
+// "region": a plate's top 0.985 of itself within it, 1.0 past it)
+fn flat_ambient_light(sky: vec2<f32>) -> vec3<f32> {
 	// (A + v max(O - A, 0) as max(A, O v + A (1 - v)): with Ambient black, or the grid open or closed, the old max(A, O v)
 	// to the bit)
-	return max(frame.ambient.rgb, frame.outdoor_ambient.rgb * (sky_open * open) + frame.ambient.rgb * (1.0 - sky_open));
+	return max(frame.ambient.rgb, frame.outdoor_ambient.rgb * (sky.x * sky.y) + frame.ambient.rgb * (1.0 - sky.x));
 }
 
 // A Roblox client keeps the grid's sun in chunks of 128 x 64 x 128 studs round Camera.Focus: the four along each axis
