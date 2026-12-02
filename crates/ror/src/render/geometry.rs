@@ -401,6 +401,48 @@ pub fn cylinder(per_side: u32) -> CpuMesh {
 	builder.finish()
 }
 
+/// A unit cylinder along X (diameter 1, length 1) on a regular 24-sided ring with a corner every 15 degrees from +Y,
+/// smooth along its side, flat at its ends: the pin and the disc of a Hinge or Motor surface (Renderer::push_joints).
+/// A Roblox client lights them by vertex, and where the sun's light turns onto their back between two corners only
+/// such a ring's corners give its pixels (fixtures/joint-surfaces.luau "east4": across a pin 0.4 wide the client's
+/// 21, 10, 3, 9, 26, 50 of 255 round the turn; these corners lit by vertex 20.5, 9.2, 2.2, 9.7, 27.6, 51.7, the
+/// Cylinder part's pushed square 20.2, 8.8, 11.9, 21.1, 32.2, 44.9).
+pub fn joint_cylinder() -> CpuMesh {
+	const SIDES: u32 = 24;
+	let mut builder = Builder::new();
+	let radial = |index: u32| {
+		let angle = (index % SIDES) as f32 * std::f32::consts::TAU / SIDES as f32;
+		Vec3::new(0.0, angle.cos(), angle.sin())
+	};
+	let first = builder.mesh.vertices.len() as u32;
+	for index in 0..=SIDES {
+		for x in [-0.5, 0.5] {
+			builder.vertex(Vec3::new(x, 0.0, 0.0) + radial(index) * 0.5, radial(index), Vec2::ZERO);
+		}
+	}
+	for index in 0..SIDES {
+		let a = first + index * 2;
+		builder.triangle(a, a + 2, a + 1);
+		builder.triangle(a + 1, a + 2, a + 3);
+	}
+	for side in [-1.0f32, 1.0] {
+		let normal = Vec3::new(side, 0.0, 0.0);
+		let center = builder.vertex(normal * 0.5, normal, Vec2::ZERO);
+		let ring = builder.mesh.vertices.len() as u32;
+		for index in 0..=SIDES {
+			builder.vertex(normal * 0.5 + radial(index) * 0.5, normal, Vec2::ZERO);
+		}
+		for index in 0..SIDES {
+			if side > 0.0 {
+				builder.triangle(center, ring + index, ring + index + 1);
+			} else {
+				builder.triangle(center, ring + index + 1, ring + index);
+			}
+		}
+	}
+	builder.finish()
+}
+
 /// Gives vertices without a usable normal the area-weighted normal of their faces.
 fn repair_normals(vertices: &mut [Vertex], indices: &[u32]) {
 	let broken: Vec<bool> = vertices.iter().map(|vertex| !(Vec3::from(vertex.normal).length_squared() > 1e-8)).collect();

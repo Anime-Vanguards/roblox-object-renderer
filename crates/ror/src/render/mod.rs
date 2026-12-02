@@ -459,6 +459,8 @@ struct FrameUniform {
 	/// The view's focus ([`view_focus`]), and how far a part's cluster may be from it with faces turned from the sun
 	/// unlit (crate::quality::Quality::back_light_radius)
 	quality_focus: [f32; 4],
+	/// `sun_color` without ColorShift_Top's tint: the light a joint's back takes (mesh.wgsl SHADING_JOINT)
+	sun_untinted: [f32; 4],
 }
 
 #[repr(C)]
@@ -1367,11 +1369,11 @@ const SURFACE_HINGE: u32 = 6;
 const SURFACE_MOTOR: u32 = 7;
 const SURFACE_STEPPING_MOTOR: u32 = 8;
 /// A joint's pieces: (length along the face normal, diameter, linear colour). The client's pin reads
-/// 127, 127, 0 and its disc 44 where a white face reads 182 under flat Ambient 0.7: SmoothPlastic of
-/// (0.7, 0.7, 0) and 0.345 gray (geo1 top, side and oblique views, within 1 of 255; under a low sun
-/// the client's read 5 % darker, 119 and 41).
+/// 127, 127, 0 and its disc 44 where a white face reads 182 under flat Ambient 0.7: (0.7, 0.7, 0) and
+/// 0.35 gray as shown (geo1 top, side and oblique views, within 1 of 255; the disc's 0.35 from brighter
+/// light, joint-surfaces' Ambient 1 and Brightness 4), lit as no part is (mesh.wgsl SHADING_JOINT).
 const JOINT_PIN: (f32, f32, Vec3) = (1.0, 0.4, Vec3::new(0.49, 0.49, 0.0));
-const JOINT_DISC: (f32, f32, Vec3) = (0.25, 0.8, Vec3::splat(0.119));
+const JOINT_DISC: (f32, f32, Vec3) = (0.25, 0.8, Vec3::splat(0.1225));
 
 /// The surface types a part shows (`InstanceData.flags.z`): per NormalId face 4 bits, 0 for none or
 /// 1 + the atlas group (Studs, Glue / Weld, Inlet, Universal). Only Plastic primitives draw them, on
@@ -1428,6 +1430,8 @@ enum Primitive {
 	CornerWedge,
 	Sphere,
 	Cylinder,
+	/// A joint surface's pin and disc (geometry::joint_cylinder)
+	Joint,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
@@ -2851,6 +2855,7 @@ impl Renderer {
 			(Primitive::CornerWedge, geometry::corner_wedge()),
 			(Primitive::Sphere, geometry::sphere(6)),
 			(Primitive::Cylinder, geometry::cylinder(6)),
+			(Primitive::Joint, geometry::joint_cylinder()),
 		] {
 			primitives.insert(kind, Arc::new(GpuMesh::upload(&gpu, &format!("{kind:?}"), &mesh)));
 		}
@@ -5689,7 +5694,7 @@ impl Renderer {
 		if !part.surfaces.iter().any(|&surface| matches!(surface, SURFACE_HINGE | SURFACE_MOTOR | SURFACE_STEPPING_MOTOR)) {
 			return;
 		}
-		let mesh = self.primitives[&Primitive::Cylinder].clone();
+		let mesh = self.primitives[&Primitive::Joint].clone();
 		let material = self.material_bind_group(&MaterialKey::default(), missing);
 		let params = materials::params(272);
 		for (face, surface) in part.surfaces.iter().enumerate() {
@@ -5703,7 +5708,7 @@ impl Renderer {
 			let center = normal * (part.size * 0.5).dot(normal.abs());
 			let turn = glam::Quat::from_rotation_arc(Vec3::X, normal);
 			for &(length, diameter, color) in pieces {
-				// the cylinder primitive lies along X, 1 stud long and across, centred on the face
+				// the joint's cylinder lies along X, 1 stud long and across, centred on the face
 				let world = part.cframe * Affine3A::from_scale_rotation_translation(Vec3::new(length, diameter, diameter), turn, center);
 				let index = instances.len() as u32;
 				instances.push(InstanceData {
@@ -5712,7 +5717,7 @@ impl Renderer {
 					color: [color.x, color.y, color.z, 1.0],
 					params: [params.roughness, params.metalness, 0.0, 0.0],
 					size: [length, diameter, diameter, 4.0],
-					flags: [params.shading, 0, 0, UV_MESH],
+					flags: [materials::SHADING_JOINT, 0, 0, UV_MESH],
 					tiling: [0.0; 4],
 					// its part's box, as a decal's: the part's shading tier and cluster (cluster_boxes)
 					part_inverse: Mat4::from(part.cframe * Affine3A::from_scale(part.size)).inverse().to_cols_array_2d(),
@@ -5733,8 +5738,10 @@ impl Renderer {
 					material: material.clone(),
 					transparent: false,
 					double_sided: false,
-					casts_shadow: part.cast_shadow,
-					casts_light_shadow: part.cast_shadow,
+					// nor do they cast shadows, from the sun or a light (joint-surfaces "shadowed": a Part cylinder of the
+					// pin's size shades the face, the pin nothing)
+					casts_shadow: false,
+					casts_light_shadow: false,
 					shadow_cutout: false,
 					center: world.translation.into(),
 					bound: (world.translation.into(), 0.5 * length.max(diameter) * std::f32::consts::SQRT_2),
@@ -6688,6 +6695,7 @@ impl Renderer {
 		let sun_strength = environment::sun_tint(prepared.sun_strength, environment.color_shift_top, environment.environment_diffuse_scale);
 		let sun_radiance = sun_strength * (environment.brightness * std::f32::consts::PI);
 		frame.sun_color = Vec4::from((sun_radiance, 0.0)).into();
+		frame.sun_untinted = Vec4::from((prepared.sun_strength * (environment.brightness * std::f32::consts::PI), 0.0)).into();
 		// Terrain Clouds dim it by their cover towards it from the camera (notes/render.md "Clouds")
 		if environment.viewport.is_none() {
 			frame.cloud_sun = [clouds::sun_cover(&self.assets, camera.eye, sun, environment.clouds.as_ref()), camera.eye.x, camera.eye.z, 0.0];
@@ -9021,6 +9029,39 @@ mod joint_and_fallback_tests {
 		// a union whose asset cannot be loaded draws nothing
 		let union = draw("Part", &|part| part.geometry = Geometry::Union { asset: Some("rbxassetid://1".into()), mesh_data: None, initial_size: Vec3::splat(4.0), use_part_color: true });
 		assert_eq!(at(&union, 1.2), [0, 0, 0], "a union whose data fails");
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A joint's pin and disc are lit as their colour as shown times the light, with no specular, and cast no
+	/// shadow: under the sun 30 degrees up at Brightness 2 (8 o'clock) a client's pin reads 118 and its disc 41 seen
+	/// from above, where SmoothPlastic of their colours reads 125 and 44 (fixtures/joint-surfaces.luau "east").
+	#[test]
+	fn joints_take_their_own_light_and_cast_no_shadow() {
+		let state = std::env::temp_dir().join(format!("ror-joint-light-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let size = 64u32;
+		let request = ViewRequest { width: size, height: size, camera: CameraSpec::LookAt { eye: [0.0, 22.0, -0.01], target: [0.0, 2.0, 0.0], fov: 20.0 }, background: Background::Color([0.0; 3]), bloom: false, ..Default::default() };
+		let draw = |shadows: bool| -> Vec<[u8; 3]> {
+			let mut model = crate::scene::build::ModelBuilder::new("Joint");
+			model.part(&crate::scene::build::PartSpec { name: "Block".into(), size: Vec3::splat(4.0), color: [255, 255, 255], ..Default::default() });
+			let mut scene = crate::scene::extract::extract(&model.into_document());
+			scene.environment = crate::scene::Environment { brightness: 2.0, ambient: Vec3::ZERO, outdoor_ambient: Vec3::ZERO, environment_diffuse_scale: 0.0, environment_specular_scale: 0.0, clock_time: 8.0, geographic_latitude: 0.0, global_shadows: shadows, ..Default::default() };
+			Arc::make_mut(&mut scene.parts[0]).surfaces[1] = SURFACE_MOTOR;
+			let (images, _) = renderer.render(&scene, std::slice::from_ref(&request)).unwrap();
+			images[0].rgba.chunks(4).map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect()
+		};
+		let at = |image: &[[u8; 3]], studs: f32| image[(size / 2 * size) as usize + (size as f32 * 0.5 + studs * size as f32 / 7.05) as usize];
+		let lit = draw(false);
+		let (pin, disc) = (at(&lit, 0.05), at(&lit, 0.32));
+		assert!(pin[0].abs_diff(118) <= 2 && pin[1].abs_diff(118) <= 2 && pin[2] <= 2, "the pin under a low sun: {pin:?}");
+		assert!(disc.iter().all(|&channel| channel.abs_diff(41) <= 2), "the disc under a low sun: {disc:?}");
+		let shadowed = draw(true);
+		let most = lit.iter().zip(&shadowed).map(|(a, b)| (0..3).map(|channel| a[channel].abs_diff(b[channel])).max().unwrap()).max().unwrap();
+		assert!(most <= 2, "the joint shades nothing: {most} of 255 between the sun's shadows off and on");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}

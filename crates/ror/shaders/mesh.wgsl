@@ -94,7 +94,7 @@ struct VertexOutput {
 	@location(5) object_position: vec3<f32>,
 	@location(6) object_normal: vec3<f32>,
 	@location(7) @interpolate(flat) instance: u32,
-	// the lowest shading's direct specular, lit by vertex (`vertex_glint`; zero elsewhere)
+	// the lowest shading's direct specular, lit by vertex (`vertex_glint`), or a joint's light (`joint_light`); zero elsewhere
 	@location(8) vertex_glint: vec3<f32>,
 }
 
@@ -102,6 +102,9 @@ struct VertexOutput {
 // target (0.747; white, grey 188, 128 and 64 SmoothPlastic under the sun alone, 1.0037 of the albedo within 0.0003,
 // whatever the angles). Not a beam's light (beam-color lit-sun-back: 0.38 of 255 off without, 0.55 with it).
 const SURFACE_SUN: f32 = 1.0037;
+// What a joint takes of the closed grid's grey per EnvironmentDiffuseScale (SHADING_JOINT; fixtures/joint-surfaces.luau
+// "ambsky", "halfsky", "eastsky", "easthalfsky", "outdoorsky": half of it at 0.5, the same at 8 and 14.5 o'clock)
+const JOINT_SKY_SHARE: f32 = 0.84;
 
 // The direct light's specular, the sun's and local lights' alike (`direct_light`; notes/render.md "Direct specular"):
 // the part of it the surface's reflectance multiplies, per unit of radiance and of n·l
@@ -147,6 +150,17 @@ fn vertex_glint(world: vec3<f32>, normal: vec3<f32>, instance: Instance) -> vec3
 	return sun_glint(normal, v, instance.params.x, instance.specular.x) * (1.0 - saturate(instance.params.y));
 }
 
+// The light a Hinge's or Motor's pin and disc (render::Renderer::push_joints) take, by vertex, at a vertex's normal: the
+// light a part's albedo takes, Ambient's (not OutdoorAmbient's), JOINT_SKY_SHARE of the closed grid's grey for the
+// sky's, the sun's or the moon's by n·l, and by -n·l its back light without ColorShift_Top's tint; no specular, sky
+// reflection, shadow, occlusion or local light (fixtures/joint-surfaces.luau in a 0.747 client). The pixel shows their
+// colour as shown, √albedo, times it (SHADING_JOINT).
+fn joint_light(normal: vec3<f32>) -> vec3<f32> {
+	let towards = dot(normal, frame.sun_direction.xyz);
+	let sun = (frame.sun_color.rgb * max(towards, 0.0) + frame.sun_untinted.rgb * sun_back_share(towards)) / PI;
+	return frame.ambient.rgb + LIGHT_GRID_SKY_CLOSED * (JOINT_SKY_SHARE * frame.environment.x) + sun;
+}
+
 fn vertex_output(input: VertexInput, instance_index: u32) -> VertexOutput {
 	let instance = instances[instance_index];
 	let world = instance.model * vec4<f32>(input.position, 1.0);
@@ -161,6 +175,9 @@ fn vertex_output(input: VertexInput, instance_index: u32) -> VertexOutput {
 	output.object_normal = input.normal;
 	output.instance = instance_index;
 	output.vertex_glint = vertex_glint(world.xyz, output.world_normal, instance);
+	if (instance.flags.x == SHADING_JOINT) {
+		output.vertex_glint = joint_light(output.world_normal);
+	}
 	return output;
 }
 
@@ -1037,6 +1054,11 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 		// Transparency unclamped)
 		let view = normalize(frame.camera_position.xyz - input.world_position);
 		return forcefield(surface.albedo, instance.params.w, alpha, abs(dot(normalize(input.world_normal), view)), depth_gap(input.clip));
+	}
+	if (shading == SHADING_JOINT) {
+		// a Hinge's or Motor's pin and disc: their colour as shown times their light by vertex (`joint_light`)
+		let shown = sqrt(surface.albedo) * input.vertex_glint;
+		return vec4<f32>(shown * shown, alpha);
 	}
 
 	// Part.Reflectance (reflectance): a mirror image of the sky lit by half the diffuse light there,

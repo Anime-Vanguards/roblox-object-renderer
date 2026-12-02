@@ -8,6 +8,8 @@ pub const SHADING_STANDARD: u32 = 0;
 pub const SHADING_NEON: u32 = 1;
 pub const SHADING_GLASS: u32 = 2;
 pub const SHADING_FORCEFIELD: u32 = 3;
+/// A Hinge's or Motor's pin and disc (`Renderer::push_joints`): their own light (shaders/mesh.wgsl).
+pub const SHADING_JOINT: u32 = 5;
 
 /// `Enum.Material` values.
 pub const PLASTIC: u32 = 256;

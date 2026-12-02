@@ -88,6 +88,8 @@ struct Frame {
 	// xyz the view's focus (render::view_focus), w how far a part's cluster may be from it with faces turned from the sun
 	// unlit (crate::quality::Quality::back_light_radius; 0: no part; mesh.wgsl `near_sun`)
 	quality_focus: vec4<f32>,
+	// xyz sun_color without ColorShift_Top's tint: the light a joint's back takes (mesh.wgsl SHADING_JOINT), w unused
+	sun_untinted: vec4<f32>,
 }
 
 
@@ -289,6 +291,7 @@ const SHADING_NEON: u32 = 1u;
 const SHADING_GLASS: u32 = 2u;
 const SHADING_FORCEFIELD: u32 = 3u;
 const SHADING_UNLIT: u32 = 4u;
+const SHADING_JOINT: u32 = 5u;
 
 const TEX_COLOR: u32 = 1u;
 const TEX_NORMAL: u32 = 2u;
