@@ -36,7 +36,9 @@ const CELLS: usize = 4;
 /// each axis.
 const SPLIT: usize = 2;
 /// What an upright sheet across a whole voxel's side fills of the voxel its top edge stands in ([`Filler::sheet_share`]).
-const SHEET: f32 = 0.67;
+const SHEET: f32 = 0.70;
+/// Over how many studs of the sheet's top above a voxel that share rises to the whole ([`Filler::sheet_share`]).
+const SHEET_RISE: f32 = 2.0;
 
 pub struct LightGrid {
 	/// World position of the grid's minimum corner (a multiple of 4).
@@ -388,22 +390,31 @@ impl Filler {
 
 	/// What an upright sheet fills of the voxel at `corner` across the whole cross-section: the share of the voxel's side
 	/// its middle line and height cover, `top` of it in the voxel its top edge stands in (SHEET for the sky's light, the
-	/// whole share for the sun's: [`SUN_SHEET`]). The light-grid fixture's
+	/// whole share for the sun's: [`SUN_SHEET`]), rising to the whole share as the top edge stands up to SHEET_RISE studs
+	/// over the voxel. The light-grid fixture's
 	/// "shapes" in the engine (0.747): sheets 0.5 thick and 4 tall through one layer, one in each column of voxels,
-	/// darken the floor under them as voxels 0.67 full would, alike turned 30 or 45 degrees and from a voxel's length
+	/// darken the floor under them as voxels 0.7 full would, alike turned 30 or 45 degrees and from a voxel's length
 	/// up; 3 studs long about 0.45 (2 long or 2 tall 0.3: the floor all but open); sheets as tall across two layers as
 	/// the one-layer ones (horizontal coverage alone, 0.125, left the floor open; filling the voxels across the sheet's
-	/// thickness closed it). Its "walls" and lg-specular: down the face of an 80 x 40 x 0.5-stud wall (0.5 to 2 thick,
-	/// 20 or 40 tall) OutdoorAmbient falls as in front of a wall whose voxels are full.
+	/// thickness closed it). Its "lean" (2026-12-01): rows of such sheets from 8 studs up to 9, 10, 11, 12, 13 and 14 leave
+	/// the floor under them at 181, 180, 175.3, 160.6, 114.8 and 0 of 255 (open 181): the layer from 8 to 12 passes 0.66,
+	/// 0.48 and 0.30 of the light as the sheet fills 1/2, 3/4 and all of its height, 0.15 with the top a stud over it
+	/// (beside the next layer's 0.83), none with it 2 over (the share the top's voxel takes, 0.70, then 0.85, then 1; the
+	/// whole share from the first stud over it closed the floor at 13). Its "walls" and lg-specular: down the face of an
+	/// 80 x 40 x 0.5-stud wall (0.5 to 2 thick, 20 or 40 tall) OutdoorAmbient falls as in front of a wall whose voxels
+	/// are full.
 	fn sheet_share(&self, corner: Vec3A, top: f32) -> f32 {
 		let Some(sheet) = self.sheet else {
 			return 0.0;
 		};
 		let sheet_len = (sheet.to[0] - sheet.from[0]).hypot(sheet.to[1] - sheet.from[1]);
-		Self::sheet_share_with_len(sheet, corner, top, sheet_len)
+		// (a shadowed light's voxels, `top` 0, take the whole share from the first stud over: [`LocalFillers`])
+		Self::sheet_share_with_len(sheet, corner, top, if top > 0.0 { SHEET_RISE } else { 0.0 }, sheet_len)
 	}
 
-	fn sheet_share_with_len(sheet: Sheet, corner: Vec3A, top: f32, sheet_len: f32) -> f32 {
+	/// [`Filler::sheet_share`] with the sheet's length known; `rise` 0 takes the whole share in every voxel the sheet rises
+	/// through over its top edge's.
+	fn sheet_share_with_len(sheet: Sheet, corner: Vec3A, top: f32, rise: f32, sheet_len: f32) -> f32 {
 		let height = (sheet.top.min(corner.y + VOXEL) - sheet.bottom.max(corner.y)).clamp(0.0, VOXEL) / VOXEL;
 		if height <= 0.0 {
 			return 0.0;
@@ -427,8 +438,15 @@ impl Filler {
 			return 0.0;
 		}
 		let length = (t1 - t0) * sheet_len;
-		// the voxel its top edge stands in SHEET full, those it rises through above whole
-		let fill = if sheet.top <= corner.y + VOXEL + 1e-3 { top } else { 1.0 };
+		// the voxel its top edge stands in `top` full, rising to whole as the top edge stands `rise` studs over it
+		let over = sheet.top - (corner.y + VOXEL);
+		let fill = if over <= 1e-3 {
+			top
+		} else if over >= rise {
+			1.0
+		} else {
+			top + (1.0 - top) * over / rise
+		};
 		fill * (length / VOXEL).min(1.0) * height
 	}
 }
@@ -897,7 +915,7 @@ impl LocalFillers {
 								}
 							}
 							let at = Vec3A::new(at_x, at_y, at_z);
-							let s = Filler::sheet_share_with_len(sheet, at, 0.0, lf.sheet_length);
+							let s = Filler::sheet_share_with_len(sheet, at, 0.0, 0.0, lf.sheet_length);
 							let deep_sum: f32 = box_deep.iter().sum();
 							let deep_cells = if s > deep_sum / (CELLS * CELLS) as f32 { [s; CELLS * CELLS] } else { box_deep };
 							let any_sum: f32 = box_any.iter().sum();
@@ -960,7 +978,7 @@ impl LocalFillers {
 							let box_deep = filler.turned_box_cells(at, lf.up);
 							let (deep_cells, cover) = if let Some(sheet) = filler.sheet {
 								let box_any = box_deep.map(|share| if share > 0.0 { 1.0 } else { 0.0 });
-								let s = Filler::sheet_share_with_len(sheet, at, 0.0, lf.sheet_length);
+								let s = Filler::sheet_share_with_len(sheet, at, 0.0, 0.0, lf.sheet_length);
 								let dc = if s > box_deep.iter().sum::<f32>() / (CELLS * CELLS) as f32 { [s; CELLS * CELLS] } else { box_deep };
 								let cov = if s > box_any.iter().sum::<f32>() / (CELLS * CELLS) as f32 { [s; CELLS * CELLS] } else { box_any };
 								(dc, cov)
@@ -2139,6 +2157,24 @@ mod tests {
 			})
 			.collect();
 		assert_eq!(at(&build(&Scene { parts: tall, ..Default::default() }).unwrap(), Vec3::new(2.0, 2.0, 2.0)), 0.0, "under sheets rising through two layers");
+		// "lean": sheets from 8 up to 13, a stud over the layer from 8 to 12, leave the floor 0.417 of the sky in the client
+		// (that layer passing 0.15, the next 0.83), up to 14 none of it: the share rises over the 2 studs over the layer
+		let over = |top: f32| -> f32 {
+			let parts = sheets(24.0, 0.0)
+				.into_iter()
+				.map(|sheet| {
+					let mut sheet = (*sheet).clone();
+					sheet.size.y = top - 8.0;
+					sheet.cframe.translation.y = (top + 8.0) / 2.0;
+					Arc::new(sheet)
+				})
+				.collect();
+			below(parts)
+		};
+		let a_stud_over = over(13.0);
+		assert!((a_stud_over - 0.417).abs() < 0.02, "sheets a stud over the layer: {a_stud_over} below, 0.417 in the client");
+		assert!(over(14.0) < 0.01, "sheets 2 studs over the layer: {} below", over(14.0));
+		assert!((over(11.0) - 0.924).abs() < 0.01, "sheets 3 studs tall: {} below, 0.924 in the client", over(11.0));
 	}
 
 	/// The light-grid fixture's "shapes" in the engine (0.747), floors under 24 x 4 x 24 parts drawn by SpecialMeshes, 10 studs
