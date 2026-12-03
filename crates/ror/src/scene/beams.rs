@@ -201,7 +201,7 @@ fn frame_above(document: &Document, referent: Ref) -> Affine3A {
 
 /// A model's pivot, as a Roblox client reads it: its PrimaryPart's CFrame times that part's
 /// PivotOffset, else its WorldPivotData, else the centre of the box its parts fill (world axes).
-fn model_pivot(document: &Document, model: Ref) -> Affine3A {
+pub(crate) fn model_pivot(document: &Document, model: Ref) -> Affine3A {
 	let Some(instance) = document.dom.get_by_ref(model) else {
 		return Affine3A::IDENTITY;
 	};

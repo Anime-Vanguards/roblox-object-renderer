@@ -902,12 +902,10 @@ fn face_size(size: Vec3, face: u32) -> [f32; 2] {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BillboardGui {
-	/// World position of the adornee: a part's centre, an attachment.
+	/// World position of the adornee: a part's centre, an attachment, a model's box's centre (`model_box`).
 	pub anchor: Vec3,
-	/// Half the adornee's world-space bounding box (the ExtentsOffsetWorldSpace unit); zero for attachments.
-	pub extents: Vec3,
-	/// The adornee's box as three half axes in world space: a part's own axes times half its Size, a model's
-	/// world box; zero for attachments (the ExtentsOffset unit, [`BillboardGui::offset`]).
+	/// The adornee's box as three half axes in world space: its own axes (a part's, a model's box's) times half
+	/// its size; zero for attachments (the ExtentsOffset unit, [`BillboardGui::offset`]).
 	pub half_axes: [Vec3; 3],
 	/// `Size`: x studs, x pixels, y studs, y pixels.
 	pub size: [f32; 4],
@@ -917,7 +915,8 @@ pub struct BillboardGui {
 	pub camera_offset: Vec3,
 	/// `ExtentsOffset`: in the camera's axes, in units of the adornee's box along each ([`BillboardGui::offset`]).
 	pub extents_offset: Vec3,
-	/// In world axes, studs: StudsOffsetWorldSpace plus ExtentsOffsetWorldSpace times the extents.
+	/// StudsOffsetWorldSpace plus ExtentsOffsetWorldSpace times the box's half size, both in the adornee's own
+	/// axes, turned into the world's (studs).
 	pub world_offset: Vec3,
 }
 
@@ -1547,43 +1546,64 @@ fn part_box(instance: &Instance) -> Option<(Vec3, Vec3)> {
 	Some((Vec3::from(cframe.translation), extent))
 }
 
-/// A Model's parts' combined world bounding box (centre, half size).
-fn model_box(document: &Document, referent: Ref) -> Option<(Vec3, Vec3)> {
-	let mut min = Vec3::splat(f32::INFINITY);
-	let mut max = Vec3::splat(f32::NEG_INFINITY);
+/// A Model's box as a Roblox client's `Model:GetBoundingBox()` gives it: turned as the model's pivot
+/// ([`beams::model_pivot`]), centred on the box its parts' Size boxes fill in those axes; and its half
+/// size. Without parts, the pivot and no size.
+fn model_box(document: &Document, referent: Ref) -> (Affine3A, Vec3) {
+	let pivot = beams::model_pivot(document, referent);
+	let to_pivot = pivot.matrix3.transpose();
+	let (mut low, mut high) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
 	let mut stack = vec![referent];
 	while let Some(current) = stack.pop() {
 		let Some(instance) = document.dom.get_by_ref(current) else {
 			continue;
 		};
-		if props::is_a(instance, "BasePart")
-			&& let Some((center, extent)) = part_box(instance)
-		{
-			min = min.min(center - extent);
-			max = max.max(center + extent);
-		}
 		stack.extend(instance.children().iter().copied());
+		if !props::is_a(instance, "BasePart") {
+			continue;
+		}
+		let Some(cframe) = props::cframe(instance, "CFrame") else {
+			continue;
+		};
+		// the part's centre in the pivot's axes and how far its box reaches along each
+		let half = glam::Vec3A::from(props::vec3(instance, "Size", Vec3::new(4.0, 1.0, 2.0)) * 0.5);
+		let centre = Vec3::from(to_pivot * cframe.translation);
+		let reach = Vec3::from((to_pivot * cframe.matrix3).abs() * half);
+		low = low.min(centre - reach);
+		high = high.max(centre + reach);
 	}
-	(min.x <= max.x).then(|| ((min + max) * 0.5, (max - min) * 0.5))
+	if low.x > high.x {
+		return (pivot, Vec3::ZERO);
+	}
+	(Affine3A { matrix3: pivot.matrix3, translation: pivot.matrix3 * glam::Vec3A::from((low + high) * 0.5) }, (high - low) * 0.5)
 }
 
-/// Where a BillboardGui sits: its Adornee (a part, an attachment or a model), else its parent (a part
-/// or an attachment). Returns the anchor, the extents and the box's half axes ([`BillboardGui::half_axes`]).
-fn billboard_anchor(document: &Document, instance: &Instance) -> Option<(Vec3, Vec3, [Vec3; 3])> {
+/// Where a BillboardGui sits: its Adornee, else its parent: a part (its CFrame and half its Size), an
+/// attachment (its world CFrame, no size) or a model (its box, [`model_box`]). Returns that frame and
+/// half size, its offsets' axes and units ([`BillboardGui`]). A Roblox 0.747 client places a billboard
+/// on a Model whether the Model is its Adornee or its parent (Adornee nil): at the centre of the box
+/// `GetBoundingBox` gives, turned as the pivot (the PrimaryPart's CFrame times its PivotOffset, else
+/// WorldPivot), not at the pivot, the PrimaryPart or the parts' world box; at the pivot when the model
+/// has no parts; nested models' and Folders' parts count; it follows the parts as they move. Its
+/// StudsOffsetWorldSpace and ExtentsOffsetWorldSpace (times half the size) are in the adornee's own
+/// axes, a part's, an attachment's or the box's, not the world's; ExtentsOffset counts the box's half
+/// axes. Sim probes, two takes each to the pixel: 17 models (turned by their WorldPivot, a PrimaryPart
+/// or a turned PivotOffset, pivots moved off the parts, nested, in a Folder, empty, moved by a part, by
+/// PivotTo and by WorldPivot) seen from two sides, the anchor within 0.02 studs of the box's centre (the
+/// world box missed a turned model's by up to 1.6); offsets on three turned models, a turned part and an
+/// attachment within 0.7 px (in world axes, off by 27 to 151 px).
+fn billboard_anchor(document: &Document, instance: &Instance) -> Option<(Affine3A, Vec3)> {
 	let target = props::reference(instance, "Adornee").unwrap_or_else(|| instance.parent());
 	let adornee = document.dom.get_by_ref(target)?;
 	if props::is_a(adornee, "BasePart") {
-		let (anchor, extents) = part_box(adornee)?;
-		let cframe = props::cframe(adornee, "CFrame")?;
-		let half = props::vec3(adornee, "Size", Vec3::new(4.0, 1.0, 2.0)) * 0.5;
-		let axes = [Vec3::from(cframe.matrix3.x_axis) * half.x, Vec3::from(cframe.matrix3.y_axis) * half.y, Vec3::from(cframe.matrix3.z_axis) * half.z];
-		return Some((anchor, extents, axes));
+		return Some((props::cframe(adornee, "CFrame")?, props::vec3(adornee, "Size", Vec3::new(4.0, 1.0, 2.0)) * 0.5));
 	}
 	if props::is_a(adornee, "Attachment") {
-		return beams::world_cframe(document, target).map(|cframe| (Vec3::from(cframe.translation), Vec3::ZERO, [Vec3::ZERO; 3]));
+		return beams::world_cframe(document, target).map(|cframe| (cframe, Vec3::ZERO));
 	}
-	if props::is_a(adornee, "Model") && props::reference(instance, "Adornee").is_some() {
-		return model_box(document, target).map(|(anchor, extents)| (anchor, extents, [Vec3::X * extents.x, Vec3::Y * extents.y, Vec3::Z * extents.z]));
+	// Workspace is a Model by class (unmeasured: not drawn)
+	if props::is_a(adornee, "Model") && adornee.class != "Workspace" {
+		return Some(model_box(document, target));
 	}
 	None
 }
@@ -1651,22 +1671,21 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &
 			GuiKind::Surface(SurfaceGui { cframe, size, face, canvas, z_offset: props::f32(instance, "ZOffset", 0.0) })
 		}
 		_ => {
-			let Some((anchor, extents, half_axes)) = billboard_anchor(document, instance) else {
-				warnings.push(format!("{path}: BillboardGui without a part or attachment to follow (not drawn)"));
-				skipped.push(SkippedGui { path, reason: "no part or attachment adornee".into() });
+			let Some((frame, half)) = billboard_anchor(document, instance) else {
+				warnings.push(format!("{path}: BillboardGui without a part, attachment or model to follow (not drawn)"));
+				skipped.push(SkippedGui { path, reason: "no part, attachment or model adornee".into() });
 				return None;
 			};
 			let size = props::udim2(instance, "Size").unwrap_or([0.0; 4]);
-			let extents_offset_world = props::vec3(instance, "ExtentsOffsetWorldSpace", Vec3::ZERO);
+			let world_offset = props::vec3(instance, "StudsOffsetWorldSpace", Vec3::ZERO) + props::vec3(instance, "ExtentsOffsetWorldSpace", Vec3::ZERO) * half;
 			GuiKind::Billboard(BillboardGui {
-				anchor,
-				extents,
-				half_axes,
+				anchor: Vec3::from(frame.translation),
+				half_axes: [Vec3::from(frame.matrix3.x_axis) * half.x, Vec3::from(frame.matrix3.y_axis) * half.y, Vec3::from(frame.matrix3.z_axis) * half.z],
 				size,
 				size_offset: props::vec2(instance, "SizeOffset", [0.0; 2]),
 				camera_offset: props::vec3(instance, "StudsOffset", Vec3::ZERO),
 				extents_offset: props::vec3(instance, "ExtentsOffset", Vec3::ZERO),
-				world_offset: props::vec3(instance, "StudsOffsetWorldSpace", Vec3::ZERO) + extents_offset_world * extents,
+				world_offset: frame.transform_vector3(world_offset),
 			})
 		}
 	};
@@ -1774,7 +1793,7 @@ mod tests {
 			panic!("not a BillboardGui");
 		};
 		assert_eq!(on_attachment.anchor, Vec3::new(10.0, 3.0, 0.0));
-		assert_eq!(on_attachment.extents, Vec3::ZERO);
+		assert_eq!(on_attachment.half_axes, [Vec3::ZERO; 3]);
 		assert_eq!(on_attachment.size, [4.0, 10.0, 1.0, 0.0]);
 		let GuiKind::Billboard(on_part) = scene.guis.remove(0).kind else {
 			panic!("not a BillboardGui");
@@ -1784,6 +1803,71 @@ mod tests {
 		assert_eq!(on_part.offset(Vec3::X, Vec3::Y, Vec3::Z), Vec3::new(0.0, 4.0, 0.0));
 		assert_eq!(on_part.offset(Vec3::Y, -Vec3::X, Vec3::Z), Vec3::new(0.0, 3.0, 0.0));
 		assert_eq!(on_part.world_offset, Vec3::new(1.0, 0.0, 0.0));
+	}
+
+	/// A BillboardGui on a Model, its parent with Adornee nil or its Adornee, sits where a 0.747 client draws it
+	/// (sim probes, two takes; [`super::billboard_anchor`]): at the centre of the model's box turned as its pivot,
+	/// at the pivot without parts; its world-space offsets turn with the adornee, a part's too. Before, a
+	/// billboard whose parent was the Model was not drawn, and one adorned to it sat on the world box.
+	#[test]
+	fn billboards_on_models_sit_on_the_box_turned_as_the_pivot() {
+		use glam::{EulerRot, Quat};
+		use rbx_dom_weak::types::Variant;
+
+		// the probe's turns: CFrame.fromEulerAnglesYXZ(20, 35, -25) and (-30, 50, 15) degrees
+		let turn = |x: f32, y: f32, z: f32| Affine3A::from_quat(Quat::from_euler(EulerRot::YXZ, y.to_radians(), x.to_radians(), z.to_radians()));
+		let (r, q) = (turn(20.0, 35.0, -25.0), turn(-30.0, 50.0, 15.0));
+		let mut model = ModelBuilder::new("Scene");
+		let probes = model.child(model.model, InstanceBuilder::new("Folder").with_name("Adorned"));
+		// a 2-stud cube A at `origin` and a 2 x 6 x 2 block B at origin + r(8, 2, 0), both turned by r
+		let group = |model: &mut ModelBuilder, name: &str, origin: Vec3| {
+			let group = model.child(model.model, InstanceBuilder::new("Model").with_name(name));
+			let at = Affine3A::from_translation(origin) * r;
+			let a = model.child(group, InstanceBuilder::new("Part").with_name("A").with_property("CFrame", cframe(at)).with_property("Size", Vector3::new(2.0, 2.0, 2.0)));
+			let b = model.child(group, InstanceBuilder::new("Part").with_name("B").with_property("CFrame", cframe(at * Affine3A::from_translation(Vec3::new(8.0, 2.0, 0.0)))).with_property("Size", Vector3::new(2.0, 6.0, 2.0)));
+			model.child(group, InstanceBuilder::new("BillboardGui").with_name("Bar").with_property("StudsOffsetWorldSpace", Vector3::new(0.0, 3.0, 0.0)).with_property("ExtentsOffsetWorldSpace", Vector3::new(1.0, 0.0, 0.0)));
+			(group, a, b)
+		};
+		let pivot = |at: Affine3A| Variant::OptionalCFrame(Some(cframe(at)));
+		let (turned, _, _) = group(&mut model, "Turned", Vec3::new(2800.0, 60.0, 0.0));
+		model.set(turned, "WorldPivotData", pivot(Affine3A::from_translation(Vec3::new(2800.0, 60.0, 0.0)) * r));
+		model.child(probes, InstanceBuilder::new("BillboardGui").with_name("OnTurned").with_property("Adornee", Variant::Ref(turned)));
+		let (offset, a, _) = group(&mut model, "PivotOffset", Vec3::new(5600.0, 60.0, 0.0));
+		model.set(offset, "PrimaryPart", Variant::Ref(a));
+		model.set(a, "PivotOffset", cframe(Affine3A::from_translation(Vec3::new(1.0, -2.0, 3.0)) * q));
+		let (off_parts, _, _) = group(&mut model, "PivotOff", Vec3::new(6000.0, 60.0, 0.0));
+		model.set(off_parts, "WorldPivotData", pivot(Affine3A::from_translation(Vec3::new(5997.0, 61.0, 2.0)) * q));
+		let empty = model.child(model.model, InstanceBuilder::new("Model").with_name("Empty").with_property("WorldPivotData", pivot(Affine3A::from_translation(Vec3::new(5200.0, 63.0, 0.0)))));
+		model.child(empty, InstanceBuilder::new("BillboardGui").with_name("Bar"));
+		let part = model.part(&PartSpec { cframe: Affine3A::from_translation(Vec3::new(9600.0, 60.0, 0.0)) * r, size: Vec3::new(10.0, 1.0, 4.0), ..Default::default() });
+		model.child(part, InstanceBuilder::new("BillboardGui").with_name("Bar").with_property("StudsOffsetWorldSpace", Vector3::new(0.0, 3.0, 0.0)));
+		let scene = extract(model);
+		assert!(scene.skipped_guis.is_empty(), "{:?}", scene.skipped_guis);
+		let billboard = |path: &str| {
+			let gui = scene.guis.iter().find(|gui| gui.path.ends_with(path)).unwrap_or_else(|| panic!("{path} is drawn"));
+			let GuiKind::Billboard(billboard) = &gui.kind else {
+				panic!("{path} is not a BillboardGui");
+			};
+			billboard.clone()
+		};
+		// the anchors the client's billboards were triangulated at from two views, within 0.02 studs of its
+		// GetBoundingBox (the world box: 1.59, 0.66 and 0.44 studs off)
+		for (path, client) in [
+			("Turned.Bar", Vec3::new(2803.684, 60.116, -2.538)),
+			("Adorned.OnTurned", Vec3::new(2803.684, 60.116, -2.538)),
+			("PivotOffset.Bar", Vec3::new(5603.649, 58.511, -2.991)),
+			("PivotOff.Bar", Vec3::new(6003.84, 59.145, -2.704)),
+			("Empty.Bar", Vec3::new(5199.997, 62.991, -0.002)),
+		] {
+			let anchor = billboard(path).anchor;
+			assert!(anchor.distance(client) < 0.03, "{path}: {anchor} against the client's {client}");
+		}
+		// the box's half axes: the pivot's axes times half its size (5, 3, 1); the world-space offsets in them
+		let turned = billboard("Turned.Bar");
+		let axes = [Vec3::from(r.matrix3.x_axis) * 5.0, Vec3::from(r.matrix3.y_axis) * 3.0, Vec3::from(r.matrix3.z_axis)];
+		assert!(turned.half_axes.iter().zip(axes).all(|(got, want)| got.distance(want) < 1e-4), "{:?}", turned.half_axes);
+		assert!(turned.world_offset.distance(r.transform_vector3(Vec3::new(5.0, 3.0, 0.0))) < 1e-4, "{}", turned.world_offset);
+		assert!(billboard("Part.Bar").world_offset.distance(r.transform_vector3(Vec3::new(0.0, 3.0, 0.0))) < 1e-4);
 	}
 
 	#[test]
