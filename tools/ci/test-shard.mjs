@@ -128,10 +128,15 @@ export function run(argv, { cwd = process.cwd(), env = process.env, spawn = spaw
 	log(`ror tests, part ${index + 1} of ${count}: ${mine.names.length} of ${names.length} tests, about ${Math.round(mine.ms / 1000)} s (the parts: ${all.map((share) => Math.round(share.ms / 1000)).join(" / ")} s)`);
 	// A share with no tests runs nothing: libtest with no names would run every test
 	let exitCode = 0;
-	for (const chunk of chunks(mine.names)) {
+	// (with ROR_TEST_LOG_DIR set, each command also writes libtest's `ok|failed|ignored <test>` lines to a log of its own
+	// there, which the parity page reads: tools/parity-page/collect.mjs)
+	const logDir = env.ROR_TEST_LOG_DIR;
+	if (logDir) fs.mkdirSync(logDir, { recursive: true });
+	for (const [k, chunk] of chunks(mine.names).entries()) {
 		// --exact makes each name match that test alone, never every test whose name contains it. Every chunk runs, so
 		// one log shows every failing test.
-		const code = start(["--exact", ...testArguments, ...chunk]).code;
+		const log = logDir ? ["--logfile", `${logDir}/${index}-${k}.log`] : [];
+		const code = start(["--exact", ...testArguments, ...log, ...chunk]).code;
 		if (code !== 0) exitCode = code;
 	}
 	return exitCode;

@@ -188,7 +188,80 @@ jobs:
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' && strategy.job-index == 0 }}
       # The entry is given by its absolute path, as cargo starts it in the package's folder.
+      # ROR_TEST_LOG_DIR: where the runner writes each test's result, which the parity-page job reads
       - name: Test ror's library (this job's share)
+        env:
+          ROR_TEST_LOG_DIR: ${{ runner.temp }}/test-logs
         run: |
           $entry = (Resolve-Path tools/ci/test-entry.mjs).Path.Replace('\', '/')
           cargo test --release --locked --no-fail-fast -p ror --lib --config "target.x86_64-pc-windows-msvc.runner=['node','$entry','${{ strategy.job-index }}','${{ strategy.job-total }}']" -- --test-threads=1
+      - name: Keep the test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/test-logs
+          retention-days: 7
+          if-no-files-found: warn
+
+  # The parity page (tools/parity-page/README.md): the results of the render tests that hold ror to a Roblox client's
+  # frames, from the six library jobs' logs, as parity.json and a static page, kept as the parity-page artifact that the
+  # pages job publishes from main.
+  parity-page:
+    if: ${{ !cancelled() && !github.event.repository.private }}
+    needs: ror
+    name: Build the parity page
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: test-logs-*
+          path: ${{ runner.temp }}/test-logs
+          merge-multiple: true
+      - name: Build the parity page
+        run: |
+          node --test tools/parity-page/test.mjs
+          node tools/parity-page/collect.mjs --logs "$RUNNER_TEMP/test-logs" --out "$RUNNER_TEMP/parity.json"
+          node tools/parity-page/build.mjs --data "$RUNNER_TEMP/parity.json" --out "$RUNNER_TEMP/parity-page" --site "https://${{ github.repository_owner }}.github.io"
+      - name: Keep the parity page
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parity-page
+          path: ${{ runner.temp }}/parity-page
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: error
+
+  # The parity page (tools/parity-page/README.md) goes to GitHub Pages from main. This job only publishes the page
+  # the job above built: it checks out nothing and runs no code of the repository. It can't fail the run (Pages may
+  # not be enabled yet), and the repository variable PARITY_PAGE=off turns it off.
+  pages:
+    if: ${{ !cancelled() && !github.event.repository.private && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PARITY_PAGE != 'off' }}
+    needs: parity-page
+    name: Publish the parity page
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: parity-page
+          path: parity-page
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: parity-page
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

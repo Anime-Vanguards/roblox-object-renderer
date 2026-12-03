@@ -130,6 +130,20 @@ test("a long share runs in several commands, all of them even after a failure, a
 	assert.throws(() => run(["0", "1", binary], { spawn: () => ({ error: new Error("spawn failed") }), log: () => {}, weights: new Map() }), /spawn failed/);
 });
 
+test("with ROR_TEST_LOG_DIR set, each command writes its results to a log of its own there", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ror-test-logs-"));
+	try {
+		const { calls, spawn } = fakeSpawn("a: test\nb: test\n");
+		assert.equal(run(["0", "1", binary, "--test-threads=1"], { spawn, log: () => {}, weights: new Map(), env: { ROR_TEST_LOG_DIR: dir } }), 0);
+		assert.deepEqual(calls[1], ["--exact", "--test-threads=1", "--logfile", `${dir}/0-0.log`, "a", "b"]);
+		const { calls: plain, spawn: plainSpawn } = fakeSpawn("a: test\n");
+		run(["0", "1", binary], { spawn: plainSpawn, log: () => {}, weights: new Map(), env: {} });
+		assert.ok(!plain[1].includes("--logfile"));
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("a job whose share is empty runs nothing", () => {
 	const { calls, spawn } = fakeSpawn("a: test\n");
 	assert.equal(run(["1", "2", binary], { spawn, log: () => {}, weights: new Map() }), 0);
