@@ -154,9 +154,9 @@ pub struct ParticleVertex {
 	/// x emission (Brightness · PARTICLE_RADIANCE), y LightInfluence, z LightEmission, w the blend
 	/// towards the next flipbook frame.
 	pub params: [f32; 4],
-	/// x the most light emitted per channel (the emitter's cap), y 1 for a texture of premultiplied
-	/// colour (legacy effects), z and w the width and threshold of the texel alpha that shows (z 0:
-	/// the alpha as is).
+	/// x the most light emitted per channel (the emitter's cap), y the share by which the texel's colour
+	/// is mixed towards white (Fire's sparks), z and w the width and threshold of the texel alpha that
+	/// shows (z 0: the alpha as is).
 	pub extra: [f32; 4],
 	/// The emitter's ZOffset: how far towards the camera, along its axis, the shader moves this
 	/// corner's depth (`vs_particle`), the corner staying where it is on screen.
@@ -676,7 +676,12 @@ fn particle(emitter: &ParticleEmitter, frame: &glam::Affine3A, size: Vec3, inher
 		moved: position - start,
 		velocity,
 		age,
-		size: sample_seq(&emitter.size_keys, 0.0, f32::INFINITY, size_share).max(0.0),
+		size: match emitter.size_seconds {
+			// a legacy effect's sizes by age (`size_seconds`), without envelopes
+			Some(span) => number_at(&emitter.size_keys, (age / span).clamp(0.0, 1.0), &[]),
+			None => sample_seq(&emitter.size_keys, 0.0, f32::INFINITY, size_share),
+		}
+		.max(0.0),
 		squash: sample_seq(&emitter.squash, f32::NEG_INFINITY, f32::INFINITY, squash_share),
 		rotation: spin,
 		color,
@@ -693,9 +698,9 @@ fn particle(emitter: &ParticleEmitter, frame: &glam::Affine3A, size: Vec3, inher
 /// however many are stacked, where summing them ror showed 24 / 25 / 47 / 72 / 74 / 149; over a lit gray
 /// wall alike). A stack of faint particles drew a glow where Studio draws nothing: a
 /// cutscene's flare, 40 quads of Transparency 0.97 to 1, its lobes 1.5 times Studio's light.
-/// Legacy effects keep their fitted opacities.
+/// Legacy effects' systems (a `mount`) keep their fitted opacities.
 fn whole_255ths(emitter: &ParticleEmitter, opacity: f32) -> f32 {
-	if emitter.premultiplied {
+	if emitter.mount.is_some() {
 		return opacity;
 	}
 	// (a hair over, so that an exact 255th computed in floats keeps itself)
@@ -1314,7 +1319,19 @@ pub fn quads_at(emitter: &ParticleEmitter, particles: &[Particle], camera: &Came
 	// particles showed from frame to frame (a turning video's mist, vapor and far emitters flickering);
 	// nor every 1 / share-th emitted, which swaps neighbours as the share moves with the camera
 	let rate_share = super::distance_lod(camera.eye.distance(Vec3::from(emitter.cframe.translation))) * rate;
-	for particle in particles {
+	// a legacy effect's system draws its particles back to front from the camera (a Roblox client's steady
+	// Fire with ring-coded textures: each flame's rings show at its own height, as sorting gives; oldest
+	// first, the newest flames' rings stack at the base and the light by height reads 0.75-1.56 of the
+	// client's band by band, sorted 0.77-1.22); a ParticleEmitter's oldest first
+	let mut sorted = Vec::new();
+	let ordered: &[Particle] = if emitter.mount.is_some() && particles.len() > 1 {
+		sorted.extend_from_slice(particles);
+		sorted.sort_by(|a: &Particle, b: &Particle| (b.position - camera.eye).length_squared().total_cmp(&(a.position - camera.eye).length_squared()));
+		&sorted
+	} else {
+		particles
+	};
+	for particle in ordered {
 		let rate = if particle.rate { thinned(rate_share, draw(emitter, RATE_SEED, particle)) } else { 1.0 };
 		let fade = huge_fade(particle.size) * rate * thinned(keep, draw(emitter, OVERDRAW_SEED, particle));
 		if particle.size <= 0.0 || particle.opacity <= 0.0 || fade <= 0.0 {
@@ -1428,7 +1445,7 @@ pub fn quads_at(emitter: &ParticleEmitter, particles: &[Particle], camera: &Came
 			// its Size before ZOffset's scaling (particle-soft zoffset-gap0.5 fades like gap0.5)
 			normal: [normal.x, normal.y, normal.z, if matches!(emitter.orientation, 2 | 3) { FLAT_SOFT_DEPTH } else { particle.size * SOFT_DEPTH }],
 			params: [params3[0], params3[1], params3[2], blend],
-			extra: [emitter.cap, if emitter.premultiplied { 1.0 } else { 0.0 }, emitter.alpha_ramp.1, emitter.alpha_ramp.0],
+			extra: [emitter.cap, emitter.white_share, emitter.alpha_ramp.1, emitter.alpha_ramp.0],
 			z_offset,
 		};
 		let corners = [center - half_right + half_up, center + half_right + half_up, center - half_right - half_up, center + half_right - half_up];
@@ -1516,7 +1533,8 @@ mod tests {
 			mount: None,
 			cap: crate::scene::particles::EMISSION_CAP,
 			linear: false,
-			premultiplied: false,
+			white_share: 0.0,
+			size_seconds: None,
 			alpha_ramp: (0.0, 0.0),
 			spin_texture: false,
 			first_pack: false,
@@ -1647,7 +1665,7 @@ mod tests {
 		assert!((opacity(127.5).unwrap() - 127.0).abs() < 1e-3);
 		assert!((opacity(51.0).unwrap() - 51.0).abs() < 1e-3);
 		// a legacy effect's fitted opacities stay as they are
-		let legacy = ParticleEmitter { premultiplied: true, ..emitter() };
+		let legacy = ParticleEmitter { mount: Some(rbx_dom_weak::types::Ref::none()), ..emitter() };
 		assert!((whole_255ths(&legacy, 0.5 / 255.0) - 0.5 / 255.0).abs() < 1e-9);
 	}
 
@@ -2628,6 +2646,52 @@ mod tests {
 		for (star, core) in a.iter().zip(&b) {
 			assert!(star.position.distance(core.position) < 1e-5 && star.rotation == core.rotation && (core.size - 0.35 * star.size).abs() < 1e-5);
 		}
+	}
+
+	/// A legacy Fire's flames and sparks, as a Roblox client draws them (scene::legacy): a flame's size follows
+	/// its age whatever its life (0.645 Size across at birth less 0.46 Size a second), its sparks leave
+	/// slower and rise faster against a drag; the flame blends in the √ space, the sparks add, their texel's
+	/// colour mixed halfway towards white.
+	#[test]
+	fn fire_flames_shrink_by_their_age_and_sparks_glow_from_black_texels() {
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		let mut model = ModelBuilder::new("Torch");
+		let part = model.part(&PartSpec { name: "Holder".into(), size: Vec3::splat(0.2), ..Default::default() });
+		model.child(part, rbx_dom_weak::InstanceBuilder::new("Fire").with_property("Size", 10.0f32).with_property("Heat", 25.0f32));
+		let scene = crate::scene::extract::extract(&model.into_document());
+		let find = |name: &str| scene.particles.iter().find(|emitter| emitter.path.ends_with(name)).expect(name);
+		let (flame, sparks) = (find("#flame"), find("#sparks"));
+		assert!(!flame.linear && !sparks.linear && flame.white_share == 0.0 && (sparks.white_share - 0.49).abs() < 1e-6);
+		assert!((flame.light_emission - 0.606).abs() < 1e-6 && sparks.light_emission == 1.0);
+		let particles = simulate(flame);
+		assert!(particles.len() > 40);
+		for particle in &particles {
+			let across = 2.0 * particle.size;
+			let expected = (10.0 * (0.645 - 0.46 * particle.age)).max(0.0);
+			assert!((across - expected).abs() < 0.03, "a flame {:.3} s old is {across} across, {expected} measured", particle.age);
+		}
+		// lives of 0.95-1.5 s, so particles of one age differ in their share of life but not in size
+		let (speed, rise) = (flame.speed.0, flame.acceleration.length());
+		assert!((speed - (0.0894 * 25.0 + 0.0069 * 100.0)).abs() < 1e-3 && (rise - (0.28 * 25.0 + 0.008 * 100.0)).abs() < 1e-3, "{speed} {rise}");
+		assert!((sparks.speed.0 - 0.8 * speed).abs() < 1e-3 && (sparks.acceleration.length() - 1.24 * rise).abs() < 1e-3);
+	}
+
+	/// A legacy effect's system draws its particles back to front from the camera (a client's steady Fire
+	/// with ring-coded textures shows each flame's rings at its own height), a ParticleEmitter's oldest first.
+	#[test]
+	fn legacy_systems_draw_back_to_front() {
+		let camera = super::super::camera::CameraSpec::LookAt { eye: [0.0, 0.0, -10.0], target: [0.0, 0.0, 0.0], fov: 40.0 }.place(None, 640, 480);
+		// three particles: the oldest nearest the camera, the newest farthest
+		let particle = |z: f32, age: f32| Particle { position: Vec3::new(0.0, 0.0, z), moved: Vec3::ZERO, velocity: Vec3::ZERO, age, size: 0.5, squash: 0.0, rotation: 0.0, color: Vec3::ONE, opacity: 1.0, frames: (0, 0, 0.0), rate: false, stream: 0 };
+		let particles = [particle(-2.0, 3.0), particle(0.0, 2.0), particle(2.0, 1.0)];
+		let depths = |emitter: &ParticleEmitter| {
+			let mut vertices = Vec::new();
+			quads(emitter, &particles, &camera, 1.0, None, &mut vertices);
+			vertices.chunks(6).map(|quad| quad[0].position[2]).collect::<Vec<f32>>()
+		};
+		assert_eq!(depths(&emitter()), vec![-2.0, 0.0, 2.0], "a ParticleEmitter's oldest first");
+		let legacy = ParticleEmitter { mount: Some(rbx_dom_weak::types::Ref::none()), ..emitter() };
+		assert_eq!(depths(&legacy), vec![2.0, 0.0, -2.0], "a legacy system's farthest first");
 	}
 
 	/// A VelocityParallel quad lies across its motion and the camera's view axis, not turned to face the ray to it:

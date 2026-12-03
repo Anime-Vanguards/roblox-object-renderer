@@ -22,8 +22,9 @@ struct ParticleInput {
 	// towards the camera (xyz) and the depth the particle fades over (w)
 	@location(3) normal: vec4<f32>,
 	@location(4) params: vec4<f32>,
-	// x the most light emitted per channel, y 1 for a texture of premultiplied colour, z and w the width
-	// and threshold of the texel alpha that shows (z 0: the alpha as is)
+	// x the most light emitted per channel, y the share by which the texel's colour is mixed towards
+	// white (Fire's sparks), z and w the width and threshold of the texel alpha that shows (z 0: the
+	// alpha as is)
 	@location(5) extra: vec4<f32>,
 	// the emitter's ZOffset
 	@location(6) z_offset: f32,
@@ -97,7 +98,6 @@ override CROSS_FADE: bool = true;
 // for nothing (fixtures/playback-timing.luau "crossfade", a 0.747 client: a white frame fading into a
 // transparent one reads 223 / 204 / 174 / 130 at blends 0, 1/6, 1/3 and 1/2 whether black or white lies
 // under the transparent one, Normal and additive alike; mixed straight, the black one read 179 / 112 / 46).
-// A legacy effect's texture holds its colour premultiplied already.
 fn particle_texel(input: ParticleOutput) -> vec4<f32> {
 	if (CROSS_FADE) {
 		let shown = textureSample(particle_texture, particle_sampler, input.uv.xy);
@@ -105,7 +105,7 @@ fn particle_texel(input: ParticleOutput) -> vec4<f32> {
 		let blend = input.params.w;
 		let alpha = mix(shown.a, next.a, blend);
 		let weighted = mix(shown.rgb * shown.a, next.rgb * next.a, blend) / max(alpha, 1e-6);
-		let colour = select(mix(shown.rgb, next.rgb, blend), weighted, alpha > 1e-6 && input.extra.y <= 0.5);
+		let colour = select(mix(shown.rgb, next.rgb, blend), weighted, alpha > 1e-6);
 		return vec4<f32>(colour, alpha);
 	}
 	return textureSample(particle_texture, particle_sampler, input.uv.xy);
@@ -118,9 +118,10 @@ fn particle_coverage(input: ParticleOutput, texel: vec4<f32>) -> f32 {
 }
 
 fn particle_light(input: ParticleOutput, texel: vec4<f32>) -> ParticleLight {
-	// colours decode with a square, like part colours and decal textures; a legacy effect's texture
-	// holds its colour premultiplied by its alpha (`extra.y`)
-	let tint = select(texel.rgb, texel.rgb / max(texel.a, 1e-3), input.extra.y > 0.5);
+	// colours decode with a square, like part colours and decal textures; Fire's sparks mix their
+	// texel's colour towards white first (`extra.y`: in a Roblox client their black texels give 0.24
+	// of white ones' light, scene::legacy)
+	let tint = mix(texel.rgb, vec3<f32>(1.0), input.extra.y);
 	let albedo = input.color.rgb * input.color.rgb * tint * tint;
 	// soft: opacity fades in over the particle's Size in front of the surface behind it, by view depth
 	// (particle-soft: 0.13 / 0.33 / 0.68 / 1 at 0.1 / 0.25 / 0.5 / 0.75 studs for Size 0.75;

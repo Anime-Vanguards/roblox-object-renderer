@@ -39,6 +39,8 @@ pub struct System {
 	/// Squash (negative: wider than tall).
 	pub size: Vec<(f32, f32)>,
 	pub squash: f32,
+	/// The Size sequence runs over this many seconds of age instead of the particle's life (Fire).
+	pub size_seconds: Option<f32>,
 	/// Transparency over life.
 	pub transparency: Vec<(f32, f32)>,
 	/// Emitted light: Brightness (x = 1.935 · Brightness · colour² · texel²), LightEmission,
@@ -55,13 +57,14 @@ pub struct System {
 	pub sphere: bool,
 	/// Colour over life (time 0..1, sRGB), times the effect's colour; none: the effect's colour.
 	pub colors: Vec<(f32, Vec3)>,
-	/// The texture's colour is premultiplied by its alpha (fire_main.dds).
-	pub premultiplied: bool,
+	/// The share by which the texel's colour is mixed towards white (Fire's sparks).
+	pub white_share: f32,
 	/// Texels show above this alpha threshold, over this width (width 0: the alpha as is).
 	pub alpha_ramp: (f32, f32),
-	/// Blends in linear light in the legacy effects' layer (Fire, the Explosion, the ForceField's rings
-	/// and stars); else in the √ space with the ParticleEmitters (Smoke, Sparkles and the ForceField's
-	/// shield: legacy-smoke-cover, legacy-sparkles-panel, legacy-forcefield-panel).
+	/// Blends in linear light in the legacy effects' layer (the Explosion, the ForceField's rings and
+	/// stars); else in the √ space with the ParticleEmitters (Fire, Smoke, Sparkles and the ForceField's
+	/// shield: a client's ring-coded flames, legacy-smoke-cover, legacy-sparkles-panel,
+	/// legacy-forcefield-panel).
 	pub linear: bool,
 	/// The spin turns the texture within the quad, which stays upright.
 	pub spin_texture: bool,
@@ -87,6 +90,7 @@ impl System {
 			drag: 0.0,
 			size: vec![(0.0, 1.0), (1.0, 1.0)],
 			squash: 0.0,
+			size_seconds: None,
 			transparency: vec![(0.0, 0.0), (1.0, 0.0)],
 			brightness: 1.0,
 			light_emission: 0.0,
@@ -96,7 +100,7 @@ impl System {
 			outwards: false,
 			sphere: false,
 			colors: Vec::new(),
-			premultiplied: false,
+			white_share: 0.0,
 			alpha_ramp: (0.0, 0.0),
 			linear: true,
 			spin_texture: false,
@@ -109,7 +113,7 @@ impl System {
 /// <field>`: rate, count, lifetime (both ends), lifetime0, lifetime1, speed, speed0, speed1, spread,
 /// radius, spawnx, spawny, spawnz, offset, rise, drag, brightness, emission, influence, size (scales
 /// every key), start and grow (a two-key size's first value and growth), squash, opacity (scales
-/// every key's opacity), spin, premultiplied, threshold, width, linear); the calibration fits read
+/// every key's opacity), spin, white, threshold, width, linear); the calibration fits read
 /// through it.
 fn tune(class: &str, mut system: System) -> System {
 	let Ok(list) = std::env::var("ROR_TUNE_LEGACY") else {
@@ -145,7 +149,7 @@ fn tune(class: &str, mut system: System) -> System {
 			"size" => system.size.iter_mut().for_each(|key| key.1 *= value),
 			"opacity" => system.transparency.iter_mut().for_each(|key| key.1 = 1.0 - (1.0 - key.1) * value),
 			"spin" => system.rot_speed = (-value, value),
-			"premultiplied" => system.premultiplied = value > 0.5,
+			"white" => system.white_share = value,
 			"threshold" => system.alpha_ramp.0 = value,
 			"width" => system.alpha_ramp.1 = value,
 			"linear" => system.linear = value > 0.5,
@@ -168,43 +172,72 @@ fn tune(class: &str, mut system: System) -> System {
 	system
 }
 
-/// Fire's systems at Size 5, Heat 9 (legacy-fire-*): a flame of Color rising from the emitter, which
-/// covers what is behind it where its texture is opaque (legacy-fire-cover: a black fire hides a
-/// white Neon panel), and wisps of SecondaryColor rising above it, adding their light over it; in
-/// linear light, their texture's colour premultiplied by its alpha.
+/// Fire's systems at Size 5, Heat 9, as a Roblox client draws them (0.747 on its exact frame clock, its
+/// own textures swapped for flat and ring-coded ones so each quad shows whole: notes/render.md "Legacy
+/// effects"): one flame (fire_main.dds) and one spark (fire_sparks_main.dds) a
+/// frame, both blending in the √ space as ParticleEmitters do, the spark after the flame. The flame, of
+/// Color: its texel's stored colour times its alpha gives the light (31.2 (g a)² of Color² at 0 EV for
+/// a white one; the texture's colour is not unpremultiplied), it covers 0.394 a in the √ space
+/// (LightEmission 0.606); its life 0.95-1.5 s, its opacity up over the first 0.16 of it and down over
+/// the last 0.25; it shrinks by its age, 0.645 Size across at birth less 0.46 Size a second, turning
+/// at up to 70 degrees a second either way. The spark, of SecondaryColor, adds its light (7.8 at 0 EV for
+/// a white texel) with its texel's colour mixed halfway towards white (its black texels give 0.24 of
+/// white ones' light), its life 1.55-2.6 s, its opacity holding 0.89 from 0.58 of it, falling from
+/// 0.69 to 0.27 at its end; 0.185 Size across less 0.061 Size a second, turning on its own. Both leave
+/// from within 0.04 Size (the spark 0.06) of the emitter at 0.0894 Heat + 0.0069 Size² studs a second,
+/// rising 0.28 Heat + 0.008 Size² a second² (`fire_motion`).
 fn fire_systems() -> Vec<System> {
-	// legacy-fire-flame: one particle a frame, gone by 1.2 s; each one's light-weighted spread (its
-	// size) and light over age, the opacity reaching its plateau by 0.3 s; legacy-fire-steady and
-	// legacy-fire-cover: the steady flame's light, spread and coverage (sizes 0.75 of the single
-	// particles': the opaque union of many)
+	// the flame's half side by age over 1.5 s (zero from 1.40 s), its opacity over its life
 	let flame = System {
 		rate: 60.0,
-		lifetime: (1.2, 1.2),
-		speed: (0.97, 0.97),
+		lifetime: (0.95, 1.5),
+		speed: (FIRE_SPEED, FIRE_SPEED),
 		spread: 5.0,
-		rise: 2.49,
-		size: vec![(0.0, 1.07), (0.135, 1.07), (0.215, 0.95), (0.31, 0.86), (0.384, 0.80), (0.4625, 0.72), (0.635, 0.53), (0.808, 0.38), (0.9675, 0.20), (1.0, 0.17)],
-		transparency: vec![(0.0, 1.0), (0.042, 0.854), (0.083, 0.525), (0.125, 0.30), (0.167, 0.17), (0.215, 0.03), (0.25, 0.0), (0.31, 0.02), (0.384, 0.11), (0.4625, 0.16), (0.635, 0.21), (0.808, 0.52), (0.9675, 0.83), (1.0, 1.0)],
-		brightness: 18.0,
-		premultiplied: true,
+		radius: 0.175,
+		rise: FIRE_RISE,
+		size: vec![(0.0, 1.6125), (0.9348, 0.0), (1.0, 0.0)],
+		size_seconds: Some(1.5),
+		transparency: vec![(0.0, 0.83), (0.075, 0.32), (0.125, 0.10), (0.175, 0.0), (0.725, 0.0), (0.775, 0.024), (0.825, 0.088), (0.875, 0.262), (0.925, 0.563), (0.975, 0.755), (1.0, 0.85)],
+		brightness: 31.19 / crate::render::particles::PARTICLE_RADIANCE,
+		light_emission: 0.606,
+		rot_speed: (-70.0, 70.0),
+		linear: false,
 		..System::new("flame", "rbxasset://textures/particles/fire_main.dds")
 	};
-	// legacy-fire-secondary: faint and additive (legacy-fire-cover: white ones glow over a black
-	// flame, black ones hide nothing), fading in over their first half second, rising as the flame
-	let secondary = System {
-		rate: 30.0,
-		lifetime: (1.15, 1.15),
-		speed: (0.89, 0.89),
+	// the spark's half side by age over 2.6 s; its colour cools a little at mid-life (red and green 0.82
+	// and 0.87 of blue)
+	let sparks = System {
+		rate: 60.0,
+		lifetime: (1.55, 2.6),
+		speed: (0.8 * FIRE_SPEED, 0.8 * FIRE_SPEED),
 		spread: 5.0,
-		rise: 2.23,
-		size: vec![(0.0, 0.65), (1.0, 0.65)],
-		transparency: vec![(0.0, 1.0), (0.2, 0.925), (0.35, 0.91), (0.6, 0.955), (1.0, 1.0)],
-		brightness: 4.0,
+		radius: 0.3,
+		rise: 1.24 * FIRE_RISE,
+		drag: 0.397,
+		size: vec![(0.0, 0.4625), (1.0, 0.0681)],
+		size_seconds: Some(2.6),
+		transparency: vec![(0.0, 0.62), (0.075, 0.16), (0.125, 0.044), (0.175, 0.0), (0.3, 0.0), (0.375, 0.036), (0.475, 0.076), (0.575, 0.109), (0.675, 0.109), (0.725, 0.142), (0.775, 0.264), (0.825, 0.377), (0.875, 0.465), (0.925, 0.578), (0.975, 0.673), (1.0, 0.72)],
+		colors: vec![(0.0, Vec3::ONE), (0.2, Vec3::ONE), (0.65, Vec3::new(0.82, 0.87, 1.0)), (1.0, Vec3::new(0.92, 0.93, 1.0))],
+		brightness: 7.8 / crate::render::particles::PARTICLE_RADIANCE,
 		light_emission: 1.0,
-		premultiplied: true,
-		..System::new("secondary", "rbxasset://textures/particles/fire_main.dds")
+		white_share: 0.49,
+		rot_speed: (-65.0, 65.0),
+		linear: false,
+		..System::new("sparks", "rbxasset://textures/particles/fire_sparks_main.dds")
 	};
-	vec![flame, secondary]
+	vec![flame, sparks]
+}
+
+/// Fire's flames and sparks leave at this many studs a second and rise at this many a second² at Size 5
+/// and Heat 9 (`fire_motion`).
+const FIRE_SPEED: f32 = 0.0894 * 9.0 + 0.0069 * 25.0;
+const FIRE_RISE: f32 = 0.28 * 9.0 + 0.008 * 25.0;
+
+/// A Fire's speed and rise for its Size and Heat, as shares of the reference's (a Roblox client, single
+/// particles at Size 2, 5 and 10 and Heat 9, 18 and 25: within 5 % of 0.0894 Heat + 0.0069 Size² studs a
+/// second and 0.28 Heat + 0.008 Size² a second²).
+fn fire_motion(size: f32, heat: f32) -> (f32, f32) {
+	((0.0894 * heat + 0.0069 * size * size) / FIRE_SPEED, (0.28 * heat + 0.008 * size * size) / FIRE_RISE)
 }
 
 /// Sparkles' systems (legacy-sparkles-mean): stars thrown outwards from the emitter, mostly across its
@@ -530,7 +563,8 @@ fn emitter(document: &Document, referent: Ref, class: &str, system: System, plac
 		mount: Some(mount),
 		cap: f32::MAX,
 		linear: system.linear,
-		premultiplied: system.premultiplied,
+		white_share: system.white_share,
+		size_seconds: system.size_seconds,
 		alpha_ramp: system.alpha_ramp,
 		spin_texture: system.spin_texture,
 		first_pack: false,
@@ -549,34 +583,22 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &
 				warnings.push(format!("{}: Fire outside a part or attachment (not drawn)", document.path_of(referent)));
 				return Vec::new();
 			};
-			// Size scales the particles (legacy-fire-grid: light ∝ Size², spread ∝ Size); Heat their rise,
-			// 0.083 studs a second and 0.277 a second² per unit whatever the Size, which adds 0.009 · Size²
-			// a second (legacy-fire-grid: Sizes 2, 3, 5 and 10 at Heat -10 to 25)
+			// Size scales the particles and where they leave from; Heat and Size their speed and rise
+			// (`fire_motion`)
 			let size = props::f32(instance, "Size", 5.0).clamp(2.0, 30.0);
 			let heat = props::f32(instance, "Heat", 9.0).clamp(-25.0, 25.0);
+			let (speed, rise) = fire_motion(size, heat);
 			let placement = Placement {
 				frame,
 				mount: parent,
 				scale: size / 5.0,
-				speed: (0.083 * heat + 0.009 * size * size) / (0.083 * 9.0 + 0.009 * 25.0),
-				rise: heat / 9.0,
+				speed,
+				rise,
 				enabled: props::bool(instance, "Enabled", true),
 				time_scale: props::f32(instance, "TimeScale", 1.0),
 			};
 			let colors = [props::color(instance, "Color", Vec3::new(236.0, 139.0, 70.0) / 255.0), props::color(instance, "SecondaryColor", Vec3::new(139.0, 80.0, 55.0) / 255.0)];
-			let mut systems = fire_systems();
-			// the flame lives shorter and gives less light the more Heat it has for its Size, by u =
-			// Heat / Size past the default's 1.8 (legacy-fire-life: steady white flames at Size 2-10 and
-			// Heat 9-25 at exposure -3; with the default's 1.2 s ror's plume was up to 1.18 x as tall as
-			// Studio's, sigma y, and 1.85 x as bright, at Size 2 and Heat 25; the lifetimes that give
-			// Studio's spread follow 1 - 0.05 ln(u / 1.8) of the default's within 1.1 %, and the light
-			// left over then exp(0.043 (u - 1.8)) times the default's within 1.5 %)
-			let u = (heat / size).max(1.8);
-			let flame = &mut systems[0];
-			let lifetime = flame.lifetime.0 * (1.0 - 0.05 * (u / 1.8).ln());
-			flame.lifetime = (lifetime, lifetime);
-			flame.brightness *= (-0.043 * (u - 1.8)).exp();
-			systems.into_iter().zip(colors).map(|(system, color)| emitter(document, referent, "fire", system, &placement, color)).collect()
+			fire_systems().into_iter().zip(colors).map(|(system, color)| emitter(document, referent, "fire", system, &placement, color)).collect()
 		}
 		"Sparkles" => {
 			let parent = instance.parent();

@@ -107,9 +107,12 @@ pub struct ParticleEmitter {
 	/// Blends in linear light over what is behind it, as Studio's legacy effects do (a
 	/// ParticleEmitter blends in the √ space: notes/render.md "Particles").
 	pub linear: bool,
-	/// Its texture's colour is premultiplied by its alpha (Studio's legacy effect textures): the
-	/// texel's colour is the light it gives (with `linear`).
-	pub premultiplied: bool,
+	/// The share by which its texel's colour is mixed towards white before it tints the particle (Fire's
+	/// sparks: their texel's black still glows; 0 for a ParticleEmitter).
+	pub white_share: f32,
+	/// A legacy effect's Size sequence runs over this many seconds of a particle's age, whatever its
+	/// life (Fire's flames and sparks shrink by their age while their lives differ); None: over its life.
+	pub size_seconds: Option<f32>,
 	/// A legacy effect's texels show where their alpha is above a threshold, over a width: (threshold,
 	/// width), the alpha as is for a width 0.
 	pub alpha_ramp: (f32, f32),
@@ -412,7 +415,8 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, _warnings: 
 		mount: None,
 		cap: EMISSION_CAP,
 		linear: false,
-		premultiplied: false,
+		white_share: 0.0,
+		size_seconds: None,
 		alpha_ramp: (0.0, 0.0),
 		spin_texture: false,
 		first_pack: false,
