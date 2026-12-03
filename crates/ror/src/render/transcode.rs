@@ -135,6 +135,9 @@ const FIRST_PACK: &str = "image-first";
 /// The layer name of a [`map_key`].
 const MAP: &str = "map";
 
+/// The layer name of a [`colour_map_key`].
+const COLOUR_MAP: &str = "map-colour";
+
 /// The texture key of a MaterialVariant's map that no pack lists, drawn as the pack a Roblox client
 /// makes of it, from the map's full-size upload ([`Renderer::map_upload`]): `ror-transcode:map:<map
 /// URI>`. Other content (not an asset id), and every map with transcodes off, as is.
@@ -143,14 +146,26 @@ pub(super) fn map_key(uri: &str) -> String {
 	if asset && enabled() { format!("{LAYER_PREFIX}{MAP}:{uri}") } else { uri.to_string() }
 }
 
-/// The map URI of a [`map_key`].
-pub(super) fn parse_map_key(key: &str) -> Option<&str> {
-	key.strip_prefix(LAYER_PREFIX)?.strip_prefix(MAP)?.strip_prefix(':')
+/// [`map_key`] of a variant's ColorMap: `ror-transcode:map-colour:<map URI>`, the colour layer of the
+/// pack a client makes, which holds the square root of linear light (gamma 2, as a published pack's
+/// colour layer) as BC3 (render::texels); other content, and every map with transcodes off, as is.
+pub(super) fn colour_map_key(uri: &str) -> String {
+	let asset = matches!(ror_assets::ContentId::parse(uri), Ok(ror_assets::ContentId::Asset { .. }));
+	if asset && enabled() { format!("{LAYER_PREFIX}{COLOUR_MAP}:{uri}") } else { uri.to_string() }
+}
+
+/// The map URI of a [`map_key`] or [`colour_map_key`], and whether it is the colour map's.
+pub(super) fn parse_map_key(key: &str) -> Option<(&str, bool)> {
+	let layer = key.strip_prefix(LAYER_PREFIX)?;
+	match layer.strip_prefix(COLOUR_MAP) {
+		Some(rest) => rest.strip_prefix(':').map(|uri| (uri, true)),
+		None => layer.strip_prefix(MAP)?.strip_prefix(':').map(|uri| (uri, false)),
+	}
 }
 
 /// The asset a texture key draws: a transcode layer's or a [`map_key`]'s, else the key itself.
 pub(super) fn key_source(key: &str) -> &str {
-	parse_layer_key(key).map(|(_, asset)| asset).or_else(|| parse_map_key(key)).unwrap_or(key)
+	parse_layer_key(key).map(|(_, asset)| asset).or_else(|| parse_map_key(key).map(|(map, _)| map)).unwrap_or(key)
 }
 
 /// The texture key of an image asset's transcode drawn from its first pack alone (32 x 32 and its
@@ -385,7 +400,12 @@ mod tests {
 		}
 		let key = map_key("rbxassetid://75311569459836");
 		assert_eq!(key, "ror-transcode:map:rbxassetid://75311569459836");
-		assert_eq!(parse_map_key(&key), Some("rbxassetid://75311569459836"));
+		assert_eq!(parse_map_key(&key), Some(("rbxassetid://75311569459836", false)));
+		let colour = colour_map_key("rbxassetid://75311569459836");
+		assert_ne!(colour, key, "the colour map's layer is its own");
+		assert_eq!(parse_map_key(&colour), Some(("rbxassetid://75311569459836", true)));
+		assert_eq!(key_source(&colour), "rbxassetid://75311569459836");
+		assert_eq!(colour_map_key("rbxasset://textures/x.png"), "rbxasset://textures/x.png");
 		assert_eq!(parse_layer_key(&key), None, "not a transcode layer");
 		assert_eq!(key_source(&key), "rbxassetid://75311569459836");
 		assert_eq!(key_source(&layer_key(Transcode::PackColor, "rbxassetid://9")), "rbxassetid://9");
@@ -432,14 +452,21 @@ mod tests {
 		seed(full, 4, 100);
 		seed(&format!("{full}#Original"), 16, 200);
 		seed(only, 4, 100);
+		// a ColorMap kept as the client's pack keeps its colour: the square root of linear light (grey 200:
+		// linear 0.578, stored 194), BC3 where the device takes BC
+		let colour = if renderer.gpu.supports_bc() { ror_image::PixelFormat::Bc3 } else { ror_image::PixelFormat::Rgba8 };
+		let (image, stand_in) = renderer.texture_image(&colour_map_key(full), TextureUse::Color).expect("the full-size upload");
+		assert_eq!((image.width, image.levels.len(), image.format, stand_in), (16, 5, colour, None));
+		assert!((ror_image::to_rgba8(&image).levels[0][0] as i32 - 194).abs() <= 1);
+		// another map (an EmissiveMask) keeps its stored values, uncompressed
 		let (image, stand_in) = renderer.texture_image(&map_key(full), TextureUse::Color).expect("the full-size upload");
-		assert_eq!((image.width, image.levels.len(), stand_in), (16, 5, None));
-		assert_eq!(ror_image::to_rgba8(&image).levels[0][0], 200);
-		let (image, stand_in) = renderer.texture_image(&map_key(only), TextureUse::Color).expect("the download");
-		assert_eq!(image.width, 4);
+		assert_eq!((image.width, image.levels.len(), image.format, stand_in), (16, 5, ror_image::PixelFormat::Rgba8, None));
+		assert_eq!(image.levels[0][0], 200);
+		let (image, stand_in) = renderer.texture_image(&colour_map_key(only), TextureUse::Color).expect("the download");
+		assert_eq!((image.width, image.format), (4, colour));
 		assert!(stand_in.is_some_and(|why| why.starts_with(only) && why.contains("not cached (offline)")));
 		let (image, stand_in) = renderer.texture_image(full, TextureUse::Color).expect("the download");
-		assert_eq!((image.width, stand_in), (4, None), "by its own URI: the download");
+		assert_eq!((image.width, image.format, stand_in), (4, ror_image::PixelFormat::Rgba8, None), "by its own URI: the download, RGBA8");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}

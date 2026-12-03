@@ -14,6 +14,8 @@ image = { version = "0.25.8", default-features = false, features = ["png", "jpeg
 zstd = { version = "0.13.3", default-features = false }
 # KTX2 zlib supercompression (already in the tree through png)
 flate2 = "1.1"
+# PNG rows one at a time (png_rows; the decoder image already uses, so nothing new in the tree)
+png = "0.18.1"
 
 [dev-dependencies]
 # Reference BCn decoder (port of bcdec) for differential tests of our own decoders

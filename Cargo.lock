@@ -1515,6 +1515,7 @@ dependencies = [
  "bcdec_rs",
  "flate2",
  "image",
+ "png",
  "rayon",
  "thiserror 2.0.21",
  "zstd",

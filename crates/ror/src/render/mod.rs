@@ -8314,7 +8314,7 @@ impl Renderer {
 		} else if !matches!(part.geometry, Geometry::Special { .. }) {
 			// material textures: the part's MaterialVariant (or the base material's override), else
 			// the built-in material's pack; the colour map's texels sRGB-encoded (PNGs) or gamma 2
-			// (transcoded layers)
+			// (transcoded layers, and the layer a client makes of a variant's ColorMap)
 			let mut srgb = true;
 			let maps = if let Some(variant) = materials.variant(part.material, &part.material_variant) {
 				material.studs_per_tile = variant.studs_per_tile.max(1e-3);
@@ -8332,12 +8332,14 @@ impl Renderer {
 				// the pack listing it within 2 of 255 on 99.0 % of pixels from the layer, 95.5 % from the
 				// PNG; organic-sun: Slate's maps 100.0 / 99.9 % flat / sun-lit from the layers of the pack
 				// listing them, 83.6 / 77.6 % from the PNGs. Maps no pack lists a client makes a pack of,
-				// from their full-size uploads (transcode::map_key)
+				// from their full-size uploads (transcode::map_key; the ColorMap its colour layer,
+				// transcode::colour_map_key)
 				let maps = [variant.color_map.clone(), variant.normal_map.clone(), variant.metalness_map.clone(), variant.roughness_map.clone(), variant.emissive_mask.clone()];
+				let map_key = |index: usize, map: &str| if index == 0 { transcode::colour_map_key(map) } else { transcode::map_key(map) };
 				let pack = variant.texture_pack.as_ref().filter(|_| transcode::enabled() && maps.iter().any(Option::is_some));
 				let listed = pack.and_then(|pack| self.texture_pack(pack).ok()).map(|xml| pack_maps(&xml));
 				let layers = pack.filter(|_| listed.as_ref().is_some_and(|listed| (0..5).any(|index| same_map(&listed[index], &maps[index])))).and_then(|pack| self.material_layers(pack, stand_ins));
-				match (layers, listed) {
+				let keys: [Option<String>; 5] = match (layers, listed) {
 					(Some(layers), Some(listed)) => {
 						let layers = [layers.color, layers.normal, layers.metalness, layers.roughness, layers.emissive];
 						let from_pack: [bool; 5] = std::array::from_fn(|index| same_map(&listed[index], &maps[index]));
@@ -8348,10 +8350,16 @@ impl Renderer {
 						if from_pack[4] {
 							material.flags |= TEX_EMISSIVE_BLUE;
 						}
-						std::array::from_fn(|index| if from_pack[index] { layers[index].clone() } else { maps[index].as_deref().map(transcode::map_key) })
+						std::array::from_fn(|index| if from_pack[index] { layers[index].clone() } else { maps[index].as_deref().map(|map| map_key(index, map)) })
 					}
-					_ => maps.map(|map| map.as_deref().map(transcode::map_key)),
+					_ => std::array::from_fn(|index| maps[index].as_deref().map(|map| map_key(index, map))),
+				};
+				// the colour layer a client makes of a ColorMap holds the square root of linear light, as
+				// a published pack's (render::texels Colour::Map)
+				if keys[0].as_deref().and_then(transcode::parse_map_key).is_some_and(|(_, colour)| colour) {
+					srgb = false;
 				}
+				keys
 			} else if part.body_part.is_some() && part.material == 256 {
 				// a Humanoid's Plastic body part shows no Plastic texture (humanoid-parts: R6 "Torso"
 				// has no grain under a low sun, high-pass 0.21 against a "Block" beside it 6.70; R15's

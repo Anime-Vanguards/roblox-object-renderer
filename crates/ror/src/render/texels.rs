@@ -207,6 +207,154 @@ pub fn normal_mips(image: &mut ror_image::Image) {
 	}
 }
 
+/// [`normal_mips`] of `image`'s first level, then BC5 of it (`bc`, a size of whole blocks, not DXT5nm)
+/// as [`ror_image::encode_bc5`] makes it, bit for bit, made a row at a time ([`NormalChain`]): neither
+/// the levels nor the unit normals of the first one (a 4096² map's 256 MB of floats) are held whole.
+/// Chains normal_mips makes otherwise (sides that do not halve evenly, not one RGBA8 level) are made
+/// whole as before.
+pub fn normal_chain(mut image: ror_image::Image, bc: bool) -> ror_image::Image {
+	use ror_image::PixelFormat;
+	let single = image.format == PixelFormat::Rgba8 && image.levels.len() == 1 && image.depth <= 1 && image.layers <= 1 && image.levels[0].len() == image.width as usize * image.height as usize * 4;
+	let Some(mut chain) = single.then(|| NormalChain::new(image.width, image.height, bc && !image.dxt5nm, false)).flatten() else {
+		normal_mips(&mut image);
+		return ror_image::encode_bc5(&image).filter(|_| bc && !image.dxt5nm).unwrap_or(image);
+	};
+	let base = std::mem::take(&mut image.levels[0]);
+	for row in base.chunks_exact(image.width as usize * 4) {
+		chain.push(row);
+	}
+	chain.finish_like(image, base)
+}
+
+/// [`normal_chain`] of a first level that comes a row at a time: each level made from two rows of the
+/// one above as normal_mips sums them (the unit normals of the first level's texels, renormalised
+/// sums, alpha averaged), encoded as its rows come.
+pub struct NormalChain {
+	levels: Vec<ror_image::LevelEncoder>,
+	/// A row of the level above each level's next row reads with it, where it halves down
+	pending: Vec<Option<Vec<[f32; 4]>>>,
+	format: ror_image::PixelFormat,
+	keep_first: bool,
+	width: u32,
+	height: u32,
+}
+
+impl NormalChain {
+	/// The chain of a `width` x `height` normal map, BC5 where `compress` and the size is whole blocks;
+	/// `None` where normal_mips makes it otherwise (a side that does not halve evenly at some level).
+	/// `keep_first`: the first level's rows are kept too (else the caller has them).
+	pub fn new(width: u32, height: u32, compress: bool, keep_first: bool) -> Option<NormalChain> {
+		use ror_image::PixelFormat;
+		let count = u32::BITS - width.max(height).max(1).leading_zeros();
+		let dims = |level: u32| ((width >> level).max(1), (height >> level).max(1));
+		let halves = (0..count).all(|level| {
+			let (w, h) = dims(level);
+			(w == 1 || w.is_multiple_of(2)) && (h == 1 || h.is_multiple_of(2))
+		});
+		if !halves {
+			return None;
+		}
+		let format = if compress && width.is_multiple_of(4) && height.is_multiple_of(4) { PixelFormat::Bc5 } else { PixelFormat::Rgba8 };
+		let levels = (0..count).map(|level| ror_image::LevelEncoder::new(format, dims(level).0, dims(level).1)).collect();
+		Some(NormalChain { levels, pending: vec![None; count as usize], format, keep_first: keep_first || format != PixelFormat::Rgba8, width, height })
+	}
+
+	/// Takes the first level's next row (`width` RGBA8 texels).
+	pub fn push(&mut self, row: &[u8]) {
+		if self.keep_first {
+			self.levels[0].push(row);
+		}
+		let dims = |level: usize| (((self.width >> level).max(1)) as usize, ((self.height >> level).max(1)) as usize);
+		let encode = |value: f32| ((value * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+		// unit normals and alpha in floats, as normal_mips reads the first level
+		let mut row: Vec<[f32; 4]> = row
+			.chunks_exact(4)
+			.map(|p| {
+				let x = p[0] as f32 / 127.5 - 1.0;
+				let y = p[1] as f32 / 127.5 - 1.0;
+				let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+				[x, y, z, p[3] as f32 / 255.0]
+			})
+			.collect();
+		for level in 0..self.levels.len() - 1 {
+			let ((w, h), (next_width, next_height)) = (dims(level), dims(level + 1));
+			let (step_x, step_y) = (w / next_width, h / next_height);
+			let rows = if step_y == 2 {
+				match self.pending[level].take() {
+					Some(first) => [first, row],
+					None => {
+						self.pending[level] = Some(row);
+						return;
+					}
+				}
+			} else {
+				[row, Vec::new()]
+			};
+			// each texel the renormalised sum of the unit normals below it, alpha averaged: normal_mips' sums
+			let next: Vec<[f32; 4]> = (0..next_width)
+				.map(|x| {
+					let mut sum = [0.0f32; 4];
+					for below in &rows[..step_y] {
+						for dx in 0..step_x {
+							for (total, value) in sum.iter_mut().zip(below[x * step_x + dx]) {
+								*total += value;
+							}
+						}
+					}
+					let length = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt().max(1e-6);
+					let count = (step_x * step_y) as f32;
+					[sum[0] / length, sum[1] / length, sum[2] / length, sum[3] / count]
+				})
+				.collect();
+			let bytes: Vec<u8> = next.iter().flat_map(|n| [encode(n[0]), encode(n[1]), encode(n[2]), (n[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8]).collect();
+			self.levels[level + 1].push(&bytes);
+			row = next;
+		}
+	}
+
+	/// The image, once every row came: a decoded PNG's (`has_alpha`: ror_image::PngRows::has_alpha).
+	pub fn finish(self, has_alpha: bool) -> ror_image::Image {
+		let like = ror_image::Image { has_alpha, ..ror_image::Image::from_rgba8(1, 1, vec![0; 4]) };
+		let like = ror_image::Image { width: self.width, height: self.height, levels: Vec::new(), ..like };
+		self.finish_like(like, Vec::new())
+	}
+
+	/// The image `like` describes with the levels made (`first`: its first level, where it was not kept).
+	fn finish_like(self, mut like: ror_image::Image, first: Vec<u8>) -> ror_image::Image {
+		let format = self.format;
+		let mut made: Vec<Vec<u8>> = self.levels.into_iter().map(ror_image::LevelEncoder::finish).collect();
+		if format == ror_image::PixelFormat::Rgba8 && !first.is_empty() {
+			made[0] = first;
+		}
+		like.levels = made;
+		if format == ror_image::PixelFormat::Rgba8 {
+			return like;
+		}
+		// as encode_bc5 marks a normal map's blocks
+		ror_image::Image { format, has_alpha: false, srgb: Some(false), dxt5nm: false, ..like }
+	}
+}
+
+/// Which chain a texture's colour takes ([`super::Renderer::chain`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Colour {
+	/// An image file's, as a Roblox client builds it (`ror_image::generate_mips_client`)
+	ImageFile,
+	/// A TexturePack's colour layer stood in for by its map's upload, and a variant's EmissiveMask
+	/// map no pack lists ([`super::transcode::map_key`]): a tent in linear light, stored as sRGB, RGBA8
+	PackLayer,
+	/// A variant's ColorMap no pack lists ([`super::transcode::colour_map_key`]), as the colour layer
+	/// of the pack a Roblox client makes of it: a tent in linear light, every level stored as the
+	/// square root of linear light (the material squares it), BC3 where the device takes it. A 0.747
+	/// client's layer (R19's kit, RenderDoc) is BC3 of the full-size upload as the square root of
+	/// linear light, 3.67 / 1.63 rms of 255 from it at 4096² (Sandstone / Slate); ror's blocks of the
+	/// same texels lie 3.00 / 1.36 from the client's (60 / 71 % of their colour endpoints the same),
+	/// closer than the uncompressed texels at every level (notes/materials.md "MaterialVariant"). BC3
+	/// of the stored sRGB values instead left the client's errors and ror's independent: Slate from 59
+	/// studs 95.1 -> 87.0 % of pixels within 2 of 255.
+	Map,
+}
+
 /// What [`mask_key`] puts before an EmissiveMask image's URI.
 const MASK_PREFIX: &str = "ror-mask:";
 
@@ -265,10 +413,10 @@ impl super::Renderer {
 			},
 			None => match super::transcode::parse_map_key(uri) {
 				// a MaterialVariant's map no pack lists: a client makes a pack of its full-size upload
-				// (Renderer::map_upload)
-				Some(map) => {
+				// (Renderer::map_upload), its ColorMap the pack's colour layer (colour_map_key)
+				Some((map, colour)) => {
 					let (fetched, stand_in) = self.map_upload(map)?;
-					Ok((self.source_texels(map, &fetched.bytes, usage, true)?, stand_in))
+					Ok((self.upload_levels(map, &fetched.bytes, usage, if colour { Colour::Map } else { Colour::PackLayer })?, stand_in))
 				}
 				// an asset drawn by its own URI, not as an image transcode, stands in for a TexturePack's
 				// layer (a private pack's public maps, render::materials)
@@ -286,29 +434,106 @@ impl super::Renderer {
 	/// box, normal maps' as averaged and renormalised normals (normal_mips).
 	fn source_image(&self, uri: &str, usage: TextureUse, pack_layer: bool) -> Result<ror_image::Image> {
 		let fetched = self.assets.fetch(uri).map_err(|error| anyhow::anyhow!("{error}"))?;
-		self.source_texels(uri, &fetched.bytes, usage, pack_layer)
+		self.upload_levels(uri, &fetched.bytes, usage, if pack_layer { Colour::PackLayer } else { Colour::ImageFile })
 	}
 
-	/// [`Self::source_image`] of bytes already fetched.
-	fn source_texels(&self, uri: &str, bytes: &[u8], usage: TextureUse, pack_layer: bool) -> Result<ror_image::Image> {
-		let mut image = ror_image::decode(bytes).map_err(|error| anyhow::anyhow!("{uri}: {error}"))?;
-		if image.format == ror_image::PixelFormat::Rgba8 && image.levels.len() <= 1 {
-			match usage {
-				TextureUse::Color if pack_layer => ror_image::generate_mips_with(&mut image, ror_image::MipFilter::Triangle, true),
-				TextureUse::Color => ror_image::generate_mips_client(&mut image),
-				TextureUse::Normal => normal_mips(&mut image),
-				TextureUse::Data | TextureUse::Scalar => ror_image::generate_mips(&mut image),
+	/// An upload's levels ([`Self::chain`]), read a row at a time where its chain takes rows (an 8-bit
+	/// PNG, ror_image::png_rows): neither the upload decoded nor any of its levels uncompressed is then
+	/// held whole, only the levels' blocks (a 4096² map's 64 MB of texels, 112 MB while an RGB PNG's
+	/// were widened to RGBA8, for each of a variant's maps at once). The same texels as decoding it whole.
+	fn upload_levels(&self, uri: &str, bytes: &[u8], usage: TextureUse, colour: Colour) -> Result<ror_image::Image> {
+		if let Some(mut rows) = ror_image::png_rows(bytes)
+			&& let Some(mut chain) = self.plan(usage, colour).rows(rows.width(), rows.height())
+		{
+			while let Some(row) = rows.next_row().map_err(|error| anyhow::anyhow!("{uri}: {error}"))? {
+				chain.push(row);
 			}
-			let compressed = match usage {
-				TextureUse::Normal if !image.dxt5nm => ror_image::encode_bc5(&image),
-				TextureUse::Scalar => ror_image::encode_bc4(&image),
-				_ => None,
-			};
-			if let Some(compressed) = compressed.filter(|_| self.gpu.supports_bc()) {
-				image = compressed;
-			}
+			return Ok(chain.finish(rows.has_alpha()));
 		}
-		Ok(image)
+		let image = ror_image::decode(bytes).map_err(|error| anyhow::anyhow!("{uri}: {error}"))?;
+		Ok(self.chain(image, usage, colour))
+	}
+
+	/// How an upload drawn as `usage` (its colour by `colour`'s chain) takes its levels, block-compressed
+	/// where the device takes it: colour by `colour` (a variant's ColorMap as the square root of linear
+	/// light in BC3), a normal map's renormalised normals as BC5, a single-channel map's box as BC4, data
+	/// a box, RGBA8.
+	fn plan(&self, usage: TextureUse, colour: Colour) -> Plan {
+		use ror_image::{MipFilter, MipSpace, PixelFormat};
+		let bc = self.gpu.supports_bc();
+		let compressed = |format: PixelFormat| if bc { format } else { PixelFormat::Rgba8 };
+		match usage {
+			TextureUse::Color => match colour {
+				Colour::ImageFile => Plan::Client,
+				Colour::PackLayer => Plan::Chain(MipFilter::Triangle, MipSpace::Linear, PixelFormat::Rgba8),
+				Colour::Map => Plan::Chain(MipFilter::Triangle, MipSpace::Gamma2, compressed(PixelFormat::Bc3)),
+			},
+			TextureUse::Normal => Plan::Normal(bc),
+			TextureUse::Scalar => Plan::Chain(MipFilter::Box, MipSpace::Stored, compressed(PixelFormat::Bc4)),
+			TextureUse::Data => Plan::Chain(MipFilter::Box, MipSpace::Stored, PixelFormat::Rgba8),
+		}
+	}
+
+	/// A decoded upload's levels below its first (one RGBA8 level; others as they are) by [`Self::plan`].
+	/// Each but an image file's colour is made a few rows at a time (ror_image::generate_mips_encoded,
+	/// [`normal_chain`]): the same texels as their whole chains, without holding those (a 4096² map's
+	/// levels and float copies took 200-450 MB a map while its pack was made).
+	fn chain(&self, mut image: ror_image::Image, usage: TextureUse, colour: Colour) -> ror_image::Image {
+		if image.format != ror_image::PixelFormat::Rgba8 || image.levels.len() > 1 {
+			return image;
+		}
+		match self.plan(usage, colour) {
+			Plan::Client => {
+				ror_image::generate_mips_client(&mut image);
+				image
+			}
+			Plan::Chain(filter, space, format) => ror_image::generate_mips_encoded(image, filter, space, format),
+			Plan::Normal(bc) => normal_chain(image, bc),
+		}
+	}
+}
+
+/// How an upload takes its levels ([`super::Renderer::plan`]).
+#[derive(Clone, Copy, Debug)]
+enum Plan {
+	/// An image file's colour, as a Roblox client builds it (made whole)
+	Client,
+	/// ror_image::generate_mips_encoded's chain: its filter, space and format
+	Chain(ror_image::MipFilter, ror_image::MipSpace, ror_image::PixelFormat),
+	/// [`normal_chain`], BC5 where the device takes it
+	Normal(bool),
+}
+
+/// A chain made from its first level's rows as they are decoded.
+enum Rows {
+	Chain(ror_image::ChainEncoder),
+	Normal(NormalChain),
+}
+
+impl Plan {
+	/// The chain of a `width` x `height` first level coming a row at a time, where one takes rows.
+	fn rows(self, width: u32, height: u32) -> Option<Rows> {
+		match self {
+			Plan::Client => None,
+			Plan::Chain(filter, space, format) => ror_image::ChainEncoder::new(width, height, filter, space, format, true).map(Rows::Chain),
+			Plan::Normal(bc) => NormalChain::new(width, height, bc, true).map(Rows::Normal),
+		}
+	}
+}
+
+impl Rows {
+	fn push(&mut self, row: &[u8]) {
+		match self {
+			Rows::Chain(chain) => chain.push(row),
+			Rows::Normal(chain) => chain.push(row),
+		}
+	}
+
+	fn finish(self, has_alpha: bool) -> ror_image::Image {
+		match self {
+			Rows::Chain(chain) => chain.finish(has_alpha),
+			Rows::Normal(chain) => chain.finish(has_alpha),
+		}
 	}
 }
 
@@ -387,6 +612,38 @@ mod tests {
 		assert_eq!(image.levels.len(), 2);
 		let y = image.levels[1][1] as f32 / 127.5 - 1.0;
 		assert!((y - 0.383).abs() < 0.01, "y {y}");
+	}
+
+	/// A normal map's chain made a row at a time is normal_mips' then encode_bc5's, bit for bit and
+	/// with the same flags: sides that halve evenly (streamed), thin and unit ones, odd ones (made
+	/// whole), with and without BC, and alpha that varies.
+	#[test]
+	fn normal_chains_match_normal_mips_bit_for_bit() {
+		let mut seed = 4242u32;
+		let mut next = move || {
+			seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+			(seed >> 24) as u8
+		};
+		for (width, height) in [(16u32, 16u32), (32, 8), (8, 32), (64, 4), (4, 4), (2, 2), (1, 1), (1, 8), (12, 12), (20, 8), (6, 4)] {
+			let pixels: Vec<u8> = (0..width * height).flat_map(|_| [next(), next(), 255, next()]).collect();
+			for bc in [false, true] {
+				let mut expected = ror_image::Image::from_rgba8(width, height, pixels.clone());
+				normal_mips(&mut expected);
+				let expected = ror_image::encode_bc5(&expected).filter(|_| bc).unwrap_or(expected);
+				let got = normal_chain(ror_image::Image::from_rgba8(width, height, pixels.clone()), bc);
+				assert_eq!((got.format, got.has_alpha, got.srgb, got.dxt5nm), (expected.format, expected.has_alpha, expected.srgb, expected.dxt5nm), "{width} x {height} bc {bc}");
+				assert!(got.levels == expected.levels, "{width} x {height} bc {bc}");
+				// fed a decoded PNG's rows
+				if let Some(mut chain) = NormalChain::new(width, height, bc, true) {
+					for row in pixels.chunks_exact(width as usize * 4) {
+						chain.push(row);
+					}
+					let rows = chain.finish(expected.has_alpha);
+					assert_eq!((rows.format, rows.has_alpha, rows.srgb, rows.dxt5nm, rows.width), (expected.format, expected.has_alpha, expected.srgb, expected.dxt5nm, expected.width), "rows {width} x {height} bc {bc}");
+					assert!(rows.levels == expected.levels, "rows {width} x {height} bc {bc}");
+				}
+			}
+		}
 	}
 
 	#[test]

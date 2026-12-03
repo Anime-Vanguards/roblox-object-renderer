@@ -34,7 +34,9 @@ mod mips;
 mod pixel;
 mod raster;
 
-pub use encode::{encode_bc4, encode_bc5};
+pub use encode::{LevelEncoder, encode_bc3, encode_bc4, encode_bc5};
+pub use mips::Space as MipSpace;
+pub use raster::{PngRows, png_rows};
 
 /// Pixel storage of an [`Image`]'s levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -344,6 +346,101 @@ pub fn generate_mips_with(image: &mut Image, filter: MipFilter, linear_light: bo
 	mips::generate(image, filter, space);
 }
 
+/// The chain [`generate_mips_with`] makes of `image`'s first level (filtered in `space`, which also
+/// says how the levels are stored: [`MipSpace::Gamma2`] stores every level, the first too, as the
+/// square root of linear light), then [`encode_bc3`], [`encode_bc4`] or [`encode_bc5`] of it (`format`;
+/// RGBA8 keeps the levels as made), bit for bit, made a few rows at a time: each level is encoded as
+/// its rows are made, so no level below the first is held whole, nor the float copy of a level a
+/// chain is filtered through (a 4096² colour map in linear light: its 22 MB of BC3 and a few rows,
+/// where the whole chain took 64 MB of floats for its second level, 128 MB while filtering it, and
+/// its 21 MB of levels before the 22 MB of blocks). Taken by value: its first level goes once
+/// encoded. A size BC does not take (not whole 4 x 4 blocks) keeps RGBA8; other images than one 2D
+/// RGBA8 level, and chains a stream does not make (the box filter in linear light or on sides that do
+/// not halve evenly), are made whole.
+pub fn generate_mips_encoded(mut image: Image, filter: MipFilter, space: MipSpace, format: PixelFormat) -> Image {
+	let (width, height) = (image.width, image.height);
+	let single = image.format == PixelFormat::Rgba8 && image.levels.len() == 1 && image.depth <= 1 && image.layers <= 1 && image.levels[0].len() == width as usize * height as usize * 4;
+	// RGBA8 keeps the first level as it is stored (below), not a copy of it
+	let Some(mut chain) = single.then(|| ChainEncoder::new(width, height, filter, space, format, false)).flatten() else {
+		let format = if format.is_block_compressed() && !encode::encodable(width, height) { PixelFormat::Rgba8 } else { format };
+		mips::generate(&mut image, filter, space);
+		let encoded = match format {
+			PixelFormat::Bc3 => encode_bc3(&image),
+			PixelFormat::Bc4 => encode_bc4(&image),
+			PixelFormat::Bc5 => encode_bc5(&image),
+			_ => None,
+		};
+		return encoded.unwrap_or(image);
+	};
+	let base = std::mem::take(&mut image.levels[0]);
+	for row in base.chunks_exact(width as usize * 4) {
+		chain.push(row);
+	}
+	let first = (chain.format == PixelFormat::Rgba8).then(|| match mips::first_level(&base, space) {
+		std::borrow::Cow::Owned(stored) => stored,
+		std::borrow::Cow::Borrowed(_) => base,
+	});
+	chain.finish_like(&image, first)
+}
+
+/// [`generate_mips_encoded`] of a first level that comes a row at a time ([`png_rows`]): its chain
+/// made and encoded as the rows come, nothing of the level kept but its own encoded blocks (and the
+/// few rows a level's filter and blocks still read).
+pub struct ChainEncoder {
+	stream: mips::Stream,
+	levels: Vec<LevelEncoder>,
+	space: MipSpace,
+	format: PixelFormat,
+	keep_first: bool,
+	width: u32,
+	height: u32,
+}
+
+impl ChainEncoder {
+	/// The chain of a `width` x `height` first level filtered by `filter` in `space`, encoded as
+	/// `format` (RGBA8 where BC does not take the size); `None` where [`generate_mips_encoded`] makes it
+	/// whole (the box filter in linear light or on sides that do not halve evenly).
+	pub fn new(width: u32, height: u32, filter: MipFilter, space: MipSpace, format: PixelFormat, keep_first: bool) -> Option<ChainEncoder> {
+		let format = if format.is_block_compressed() && !encode::encodable(width, height) { PixelFormat::Rgba8 } else { format };
+		let stream = mips::Stream::new(width, height, filter, space)?;
+		let count = layout::full_chain_len(width, height, 1);
+		let levels = (0..count).map(|level| LevelEncoder::new(format, (width >> level).max(1), (height >> level).max(1))).collect();
+		Some(ChainEncoder { stream, levels, space, format, keep_first: keep_first || format != PixelFormat::Rgba8, width, height })
+	}
+
+	/// The format the levels are encoded in.
+	pub fn format(&self) -> PixelFormat {
+		self.format
+	}
+
+	/// Takes the first level's next row (`width` RGBA8 texels, as stored: sRGB colour for the linear
+	/// spaces).
+	pub fn push(&mut self, row: &[u8]) {
+		if self.keep_first {
+			self.levels[0].push(&mips::first_level(row, self.space));
+		}
+		let levels = &mut self.levels;
+		self.stream.push(row, &mut |level, row| levels[level].push(row));
+	}
+
+	/// The image, once every row came: a decoded PNG's (`has_alpha`: [`PngRows::has_alpha`]).
+	pub fn finish(self, has_alpha: bool) -> Image {
+		let like = Image { has_alpha, ..Image::from_rgba8(1, 1, vec![0; 4]) };
+		let like = Image { width: self.width, height: self.height, levels: Vec::new(), ..like };
+		self.finish_like(&like, None)
+	}
+
+	/// The image `like` describes with the levels made (`first`: its first level, where it was not kept).
+	fn finish_like(self, like: &Image, first: Option<Vec<u8>>) -> Image {
+		let format = self.format;
+		let mut made: Vec<Vec<u8>> = self.levels.into_iter().map(LevelEncoder::finish).collect();
+		if let Some(first) = first {
+			made[0] = first;
+		}
+		encode::encoded_image(like, format, made)
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -359,6 +456,28 @@ mod tests {
 		assert_eq!(sniff(b"version 2.00\n"), None);
 		assert_eq!(sniff(b""), None);
 		assert!(matches!(decode(b"not an image at all"), Err(ImageError::Unrecognised)));
+	}
+
+	/// A chain fed its first level's rows (a decoded PNG's) is the one made of the whole image, every
+	/// plan a texture takes; one a stream does not make has no row chain.
+	#[test]
+	fn row_chains_match_whole_chains() {
+		let (width, height) = (32u32, 16u32);
+		let pixels: Vec<u8> = (0..width * height * 4).map(|i| (i * 97 % 251) as u8).collect();
+		for (filter, space) in [(MipFilter::Triangle, MipSpace::Linear), (MipFilter::Triangle, MipSpace::Gamma2), (MipFilter::Box, MipSpace::Stored)] {
+			for format in [PixelFormat::Rgba8, PixelFormat::Bc3, PixelFormat::Bc4] {
+				let whole = generate_mips_encoded(Image::from_rgba8(width, height, pixels.clone()), filter, space, format);
+				let mut chain = ChainEncoder::new(width, height, filter, space, format, true).unwrap();
+				for row in pixels.chunks_exact(width as usize * 4) {
+					chain.push(row);
+				}
+				let rows = chain.finish(whole.has_alpha);
+				assert_eq!((rows.format, rows.has_alpha, rows.srgb, rows.width, rows.height), (whole.format, whole.has_alpha, whole.srgb, whole.width, whole.height), "{filter:?} {space:?} {format:?}");
+				assert!(rows.levels == whole.levels, "{filter:?} {space:?} {format:?}");
+			}
+		}
+		assert!(ChainEncoder::new(12, 20, MipFilter::Box, MipSpace::Stored, PixelFormat::Bc4, true).is_none());
+		assert!(ChainEncoder::new(16, 16, MipFilter::Box, MipSpace::Linear, PixelFormat::Rgba8, true).is_none());
 	}
 
 	#[test]

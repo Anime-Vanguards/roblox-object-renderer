@@ -11,13 +11,17 @@ use std::sync::OnceLock;
 
 use crate::{Image, MipFilter, PixelFormat, layout};
 
-/// Where texel values are averaged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Space {
+/// Where texel values are averaged, and how the levels are stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Space {
 	/// The stored values (gamma space for sRGB colour)
 	Stored,
 	/// Linear light: RGB decoded from sRGB, filtered, re-encoded; alpha as stored
 	Linear,
+	/// Linear light as [`Space::Linear`] filters it, every level (the first too) stored as the square
+	/// root of linear light (gamma 2.0, Roblox's `Gamma2RGB`: a texture pack's colour layer); alpha
+	/// as stored
+	Gamma2,
 }
 
 pub(crate) fn generate(image: &mut Image, filter: MipFilter, space: Space) {
@@ -44,6 +48,31 @@ pub(crate) fn generate(image: &mut Image, filter: MipFilter, space: Space) {
 		}
 	}
 	image.levels.extend(chain);
+	if space == Space::Gamma2 {
+		image.levels[0] = first_level(&image.levels[0], space).into_owned();
+	}
+}
+
+/// The first level's RGBA8 texels as `space` stores them: as they are, or (gamma 2) RGB re-encoded as
+/// the square root of the linear light its sRGB codes stand for.
+pub(crate) fn first_level(texels: &[u8], space: Space) -> std::borrow::Cow<'_, [u8]> {
+	if space != Space::Gamma2 {
+		return std::borrow::Cow::Borrowed(texels);
+	}
+	let table = srgb_to_gamma2_table();
+	std::borrow::Cow::Owned(texels.chunks_exact(4).flat_map(|p| [table[p[0] as usize], table[p[1] as usize], table[p[2] as usize], p[3]]).collect())
+}
+
+/// sRGB code -> the square root of its linear light, as a code (rounded).
+fn srgb_to_gamma2_table() -> &'static [u8; 256] {
+	static TABLE: OnceLock<[u8; 256]> = OnceLock::new();
+	TABLE.get_or_init(|| {
+		std::array::from_fn(|i| {
+			let c = i as f64 / 255.0;
+			let linear = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+			(linear.sqrt() * 255.0 + 0.5) as u8
+		})
+	})
 }
 
 /// Levels 1.. of one layer. The float path keeps full precision between levels.
@@ -65,36 +94,221 @@ fn chain_for_layer(base: &[u8], dims: [usize; 3], count: usize, filter: MipFilte
 	}
 
 	let to_linear = srgb_to_linear_table();
-	let to_srgb = linear_to_srgb_table();
 	let src: &[u8] = out.last().map_or(base, |v| v.as_slice());
 	// the first float level is read from the bytes as it is filtered: a float copy of the source, four
 	// times its size, was the largest of a GUI image's allocations (its odd sides take this path)
 	let stored = unit_table();
 	let tables = match space {
 		Space::Stored => [stored; 4],
-		Space::Linear => [to_linear, to_linear, to_linear, stored],
+		Space::Linear | Space::Gamma2 => [to_linear, to_linear, to_linear, stored],
 	};
 	if out.len() >= count - 1 {
 		return out;
 	}
 	let (mut next, mut next_dims) = downsample_bytes(src, dims, filter, tables);
 	loop {
-		let encoded: Vec<u8> = match space {
-			Space::Stored => next.iter().map(|&v| unit_to_u8(v)).collect(),
-			Space::Linear => next
-				.chunks_exact(4)
-				.flat_map(|p| {
-					let encode = |v: f32| to_srgb[(v.clamp(0.0, 1.0) * 65535.0 + 0.5) as usize];
-					[encode(p[0]), encode(p[1]), encode(p[2]), unit_to_u8(p[3])]
-				})
-				.collect(),
-		};
-		out.push(encoded);
+		out.push(encode_floats(&next, space));
 		dims = next_dims;
 		if out.len() >= count - 1 {
 			return out;
 		}
 		(next, next_dims) = downsample(&next, dims, filter);
+	}
+}
+
+/// A 2D level's chain made row by row, as [`generate`] makes it (bit for bit), each level's rows
+/// handed out as they are made: no level below the first is held whole, nor a float copy of one. The
+/// triangle filter (either space) keeps, per level, the few rows of the one above its taps read
+/// (rows filtered across first, then summed down in the taps' order, as [`downsample_bytes`],
+/// [`downsample`] and [`downsample_lines`] sum them); the box filter on stored values where every
+/// level halves evenly (or is one texel wide or high) halves pairs of rows as [`halve_even_2d`] does.
+/// Other chains are not streamed ([`Stream::new`] gives `None`).
+pub(crate) struct Stream {
+	stages: Vec<Stage>,
+	space: Space,
+}
+
+/// What makes one level of a [`Stream`] from the one above it.
+enum Stage {
+	Taps(TapStage),
+	/// [`halve_even_2d`] of each pair of rows (each row where the level is one texel high)
+	Halve { width: usize, height: usize, pending: Option<Vec<u8>> },
+}
+
+struct TapStage {
+	/// Across: `None` where the level above is one texel wide (its values pass as they are)
+	across: Option<Vec<Vec<(usize, f32)>>>,
+	/// Down: `None` where it is one texel high
+	down: Option<Vec<Vec<(usize, f32)>>>,
+	width: usize,
+	height: usize,
+	/// Rows of the level above filtered across, by their row, from the first a row still to make reads
+	rows: std::collections::VecDeque<(usize, Vec<f32>)>,
+	received: usize,
+	next: usize,
+}
+
+/// A row of a level: the stored bytes (the first level, every level of a box chain) or the floats a
+/// triangle chain keeps between levels.
+enum Row<'a> {
+	Bytes(&'a [u8]),
+	Floats(&'a [f32]),
+}
+
+impl Stream {
+	/// The stream of a `width` x `height` level's chain, or `None` where [`generate`] makes that
+	/// chain another way than a stream can (the box filter in linear light or on sides that do not
+	/// halve evenly).
+	pub(crate) fn new(width: u32, height: u32, filter: MipFilter, space: Space) -> Option<Stream> {
+		let count = layout::full_chain_len(width, height, 1) as usize;
+		let dims = |level: usize| (((width >> level).max(1)) as usize, ((height >> level).max(1)) as usize);
+		let stages = match filter {
+			MipFilter::Triangle => (0..count - 1)
+				.map(|level| {
+					let (w, h) = dims(level);
+					let across = (w > 1).then(|| taps(w, filter));
+					let down = (h > 1).then(|| taps(h, filter));
+					let (width, height) = dims(level + 1);
+					Stage::Taps(TapStage { across, down, width, height, rows: Default::default(), received: 0, next: 0 })
+				})
+				.collect(),
+			MipFilter::Box if space == Space::Stored && (0..count - 1).all(|level| even_or_one(dims(level).0) && even_or_one(dims(level).1)) => (0..count - 1)
+				.map(|level| {
+					let (width, height) = dims(level);
+					Stage::Halve { width, height, pending: None }
+				})
+				.collect(),
+			MipFilter::Box => return None,
+		};
+		Some(Stream { stages, space })
+	}
+
+	/// Takes the next row of the first level (RGBA8); `emit` gets each row of a smaller level as it
+	/// is made, with its level (1 ..), in order within each level.
+	pub(crate) fn push(&mut self, row: &[u8], emit: &mut dyn FnMut(usize, &[u8])) {
+		if !self.stages.is_empty() {
+			self.feed(0, Row::Bytes(row), emit);
+		}
+	}
+
+	fn feed(&mut self, stage: usize, row: Row, emit: &mut dyn FnMut(usize, &[u8])) {
+		let space = self.space;
+		match &mut self.stages[stage] {
+			Stage::Halve { width, height, pending } => {
+				let Row::Bytes(row) = row else { unreachable!("a box chain's rows are bytes") };
+				let made = if *height == 1 {
+					halve_even_2d(row, *width, 1).0
+				} else if let Some(mut first) = pending.take() {
+					first.extend_from_slice(row);
+					halve_even_2d(&first, *width, 2).0
+				} else {
+					*pending = Some(row.to_vec());
+					return;
+				};
+				emit(stage + 1, &made);
+				if stage + 1 < self.stages.len() {
+					self.feed(stage + 1, Row::Bytes(&made), emit);
+				}
+			}
+			Stage::Taps(taps) => {
+				let made = taps.push(row, space);
+				for row in made {
+					let bytes = encode_floats(&row, space);
+					emit(stage + 1, &bytes);
+					if stage + 1 < self.stages.len() {
+						self.feed(stage + 1, Row::Floats(&row), emit);
+					}
+				}
+			}
+		}
+	}
+}
+
+impl TapStage {
+	/// Takes the next row of the level above; gives the rows of this level it completes.
+	fn push(&mut self, row: Row, space: Space) -> Vec<Vec<f32>> {
+		let stored = unit_table();
+		let tables = match space {
+			Space::Stored => [stored; 4],
+			Space::Linear | Space::Gamma2 => [srgb_to_linear_table(), srgb_to_linear_table(), srgb_to_linear_table(), stored],
+		};
+		// across, as downsample_bytes (the first level) and downsample (the others) filter a row
+		let across: Vec<f32> = match (&self.across, row) {
+			(Some(taps), Row::Bytes(bytes)) => filter_across(taps, self.width, |at, c| tables[c][bytes[at] as usize]),
+			(Some(taps), Row::Floats(floats)) => filter_across(taps, self.width, |at, _| floats[at]),
+			(None, Row::Bytes(bytes)) => bytes.iter().enumerate().map(|(index, &v)| tables[index % 4][v as usize]).collect(),
+			(None, Row::Floats(floats)) => floats.to_vec(),
+		};
+		let index = self.received;
+		self.received += 1;
+		let Some(down) = &self.down else {
+			self.next += 1;
+			return vec![across];
+		};
+		self.rows.push_back((index, across));
+		let mut made = Vec::new();
+		while self.next < self.height {
+			let taps = &down[self.next];
+			if taps.iter().any(|&(s, _)| s >= self.received) {
+				break;
+			}
+			// summed down in the taps' order from 0, as downsample_lines sums whole rows
+			let first = self.rows[0].0;
+			let mut out = vec![0f32; self.width * 4];
+			for &(s, weight) in taps {
+				for (a, b) in out.iter_mut().zip(&self.rows[s - first].1) {
+					*a += b * weight;
+				}
+			}
+			made.push(out);
+			self.next += 1;
+			// rows no later row reads (a later row's taps start no higher)
+			let keep = down.get(self.next).and_then(|taps| taps.iter().map(|t| t.0).min()).unwrap_or(usize::MAX);
+			while self.rows.front().is_some_and(|row| row.0 < keep) {
+				self.rows.pop_front();
+			}
+		}
+		made
+	}
+}
+
+/// A row filtered across by `taps` into `width` texels, each channel's weighted values summed in the
+/// taps' order from 0 (`value(at, channel)`: the row's value at index `at`, of channel `channel`).
+#[inline]
+fn filter_across(taps: &[Vec<(usize, f32)>], width: usize, value: impl Fn(usize, usize) -> f32) -> Vec<f32> {
+	let mut out = vec![0f32; width * 4];
+	for (texel, taps) in out.chunks_exact_mut(4).zip(taps) {
+		let mut acc = [0f32; 4];
+		for &(s, weight) in taps {
+			for (c, total) in acc.iter_mut().enumerate() {
+				*total += value(s * 4 + c, c) * weight;
+			}
+		}
+		texel.copy_from_slice(&acc);
+	}
+	out
+}
+
+/// A float row as a level stores its texels.
+fn encode_floats(row: &[f32], space: Space) -> Vec<u8> {
+	match space {
+		Space::Stored => row.iter().map(|&v| unit_to_u8(v)).collect(),
+		Space::Linear => {
+			let to_srgb = linear_to_srgb_table();
+			row.chunks_exact(4)
+				.flat_map(|p| {
+					let encode = |v: f32| to_srgb[(v.clamp(0.0, 1.0) * 65535.0 + 0.5) as usize];
+					[encode(p[0]), encode(p[1]), encode(p[2]), unit_to_u8(p[3])]
+				})
+				.collect()
+		}
+		Space::Gamma2 => row
+			.chunks_exact(4)
+			.flat_map(|p| {
+				let encode = |v: f32| (v.clamp(0.0, 1.0).sqrt() * 255.0 + 0.5) as u8;
+				[encode(p[0]), encode(p[1]), encode(p[2]), unit_to_u8(p[3])]
+			})
+			.collect(),
 	}
 }
 
@@ -523,6 +737,39 @@ mod tests {
 		}
 		// the stored table is the conversion the float path made
 		assert!((0..256).all(|v| stored[v].to_bits() == (v as u8 as f32 * (1.0 / 255.0)).to_bits()));
+	}
+
+	/// A stream makes the chain generate makes, bit for bit, and hands each level's rows out in order:
+	/// the triangle filter in both spaces on even, odd, thin and unit sides; the box filter on stored
+	/// values where every level halves evenly (else no stream).
+	#[test]
+	fn streams_make_the_chain_generate_makes() {
+		let mut seed = 777u32;
+		let mut next = move || {
+			seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+			(seed >> 24) as u8
+		};
+		for (width, height) in [(16, 16), (16, 8), (8, 16), (13, 7), (7, 13), (403, 217), (1, 9), (9, 1), (1, 1), (2, 2), (6, 5), (64, 4), (4, 64), (3, 3), (32, 1)] {
+			let bytes: Vec<u8> = (0..width * height * 4).map(|_| next()).collect();
+			for (filter, space) in [(MipFilter::Triangle, Space::Linear), (MipFilter::Triangle, Space::Gamma2), (MipFilter::Triangle, Space::Stored), (MipFilter::Box, Space::Stored), (MipFilter::Box, Space::Linear), (MipFilter::Box, Space::Gamma2)] {
+				let mut expected = rgba_image(width, height, bytes.clone());
+				generate(&mut expected, filter, space);
+				let Some(mut stream) = Stream::new(width, height, filter, space) else {
+					let even = (0..expected.levels.len() - 1).all(|level| even_or_one((width as usize >> level).max(1)) && even_or_one((height as usize >> level).max(1)));
+					assert!(filter == MipFilter::Box && (space != Space::Stored || !even), "{width} x {height} {filter:?} {space:?}");
+					continue;
+				};
+				let mut levels: Vec<Vec<u8>> = vec![Vec::new(); expected.levels.len()];
+				for row in bytes.chunks_exact(width as usize * 4) {
+					stream.push(row, &mut |level, row| {
+						assert_eq!(row.len(), (width as usize >> level).max(1) * 4);
+						levels[level].extend_from_slice(row);
+					});
+				}
+				levels[0] = first_level(&bytes, space).into_owned();
+				assert_eq!(levels, expected.levels, "{width} x {height} {filter:?} {space:?}");
+			}
+		}
 	}
 
 	#[test]
