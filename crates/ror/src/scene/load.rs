@@ -523,6 +523,36 @@ impl Document {
 		}
 	}
 
+	/// Puts `fragment`'s top-level instances under the instances `parents` names, in order (a dotted path; empty: this file's
+	/// root), as if this file had held them: what a recording made as it is drawn hands over ([`super::live`]). They keep
+	/// their referents; one put at the root is drawn as the file's own roots are.
+	pub fn graft(&mut self, mut fragment: Document, parents: &[String]) -> Result<()> {
+		let tops: Vec<Ref> = fragment.dom.root().children().to_vec();
+		if tops.len() != parents.len() {
+			bail!("a fragment of {} top-level instances came with {} parents", tops.len(), parents.len());
+		}
+		let root = self.dom.root_ref();
+		for (top, path) in tops.into_iter().zip(parents) {
+			let parent = if path.trim().is_empty() {
+				root
+			} else {
+				super::playback::resolve(self, path)?.first().copied().with_context(|| format!("no instance {path:?} to put a fragment under"))?
+			};
+			let class = fragment.dom.get_by_ref(top).map(|instance| instance.class.to_string()).unwrap_or_default();
+			fragment.dom.transfer(top, &mut self.dom, parent);
+			if parent == root {
+				self.roots.push(top);
+				match class.as_str() {
+					"Lighting" => self.lighting = Some(top),
+					"MaterialService" => self.material_service = Some(top),
+					_ => {}
+				}
+			}
+		}
+		self.notes.append(&mut fragment.notes);
+		Ok(())
+	}
+
 	/// The Terrain's Clouds it draws: a Clouds in its Workspace's Terrain.
 	pub fn clouds(&self) -> Option<Ref> {
 		let dom = &self.dom;

@@ -2874,6 +2874,36 @@ impl Playback {
 	}
 }
 
+/// What a moment's history keeps for a later moment of a playback that only grows at its end (a recording drawn as it is
+/// made: [`super::live`]): the emitters' Rate scans and the trails' and beams' scans through the frames drawn. A later
+/// moment resolved anew takes them up ([`Resolved::resume`]) where its frames begin with the ones they covered, as
+/// [`Resolved::at`] keeps them for a moment of the same resolution.
+pub(crate) struct Scans {
+	grid: Vec<f32>,
+	scans: std::collections::HashMap<(Ref, u64, u64), RateScan>,
+	trails: std::collections::HashMap<Ref, TrailScan>,
+	beams: std::collections::HashMap<Ref, BeamScan>,
+}
+
+impl Resolved<'_> {
+	/// What this moment's history keeps for a later one ([`Scans`]).
+	pub(crate) fn into_scans(self) -> Scans {
+		Scans { grid: self.frames, scans: self.scans.into_inner(), trails: self.trails.into_inner(), beams: self.beams.into_inner() }
+	}
+
+	/// Takes up what an earlier moment's history kept, when this one's frames begin with the frames it covered (as
+	/// [`Resolved::at`] keeps a resolution's scans while its grid only grows); none of it otherwise.
+	pub(crate) fn resume(&mut self, kept: Scans) {
+		let prefix = kept.grid.len() <= self.frames.len() && kept.grid.iter().zip(&self.frames).all(|(a, b)| a.to_bits() == b.to_bits());
+		if !prefix {
+			return;
+		}
+		*self.scans.get_mut() = kept.scans;
+		*self.trails.get_mut() = kept.trails;
+		*self.beams.get_mut() = kept.beams;
+	}
+}
+
 impl Resolved<'_> {
 	/// The moment this resolved playback currently stands at.
 	pub fn time(&self) -> f32 {

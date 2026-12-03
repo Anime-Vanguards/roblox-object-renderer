@@ -122,6 +122,18 @@ Recordings produced by `ree` from `.luau` scripts use this exact JSON format (pl
 
 A recording from `ree` v0.15.0 or older holds the local player alone and no switches or health; it is drawn with the defaults (everything on, full health).
 
+## A recording drawn as it is made (`scene::live`)
+
+A program that runs a game and draws it while it runs (roblox-ui-renderer's `rur play`:
+[its docs/play.md](https://github.com/Anime-Vanguards/roblox-ui-renderer/blob/main/docs/play.md)) hands each frame of a
+streaming `ree` recorder to `ror::scene::live::Live`: `push` takes a take's new instances (a model file and the paths
+they go under), the references it completes, its new playback entries (each target's keys go on its track) and the
+camera's new keys; `scene` gives the scene of the latest frame and `camera` its camera. The scene is the one `ror video`
+draws from the written recording at that frame's moment (`--camera-track` its `camera.json`): the recording so far is
+resolved as a clip resolves a moment, the history's scans taken up from the frame before, so earlier frames are never
+stepped again. `render::rur::draw_in_process` has `ror`'s GUIs drawn by such a program itself instead of a `rur`
+checkout.
+
 ## Emit modes
 
 Many Roblox VFX models store timing in attributes on each `ParticleEmitter`: `EmitCount`, `EmitDelay`, and `EmitDuration`. An `emit` action or `--emit` flag supports four modes (`scene::playback::ByAttributes`). All delays snap to the first frame at or after the delay elapses:

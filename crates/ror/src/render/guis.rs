@@ -740,9 +740,37 @@ fn laid_out(key: &GuiKey, content: &Arc<Vec<u8>>) -> Arc<Vec<u8>> {
 }
 
 /// Whether `scene` has GUIs to draw (ROR_NO_GUIS: the image without them, for before / after
-/// comparisons).
+/// comparisons; `ROR_NO_GUIS=screen`: without the ScreenGuis and Roblox's own GUI alone, the world's as a program that
+/// draws the screen's itself over the world has them, rur's `play`).
 fn drawn(scene: &Scene) -> bool {
-	!scene.guis.is_empty() && std::env::var_os("ROR_NO_GUIS").is_none()
+	let leaving = LeftOut::now();
+	scene.guis.iter().any(|gui| !leaving.leaves(gui))
+}
+
+/// What ROR_NO_GUIS leaves out ([`drawn`]), read once for a scene's GUIs.
+#[derive(Clone, Copy, PartialEq)]
+enum LeftOut {
+	None,
+	Screen,
+	All,
+}
+
+impl LeftOut {
+	fn now() -> Self {
+		match std::env::var_os("ROR_NO_GUIS") {
+			None => LeftOut::None,
+			Some(value) if value == "screen" => LeftOut::Screen,
+			Some(_) => LeftOut::All,
+		}
+	}
+
+	fn leaves(self, gui: &crate::scene::guis::Gui) -> bool {
+		match self {
+			LeftOut::None => false,
+			LeftOut::Screen => matches!(gui.kind, GuiKind::Screen(_) | GuiKind::Chrome(_)),
+			LeftOut::All => true,
+		}
+	}
 }
 
 /// Where the scene's GUIs draw in a view and which textures they need, alongside any scene GUIs
@@ -752,11 +780,14 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 	if scene.guis.is_empty() {
 		return (Vec::new(), skipped);
 	}
-	if std::env::var_os("ROR_NO_GUIS").is_some() {
-		for gui in &scene.guis {
+	let leaving = LeftOut::now();
+	if leaving != LeftOut::None {
+		for gui in scene.guis.iter().filter(|gui| leaving.leaves(gui)) {
 			skipped.push(crate::scene::guis::SkippedGui { path: gui.path.clone(), reason: "ROR_NO_GUIS set".into() });
 		}
-		return (Vec::new(), skipped);
+		if leaving == LeftOut::All {
+			return (Vec::new(), skipped);
+		}
 	}
 	let supersample = request.supersample.clamp(1, 4);
 	let (width, height) = (request.width.max(1), request.height.max(1));
@@ -774,6 +805,9 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 	});
 	let mut draws = Vec::new();
 	for (index, gui) in scene.guis.iter().enumerate() {
+		if leaving.leaves(gui) {
+			continue;
+		}
 		match &gui.kind {
 			GuiKind::Surface(surface) => {
 				let normal = surface.normal();

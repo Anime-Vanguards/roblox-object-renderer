@@ -15,6 +15,9 @@
 //!   video, linear fades, restraint within a form, frozen clouds, refused images, rigid beams, counts
 //!   per effect)
 
+/// The asset store a [`render::Renderer`] draws from (a program that embeds ror makes one: `ror_assets::Assets::new`).
+pub use ror_assets;
+
 pub(crate) mod apng;
 pub mod audio;
 pub mod budget;

@@ -149,12 +149,36 @@ fn locate_with_diagnosed(
 /// Returns `Err` when `ROR_RUR` is explicitly set to a path that is not a rur checkout instead of
 /// silently falling through to another installation.
 pub fn locate_diagnosed() -> std::result::Result<Option<PathBuf>, String> {
+	if let Some(drawer) = IN_PROCESS.get() {
+		return Ok(Some(PathBuf::from(drawer.name())));
+	}
 	locate_with_diagnosed(std::env::var_os("ROR_RUR"), std::env::var_os("RUR_HOME"), crate::output::checkout_dir(), std::env::var_os("PATH"), None)
 }
 
 /// The rur checkout to use, if there is one (`None` when absent or when `ROR_RUR` is invalid).
 pub fn locate() -> Option<PathBuf> {
 	locate_diagnosed().ok().flatten()
+}
+
+/// rur drawing in this process: a program that is rur itself and draws with ror (rur's `play`) has ror's GUIs drawn by its
+/// own engine and renderer instead of through a rur checkout. Set once, before the first GUI is drawn ([`draw_in_process`]).
+pub trait InProcess: Send + Sync {
+	/// What it is called in ror's messages (where a checkout's path goes).
+	fn name(&self) -> String;
+	/// Which build draws, as [`revision`] gives a checkout's: images cached on disk follow it.
+	fn revision(&self) -> String;
+	/// One render as rur's render service does a `/render` with `"pixels": "rgba"` and `"files": false`: `argv` the engine
+	/// arguments (`--repo`, `--roots`, `--model` or `--fixture`, the view, `--background transparent`), `out` its output
+	/// directory, `offline` no downloads. Its result as the service answers it (`width`, `height`, `summary`,
+	/// `renderErrors`, `phases`) and the straight-alpha RGBA rows.
+	fn render(&self, argv: &[String], out: &Path, offline: bool) -> Result<(serde_json::Value, Vec<u8>)>;
+}
+
+static IN_PROCESS: std::sync::OnceLock<Arc<dyn InProcess>> = std::sync::OnceLock::new();
+
+/// Has ror's GUIs drawn by `drawer` in this process from now on ([`InProcess`]); false when one was set already.
+pub fn draw_in_process(drawer: Arc<dyn InProcess>) -> bool {
+	IN_PROCESS.set(drawer).is_ok()
 }
 
 /// rur's state dir as its CLI resolves it (cli/paths.mjs): RUR_STATE_DIR, RUR_CACHE_DIR, else the
@@ -178,6 +202,9 @@ fn native_manifest(rur: &Path) -> Option<serde_json::Value> {
 /// RUR_STATE_DIR or its checkout's `.cache`), so images cached on disk follow rur's updates; "unbuilt"
 /// before its first build.
 pub fn revision(rur: &Path) -> String {
+	if let Some(drawer) = IN_PROCESS.get() {
+		return drawer.revision();
+	}
 	match native_manifest(rur).and_then(|manifest| manifest["buildFingerprint"].as_str().map(str::to_string)) {
 		Some(fingerprint) => fingerprint.chars().take(16).collect(),
 		None => "unbuilt".into(),
@@ -1209,6 +1236,9 @@ fn through_node(rur: &Path, atlas: &Atlas) -> Result<serde_json::Value> {
 /// engine goes back through Node, which replaces the service).
 mod direct {
 	use super::*;
+
+	/// An image's width, height and straight-alpha RGBA rows.
+	type Rows = (u32, u32, Vec<u8>);
 	use crate::service::{http, token};
 
 	/// Environment variables rur's engine reads (cli/client.mjs ENGINE_ENV): sent as they are in this
@@ -1295,6 +1325,16 @@ mod direct {
 	/// Renders via rur's running service (discovering an already-running one on first call without
 	/// spawning Node), falling back to a single serialized Node invocation to start or replace it.
 	pub(super) fn render_or_node(rur: &Path, atlas: &Atlas) -> Result<(serde_json::Value, Option<(u32, u32, Vec<u8>)>, &'static str)> {
+		if let Some(drawer) = super::IN_PROCESS.get() {
+			if atlas.sequence().is_some() {
+				bail!("{} draws no sequences", drawer.name());
+			}
+			let started = Instant::now();
+			let argv: Vec<String> = engine_argv(rur, atlas).into_iter().skip(1).collect();
+			let (result, rows) = drawer.render(&argv, atlas.out, atlas.offline)?;
+			let (summary, pixels) = pixel_summary(&result, rows, started.elapsed().as_secs_f64()).with_context(|| format!("{} drew no transparent image of the expected size", drawer.name()))?;
+			return Ok((summary, Some(pixels), "in process"));
+		}
 		if let Some((summary, pixels)) = render(rur, atlas) {
 			return Ok((summary, pixels, "service"));
 		}
@@ -1447,6 +1487,12 @@ mod direct {
 		if !pixels {
 			return summary(rur, atlas.out, result, seconds).ok().map(|summary| (summary, None));
 		}
+		pixel_summary(result, rows, seconds).map(|(summary, pixels)| (summary, Some(pixels)))
+	}
+
+	/// The summary and the pixels of a render answered with its pixels: none unless it drew `width` x `height` over a
+	/// transparent background.
+	fn pixel_summary(result: &serde_json::Value, rows: Vec<u8>, seconds: f64) -> Option<(serde_json::Value, Rows)> {
 		let (width, height) = (result["width"].as_u64()? as u32, result["height"].as_u64()? as u32);
 		if rows.len() != width as usize * height as usize * 4 || result["summary"]["transparent"] != serde_json::Value::Bool(true) {
 			return None;
@@ -1463,7 +1509,7 @@ mod direct {
 			"seconds": (seconds * 1000.0).round() / 1000.0,
 			"phases": result["phases"],
 		});
-		Some((summary, Some((width, height, rows))))
+		Some((summary, (width, height, rows)))
 	}
 
 	/// The engine's environment as Node sends it.
