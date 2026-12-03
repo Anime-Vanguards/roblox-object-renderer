@@ -284,24 +284,37 @@ fn sparkle_color(color: Vec3) -> Vec3 {
 /// Smoke's puffs at RiseVelocity 1 for `size` and `opacity`: white (Color tints them), lit, blending
 /// as ParticleEmitters do (legacy-smoke-cover: the √-space blend, inverted per pixel, gives the same
 /// coverage for white puffs over a dark wall and black ones over a lit panel; in linear light a black
-/// puff would hide 1.9 stud² where it hides 16). One puff (legacy-smoke-single) starts 0.18 studs
-/// wider than Size and grows 1.9 studs a second whatever the Size (legacy-smoke-mean: Size 5 and 20
-/// within 1-3 % of Studio's spread); its coverage peaks at 0.18 for Opacity 0.5 (the texture's alpha
-/// is at most 1/3), 0.52 of that at 0.145 s, 0.88 at 0.445 s and all of it from 0.85 to 3.35 s, then
-/// fades linearly to none at 5.3 s (0.78, 0.51 and 0.24 at 3.85, 4.35 and 4.85 s). Seven a second
-/// (legacy-smoke-late: the cover built up over 2 to 6 s within 5 %), rising 0.63 studs a second
-/// after a quick first 0.3 (legacy-smoke-white: the steady state's light within 0.02 at every height).
+/// puff would hide 1.9 stud² where it hides 16). In a Roblox client (0.747 on its exact frame clock,
+/// smoke_main.dds swapped for a ring-coded texture, three emitters at RiseVelocity 0, 1, 5 and 10 and Size
+/// 1 and 5 followed puff by puff): a puff leaves at about RiseVelocity studs a second (0.9-1.0 of it)
+/// spread about the emitter's up axis (sideways up to 0.4 of its rise at RiseVelocity 5, 0.69 at 10: the
+/// plume's width) with no rise, turning at up to 10 degrees a second; its spread and slowing are fitted
+/// to the client's steady plumes (solid puffs at RiseVelocity 1 and 5, 8 frames 8 s in: 20 degrees,
+/// Drag 0.2 and 0.95 RiseVelocity give their light 1.04 and 0.99, width 1.01 and 0.96, centre within
+/// 3 and 8 px of 1280 x 720; with ror's former still puffs rising by Drag 0.79 and 0.86, and 35 degrees
+/// without slowing 1.06 and 1.31 as wide, a stud too high); single puffs at RiseVelocity 1 slow less
+/// than that Drag gives (0.95 studs a second for 4 s);
+/// it starts 2 Size - 0.64 studs across and grows 4.1 studs a second, a little less as it ages (0.05 t²),
+/// whatever its Size and RiseVelocity; its texel's colour times its alpha gives its light, its cover
+/// Opacity times its alpha. Its coverage over life (legacy-smoke-single): 0.52 of its peak at 0.145
+/// s, 0.88 at 0.445 s and all of it from 0.85 to 3.35 s, then fading linearly to none at 5.3 s (0.78,
+/// 0.51 and 0.24 at 3.85, 4.35 and 4.85 s; the client's ring texture 0.43 at 0.12 s, 0.77 at 3.9 s).
+/// Seven a second (legacy-smoke-late: the cover built up over 2 to 6 s within 5 %).
 fn smoke_system(size: f32, opacity: f32) -> System {
 	let alpha = (1.04 * opacity).min(1.0);
 	let fade = |share: f32| 1.0 - alpha * share;
+	// half its side over its 5.3 s: Size - 0.32 + 2.05 t - 0.025 t² (Size 1: 1.36 studs across at birth)
+	let start = (size - 0.32).max(0.5 * size);
+	let grown = |u: f32| start + 2.05 * 5.3 * u - 0.025 * 5.3 * 5.3 * u * u;
 	System {
 		rate: 7.0,
 		lifetime: (5.3, 5.3),
-		speed: (2.46, 2.46),
-		rise: 3.8,
-		drag: 8.66,
-		size: vec![(0.0, size + 0.18), (1.0, size + 10.25)],
+		speed: (0.95, 0.95),
+		spread: 20.0,
+		drag: 0.2,
+		size: [0.0, 0.25, 0.5, 0.75, 1.0].iter().map(|&u| (u, grown(u))).collect(),
 		transparency: vec![(0.0, 1.0), (0.0274, fade(0.61)), (0.084, fade(0.91)), (0.1594, fade(1.0)), (0.649, fade(1.0)), (1.0, 1.0)],
+		rot_speed: (-10.0, 10.0),
 		light_influence: 1.0,
 		linear: false,
 		..System::new("puffs", "rbxasset://textures/particles/smoke_main.dds")
@@ -625,15 +638,14 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &
 				warnings.push(format!("{}: Smoke outside a part or attachment (not drawn)", document.path_of(referent)));
 				return Vec::new();
 			};
-			// RiseVelocity scales the rise (legacy-smoke-mean: the light's centre 2.4 studs up at 1, 11.7 at
-			// 5, none at 0)
+			// RiseVelocity is the puffs' speed (`smoke_system`)
 			let rise = props::f32(instance, "RiseVelocity", 1.0).clamp(-25.0, 25.0);
 			let placement = Placement {
 				frame,
 				mount: parent,
 				scale: 1.0,
 				speed: rise,
-				rise,
+				rise: 0.0,
 				enabled: props::bool(instance, "Enabled", true),
 				time_scale: props::f32(instance, "TimeScale", 1.0),
 			};

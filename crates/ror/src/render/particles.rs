@@ -2694,6 +2694,24 @@ mod tests {
 		assert_eq!(depths(&legacy), vec![2.0, 0.0, -2.0], "a legacy system's farthest first");
 	}
 
+	/// Smoke's puffs leave spread about the emitter's up axis at about RiseVelocity (a client's RiseVelocity 5
+	/// plume is as wide as its puffs' spread, not 0.64 of it as when they rose straight up).
+	#[test]
+	fn smoke_puffs_spread_as_they_rise() {
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		let mut model = ModelBuilder::new("Chimney");
+		let part = model.part(&PartSpec { name: "Holder".into(), size: Vec3::splat(0.2), ..Default::default() });
+		model.child(part, rbx_dom_weak::InstanceBuilder::new("Smoke").with_property("RiseVelocity", 5.0f32));
+		let scene = crate::scene::extract::extract(&model.into_document());
+		let emitter = scene.particles.iter().find(|emitter| emitter.path.ends_with("#puffs")).expect("puffs");
+		let origin = Vec3::from(emitter.cframe.translation);
+		let puffs = simulate(emitter);
+		let old: Vec<&Particle> = puffs.iter().filter(|particle| particle.age > 3.0).collect();
+		assert!(old.len() > 5);
+		let sideways = old.iter().map(|particle| particle.position - origin).map(|offset| glam::Vec2::new(offset.x, offset.z).length() / offset.y).fold(0.0f32, f32::max);
+		assert!(sideways > 0.15 && sideways < 0.4, "the widest puff's sideways share of its rise: {sideways}");
+	}
+
 	/// A VelocityParallel quad lies across its motion and the camera's view axis, not turned to face the ray to it:
 	/// a square 8 studs off the screen's middle moving 10 degrees off the view axis lies in the vertical plane of
 	/// its motion, which the eye nearly shares (a client draws it 3 px wide); one moving along the view axis lies
