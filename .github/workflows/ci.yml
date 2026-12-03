@@ -238,9 +238,10 @@ jobs:
 
   # The parity page (tools/parity-page/README.md) goes to GitHub Pages from main. This job only publishes the page
   # the job above built: it checks out nothing and runs no code of the repository. It can't fail the run (Pages may
-  # not be enabled yet), and the repository variable PARITY_PAGE=off turns it off.
+  # not be enabled yet), and the repository variable PARITY_PAGE=off turns it off. A manual run on main publishes too;
+  # the Pages artifact is named by attempt, as deploy-pages refuses a run with two of one name (a rerun).
   pages:
-    if: ${{ !cancelled() && !github.event.repository.private && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PARITY_PAGE != 'off' }}
+    if: ${{ !cancelled() && !github.event.repository.private && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && vars.PARITY_PAGE != 'off' }}
     needs: parity-page
     name: Publish the parity page
     runs-on: ubuntu-latest
@@ -263,5 +264,8 @@ jobs:
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: parity-page
+          name: github-pages-${{ github.run_attempt }}
       - id: deploy
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
