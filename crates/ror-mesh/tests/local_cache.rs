@@ -2,10 +2,10 @@
 //! blobs inline in `rbx-storage.db`) and the newest Studio install. Skips (passes) when they are
 //! absent. Nothing from these locations is committed.
 //!
-//! A file (or the database) this test binary already passed, unchanged in size and time since, is not
+//! A file (or the database) this decoder already passed, unchanged in size and time since, is not
 //! read again ([`Passed`]): the whole sweep, 2.9 GB in 22,731 files and a 169 MB database, took 155 s
-//! of every workspace test run, a decoder change or not (2026-11-02). A rebuilt binary (ror-mesh
-//! changed) checks everything again.
+//! of every workspace test run, a decoder change or not (2026-11-02). A change to ror-mesh's code checks
+//! everything again; a rebuild of the same code in another target directory does not.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -22,8 +22,9 @@ struct Outcome {
 	skipped: usize,
 }
 
-/// The files this test binary has passed: path, size and modification time a line, in the temp dir
-/// under the binary's own size and time.
+/// The files this decoder has passed: path, size and modification time a line, in
+/// `%LOCALAPPDATA%\ror\tests` under [`decoder_key`]. Every target directory and temp dir (agents give
+/// each job its own) shares it, so a relinked binary of the same code reads none of the cache again.
 struct Passed {
 	file: Option<PathBuf>,
 	known: HashSet<String>,
@@ -32,8 +33,8 @@ struct Passed {
 
 impl Passed {
 	fn load() -> Self {
-		let stamp = std::env::current_exe().ok().and_then(|exe| stamp(&exe));
-		let file = stamp.map(|stamp| std::env::temp_dir().join(format!("ror-mesh-local-cache-{}.txt", stamp.replace(['\t', ':'], "-"))));
+		let dir = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("ror").join("tests"));
+		let file = dir.zip(decoder_key()).map(|(dir, key)| dir.join(format!("ror-mesh-local-cache-{key:016x}.txt")));
 		let known = file.as_ref().and_then(|file| std::fs::read_to_string(file).ok()).map(|text| text.lines().map(str::to_string).collect()).unwrap_or_default();
 		Self { file, known, now: Vec::new() }
 	}
@@ -53,7 +54,70 @@ impl Passed {
 			self.known.extend(self.now.drain(..));
 			let mut lines: Vec<&String> = self.known.iter().collect();
 			lines.sort();
-			let _ = std::fs::write(file, lines.into_iter().map(|line| format!("{line}\n")).collect::<String>());
+			// Written beside and renamed over, so a run reading it at the same time sees a whole list.
+			let temp = file.with_extension(format!("{}.tmp", std::process::id()));
+			let written = file.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+				&& std::fs::write(&temp, lines.into_iter().map(|line| format!("{line}\n")).collect::<String>()).is_ok();
+			if !(written && std::fs::rename(&temp, file).is_ok()) {
+				let _ = std::fs::remove_file(&temp);
+			}
+		}
+	}
+}
+
+/// A hash of what decides this test's outcome: ror-mesh's sources and manifest, this test, the locked
+/// versions of the crates it uses (not the workspace's own version, which every release bumps) and the
+/// build profile. `None` when a source is newer than this binary (edited since it was built), so a
+/// stale binary records nothing.
+fn decoder_key() -> Option<u64> {
+	let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+	let built = std::fs::metadata(std::env::current_exe().ok()?).ok()?.modified().ok()?;
+	let mut sources = vec![root.join("tests").join("local_cache.rs")];
+	let mut dirs = vec![root.join("src")];
+	while let Some(dir) = dirs.pop() {
+		for entry in std::fs::read_dir(dir).ok()?.flatten() {
+			let path = entry.path();
+			if path.is_dir() {
+				dirs.push(path);
+			} else {
+				sources.push(path);
+			}
+		}
+	}
+	sources.sort();
+	let mut hash = Fnv::default();
+	for source in &sources {
+		if std::fs::metadata(source).ok()?.modified().ok()? > built {
+			return None;
+		}
+		hash.write(source.strip_prefix(root).ok()?.to_string_lossy().as_bytes());
+		hash.write(&std::fs::read(source).ok()?);
+	}
+	hash.write(&std::fs::read(root.join("Cargo.toml")).ok()?);
+	let lock = std::fs::read_to_string(root.join("../../Cargo.lock")).ok()?;
+	for package in lock.split("[[package]]") {
+		let external = package.contains("\nsource = ");
+		for line in package.lines().filter(|line| external || !line.starts_with("version = ")) {
+			hash.write(line.as_bytes());
+		}
+	}
+	hash.write(&[u8::from(cfg!(debug_assertions))]);
+	Some(hash.0)
+}
+
+/// FNV-1a, 64-bit: the same on every Rust version, so the key only moves when its inputs do.
+struct Fnv(u64);
+
+impl Default for Fnv {
+	fn default() -> Self {
+		Self(0xcbf2_9ce4_8422_2325)
+	}
+}
+
+impl Fnv {
+	fn write(&mut self, bytes: &[u8]) {
+		for &byte in bytes.iter().chain(&[0xff]) {
+			self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
 		}
 	}
 }
