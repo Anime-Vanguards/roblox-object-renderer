@@ -104,7 +104,29 @@ impl Environment {
 	}
 }
 
+/// A Roblox client redraws its twinkling stars once this many seconds of the wall clock have passed since the last
+/// redraw, checked once a frame (0.747 in the sim, a dark Sky at midnight, StarCount 5,000 and 3,000, four bursts of
+/// 120-240 frames at about 60 frames a second: 13 redraws 0.800-0.833 s apart, 47-50 frames, 0.813 s on average; on the
+/// sim's frame clock, where the engine's time runs 1/60 s a frame whatever the wall clock does, 40 frames apart in
+/// both bursts, so the timer is not the engine's clock; none in the day's hours).
+pub const STAR_TWINKLE_SECONDS: f32 = 0.813;
+
 impl Environment {
+	/// Which redraw of the twinkling stars a Roblox client shows `seconds` into a playback ([`STAR_TWINKLE_SECONDS`]
+	/// each; [`super::Scene::time`]): 0 where no star twinkles (no stars drawn, or the day's hours, from 5.165 to
+	/// 18.835 o'clock, when the client holds them still), so that frames which look alike compare equal. The
+	/// client's own phase is its wall clock's: any start draws as likely a sky.
+	pub fn twinkle_at(&self, seconds: f32) -> u32 {
+		let sky = self.sky.clone().unwrap_or_default();
+		let hours = self.clock_time.rem_euclid(24.0);
+		let night = !(5.165..18.835).contains(&hours);
+		if !night || self.viewport.is_some() || !sky.celestial_bodies_shown || sky.star_count <= 0 || !seconds.is_finite() {
+			return 0;
+		}
+		// kept within a float's whole numbers for the sky pass (2^24 redraws: 158 days)
+		((seconds / STAR_TWINKLE_SECONDS).floor() as i64).rem_euclid(1 << 24) as u32
+	}
+
 	/// A ViewportFrame without a Sky: it shows no sky (its target is cleared to the frame's fill) and
 	/// takes no light from one ([`Environment::viewport_frame`]), so the default sky's built-in textures
 	/// are optional there. Without a Roblox install to read them from, the picture is the same and they
@@ -387,6 +409,27 @@ fn read_sky(sky: &Instance) -> Sky {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_stars_twinkle_by_night_every_redraw() {
+		let night = Environment { clock_time: 0.0, sky: Some(Sky::default()), ..Default::default() };
+		assert_eq!(night.twinkle_at(0.0), 0);
+		assert_eq!(night.twinkle_at(STAR_TWINKLE_SECONDS * 0.99), 0);
+		assert_eq!(night.twinkle_at(STAR_TWINKLE_SECONDS * 1.01), 1);
+		assert_eq!(night.twinkle_at(10.0), (10.0 / STAR_TWINKLE_SECONDS) as u32);
+		assert_eq!(Environment { clock_time: 22.0, ..night.clone() }.twinkle_at(10.0), night.twinkle_at(10.0), "the night's hours alike");
+		assert_eq!(Environment { sky: None, ..night.clone() }.twinkle_at(10.0), night.twinkle_at(10.0), "the built-in sky's stars too");
+		// none in the day's hours, without the celestial bodies or stars, in a ViewportFrame
+		for clock_time in [5.2, 12.0, 18.8] {
+			assert_eq!(Environment { clock_time, ..night.clone() }.twinkle_at(10.0), 0, "{clock_time} o'clock");
+		}
+		assert_eq!(Environment { sky: Some(Sky { celestial_bodies_shown: false, ..Sky::default() }), ..night.clone() }.twinkle_at(10.0), 0);
+		assert_eq!(Environment { sky: Some(Sky { star_count: 0, ..Sky::default() }), ..night.clone() }.twinkle_at(10.0), 0);
+		assert_eq!(Environment { viewport: Some(ViewportLighting { ambient: Vec3::ZERO, light_color: Vec3::ZERO, light_direction: Vec3::Y, sky: None }), ..night.clone() }.twinkle_at(10.0), 0);
+		// before the playback's start (a prewarm) and far past it, still whole redraws
+		assert_eq!(night.twinkle_at(-0.1), (1 << 24) - 1);
+		assert!(night.twinkle_at(f32::NAN) == 0 && night.twinkle_at(1.0e9) < (1 << 24));
+	}
 
 	#[test]
 	fn a_viewport_frame_lights_its_parts_alone() {

@@ -1,5 +1,6 @@
-//! Skybox images that are not square, against a Roblox 0.747 client's frames (fixtures/sky-images.luau; notes/render.md
-//! "Sky"): a 2 x 7 image stretched over its faces.
+//! The stars and skybox images that are not square, against a Roblox 0.747 client's frames (fixtures/sky-images.luau;
+//! notes/render.md "Sky", "Sky elements"): stars over a black skybox at midnight, their pixels and their twinkle, and
+//! a 2 x 7 image stretched over its faces.
 
 use super::*;
 
@@ -49,6 +50,95 @@ fn night(skybox: String, star_count: i32, clock_time: f32) -> Scene {
 	scene.environment.clock_time = clock_time;
 	scene.environment.sky = Some(crate::scene::environment::Sky { skybox: std::array::from_fn(|_| skybox.clone()), celestial_bodies_shown: star_count > 0, sun_angular_size: 0.0, moon_angular_size: 0.0, star_count, ..Default::default() });
 	scene
+}
+
+/// Each star: its pixels' values (the brightest channel) over a black sky, eight-connected.
+fn stars(pixels: &[[u8; 3]], size: usize) -> Vec<Vec<f32>> {
+	let lit: Vec<u8> = pixels.iter().map(|px| px[0].max(px[1]).max(px[2])).collect();
+	let mut seen = vec![false; lit.len()];
+	let mut found = Vec::new();
+	for start in 0..lit.len() {
+		if seen[start] || lit[start] == 0 {
+			continue;
+		}
+		let (mut stack, mut star) = (vec![start], Vec::new());
+		seen[start] = true;
+		while let Some(at) = stack.pop() {
+			star.push(lit[at] as f32);
+			let (x, y) = ((at % size) as i64, (at / size) as i64);
+			for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+				let (nx, ny) = (x + dx, y + dy);
+				if nx >= 0 && ny >= 0 && (nx as usize) < size && (ny as usize) < size {
+					let next = ny as usize * size + nx as usize;
+					if !seen[next] && lit[next] > 0 {
+						seen[next] = true;
+						stack.push(next);
+					}
+				}
+			}
+		}
+		found.push(star);
+	}
+	found
+}
+
+/// A Roblox client averages a pixel's four multisampling points in the skybox's shown unit, not in light: each
+/// pixel of a star holds a quarter, a half, three quarters or all of the star's value (1,240 pixels of 791 stars in
+/// its scene target), and a star's value (its brightest channel) is spread as the client's (median 0.432 of 378
+/// stars over 50 degrees up). Averaged in light a three-pixel star's pixels held 0.41 / 0.29 / 0.29 of it.
+#[test]
+fn a_star_s_pixels_hold_quarters_of_its_value() {
+	let sky = SkyTest::new();
+	let black = sky.image("black", 4, 4, &[[0, 0, 0]; 16]);
+	// 512 pixels across 60 degrees: two stars touch about as seldom as in the client's view
+	let size = 512usize;
+	let pixels = sky.shown(&night(black, 5000, 0.0), [0.0, 100.0, 0.01], 60.0, size as u32);
+	let found = stars(&pixels, size);
+	assert!(found.len() > 300, "{} stars", found.len());
+	let (mut quarters, mut shares) = (0, 0);
+	let mut values = Vec::new();
+	for star in &found {
+		let sum: f32 = star.iter().sum();
+		values.push(sum / 255.0);
+		if sum < 120.0 || star.len() < 2 {
+			continue;
+		}
+		for &pixel in star {
+			let share = pixel / sum;
+			shares += 1;
+			quarters += usize::from(((share * 4.0).round() / 4.0 - share).abs() < 0.03);
+		}
+	}
+	assert!(shares > 150 && quarters as f32 > 0.95 * shares as f32, "{quarters} of {shares} pixels hold a quarter's multiple of their star");
+	values.sort_by(f32::total_cmp);
+	let median = values[values.len() / 2];
+	assert!((0.38..0.50).contains(&median), "median star value {median}");
+}
+
+/// A third of a client's stars take a brightness and colour anew at each of its redraws, STAR_TWINKLE_SECONDS
+/// apart, the rest hold still; none by day (0.747 in the sim: 261 of 779 stars changed at each redraw, the same
+/// ones, every 0.80-0.83 s; at 17 o'clock none in 120 frames).
+#[test]
+fn a_third_of_the_stars_twinkle_at_each_redraw() {
+	let sky = SkyTest::new();
+	let black = sky.image("black", 4, 4, &[[0, 0, 0]; 16]);
+	let size = 256usize;
+	let at = |time: f32, clock_time: f32| -> Vec<f32> {
+		let mut scene = night(black.clone(), 5000, clock_time);
+		scene.time = time;
+		stars(&sky.shown(&scene, [0.0, 100.0, 0.01], 90.0, size as u32), size).iter().map(|star| star.iter().sum()).collect()
+	};
+	let first = at(0.0, 0.0);
+	assert_eq!(at(0.5, 0.0), first, "within one redraw nothing changes");
+	let next = at(0.9, 0.0);
+	assert_eq!(next.len(), first.len(), "the stars stay where they are");
+	let changed = first.iter().zip(&next).filter(|(a, b)| a != b).count();
+	let share = changed as f32 / first.len() as f32;
+	assert!((0.25..0.45).contains(&share), "{changed} of {} stars changed at the redraw", first.len());
+	let again = at(1.7, 0.0);
+	let both = first.iter().zip(&next).zip(&again).filter(|((a, b), c)| a != b && b != c).count();
+	assert!(both as f32 > 0.8 * changed as f32, "the same stars twinkle at the next redraw: {both} of {changed}");
+	assert_eq!(at(0.9, 17.0), at(0.0, 17.0), "none twinkle in the day's hours");
 }
 
 /// A client stretches every skybox image over its face, whatever its size, and samples it bilinearly on its stored

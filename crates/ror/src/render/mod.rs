@@ -548,12 +548,14 @@ struct SkyUniform {
 }
 
 /// The stars for the sky pass (shaders/sky.wgsl `stars`): x how many (StarCount up to
-/// [`environment::STARS_MAX`], 0 without), y their light as a share of midnight's
-/// ([`environment::star_light`]), z the side of a star in the target's pixels (the supersampling
-/// factor: Studio draws each star one pixel across, whatever the field of view), w unused. A Sky
-/// draws them only with CelestialBodiesShown, and the default sky without a Sky draws 3,000 (sim
-/// client: the same count as a Sky at StarCount 3,000); a ViewportFrame's sky draws none (not measured).
-fn star_uniform(environment: &crate::scene::Environment, supersample: u32) -> [f32; 4] {
+/// [`environment::STARS_MAX`], 0 without), y what each star's brightness keeps of midnight's, the square
+/// root of its light's share ([`environment::star_light`]: a star's light goes as its brightness
+/// squared), z the side of a star in the target's pixels (the supersampling factor: Studio draws each
+/// star one pixel across, whatever the field of view), w which redraw of the twinkling stars is shown
+/// `time` seconds into the playback ([`crate::scene::Environment::twinkle_at`]). A Sky draws them only
+/// with CelestialBodiesShown, and the default sky without a Sky draws 3,000 (sim client: the same count
+/// as a Sky at StarCount 3,000); a ViewportFrame's sky draws none (not measured).
+fn star_uniform(environment: &crate::scene::Environment, time: f32, supersample: u32) -> [f32; 4] {
 	let sky = environment.sky.clone().unwrap_or_default();
 	if !sky.celestial_bodies_shown || environment.viewport.is_some() || sky.star_count <= 0 {
 		return [0.0; 4];
@@ -562,7 +564,7 @@ fn star_uniform(environment: &crate::scene::Environment, supersample: u32) -> [f
 	if light <= 0.0 {
 		return [0.0; 4];
 	}
-	[sky.star_count.min(environment::STARS_MAX) as f32, light, supersample as f32, 0.0]
+	[sky.star_count.min(environment::STARS_MAX) as f32, light.sqrt(), supersample as f32, environment.twinkle_at(time) as f32]
 }
 
 /// The sun's and the moon's discs (sky-sun, sky-elements): their texture, a square of
@@ -6989,7 +6991,7 @@ impl Renderer {
 			uniform.moon = bodies.moon;
 			uniform.bodies = bodies.weights;
 			uniform.rays = camera.ray_unprojection(render_width as f32 / render_height as f32).to_cols_array_2d();
-			uniform.stars = star_uniform(environment, supersample);
+			uniform.stars = star_uniform(environment, scene.time, supersample);
 		});
 		if let Some(images) = &prepared.environment.images {
 			sky_uniform.images = [1.0, 0.0, SKY_RADIANCE, 0.0];

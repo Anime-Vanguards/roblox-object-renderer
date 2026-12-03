@@ -3439,6 +3439,8 @@ impl Resolved<'_> {
 	/// for per-frame reporting.
 	pub fn apply_history_timed(&self, document: &Document, scene: &mut Scene) -> HistoryStats {
 		let time = self.time;
+		// the moment drawn, which the stars twinkle by (Environment::twinkle_at)
+		scene.time = time;
 		let empty_timeline = Timeline::default();
 		// the model is placed at the start, its lights with it
 		for light in &mut scene.lights {

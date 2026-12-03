@@ -115,6 +115,9 @@ pub struct Scene {
 	/// The path segment of the Folder holding another file's world drawn around the model
 	/// (`--map`, [`load::Document::add_setting`]): drawn, never framed ([`Scene::framing_subject`]).
 	pub setting: Option<String>,
+	/// The moment drawn, seconds after its playback's start (0 for a still): the stars twinkle by it
+	/// ([`Environment::twinkle_at`]).
+	pub time: f32,
 	/// Drawn as a running game draws it (a recording of play, the playback's `play`): a
 	/// SurfaceAppearance map that cannot be loaded is left out, where Studio's edit mode hides the part
 	/// (measured in a playtest 2026-10-16: refused, unauthorized and missing Color, Normal and Metalness

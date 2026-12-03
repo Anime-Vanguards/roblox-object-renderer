@@ -127,28 +127,42 @@ fn body(texture: texture_2d<f32>, centre: vec4<f32>, direction: vec3<f32>) -> ve
 }
 
 // The stars (notes/render.md "Sky elements"; the Roblox client 0.747 at midnight over a dark skybox,
-// two sessions): StarCount stars (up to 5,000) strewn over the whole sky, 0.6 of them above the
-// horizon and 0.4 below, each a square one pixel across at any field of view, its light spread over
-// the pixels it covers. Every StarCount change strews them anew in Roblox, so only their statistics
-// can match: they are strewn here once and for all, a star in some of the cells of a 64 x 64 grid on
-// each face of a cube, each cell's chance its solid angle times the density.
+// three fields of three sessions): StarCount stars (up to 5,000) strewn over the whole sky, 0.6 of them
+// above the horizon and 0.4 below, each a square one pixel across at any field of view, drawn into the
+// pixel's four multisampling points. Every StarCount change strews them anew in Roblox, so only their
+// statistics can match: they are strewn here once and for all, a star in some of the cells of a 64 x 64
+// grid on each face of a cube, each cell's chance its solid angle times the density.
 const STAR_CELLS: u32 = 64u;
 const STAR_ABOVE: f32 = 0.6;
-// A star's light (the tone curve's input it adds, summed over its pixels, at midnight and 0 EV; log10)
-// at the quantiles below: from every star more than 50 degrees up in eight views (3,980 stars),
-// 0.17 its median
-const STAR_QUANTILES = array<f32, 10>(0.0, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0);
-const STAR_LOG_LIGHT = array<f32, 10>(-1.75, -1.387, -1.283, -1.059, -0.773, -0.475, -0.273, -0.17, 0.029, 0.12);
-// Their colours, four kinds (rgb over their mean, each within 0.008 of it): white, blue, purple and
-// orange, and the shares of stars up to each (0.391, 0.237, 0.221, 0.15)
-const STAR_COLOURS = array<vec3<f32>, 4>(vec3<f32>(1.0, 1.0, 1.0), vec3<f32>(0.708, 0.908, 1.384), vec3<f32>(0.929, 0.455, 1.616), vec3<f32>(1.366, 0.91, 0.724));
-const STAR_SHARES = array<f32, 3>(0.391, 0.628, 0.849);
-// A pixel takes a quarter of a star's light for each of these four points (pixels, y down, from its
-// centre: the usual 4x multisampling pattern) the star's square covers: so Studio's stars cover 1, 2,
-// 3 and 4 pixels 6.5, 40.7, 47.5 and 5.4 % of the time (sky-elements stars-3000; the client 0.747 6.0,
-// 38.0, 49.9, 6.1), where the share of the square over each pixel gives 0.8, 15.8, 17.4, 65.9 % (by a
-// model of the stars' light through the tone curve; these points 6.1, 37.5, 50.2, 6.1). Supersampled
-// (a star's side over one pixel) the share over each pixel stands in.
+// A star's brightness: what it adds to a point it covers in the skybox's own unit (the shown value S of a
+// skybox texel S · 255, whose radiance is SKY_TEXEL_RADIANCE S²; a client's scene target holds S / 2), its
+// brightest channel, by the share of stars below it (819 still stars more than 50 degrees up, three
+// fields). The client averages a pixel's four points in that unit, not in light: a star's pixels hold
+// exactly a quarter, a half, three quarters or all of its value over the sky's (1,240 pixels of 791
+// stars); averaged in light a star's brightest pixel read 0.88 of the client's for the same summed light
+const STAR_QUANTILES = array<f32, 15>(0.0, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99, 1.0);
+const STAR_SHOWN = array<f32, 15>(0.135, 0.141, 0.16, 0.187, 0.242, 0.307, 0.399, 0.469, 0.538, 0.633, 0.721, 0.847, 0.905, 0.944, 0.956);
+// A third of the stars twinkle (0.334, 0.331 and 0.338 of three fields; the rest hold their value to the
+// bit): at each of the client's redraws (scene::environment::STAR_TWINKLE_SECONDS) a twinkling star takes
+// a brightness anew, evenly between its own low and high (23 redraws of 261 stars: their spread by star
+// within 0.04 of even), its low 0.170 + 0.171 of its high, and a colour anew. Its high, by the share of
+// twinkling stars below it (206 more than 35 degrees up, the horizon's dimming taken out)
+const STAR_TWINKLING: f32 = 0.33333334;
+const STAR_TWINKLE_HIGH = array<f32, 15>(0.269, 0.272, 0.29, 0.313, 0.366, 0.436, 0.507, 0.588, 0.685, 0.75, 0.829, 0.936, 0.965, 1.0, 1.0);
+const STAR_TWINKLE_LOW = vec2<f32>(0.17, 0.171);
+// A skybox texel's radiance per its shown value squared (render::SKY_RADIANCE)
+const SKY_TEXEL_RADIANCE: f32 = 1.9375;
+// Their colours, four kinds: each channel's share of the brightest, in the same unit (white, blue, purple
+// and orange, each within 0.006 of it on the brighter stars), and the shares of stars up to each (0.389,
+// 0.259, 0.212, 0.14 of 2,386 stars)
+const STAR_COLOURS = array<vec3<f32>, 4>(vec3<f32>(1.0, 1.0, 1.0), vec3<f32>(0.7, 0.8, 1.0), vec3<f32>(0.75, 0.5, 1.0), vec3<f32>(1.0, 0.8, 0.7));
+const STAR_SHARES = array<f32, 3>(0.389, 0.648, 0.86);
+// A pixel takes a quarter of a star for each of these four points (pixels, y down, from its centre: the
+// usual 4x multisampling pattern) the star's square covers: so Studio's stars cover 1, 2, 3 and 4 pixels
+// 6.5, 40.7, 47.5 and 5.4 % of the time (sky-elements stars-3000; the client 0.747 6.0, 38.0, 49.9, 6.1),
+// where the share of the square over each pixel gives 0.8, 15.8, 17.4, 65.9 % (by a model of the stars'
+// light through the tone curve; these points 6.1, 37.5, 50.2, 6.1). Supersampled (a star's side over one
+// pixel) the share over each pixel stands in.
 const STAR_SAMPLES = array<vec2<f32>, 4>(vec2<f32>(-0.125, -0.375), vec2<f32>(0.375, -0.125), vec2<f32>(-0.375, 0.125), vec2<f32>(0.125, 0.375));
 
 fn star_hash(value: u32) -> u32 {
@@ -159,6 +173,15 @@ fn star_hash(value: u32) -> u32 {
 
 fn star_unit(value: u32) -> f32 {
 	return f32(value >> 8u) / 16777216.0;
+}
+
+// The value of a brightness table at a share of the stars (STAR_QUANTILES), linear between
+fn star_table(values: array<f32, 15>, share: f32) -> f32 {
+	var index = 1u;
+	for (; index < 14u && STAR_QUANTILES[index] < share; index++) {
+	}
+	let span = (share - STAR_QUANTILES[index - 1u]) / (STAR_QUANTILES[index] - STAR_QUANTILES[index - 1u]);
+	return mix(values[index - 1u], values[index], clamp(span, 0.0, 1.0));
 }
 
 // The cube face a direction falls on (render::environment::cube_lookup's faces) and its (s, t) there,
@@ -240,9 +263,10 @@ fn star_haze(direction: vec3<f32>) -> f32 {
 	return 0.0;
 }
 
-// The radiance the stars add to the pixel at `ndc` looking along `direction` (`ddx`, `ddy` its change
-// to the next pixel): each star near enough to cover part of it, in the cells under the corners of
-// the square a star's side out from it
+// What the stars add to the pixel at `ndc` looking along `direction` (`ddx`, `ddy` its change to the
+// next pixel), per channel, in the skybox's shown unit averaged over the pixel's four points (each star
+// near enough to cover part of it, in the cells under the corners of the square a star's side out from
+// it): `with_stars` lays it over the sky
 fn stars(direction: vec3<f32>, ddx: vec3<f32>, ddy: vec3<f32>, ndc: vec2<f32>) -> vec3<f32> {
 	let count = sky.stars.x;
 	if (count < 0.5) {
@@ -300,13 +324,16 @@ fn stars(direction: vec3<f32>, ddx: vec3<f32>, ddy: vec3<f32>, ndc: vec2<f32>) -
 		if (cover <= 0.0) {
 			continue;
 		}
-		let quantile = star_unit(r3);
-		var index = 1u;
-		for (; index < 9u && STAR_QUANTILES[index] < quantile; index++) {
+		// still or twinkling (a third), its brightness and colour: a twinkling star's anew at each redraw
+		let r5 = star_hash(r4);
+		var shown = star_table(STAR_SHOWN, star_unit(r3));
+		var kind = star_unit(r4);
+		if (star_unit(r5) < STAR_TWINKLING) {
+			let high = star_table(STAR_TWINKLE_HIGH, star_unit(r3));
+			let redraw = star_hash(r5 ^ (u32(sky.stars.w) * 2654435769u));
+			shown = mix(STAR_TWINKLE_LOW.x + STAR_TWINKLE_LOW.y * high, high, star_unit(redraw));
+			kind = star_unit(star_hash(redraw));
 		}
-		let span = (quantile - STAR_QUANTILES[index - 1u]) / (STAR_QUANTILES[index] - STAR_QUANTILES[index - 1u]);
-		let own = pow(10.0, mix(STAR_LOG_LIGHT[index - 1u], STAR_LOG_LIGHT[index], span));
-		let kind = star_unit(r4);
 		var colour = STAR_COLOURS[3];
 		if (kind < STAR_SHARES[0]) {
 			colour = STAR_COLOURS[0];
@@ -316,10 +343,11 @@ fn stars(direction: vec3<f32>, ddx: vec3<f32>, ddy: vec3<f32>, ndc: vec2<f32>) -
 			colour = STAR_COLOURS[2];
 		}
 		// dimmer towards the horizon, above it and below alike (by the stars' light in elevation
-		// bands over six views: 0.22 at the horizon, 0.5 at 16 degrees, 0.93 at 40)
+		// bands over six views: 0.22 at the horizon, 0.5 at 16 degrees, 0.93 at 40; the light goes as
+		// the brightness squared)
 		let elevation = abs(degrees(asin(clamp(star.y, -1.0, 1.0))));
 		let fade = 1.0 - 0.78 * exp(-pow(elevation / 24.7, 1.87));
-		light += colour * (own * cover * fade * star_haze(star));
+		light += colour * (shown * cover * sqrt(fade * star_haze(star)));
 	}
 	return light * sky.stars.y;
 }
@@ -431,6 +459,19 @@ fn skybox(direction: vec3<f32>, ddx: vec3<f32>, ddy: vec3<f32>) -> vec3<f32> {
 	return radiance;
 }
 
+// The sky's radiance with the stars laid over it, under the exposure: in the skybox's shown unit each
+// covered point takes a star's value times what the sky leaves below 1 (a screen: over skyboxes of grey
+// 128 and 255 at midnight and 5 o'clock, whose points show 0.096-0.206, the stars keep 0.90 and 0.80-0.82
+// of their value over black, 1 - S of the sky 0.90 and 0.79-0.81), the pixel the mean of its points
+fn with_stars(sky_light: vec3<f32>, stars: vec3<f32>) -> vec3<f32> {
+	if (all(stars <= vec3<f32>(0.0))) {
+		return sky_light;
+	}
+	let shown = sqrt(max(sky_light, vec3<f32>(0.0)) / SKY_TEXEL_RADIANCE);
+	let lit = shown + stars * max(vec3<f32>(1.0) - shown, vec3<f32>(0.0));
+	return lit * lit * SKY_TEXEL_RADIANCE;
+}
+
 @fragment
 fn fs_sky(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	// the scene target holds √x (mesh.wgsl)
@@ -455,8 +496,7 @@ fn fs_sky(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	} else {
 		color = textureSampleLevel(sky_cube, sky_sampler, direction, 0.0).rgb;
 	}
-	// the stars add to the sky's radiance, under the exposure
-	color += stars(direction, ddx, ddy, input.ndc);
+	color = with_stars(color, stars(direction, ddx, ddy, input.ndc));
 	// the sun and the moon add to the √ radiance (sky-sun: over skyboxes of gray 0 to 255 the sun's
 	// centre is (√sky + 1.11)², its texture's value times the weight, at any exposure), the clouds over
 	// them (the skybox and its haze behind: clouds stay white over an Atmosphere)

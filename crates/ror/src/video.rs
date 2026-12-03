@@ -1563,16 +1563,18 @@ pub fn check_scene_reuse(job: &VideoJob, scenes: &SceneCache, times: &[f32]) -> 
 }
 
 /// Whether two frames' scenes draw the same image under the same camera: every field but the warnings
-/// (they are merged either way), compared value for value; the cheap ones first. Scenes of different
+/// (they are merged either way), compared value for value, the moment by the stars' redraw it shows
+/// ([`crate::scene::Environment::twinkle_at`]); the cheap ones first. Scenes of different
 /// documents (a producer's helpers each read the file again) name their instances by other referents
 /// and never compare equal: the frame is drawn.
 fn same_scene(a: &Scene, b: &Scene) -> bool {
-	let Scene { parts, lights, beams, highlights, kept_glass, particles, trails, guis, skipped_guis: _, environment, materials, warnings: _, lineage, live, setting, play } = a;
+	let Scene { parts, lights, beams, highlights, kept_glass, particles, trails, guis, skipped_guis: _, environment, materials, warnings: _, lineage, live, setting, time, play } = a;
 	*live == b.live
 		&& *play == b.play
 		&& *setting == b.setting
 		&& parts.len() == b.parts.len()
 		&& *environment == b.environment
+		&& environment.twinkle_at(*time) == b.environment.twinkle_at(b.time)
 		&& *materials == b.materials
 		&& *kept_glass == b.kept_glass
 		&& *lights == b.lights
@@ -3447,6 +3449,16 @@ fn draw_text(image: &mut [u8], image_width: u32, left: u32, top: u32, text: &str
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Frames of one redraw of the twinkling stars are the same image, the next redraw's another; by day, or
+	/// without stars, the moment changes nothing.
+	#[test]
+	fn frames_differ_by_the_stars_redraw_only() {
+		let at = |time: f32, clock_time: f32| Scene { time, environment: crate::scene::Environment { clock_time, sky: Some(Default::default()), ..Default::default() }, ..Default::default() };
+		assert!(same_scene(&at(0.1, 0.0), &at(0.5, 0.0)));
+		assert!(!same_scene(&at(0.5, 0.0), &at(0.9, 0.0)));
+		assert!(same_scene(&at(0.5, 12.0), &at(0.9, 12.0)));
+	}
 
 	/// A clip's early helpers wait for memory only where free memory is known: where it is not (off
 	/// Windows) the frames' times and the other clips decide, so a clip there gets its helpers too.
