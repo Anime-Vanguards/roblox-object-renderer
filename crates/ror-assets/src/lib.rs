@@ -769,6 +769,30 @@ impl Assets {
 		}
 	}
 
+	/// Fetches an image's upload at its full size (blocking), the `Original` representation
+	/// ([`transcode::ORIGINAL_FORMAT`]), cached apart from the default download (at most 1024²): what
+	/// a Roblox client makes a MaterialVariant's own pack of. Errors with [`AssetError::NotFound`]
+	/// where the image has no upload apart from the default download (uploaded at 1024² or less), and
+	/// for content that is not an asset id; offline, a 404 remembered from an earlier fetch answers so
+	/// too. One being made is not waited for.
+	pub fn fetch_original(&self, uri: &str) -> Result<Arc<Fetched>, AssetError> {
+		let id = ContentId::parse(uri)?;
+		let ContentId::Asset { id: asset, version } = id else {
+			return Err(AssetError::NotFound(uri.to_string()));
+		};
+		let key = transcode::original_cache_key(&id.canonical());
+		if self.offline && !self.inner.disk.contains(&key) && self.inner.disk.last_refusal(&key).is_some_and(|refusal| refusal.status == 404) {
+			return Err(AssetError::NotFound(uri.to_string()));
+		}
+		let result = self.fetch_keyed(&key, uri, None, || self.load_disk_or_network(&key, uri, || self.download_original(asset, version, uri)));
+		if let Err(error) = &result
+			&& transient(error)
+		{
+			self.remember_transient(&key);
+		}
+		result
+	}
+
 	/// Remembers that the download of `key` was refused with `status` ([`refusal_ttl`]). A transcode
 	/// still being made (406) is remembered for as long as it has been answered so, 10 minutes at
 	/// least and a day at most: a map's textures whose transcodes Roblox had been "making" all
@@ -1011,6 +1035,19 @@ impl Assets {
 			return Err(AssetError::NoTranscode(uri.to_string()));
 		}
 		Ok((body, reply.host))
+	}
+
+	/// assetdelivery `GET /v1/assetId/{id}[/version/{v}]` naming the image's full-size upload (the
+	/// routes of [`Assets::find_location`], not waited for while being made), then the CDN location
+	/// without a credential. Returns (image bytes, CDN host).
+	fn download_original(&self, id: u64, version: Option<u64>, uri: &str) -> Result<(Vec<u8>, String), AssetError> {
+		let query = format!("contentRepresentationPriorityList={}&doNotFallbackToBaselineRepresentation=true", transcode::query_escape(&transcode::original_priority_list()));
+		let location = self.find_location(id, version, Some((&query, transcode::ORIGINAL_FORMAT)), uri, &[], 1)?;
+		let reply = self.get(&location, None, "*/*", uri)?;
+		if reply.status != 200 {
+			return Err(http(uri, reply.status, None));
+		}
+		Ok((gunzip_if_needed(reply.body, uri)?, reply.host))
 	}
 
 	/// Where an asset's file is (with a representation's query and the format its reply must name: only

@@ -263,9 +263,17 @@ impl super::Renderer {
 				Err(error) if layer == ror_assets::Transcode::Image => Ok((self.source_image(asset, usage, false)?, super::transcode::stand_in_reason(asset, &error))),
 				Err(error) => Err(error),
 			},
-			// an asset drawn by its own URI, not as an image transcode, stands in for a TexturePack's
-			// layer (a MaterialVariant's map no pack lists: Studio makes a pack of it, render::materials)
-			None => Ok((self.source_image(uri, usage, matches!(ror_assets::ContentId::parse(uri), Ok(ror_assets::ContentId::Asset { .. })))?, None)),
+			None => match super::transcode::parse_map_key(uri) {
+				// a MaterialVariant's map no pack lists: a client makes a pack of its full-size upload
+				// (Renderer::map_upload)
+				Some(map) => {
+					let (fetched, stand_in) = self.map_upload(map)?;
+					Ok((self.source_texels(map, &fetched.bytes, usage, true)?, stand_in))
+				}
+				// an asset drawn by its own URI, not as an image transcode, stands in for a TexturePack's
+				// layer (a private pack's public maps, render::materials)
+				None => Ok((self.source_image(uri, usage, matches!(ror_assets::ContentId::parse(uri), Ok(ror_assets::ContentId::Asset { .. })))?, None)),
+			},
 		}
 	}
 
@@ -278,7 +286,12 @@ impl super::Renderer {
 	/// box, normal maps' as averaged and renormalised normals (normal_mips).
 	fn source_image(&self, uri: &str, usage: TextureUse, pack_layer: bool) -> Result<ror_image::Image> {
 		let fetched = self.assets.fetch(uri).map_err(|error| anyhow::anyhow!("{error}"))?;
-		let mut image = ror_image::decode(&fetched.bytes).map_err(|error| anyhow::anyhow!("{uri}: {error}"))?;
+		self.source_texels(uri, &fetched.bytes, usage, pack_layer)
+	}
+
+	/// [`Self::source_image`] of bytes already fetched.
+	fn source_texels(&self, uri: &str, bytes: &[u8], usage: TextureUse, pack_layer: bool) -> Result<ror_image::Image> {
+		let mut image = ror_image::decode(bytes).map_err(|error| anyhow::anyhow!("{uri}: {error}"))?;
 		if image.format == ror_image::PixelFormat::Rgba8 && image.levels.len() <= 1 {
 			match usage {
 				TextureUse::Color if pack_layer => ror_image::generate_mips_with(&mut image, ror_image::MipFilter::Triangle, true),

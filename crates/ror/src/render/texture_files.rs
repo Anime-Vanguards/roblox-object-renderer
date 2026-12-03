@@ -51,13 +51,13 @@ static LAST_PRUNE: Mutex<Option<Instant>> = Mutex::new(None);
 /// Whether the texture of `key` (a texture cache key: a URI or a transcode layer's) is made from a
 /// downloaded asset, which never changes.
 pub(super) fn cacheable(key: &str) -> bool {
-	let source = super::transcode::parse_layer_key(key).map_or(key, |(_, asset)| asset);
+	let source = super::transcode::key_source(key);
 	!key.contains('#') && matches!(ror_assets::ContentId::parse(source), Ok(ror_assets::ContentId::Asset { .. }))
 }
 
 /// The local file path a texture key names (no `#` fragment, composite or transcode layer).
 fn local_file_path(key: &str) -> Option<PathBuf> {
-	if key.contains('#') || key.starts_with(super::composite::KEY_PREFIX) || super::transcode::parse_layer_key(key).is_some() {
+	if key.contains('#') || key.starts_with(super::composite::KEY_PREFIX) || super::transcode::key_source(key) != key {
 		return None;
 	}
 	match ror_assets::ContentId::parse(key) {

@@ -93,6 +93,18 @@ pub(super) fn stand_in_reason(asset: &str, error: &anyhow::Error) -> Option<Stri
 	Some(format!("{asset}: {why}; drew the uploaded image instead"))
 }
 
+/// Why a MaterialVariant map's 1024² download is drawn in place of its full-size upload, which
+/// failed with `error` ([`Renderer::map_upload`]), as a render reports it in `missing`; `None` where
+/// the map has no upload apart from that download (404: uploaded at 1024² or less).
+pub(super) fn map_stand_in_reason(map: &str, error: &ror_assets::AssetError) -> Option<String> {
+	let why = match error {
+		ror_assets::AssetError::NotFound(_) => return None,
+		ror_assets::AssetError::Offline { .. } => "its full-size upload is not cached (offline)".to_string(),
+		error => format!("its full-size upload did not load ({error})"),
+	};
+	Some(format!("{map}: {why}; drew its 1024² download instead"))
+}
+
 /// The texture key of an image asset drawn as Studio draws it: its `Image` transcode (the upload
 /// when it has none, `Renderer::load_texture`); other content as is. For SurfaceAppearance maps
 /// without a TexturePack, MeshPart / SpecialMesh textures, decals, beams and particles: after their
@@ -119,6 +131,27 @@ pub(super) fn parse_layer_key(key: &str) -> Option<(Transcode, &str)> {
 
 /// The layer name of a [`first_pack_key`].
 const FIRST_PACK: &str = "image-first";
+
+/// The layer name of a [`map_key`].
+const MAP: &str = "map";
+
+/// The texture key of a MaterialVariant's map that no pack lists, drawn as the pack a Roblox client
+/// makes of it, from the map's full-size upload ([`Renderer::map_upload`]): `ror-transcode:map:<map
+/// URI>`. Other content (not an asset id), and every map with transcodes off, as is.
+pub(super) fn map_key(uri: &str) -> String {
+	let asset = matches!(ror_assets::ContentId::parse(uri), Ok(ror_assets::ContentId::Asset { .. }));
+	if asset && enabled() { format!("{LAYER_PREFIX}{MAP}:{uri}") } else { uri.to_string() }
+}
+
+/// The map URI of a [`map_key`].
+pub(super) fn parse_map_key(key: &str) -> Option<&str> {
+	key.strip_prefix(LAYER_PREFIX)?.strip_prefix(MAP)?.strip_prefix(':')
+}
+
+/// The asset a texture key draws: a transcode layer's or a [`map_key`]'s, else the key itself.
+pub(super) fn key_source(key: &str) -> &str {
+	parse_layer_key(key).map(|(_, asset)| asset).or_else(|| parse_map_key(key)).unwrap_or(key)
+}
 
 /// The texture key of an image asset's transcode drawn from its first pack alone (32 x 32 and its
 /// mips), as a Roblox client draws a texture whose larger packs it has not streamed in yet
@@ -224,6 +257,25 @@ pub fn transcode_packs(pack0: &[u8]) -> u32 {
 }
 
 impl Renderer {
+	/// The upload a MaterialVariant's map that no pack lists is drawn from, as a Roblox client makes
+	/// the variant's pack: the map's full-size upload (the `Original` representation, up to 4096²),
+	/// whose levels it builds itself (render::texels), where assetdelivery's default download is a
+	/// 1024² resize of it. A client's GPU holds 4096 x 4096 layers with 13 levels for such a variant's
+	/// 4096² maps; its colour layer is the full-size upload's texels (as the square root of linear
+	/// light) within 0.1 of 255 on average, its 1024² level 2.96 rms from the full-size upload's
+	/// levels against 5.07 from the default download (notes/materials.md "MaterialVariant"). A map
+	/// uploaded at 1024² or less: its default download, which is its upload. With why, where the full
+	/// size is not to be had now (not cached offline, refused, being made): the default download stands
+	/// in, reported and not kept.
+	pub(super) fn map_upload(&self, uri: &str) -> Result<(std::sync::Arc<ror_assets::Fetched>, Option<String>)> {
+		let stand_in = match self.assets.fetch_original(uri) {
+			Ok(fetched) => return Ok((fetched, None)),
+			Err(error) => map_stand_in_reason(uri, &error),
+		};
+		let fetched = self.assets.fetch(uri).map_err(|error| anyhow!("{error}"))?;
+		Ok((fetched, stand_in))
+	}
+
 	/// An asset's transcode as one image with the whole mip chain: pack 0, then the packs it lists
 	/// (fetched side by side on threads of their own: this runs inside the texture cache's one-time
 	/// load, where a rayon worker could steal a render task waiting on that same load), joined.
@@ -324,6 +376,72 @@ mod tests {
 		assert_eq!(being_made, "rbxassetid://1: Roblox is still making its texture transcode (HTTP 406); drew the uploaded image instead");
 		assert!(stand_in_reason(uri, &error(ror_assets::AssetError::Offline { uri: uri.into() })).unwrap().contains("not cached (offline)"));
 		assert!(stand_in_reason(uri, &error(ror_assets::AssetError::Network { uri: uri.into(), detail: "timed out".into() })).unwrap().contains("timed out"));
+	}
+
+	#[test]
+	fn map_keys_name_their_map_and_only_asset_ids() {
+		if !enabled() {
+			return;
+		}
+		let key = map_key("rbxassetid://75311569459836");
+		assert_eq!(key, "ror-transcode:map:rbxassetid://75311569459836");
+		assert_eq!(parse_map_key(&key), Some("rbxassetid://75311569459836"));
+		assert_eq!(parse_layer_key(&key), None, "not a transcode layer");
+		assert_eq!(key_source(&key), "rbxassetid://75311569459836");
+		assert_eq!(key_source(&layer_key(Transcode::PackColor, "rbxassetid://9")), "rbxassetid://9");
+		assert_eq!(key_source("rbxassetid://9"), "rbxassetid://9");
+		// local files and Studio's content as they are
+		assert_eq!(map_key("rbxasset://textures/x.png"), "rbxasset://textures/x.png");
+		assert_eq!(parse_map_key("rbxassetid://1"), None);
+		let map = "rbxassetid://1";
+		assert_eq!(map_stand_in_reason(map, &ror_assets::AssetError::NotFound(map.into())), None, "uploaded at 1024² or less: the download is the upload");
+		assert!(map_stand_in_reason(map, &ror_assets::AssetError::Offline { uri: map.into() }).unwrap().contains("not cached (offline)"));
+	}
+
+	/// A MaterialVariant's map no pack lists draws its full-size upload (the `Original` representation),
+	/// with ror's levels below it, as a client makes the variant's pack; where that is not to be had now
+	/// the 1024² download stands in, reported (and so never kept); the same asset drawn by its own URI
+	/// (a private pack's public map) keeps its download.
+	#[test]
+	fn variant_maps_draw_their_full_size_upload() {
+		if !enabled() {
+			return;
+		}
+		let state = std::env::temp_dir().join(format!("ror-variant-original-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&state);
+		std::fs::create_dir_all(&state).unwrap();
+		let config = ror_assets::AssetConfig { offline: true, studio_content: Some(state.join("no-studio")), ..ror_assets::AssetConfig::new(&state) };
+		let renderer = super::super::Renderer::new(super::super::test_gpu(), ror_assets::Assets::new(config)).expect("a renderer");
+		// the asset cache's layout (ror_assets: FNV-1a 128 of the key)
+		let seed = |key: &str, size: u32, grey: u8| {
+			let png = state.join(format!("{size}-{grey}.png"));
+			crate::output::write_png(&png, size, size, &vec![grey; (size * size * 4) as usize], true).unwrap();
+			let mut hash = 0x6c62272e07bb014262b821756295c58du128;
+			for byte in key.as_bytes() {
+				hash ^= *byte as u128;
+				hash = hash.wrapping_mul(0x0000000001000000000000000000013b);
+			}
+			let hex = format!("{hash:032x}");
+			let dir = state.join("assets").join(&hex[..2]);
+			std::fs::create_dir_all(&dir).unwrap();
+			let bytes = std::fs::read(&png).unwrap();
+			std::fs::write(dir.join(format!("{hex}.bin")), &bytes).unwrap();
+			std::fs::write(dir.join(format!("{hex}.json")), serde_json::json!({"uri": key, "fetched_at": 1, "source_host": "test", "size": bytes.len(), "kind": "png"}).to_string()).unwrap();
+		};
+		let (full, only) = ("rbxassetid://8181818", "rbxassetid://8282828");
+		seed(full, 4, 100);
+		seed(&format!("{full}#Original"), 16, 200);
+		seed(only, 4, 100);
+		let (image, stand_in) = renderer.texture_image(&map_key(full), TextureUse::Color).expect("the full-size upload");
+		assert_eq!((image.width, image.levels.len(), stand_in), (16, 5, None));
+		assert_eq!(ror_image::to_rgba8(&image).levels[0][0], 200);
+		let (image, stand_in) = renderer.texture_image(&map_key(only), TextureUse::Color).expect("the download");
+		assert_eq!(image.width, 4);
+		assert!(stand_in.is_some_and(|why| why.starts_with(only) && why.contains("not cached (offline)")));
+		let (image, stand_in) = renderer.texture_image(full, TextureUse::Color).expect("the download");
+		assert_eq!((image.width, stand_in), (4, None), "by its own URI: the download");
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
 	}
 
 	#[test]

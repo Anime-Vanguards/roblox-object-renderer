@@ -111,6 +111,24 @@ pub(crate) fn mesh_cache_key(canonical: &str) -> String {
 	format!("{canonical}#{MESH_FORMAT}/{MESH_VERSION}/{MESH_FIDELITY}")
 }
 
+/// An image's upload at its full size, the `Original` representation: assetdelivery's default
+/// download of an image is at most 1024², this one the upload as it came (a 4096² map's 4096²
+/// PNG). A Roblox client makes the TexturePack of a MaterialVariant's maps from these (notes/assets.md
+/// "Texture transcodes"). An image uploaded at 1024² or less has none apart from the default download
+/// (404).
+pub const ORIGINAL_FORMAT: &str = "Original";
+
+/// `contentRepresentationPriorityList` naming an image's full-size upload.
+pub(crate) fn original_priority_list() -> String {
+	base64(format!(r#"[{{"format":"{ORIGINAL_FORMAT}","majorVersion":"{ORIGINAL_FORMAT}","fidelity":"{ORIGINAL_FORMAT}"}}]"#).as_bytes())
+}
+
+/// The cache key of an image's full-size upload (of the content with canonical URI `canonical`):
+/// never the default download's key.
+pub(crate) fn original_cache_key(canonical: &str) -> String {
+	format!("{canonical}#{ORIGINAL_FORMAT}")
+}
+
 /// Packs a fidelity can name (a 3-bit pack + 1).
 pub const MAX_PACKS: u32 = 7;
 

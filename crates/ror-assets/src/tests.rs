@@ -918,6 +918,54 @@ fn meshes_are_fetched_as_their_levels_representation() {
 	no_cookie_anywhere(&[&ad, &cdn]);
 }
 
+/// An image's full-size upload (the `Original` representation) is fetched by name and cached apart
+/// from the default download; an image with none apart from it (assetdelivery's 404) says so, also
+/// offline once remembered, and is not asked for again.
+#[test]
+fn full_size_uploads_are_fetched_as_the_original_representation() {
+	use crate::transcode::{original_priority_list, query_escape};
+	const FULL: &[u8] = b"\x89PNG\r\n\x1a\nthe 4096 upload";
+	let cdn = MockServer::start(|r| match r.path.as_str() {
+		"/default" => Reply::bytes(PNG),
+		"/full" => Reply::bytes(FULL),
+		_ => Reply::status(404),
+	});
+	let (default, full) = (cdn.url("/default"), cdn.url("/full"));
+	// asset 5 has a full-size upload, 6 has none apart from its default download
+	let ad = MockServer::start(move |r| {
+		let (path, query) = r.path.split_once('?').unwrap_or((r.path.as_str(), ""));
+		if query.is_empty() {
+			return Reply::json(&format!("{{\"location\":\"{default}\"}}"));
+		}
+		if !query.contains(&query_escape(&original_priority_list())) || !query.ends_with("&doNotFallbackToBaselineRepresentation=true") {
+			return Reply::status(400);
+		}
+		match path {
+			"/v1/assetId/5" => Reply::json(&format!(r#"{{"location":"{full}","contentRepresentationSpecifier":{{"format":"Original","majorVersion":"Original","fidelity":"Original","skipGenerationIfNotExist":false}}}}"#)),
+			_ => Reply::json(r#"{"errors":[{"code":404,"message":"Request asset was not found","customErrorCode":15}]}"#),
+		}
+	});
+	let state = temp_state("original");
+	let a = assets(AssetConfig::new(&state), endpoints(&ad, &cdn), false);
+	let fetched = a.fetch_original("rbxassetid://5").unwrap();
+	assert_eq!((fetched.bytes.as_slice(), fetched.source), (FULL, Source::Network));
+	assert!(a.inner.disk.paths("rbxassetid://5#Original").0.is_file(), "cached apart from the default download");
+	assert_eq!(a.fetch("rbxassetid://5").unwrap().bytes, PNG, "the default download stays the default download");
+	assert!(matches!(a.fetch_original("rbxassetid://6"), Err(AssetError::NotFound(_))));
+	let asked = ad.requests().len();
+	assert!(matches!(assets(AssetConfig::new(&state), endpoints(&ad, &cdn), false).fetch_original("rbxassetid://6"), Err(AssetError::NotFound(_))));
+	assert_eq!(ad.requests().len(), asked, "the 404 is remembered");
+	// offline: the cached upload, a remembered 404, else not cached
+	let offline = assets(AssetConfig { offline: true, ..AssetConfig::new(&state) }, endpoints(&ad, &cdn), false);
+	assert_eq!(offline.fetch_original("rbxassetid://5").unwrap().bytes, FULL);
+	assert!(matches!(offline.fetch_original("rbxassetid://6"), Err(AssetError::NotFound(_))));
+	assert!(matches!(offline.fetch_original("rbxassetid://7"), Err(AssetError::Offline { .. })));
+	// not an asset id: none
+	assert!(matches!(offline.fetch_original("rbxasset://textures/face.png"), Err(AssetError::NotFound(_))));
+	assert_eq!(ad.requests().len(), asked);
+	no_cookie_anywhere(&[&ad, &cdn]);
+}
+
 #[test]
 fn a_server_that_does_not_answer_is_not_asked_again_where_something_stands_in() {
 	use crate::{TranscodeTarget, TranscodeVersion};

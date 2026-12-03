@@ -8331,8 +8331,8 @@ impl Renderer {
 				// comparison (CircleGrid's layers, not its images). variant-pack: Brick's colour map with
 				// the pack listing it within 2 of 255 on 99.0 % of pixels from the layer, 95.5 % from the
 				// PNG; organic-sun: Slate's maps 100.0 / 99.9 % flat / sun-lit from the layers of the pack
-				// listing them, 83.6 / 77.6 % from the PNGs. Maps no pack lists Studio makes a pack of,
-				// which ror cannot fetch: their PNGs then
+				// listing them, 83.6 / 77.6 % from the PNGs. Maps no pack lists a client makes a pack of,
+				// from their full-size uploads (transcode::map_key)
 				let maps = [variant.color_map.clone(), variant.normal_map.clone(), variant.metalness_map.clone(), variant.roughness_map.clone(), variant.emissive_mask.clone()];
 				let pack = variant.texture_pack.as_ref().filter(|_| transcode::enabled() && maps.iter().any(Option::is_some));
 				let listed = pack.and_then(|pack| self.texture_pack(pack).ok()).map(|xml| pack_maps(&xml));
@@ -8348,9 +8348,9 @@ impl Renderer {
 						if from_pack[4] {
 							material.flags |= TEX_EMISSIVE_BLUE;
 						}
-						std::array::from_fn(|index| if from_pack[index] { layers[index].clone() } else { maps[index].clone() })
+						std::array::from_fn(|index| if from_pack[index] { layers[index].clone() } else { maps[index].as_deref().map(transcode::map_key) })
 					}
-					_ => maps,
+					_ => maps.map(|map| map.as_deref().map(transcode::map_key)),
 				}
 			} else if part.body_part.is_some() && part.material == 256 {
 				// a Humanoid's Plastic body part shows no Plastic texture (humanoid-parts: R6 "Torso"
