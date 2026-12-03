@@ -88,6 +88,8 @@ mod post_tests;
 mod quality_tests;
 #[cfg(test)]
 mod tone_tests;
+#[cfg(test)]
+mod sky_image_tests;
 pub mod environment;
 pub mod geometry;
 pub mod gpu;
@@ -1558,6 +1560,35 @@ pub struct EnvironmentMaps {
 	bytes: u64,
 }
 
+/// A skybox image's RGBA8 texels at `width` x `height`: its own when it has that size, else sampled
+/// bilinearly on its stored values at the larger grid's texel centres, its edges clamped, as the GPU
+/// samples it stretched over its face (the sky pass's images share one size).
+fn stretched_texels(face: &environment::SkyFace, width: u32, height: u32) -> std::borrow::Cow<'_, [u8]> {
+	let texels = face.texels().unwrap_or_default();
+	if face.width == width && face.height == height {
+		return std::borrow::Cow::Borrowed(texels);
+	}
+	let (from_wide, from_high) = (face.width.max(1), face.height.max(1));
+	let mut out = vec![0u8; (width * height * 4) as usize];
+	for y in 0..height {
+		let v = ((y as f32 + 0.5) / height as f32 * from_high as f32 - 0.5).clamp(0.0, (from_high - 1) as f32);
+		let (y0, fy) = (v.floor() as u32, v.fract());
+		let y1 = (y0 + 1).min(from_high - 1);
+		for x in 0..width {
+			let u = ((x as f32 + 0.5) / width as f32 * from_wide as f32 - 0.5).clamp(0.0, (from_wide - 1) as f32);
+			let (x0, fx) = (u.floor() as u32, u.fract());
+			let x1 = (x0 + 1).min(from_wide - 1);
+			for channel in 0..4 {
+				let at = |x: u32, y: u32| texels.get(((y * from_wide + x) * 4 + channel) as usize).copied().unwrap_or(0) as f32;
+				let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
+				let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
+				out[((y * width + x) * 4 + channel) as usize] = (top + (bottom - top) * fy).round() as u8;
+			}
+		}
+	}
+	std::borrow::Cow::Owned(out)
+}
+
 /// One skybox image: its texels as stored (RGBA8) read as radiance, the same at the sky light's
 /// resolution, and its size; a BC1 image's own blocks and mips too.
 struct SkyFaceImages {
@@ -1676,6 +1707,9 @@ pub struct PartsKey(std::sync::OnceLock<Option<Arc<prepared::SceneKey>>>);
 struct SkyBase {
 	cube: environment::CubeImage,
 	light: environment::CubeImage,
+	/// The images' own levels the sky light is taken from when one image is not a square power of two
+	/// ([`environment::own_level_ambient`]; `light` stands in otherwise)
+	light_faces: Option<[environment::SkyFace; 6]>,
 	/// The same two cubes without SkyboxOrientation's turn, when it turns the skybox: what the sky
 	/// light and the Atmosphere's fade read (sky-orientation)
 	upright: Option<(environment::CubeImage, environment::CubeImage)>,
@@ -4034,10 +4068,12 @@ impl Renderer {
 			}
 		}
 		let light = base.upright.as_ref().map_or(&base.light, |(_, light)| light);
-		let ambient = match tint {
-			Some(tint) => light.tinted_by_halves(tint).ambient_cube(),
-			None => light.ambient_cube(),
+		let ambient_cube = |tint: Option<(Vec3, Vec3)>| match (&base.light_faces, tint) {
+			(Some(faces), tint) => environment::own_level_ambient(faces, tint),
+			(None, Some(tint)) => light.tinted_by_halves(tint).ambient_cube(),
+			(None, None) => light.ambient_cube(),
 		};
+		let ambient = ambient_cube(tint);
 		let cube = tinted(&base.cube, tint);
 		let cube = cube.as_ref();
 		let upright = base.upright.as_ref().map(|(upright, _)| tinted(upright, tint));
@@ -4053,7 +4089,7 @@ impl Renderer {
 		// specular takes 0.02 of the floor's light where reflecting the untinted haze added up to
 		// 0.09 of blue)
 		let drawn = match (tint, atmosphere) {
-			(Some(_), Some(atmosphere)) => Some(environment::AtmosphereSky::new(&atmosphere, light.ambient_cube(), glare_light, brightness, glare_tint)),
+			(Some(_), Some(atmosphere)) => Some(environment::AtmosphereSky::new(&atmosphere, ambient_cube(None), glare_light, brightness, glare_tint)),
 			_ => None,
 		};
 		// the skybox under the haze takes the time of day's tint as the haze draws it (environment::hazed_tint_at)
@@ -4103,9 +4139,12 @@ impl Renderer {
 		}
 		let faces: [environment::SkyFace; 6] = cubes.try_into().map_err(|_| resources::LoadError::Cached(anyhow!("six sky faces")))?;
 		let lights: [environment::SkyFace; 6] = lights.try_into().map_err(|_| resources::LoadError::Cached(anyhow!("six sky faces")))?;
-		// the sky pass draws the images themselves when they share one square size: BC1 images (the
-		// default sky's DXT1 .tex files) as their blocks and mips, which the GPU decodes as it does
-		// Studio's
+		// the sky pass draws the images themselves: BC1 images of one square size (the default sky's
+		// DXT1 .tex files) as their blocks and mips, which the GPU decodes as it does Studio's; any
+		// other images stretched over their faces whatever their size, as a Roblox client draws them
+		// (fixtures/sky-images.luau "faces": 256 x 128, 128 x 256, 2 x 7 and 7 x 2 images and six of
+		// six sizes, each bilinear on its stored values across its whole face, within 0.13-0.36 of 255
+		// of the client's scene target), images of other sizes than the largest resampled to it
 		let size = sizes[0].0;
 		let square = sizes.iter().all(|(width, height)| *width == size && *height == size);
 		let levels = blocks.first().and_then(|first| first.as_ref()).map(|first| first.len());
@@ -4113,17 +4152,21 @@ impl Renderer {
 			let blocks: Vec<Vec<Vec<u8>>> = blocks.into_iter().flatten().collect();
 			Some(self.upload_sky_blocks(&blocks, size))
 		} else {
-			square.then(|| {
-				let texels: Vec<&[u8]> = faces.iter().map(|face| face.texels().unwrap_or_default()).collect();
-				self.upload_sky_images(&texels, size)
-			})
+			let width = sizes.iter().map(|(width, _)| *width).max().unwrap_or(1);
+			let height = sizes.iter().map(|(_, height)| *height).max().unwrap_or(1);
+			let resampled: Vec<std::borrow::Cow<'_, [u8]>> = faces.iter().map(|face| stretched_texels(face, width, height)).collect();
+			let texels: Vec<&[u8]> = resampled.iter().map(|face| face.as_ref()).collect();
+			Some(self.upload_sky_images(&texels, width, height))
 		};
 		let cube = environment::sky_cube(&faces, SKY_CUBE_TEXELS, sky.skybox_orientation);
 		let light = environment::sky_cube(&lights, SKY_LIGHT_TEXELS, sky.skybox_orientation);
 		let upright = (sky.skybox_orientation != Vec3::ZERO).then(|| (environment::sky_cube(&faces, SKY_CUBE_TEXELS, Vec3::ZERO), environment::sky_cube(&lights, SKY_LIGHT_TEXELS, Vec3::ZERO)));
 		let cubes = [Some(&cube), Some(&light), upright.as_ref().map(|(cube, _)| cube), upright.as_ref().map(|(_, light)| light)];
 		let bytes = cubes.iter().flatten().map(|cube| cube.faces.iter().map(|face| face.len() as u64 * 12).sum::<u64>()).sum::<u64>() + images.as_ref().map_or(0, |(_, bytes)| *bytes);
-		Ok(resources::LoadOutcome { value: SkyBase { cube, light, upright, images, bytes, stable }, keep: stable, offline_fallback: false })
+		// the light from the images' own levels when one is not a square power of two (its light level not
+		// SKY_LIGHT_TEXELS square: sky_face)
+		let light_faces = lights.iter().any(|face| face.width != SKY_LIGHT_TEXELS || face.height != SKY_LIGHT_TEXELS).then_some(lights);
+		Ok(resources::LoadOutcome { value: SkyBase { cube, light, light_faces, upright, images, bytes, stable }, keep: stable, offline_fallback: false })
 	}
 
 	/// A skybox image as radiance, the same at the sky light's resolution, and its texels as stored
@@ -4155,11 +4198,18 @@ impl Renderer {
 			let (width, height, _) = image.level_size(level);
 			width <= SKY_LIGHT_TEXELS && height <= SKY_LIGHT_TEXELS
 		});
+		// an image that is not a square power of two its own first level at most SKY_LIGHT_TEXELS a side, as a Roblox
+		// client makes it (environment::own_level, own_level_ambient)
+		let square_power = image.width == image.height && image.width.is_power_of_two() && image.width >= SKY_LIGHT_TEXELS;
 		let light = match mip {
 			Some(mip) if mip > 0 => {
 				let (width, height, _) = image.level_size(mip);
 				let pixels = image.levels[mip].chunks_exact(4).map(|px| radiance(Vec3::new(px[0] as f32, px[1] as f32, px[2] as f32) / 255.0)).collect();
 				environment::SkyFace { width, height, pixels: environment::SkyPixels::Radiance(pixels) }
+			}
+			_ if !square_power => {
+				let (width, height, stored) = environment::own_level(image.width, image.height, level, SKY_LIGHT_TEXELS);
+				environment::SkyFace { width, height, pixels: environment::SkyPixels::Radiance(stored.into_iter().map(radiance).collect()) }
 			}
 			_ => {
 				let side = SKY_LIGHT_TEXELS;
@@ -4188,29 +4238,30 @@ impl Renderer {
 		Ok(SkyFaceImages { radiance: face, light, blocks, width, height, verified })
 	}
 
-	/// The skybox's six images as stored (all `size` square) in a 2D array with mips box-filtered on
-	/// the stored values, from the first level of at most SKY_IMAGE_TEXELS a side, for the sky pass;
+	/// The skybox's six images as stored (all `width` x `height`) in a 2D array with mips box-filtered
+	/// on the stored values, from the first level of at most SKY_IMAGE_TEXELS a side, for the sky pass;
 	/// returns the array and its size in bytes.
-	fn upload_sky_images(&self, images: &[&[u8]], size: u32) -> (wgpu::TextureView, u64) {
+	fn upload_sky_images(&self, images: &[&[u8]], width: u32, height: u32) -> (wgpu::TextureView, u64) {
 		let device = &self.gpu.device;
 		// the levels below the images themselves, each halved from the one above
 		let mut below: Vec<Vec<Vec<u8>>> = Vec::new();
 		fn level_faces<'a>(images: &[&'a [u8]], below: &'a [Vec<Vec<u8>>], level: usize) -> Vec<&'a [u8]> {
 			if level == 0 { images.to_vec() } else { below[level - 1].iter().map(Vec::as_slice).collect() }
 		}
-		let mut level_size = size;
-		while level_size > 1 {
-			let next = (level_size / 2).max(1);
+		let mut level_size = (width, height);
+		while level_size.0 > 1 || level_size.1 > 1 {
+			let (wide, high) = level_size;
+			let next = ((wide / 2).max(1), (high / 2).max(1));
 			let previous = level_faces(images, &below, below.len());
 			let halved: Vec<Vec<u8>> = previous
 				.par_iter()
 				.map(|face| {
-					let mut out = vec![0u8; (next * next * 4) as usize];
-					for y in 0..next {
-						for x in 0..next {
+					let mut out = vec![0u8; (next.0 * next.1 * 4) as usize];
+					for y in 0..next.1 {
+						for x in 0..next.0 {
 							for channel in 0..4 {
-								let at = |dx: u32, dy: u32| face[((((y * 2 + dy).min(level_size - 1)) * level_size + (x * 2 + dx).min(level_size - 1)) * 4 + channel) as usize] as u32;
-								out[((y * next + x) * 4 + channel) as usize] = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8;
+								let at = |dx: u32, dy: u32| face[((((y * 2 + dy).min(high - 1)) * wide + (x * 2 + dx).min(wide - 1)) * 4 + channel) as usize] as u32;
+								out[((y * next.0 + x) * 4 + channel) as usize] = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8;
 							}
 						}
 					}
@@ -4221,12 +4272,12 @@ impl Renderer {
 			level_size = next;
 		}
 		let count = below.len() + 1;
-		let first = (0..count).find(|&level| (size >> level) <= SKY_IMAGE_TEXELS).unwrap_or(0);
+		let first = (0..count).find(|&level| (width.max(height) >> level) <= SKY_IMAGE_TEXELS).unwrap_or(0);
 		let levels: Vec<Vec<&[u8]>> = (first..count).map(|level| level_faces(images, &below, level)).collect();
-		let size = (size >> first).max(1);
+		let (width, height) = ((width >> first).max(1), (height >> first).max(1));
 		let texture = device.create_texture(&wgpu::TextureDescriptor {
 			label: Some("sky images"),
-			size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 },
+			size: wgpu::Extent3d { width, height, depth_or_array_layers: 6 },
 			mip_level_count: levels.len() as u32,
 			sample_count: 1,
 			dimension: wgpu::TextureDimension::D2,
@@ -4235,13 +4286,13 @@ impl Renderer {
 			view_formats: &[],
 		});
 		for (level, faces) in levels.iter().enumerate() {
-			let side = (size >> level).max(1);
+			let (wide, high) = ((width >> level).max(1), (height >> level).max(1));
 			for (layer, face) in faces.iter().enumerate() {
 				self.gpu.queue.write_texture(
 					wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: level as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 }, aspect: wgpu::TextureAspect::All },
 					face,
-					wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 4), rows_per_image: Some(side) },
-					wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+					wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(wide * 4), rows_per_image: Some(high) },
+					wgpu::Extent3d { width: wide, height: high, depth_or_array_layers: 1 },
 				);
 			}
 		}

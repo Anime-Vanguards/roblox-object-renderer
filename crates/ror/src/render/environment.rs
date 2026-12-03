@@ -100,23 +100,113 @@ impl SkyFace {
 		}
 	}
 
+	/// The radiance of texel (x, y).
+	pub fn texel(&self, x: u32, y: u32) -> Vec3 {
+		let index = (y * self.width + x) as usize;
+		match &self.pixels {
+			SkyPixels::Radiance(pixels) => pixels[index],
+			SkyPixels::Texels { rgba, radiance } => Vec3::new(radiance[rgba[index * 4] as usize], radiance[rgba[index * 4 + 1] as usize], radiance[rgba[index * 4 + 2] as usize]),
+		}
+	}
+
 	fn sample(&self, u: f32, v: f32) -> Vec3 {
 		let x = (u * self.width as f32 - 0.5).clamp(0.0, self.width as f32 - 1.0);
 		let y = (v * self.height as f32 - 0.5).clamp(0.0, self.height as f32 - 1.0);
 		let (x0, y0) = (x.floor() as u32, y.floor() as u32);
 		let (x1, y1) = ((x0 + 1).min(self.width - 1), (y0 + 1).min(self.height - 1));
 		let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-		let at = |x: u32, y: u32| {
-			let index = (y * self.width + x) as usize;
-			match &self.pixels {
-				SkyPixels::Radiance(pixels) => pixels[index],
-				SkyPixels::Texels { rgba, radiance } => Vec3::new(radiance[rgba[index * 4] as usize], radiance[rgba[index * 4 + 1] as usize], radiance[rgba[index * 4 + 2] as usize]),
-			}
-		};
-		let top = at(x0, y0).lerp(at(x1, y0), fx);
-		let bottom = at(x0, y1).lerp(at(x1, y1), fx);
+		let top = self.texel(x0, y0).lerp(self.texel(x1, y0), fx);
+		let bottom = self.texel(x0, y1).lerp(self.texel(x1, y1), fx);
 		top.lerp(bottom, fy)
 	}
+}
+
+/// An image's own first level at most `most` texels a side, as a Roblox client makes it for its sky light (each
+/// level half the one above, its texels read bilinearly at their centres from the stored values, odd sides
+/// rounded down: a 2 x 7 image's 1 x 3 level takes a third of row 0 and two thirds of row 1, all of row 3, none of
+/// rows 2 and 4; [`own_level_ambient`]): its size and its texels' stored values (0 to 1), from the image's RGBA8
+/// texels.
+pub fn own_level(width: u32, height: u32, rgba: &[u8], most: u32) -> (u32, u32, Vec<Vec3>) {
+	let (mut width, mut height) = (width.max(1), height.max(1));
+	let mut level: Vec<Vec3> = (0..(width * height) as usize).map(|index| Vec3::new(rgba[index * 4] as f32, rgba[index * 4 + 1] as f32, rgba[index * 4 + 2] as f32) / 255.0).collect();
+	while width.max(height) > most.max(1) {
+		let (half_width, half_height) = ((width / 2).max(1), (height / 2).max(1));
+		let at = |x: u32, y: u32| level[(y * width + x) as usize];
+		let mut half = Vec::with_capacity((half_width * half_height) as usize);
+		for y in 0..half_height {
+			let v = ((y as f32 + 0.5) / half_height as f32 * height as f32 - 0.5).clamp(0.0, (height - 1) as f32);
+			let (y0, fy) = (v.floor() as u32, v.fract());
+			let y1 = (y0 + 1).min(height - 1);
+			for x in 0..half_width {
+				let u = ((x as f32 + 0.5) / half_width as f32 * width as f32 - 0.5).clamp(0.0, (width - 1) as f32);
+				let (x0, fx) = (u.floor() as u32, u.fract());
+				let x1 = (x0 + 1).min(width - 1);
+				half.push(at(x0, y0).lerp(at(x1, y0), fx).lerp(at(x0, y1).lerp(at(x1, y1), fx), fy));
+			}
+		}
+		(level, width, height) = (half, half_width, half_height);
+	}
+	(width, height, level)
+}
+
+/// The direction of (u, v) on Roblox's skybox image `image` (Bk, Dn, Ft, Lf, Rt, Up = 0..5; u right, v down),
+/// [`roblox_sky_direction`]'s inverse, not normalised.
+pub fn roblox_image_direction(image: usize, u: f32, v: f32) -> Vec3 {
+	let (a, b) = (2.0 * u - 1.0, 2.0 * v - 1.0);
+	match image {
+		0 => Vec3::new(-a, -b, 1.0),
+		1 => Vec3::new(b, -1.0, -a),
+		2 => Vec3::new(a, -b, -1.0),
+		3 => Vec3::new(1.0, -b, a),
+		4 => Vec3::new(-1.0, -b, -a),
+		_ => Vec3::new(-b, 1.0, -a),
+	}
+}
+
+/// The solid angle a cube face's rectangle [a0, a1] x [b0, b1] (its coordinates, -1 to 1) spans from its centre.
+fn face_solid_angle(a0: f32, a1: f32, b0: f32, b1: f32) -> f32 {
+	let corner = |a: f32, b: f32| (a * b).atan2((a * a + b * b + 1.0).sqrt());
+	corner(a1, b1) - corner(a0, b1) - corner(a1, b0) + corner(a0, b0)
+}
+
+/// The scale of the sky light [`own_level_ambient`] gives against [`CubeImage::ambient_cube`]'s (both under the
+/// render's sky light scale): fitted on 41 skies of the client's whose images are not all square powers of two
+/// (fixtures/sky-images.luau "ball", R27), the light per axis within 0.0027 of the client's, its median 0.6 %.
+pub const OWN_LEVEL_LIGHT: f32 = 0.989;
+
+/// The sky's light along the six axes, +X, -X, +Y, -Y, +Z, -Z, as a Roblox client takes it when one of the
+/// skybox's images is not a square power of two: from each image's own level ([`own_level`]; `faces` in Bk, Dn,
+/// Ft, Lf, Rt, Up order, their texels' radiance), each texel lighting along its centre's direction with the solid
+/// angle it covers, the clamped cosine to each axis summed and divided by π, not by the weights there are (six
+/// images of 2 x 7 texels, a column each, leave the four side axes 0.6-0.7 of what that gives), under the time
+/// of day's tint by halves ([`CubeImage::tinted_by_halves`]). A Roblox client, 0.747 in the sim (fixtures/
+/// sky-images.luau "ball": a white ball lit by such skies alone, its six-colour cube fitted, two sessions alike to
+/// 0.0001): one white texel of a 2 x 7 front image lights the front's axis alone from row 3, nothing from rows 2
+/// and 4, and up and down from rows 0-1 and 5-6, never the sides; a 3 x 3's middle texel the front's axis alone; 2 x
+/// 4, 4 x 2 and every other image as this gives, within 0.0027 of the client's light (the square powers of two's
+/// [`CubeImage::ambient_cube`] gave up to 0.25 off).
+pub fn own_level_ambient(faces: &[SkyFace; 6], tint: Option<(Vec3, Vec3)>) -> [Vec3; 6] {
+	let axes = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
+	let mut light = [Vec3::ZERO; 6];
+	let along = |n: u32, size: u32| 2.0 * n as f32 / size as f32 - 1.0;
+	for (image, face) in faces.iter().enumerate() {
+		let (width, height) = (face.width.max(1), face.height.max(1));
+		for y in 0..height {
+			for x in 0..width {
+				let direction = roblox_image_direction(image, (x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32).normalize();
+				let solid = face_solid_angle(along(x, width), along(x + 1, width), along(y, height), along(y + 1, height));
+				let mut colour = face.texel(x, y);
+				if let Some((above, below)) = tint {
+					let shown = if direction.y > 0.0 { above } else { below };
+					colour *= shown * shown;
+				}
+				for (index, axis) in axes.iter().enumerate() {
+					light[index] += colour * (axis.dot(direction).max(0.0) * solid);
+				}
+			}
+		}
+	}
+	light.map(|value| value * (OWN_LEVEL_LIGHT / std::f32::consts::PI))
 }
 
 /// SkyboxOrientation's turn of the skybox: a direction in the world looks along `rotation ·
@@ -1031,6 +1121,45 @@ pub fn atmosphere_cube(sky: &CubeImage, atmosphere: &AtmosphereSky) -> CubeImage
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A Roblox client's light from skybox images that are not square powers of two (fixtures/sky-images.luau "ball",
+	/// 0.747 in the sim, two sessions alike: a white ball lit by each sky alone, the six-colour cube fitted, per axis
+	/// +X, -X, +Y, -Y, +Z, -Z): one white texel of a 2 x 7 front image (the rest of the sky black) at rows 0-3, a 3 x 3's
+	/// middle texel, a 2 x 4's at (0, 1), and six 2 x 7 grey ramps.
+	#[test]
+	fn images_not_square_powers_light_from_their_own_levels() {
+		let level = |width: u32, height: u32, rgb: &dyn Fn(u32, u32) -> u8| -> SkyFace {
+			let rgba: Vec<u8> = (0..width * height).flat_map(|index| {
+				let value = rgb(index % width, index / width);
+				[value, value, value, 255]
+			}).collect();
+			let (width, height, stored) = own_level(width, height, &rgba, 4);
+			SkyFace { width, height, pixels: SkyPixels::Radiance(stored.into_iter().map(|t| t * t * super::super::SKY_RADIANCE).collect()) }
+		};
+		let black = || SkyFace { width: 4, height: 4, pixels: SkyPixels::Radiance(vec![Vec3::ZERO; 16]) };
+		let front = |face: SkyFace| -> [SkyFace; 6] { [black(), black(), face, black(), black(), black()] };
+		// the probe's ramp: 255 down to 0 over the rows (rounded half to even), its second column half the first
+		let ramp = |x: u32, y: u32| [255u8, 212, 170, 128, 85, 42, 0][y as usize] / if x == 1 { 2 } else { 1 };
+		let cases: Vec<(&str, [SkyFace; 6], [f32; 6])> = vec![
+			("2 x 7 row 0", front(level(2, 7, &|x, y| if (x, y) == (0, 0) { 255 } else { 0 })), [0.0, 0.0, 0.0061, 0.0, 0.0, 0.0089]),
+			("2 x 7 row 1", front(level(2, 7, &|x, y| if (x, y) == (0, 1) { 255 } else { 0 })), [0.0, 0.0, 0.0232, 0.0, 0.0, 0.0345]),
+			("2 x 7 row 2", front(level(2, 7, &|x, y| if (x, y) == (0, 2) { 255 } else { 0 })), [0.0; 6]),
+			("2 x 7 row 3", front(level(2, 7, &|x, y| if (x, y) == (0, 3) { 255 } else { 0 })), [0.0, 0.0, 0.0, 0.0, 0.0, 0.1421]),
+			("3 x 3 middle", front(level(3, 3, &|x, y| if (x, y) == (1, 1) { 255 } else { 0 })), [0.0, 0.0, 0.0, 0.0, 0.0, 0.2542]),
+			("2 x 4 (0, 1)", front(level(2, 4, &|x, y| if (x, y) == (0, 1) { 255 } else { 0 })), [0.0, 0.0889, 0.0452, 0.0, 0.0, 0.178]),
+			("six 2 x 7 ramps", std::array::from_fn(|_| level(2, 7, &ramp)), [0.3129, 0.3143, 0.5883, 0.2259, 0.219, 0.2211]),
+		];
+		for (name, faces, client) in cases {
+			let light = own_level_ambient(&faces, None).map(|axis| axis.x * super::super::SKY_LIGHT_SCALE);
+			for (axis, (ours, theirs)) in light.iter().zip(client).enumerate() {
+				assert!((ours - theirs).abs() < 0.004, "{name}: axis {axis} {ours} against the client's {theirs} ({light:?})");
+			}
+		}
+		// the 2 x 7's 1 x 3 level: a third of row 0 and two thirds of row 1, all of row 3, nothing of rows 2 and 4
+		let (width, height, stored) = own_level(2, 7, &(0..14).flat_map(|index| [if index / 2 == 1 { 255 } else { 0 }, 0, 0, 255]).collect::<Vec<u8>>(), 4);
+		assert_eq!((width, height), (1, 3));
+		assert!((stored[0].x - 2.0 / 3.0).abs() < 1e-5 && stored[1].x == 0.0 && stored[2].x == 0.0, "{stored:?}");
+	}
 
 	#[test]
 	fn viewport_frame_light() {
