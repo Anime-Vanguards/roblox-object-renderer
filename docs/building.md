@@ -153,7 +153,13 @@ does not, and keeps the library's original defaults:
 cargo build --release                      # target/release/ror
 cargo test --release --workspace           # tests; some need a GPU or a Studio install, see CONTRIBUTING.md
 cargo build --profile dist                 # whole-program build (thin LTO, stripped)
+cargo test --profile iter -p ror <filter>  # iteration: ror's crates at opt-level 1 without ThinLTO
 ```
+
+`--profile iter` keeps the release profile's semantics (no debug assertions or overflow checks, the
+same panic strategy) and builds only this workspace's crates cheaply: opt-level 1, no ThinLTO, while
+dependencies stay at opt-level 3. Use it to iterate on tests; renders, goldens, benchmarks and the
+checks before a push stay on `--release`.
 
 `cargo build --release` is the everyday build. It is incremental, builds ror's crates with cargo's
 ThinLTO across their 256 codegen units (`lto = false`) and builds every dependency as one unit.

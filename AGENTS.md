@@ -12,6 +12,7 @@ ror renders Roblox 3D objects (`.rbxm` / `.rbxmx` models, places, asset ids, ins
 cargo build --release                                   # target/release/ror
 cargo test --release --workspace -- --test-threads=1    # all tests; GPU tests fall back to a software adapter
 cargo test --release -p ror --lib -- <filter>           # one area of ror's tests
+cargo test --profile iter -p ror --lib -- <filter>      # the same while iterating: ror's crates at opt-level 1, release semantics
 cargo clippy --release --workspace --all-targets        # existing warnings are tolerated, add none
 cargo run -p ror --release --example tools              # list the scan and probe tools
 target/release/ror render fixtures/shapes.rbxmx --views iso --out out/check   # a quick render

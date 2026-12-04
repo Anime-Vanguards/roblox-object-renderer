@@ -41,6 +41,33 @@ debug = "line-tables-only"
 [profile.release.package."*"]
 codegen-units = 1
 
+# Iteration (`cargo test --profile iter <filter>`): release semantics, with ror's crates built cheaply. It inherits
+# release, so debug assertions and overflow checks stay off and the panic strategy is the same: tests take release's
+# code paths. Only the crates named below drop to opt-level 1 without ThinLTO (`lto = "off"` covers the whole profile;
+# name each new workspace crate here, or it builds at opt-level 3). Dependencies build as release builds them, one unit
+# each, so they run as fast as under `--release`. Renders, goldens, benchmarks, timings and the checks before a push
+# stay on `--release`.
+[profile.iter]
+inherits = "release"
+lto = "off"
+debug-assertions = false
+overflow-checks = false
+
+[profile.iter.package.ror]
+opt-level = 1
+
+[profile.iter.package.ror-mesh]
+opt-level = 1
+
+[profile.iter.package.ror-image]
+opt-level = 1
+
+[profile.iter.package.ror-assets]
+opt-level = 1
+
+[profile.iter.package.ror-archive]
+opt-level = 1
+
 # Slower whole-program build for distribution and benchmarks
 [profile.dist]
 inherits = "release"
