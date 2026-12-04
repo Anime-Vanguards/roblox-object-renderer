@@ -9,7 +9,8 @@ ror, rur) publishes its own site; the tabs at the top of every page link to the 
 ## Files
 
 - `collect.mjs`: this repository's part. It reads what CI's parity tests wrote and writes `parity.json` (and, in ree,
-  the probes' results). The comment at its top says which tests, and what a case and a match are.
+  the probes' results; in rur, the Play scenarios' steps, `tools/play/README.md`). The comment at its top says which
+  tests, and what a case and a match are. ree and rur test theirs in `collect.test.mjs`.
 - `render.mjs`, `build.mjs`, `page.css`, `page.js`, `test.mjs`: the site itself. They are the same in all three
   repositories, so change them in all three together.
 
@@ -30,9 +31,9 @@ node tools/parity-page/build.mjs --data parity.json --out site/<repo> [--results
 node --test tools/parity-page/
 ```
 
-(ror's `collect.mjs` takes `--logs <dir>` instead of `--records`, and only ree's writes results.) Serve `site/` over
-HTTP to follow the links between levels: a folder's link opens its `index.html` there. Every page reads without
-scripts; `page.js` only shows a tapped result square's line on a touch screen, which shows no titles.
+(ror's `collect.mjs` takes `--logs <dir>` instead of `--records`, and only ree's and rur's write results.) Serve
+`site/` over HTTP to follow the links between levels: a folder's link opens its `index.html` there. Every page reads
+without scripts; `page.js` only shows a tapped result square's line on a touch screen, which shows no titles.
 
 ## parity.json (schema 1)
 
@@ -75,15 +76,17 @@ draws it as a small bar with its share. `path` and `line` link a case's results 
 	"commit": "<the same sha as parity.json's>",
 	"categories": { "scripts": { "Client": { "animation_clips": {
 		"lines": ["Roblox's first line", "..."],
-		"differ": [[17, "ree's line in place of line 17"], [40, null]]
+		"differ": [[17, "ree's line in place of line 17"], [40, null, [{ "site": "ror", "href": "rendering/fog/#bloom", "label": "ror › Rendering › fog › bloom" }]]]
 	} } } }
 }
 ```
 
 A case's `lines` are Roblox's, in order, and `differ` lists the ones the engine did not print, by index, each with
-the engine's line printed in its place (`null` where it printed none). They must add up to the case's counts in
-`parity.json`, and a matching case has no `differ` entries; `build.mjs` refuses results that do not
-(`validateResults()`), and publishes them gzipped as `results.json.gz`. parity.json stays counts only.
+the engine's line printed in its place (`null` where it printed none), and may name what causes the difference: failing
+cases on one of the three sites, each linking to a folder of that `site` (a group's page, with `#<case>` for the
+case's row there). They must add up to the case's counts in `parity.json`, and a matching case has no `differ`
+entries; `build.mjs` refuses results that do not (`validateResults()`), and publishes them gzipped as
+`results.json.gz`. parity.json stays counts only.
 
 ## Bar colors and the README picture
 

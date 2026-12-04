@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { build } from './build.mjs';
-import { STANDING_COLORS, marked, percent, renderSite, renderSummarySvg, slug, standing, validate, validateResults } from './render.mjs';
+import { STANDING_COLORS, marked, percent, renderSite, renderSummarySvg, slug, slugs, standing, validate, validateResults } from './render.mjs';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 
@@ -135,9 +135,10 @@ test('a group\'s page lists the cases that differ, worst first, then folds the m
 	assert.match(html, /<h1 class="name">Client and server<\/h1>/);
 	// (the error has no share, so it reads as the worst; a case with results links to them)
 	const cases = /<ul class="cases" style="--count:5ch">(.*?)<\/ul>/.exec(html)[1];
-	assert.equal(cases, '<li><div class="row"><span class="name">broken</span><span class="note">error</span></div></li>'
-		+ '<li><a class="row" href="clips_2/"><span class="name">clips_<wbr>2</span><span class="bar serious" aria-hidden="true"><span style="width:50.00%"></span></span><span class="share">50.0%</span><span class="count">2 / 4</span></a></li>');
-	assert.match(html, /<details class="fold"><summary class="row"><span class="name">2 match<span class="matches" aria-hidden="true"><\/span><\/span><\/summary><ul class="names"><li><a href="lists\/">lists<\/a><\/li><li>zz<\/li><\/ul><\/details>/);
+	// (each row's anchor is its case's folder name, so a link from elsewhere lands on it)
+	assert.equal(cases, '<li id="broken"><div class="row"><span class="name">broken</span><span class="note">error</span></div></li>'
+		+ '<li id="clips_2"><a class="row" href="clips_2/"><span class="name">clips_<wbr>2</span><span class="bar serious" aria-hidden="true"><span style="width:50.00%"></span></span><span class="share">50.0%</span><span class="count">2 / 4</span></a></li>');
+	assert.match(html, /<details class="fold"><summary class="row"><span class="name">2 match<span class="matches" aria-hidden="true"><\/span><\/span><\/summary><ul class="names"><li id="lists"><a href="lists\/">lists<\/a><\/li><li id="zz">zz<\/li><\/ul><\/details>/);
 	// (nothing differs: the fold is open; no names given: a plain row)
 	const open = rich();
 	open.categories[0].groups[2] = { name: 'All', total: 2, match: 2, failing: [], passing: [{ name: 'a' }, { name: 'b' }] };
@@ -148,7 +149,7 @@ test('a group\'s page lists the cases that differ, worst first, then folds the m
 	// (cases the data leaves out are counted, a case without results is a row without a link, and one without counts
 	// or a note is a red square)
 	const tweens = pageAt(pages, 'script-api/tweens/');
-	assert.match(tweens, /<li><div class="row"><span class="name">tween &quot;x&quot;<\/span><span class="differs" role="img" aria-label="differs"><\/span><\/div><\/li><\/ul><p class="more">1 more not listed<\/p><div class="row fold"><span class="name">3 match<span class="matches"/);
+	assert.match(tweens, /<li id="tween-x"><div class="row"><span class="name">tween &quot;x&quot;<\/span><span class="differs" role="img" aria-label="differs"><\/span><\/div><\/li><\/ul><p class="more">1 more not listed<\/p><div class="row fold"><span class="name">3 match<span class="matches"/);
 });
 
 test('a failing case with counts is a small bar and its share, and one without shows its note', () => {
@@ -199,6 +200,27 @@ test('a case\'s page: a square per result, then Roblox\'s line beside ree\'s for
 	assert.doesNotMatch(lists, /<table/);
 });
 
+test('a result that differs links to its causes, on this site or a sibling\'s', () => {
+	const r = results();
+	const clips = r.categories['script-api']['Client and server'].clips_2;
+	clips.differ[0].push([{ site: 'ree', href: 'script-api/tweens/#tween-x', label: 'ree › Script API › Tweens › tween "x"' }]);
+	clips.differ[1].push([{ site: 'ror', href: 'rendering/', label: 'ror › Rendering' }, { site: 'rur', href: 'navigation/d-pad-presses/', label: 'rur › D-pad <b>' }]);
+	assert.deepEqual(validateResults(rich(), r), []);
+	const html = pageAt(renderSite(rich(), r), 'script-api/client-and-server/clips_2/');
+	assert.match(html, /<tr id="r2"><td data-side="Roblox">Length <mark>1\.2333333<\/mark><\/td><td data-side="ree">Length <mark>1\.2333334<\/mark><\/td><\/tr><tr class="cause"><td colspan="2">Cause: <a href="..\/..\/..\/script-api\/tweens\/#tween-x">ree › Script API › Tweens › tween &quot;x&quot;<\/a><\/td><\/tr>/);
+	assert.match(html, /<tr class="cause"><td colspan="2">Causes: <a href="..\/..\/..\/..\/roblox-object-renderer\/rendering\/">ror › Rendering<\/a>, <a href="..\/..\/..\/..\/roblox-ui-renderer\/navigation\/d-pad-presses\/">rur › D-pad &lt;b&gt;<\/a><\/td><\/tr><\/tbody>/);
+	// (the anchor a cause names is the case's row on its group's page)
+	assert.match(pageAt(renderSite(rich(), r), 'script-api/tweens/'), /<li id="tween-x">/);
+	for (const bad of [[], [{ site: 'xyz', href: 'a/', label: 'x' }], [{ site: 'ree', href: 'https://example.com/', label: 'x' }], [{ site: 'ree', href: '../a/', label: 'x' }], [{ site: 'ree', href: 'a/', label: '' }], 'a/']) {
+		const broken = results();
+		broken.categories['script-api']['Client and server'].clips_2.differ[0].push(bad);
+		assert.match(validateResults(rich(), broken).join('\n'), /clips_2: bad causes/, JSON.stringify(bad));
+	}
+	const four = results();
+	four.categories['script-api']['Client and server'].clips_2.differ[0].push([], 'x');
+	assert.match(validateResults(rich(), four).join('\n'), /bad differing results/);
+});
+
 test('the words where two lines differ are marked, whole numbers and each place apart', () => {
 	assert.deepEqual(marked('Size 1.25 2', 'Size 1.5 2'), ['Size <mark>1.25</mark> 2', 'Size <mark>1.5</mark> 2']);
 	assert.deepEqual(marked('A@later, B@later', 'A@1, B@1'), ['A@<mark>later</mark>, B@<mark>later</mark>', 'A@<mark>1</mark>, B@<mark>1</mark>']);
@@ -236,6 +258,7 @@ test('folders are slugs, unique among siblings', () => {
 	assert.equal(slug('client/pile-0001'), 'client-pile-0001');
 	assert.equal(slug('animation_clips'), 'animation_clips');
 	assert.equal(slug('<>'), 'x');
+	assert.deepEqual(slugs(['a b', 'a-b', 'A B', 'c']), ['a-b', 'a-b-2', 'a-b-3', 'c']);
 	const data = sample();
 	data.categories[0].groups = [{ name: 'a b', total: 1, match: 1, failing: [] }, { name: 'a-b', total: 1, match: 1, failing: [] }];
 	assert.deepEqual(renderSite(data).map((p) => p.dir), ['', 'script-api/', 'script-api/a-b/', 'script-api/a-b-2/']);

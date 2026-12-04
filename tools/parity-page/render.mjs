@@ -63,9 +63,14 @@ export function validate(data) {
 	return problems;
 }
 
+// A result that differs may name its causes: failing cases on one of the three sites, each { site, href, label }, href
+// a folder of that site (a category, a group or a case page) with an optional #case anchor on a group's page.
+const CAUSE_HREF = /^[a-z0-9-]+\/(?:[a-z0-9_-]+\/){0,2}(?:#[a-z0-9_-]+)?$/;
+const isCause = (c) => isMap(c) && ENGINES.some((e) => e.key === c.site) && typeof c.href === 'string' && CAUSE_HREF.test(c.href) && typeof c.label === 'string' && c.label !== '';
+
 // Checks a results file against the parity.json it goes with and returns the problems found. Each case's results are
-// its lines in order (`lines`) and the ones that differ from Roblox's (`differ`: [index, the engine's line or null]),
-// and they must add up to the case's counts in the data.
+// its lines in order (`lines`) and the ones that differ from Roblox's (`differ`: [index, the engine's line or null],
+// and a third item, the causes, when they are known), and they must add up to the case's counts in the data.
 export function validateResults(data, results) {
 	const problems = [];
 	if (!isMap(results)) return ['results: not an object'];
@@ -87,11 +92,12 @@ export function validateResults(data, results) {
 				if (!isMap(r) || !Array.isArray(r.lines) || !r.lines.every((line) => typeof line === 'string')) { problems.push(`${where}: lines is not a list of lines`); continue; }
 				let last = -1;
 				const ok = Array.isArray(r.differ) && r.differ.every((d) => {
-					const fine = Array.isArray(d) && d.length === 2 && Number.isInteger(d[0]) && d[0] > last && d[0] < r.lines.length && (d[1] === null || typeof d[1] === 'string');
+					const fine = Array.isArray(d) && (d.length === 2 || d.length === 3) && Number.isInteger(d[0]) && d[0] > last && d[0] < r.lines.length && (d[1] === null || typeof d[1] === 'string');
 					if (fine) last = d[0];
 					return fine;
 				});
 				if (!ok) { problems.push(`${where}: bad differing results`); continue; }
+				if (!r.differ.every((d) => d.length === 2 || (Array.isArray(d[2]) && d[2].length > 0 && d[2].every(isCause)))) { problems.push(`${where}: bad causes`); continue; }
 				const match = r.lines.length - r.differ.length;
 				if (failing.length && !Number.isInteger(failing[0].total)) problems.push(`${where}: the case has results but no counts`);
 				else if (failing.length && (failing[0].total !== r.lines.length || failing[0].match !== match)) problems.push(`${where}: ${match} / ${r.lines.length} results, but the case counts ${failing[0].match} / ${failing[0].total}`);
@@ -136,8 +142,9 @@ export function slug(name) {
 	return String(name).toLowerCase().replace(/[^a-z0-9_]+/g, '-').replace(/^-+|-+$/g, '') || 'x';
 }
 
-// Folders for sibling names, in order, unique among themselves (a second "a b" and "a-b" gets "a-b-2").
-function slugs(names) {
+// Folders for sibling names, in order, unique among themselves (a second "a b" and "a-b" gets "a-b-2"). A group's
+// cases take theirs in its order, the failing ones first, and each is its row's anchor on the group's page.
+export function slugs(names) {
 	const used = new Set();
 	return names.map((name) => {
 		const base = slug(name);
@@ -176,8 +183,10 @@ function countWidth(items) {
 	return longest ? ` style="--count:${longest}ch"` : '';
 }
 
+const anchor = (item) => (item.anchor ? ` id="${esc(item.anchor)}"` : '');
+
 function list(items, cls, width = countWidth(items)) {
-	return `<ul class="${cls}"${width}>${items.map((i) => `<li>${row(i)}</li>`).join('')}</ul>`;
+	return `<ul class="${cls}"${width}>${items.map((i) => `<li${anchor(i)}>${row(i)}</li>`).join('')}</ul>`;
 }
 
 function source(data, item) {
@@ -223,17 +232,26 @@ export function marked(roblox, engine) {
 	return [render(a, keepA), render(b, keepB)];
 }
 
+// A cause's link from a page `depth` levels below its site: within this site, or across to a sibling's.
+function causeHref(data, cause, depth) {
+	const root = '../'.repeat(depth);
+	return cause.site === data.engine ? `${root}${cause.href}` : `${root}../${ENGINES.find((e) => e.key === cause.site).repo}/${cause.href}`;
+}
+
 // A case's results: a square per result in order, green where it matches and red where it differs (each square's
-// title is the line, and a red one links to its row), then Roblox's line beside the engine's for each that differs.
-function resultsBody(data, item, r) {
+// title is the line, and a red one links to its row), then Roblox's line beside the engine's for each that differs,
+// and under it the failing cases elsewhere that cause it, when they are known.
+function resultsBody(data, item, r, depth) {
 	const differ = new Map(r.differ);
 	const squares = r.lines.map((line, i) => differ.has(i)
 		? `<a href="#r${i + 1}" title="${esc(line)}" tabindex="-1"></a>`
 		: `<i title="${esc(line)}"></i>`).join('');
 	const grid = `<div class="results" aria-hidden="true">${squares}</div>`;
-	const rows = r.differ.map(([i, line]) => {
+	const rows = r.differ.map(([i, line, causes]) => {
 		const [left, right] = marked(r.lines[i], line);
-		return `<tr id="r${i + 1}"><td data-side="Roblox">${left}</td><td data-side="${esc(data.engine)}">${right}</td></tr>`;
+		const links = (causes ?? []).map((c) => `<a href="${esc(causeHref(data, c, depth))}">${esc(c.label)}</a>`).join(', ');
+		const cause = links ? `<tr class="cause"><td colspan="2">${causes.length > 1 ? 'Causes' : 'Cause'}: ${links}</td></tr>` : '';
+		return `<tr id="r${i + 1}"><td data-side="Roblox">${left}</td><td data-side="${esc(data.engine)}">${right}</td></tr>${cause}`;
 	}).join('');
 	const pairs = rows ? `<table class="pairs"><thead><tr><th>Roblox</th><th>${esc(data.engine)}</th></tr></thead><tbody>${rows}</tbody></table>` : '';
 	return `${grid}${pairs}${source(data, item)}`;
@@ -251,7 +269,7 @@ function casesBody(g, kids) {
 	let fold = '';
 	if (g.match > 0) {
 		const label = `${count(g.match)} match<span class="matches" aria-hidden="true"></span>`;
-		const names = passing.map((k) => `<li>${k.href ? `<a href="${esc(k.href)}">${k.label}</a>` : k.label}</li>`).join('');
+		const names = passing.map((k) => `<li${anchor(k)}>${k.href ? `<a href="${esc(k.href)}">${k.label}</a>` : k.label}</li>`).join('');
 		const extra = g.match - passing.length;
 		fold = passing.length
 			? `<details class="fold"${failing.length || unlisted ? '' : ' open'}><summary class="row"><span class="name">${label}</span></summary><ul class="names">${names}${extra > 0 ? `<li>${count(extra)} more not listed</li>` : ''}</ul></details>`
@@ -286,12 +304,12 @@ export function renderSite(data, results = null) {
 			const kids = cases.map((c, k) => {
 				const r = own(own(own(results?.categories, cat.id), g.name), c.name);
 				const counts = r ? { match: r.lines.length - r.differ.length, total: r.lines.length } : { match: c.match, total: c.total };
-				return { ...c, ...counts, r, label: name(c.name), href: r ? `${caseSlugs[k]}/` : undefined };
+				return { ...c, ...counts, r, label: name(c.name), href: r ? `${caseSlugs[k]}/` : undefined, anchor: caseSlugs[k] };
 			});
 			page(groupDir, [catCrumb, groupCrumb], casesBody(g, kids));
 
 			for (const kid of kids.filter((k) => k.r)) {
-				page(`${groupDir}${kid.href}`, [catCrumb, groupCrumb, { label: kid.name, match: kid.match, total: kid.total }], resultsBody(data, kid, kid.r));
+				page(`${groupDir}${kid.href}`, [catCrumb, groupCrumb, { label: kid.name, match: kid.match, total: kid.total }], resultsBody(data, kid, kid.r, 3));
 			}
 		}
 	}
