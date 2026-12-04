@@ -41,9 +41,10 @@ checkout, checks `--version` and renders a hand-made shape fixture directly and 
 Windows uses a software adapter when needed, Linux installs Mesa's software Vulkan driver and macOS
 uses Metal. Studio and rur are not installed, so parity and GUI rendering are not smoke-tested.
 
-A push to main that changes the release tooling, and a manual run, build, test and upload artifacts
-without publishing (a dry run). Only a tag push publishes: the zips of the dry run that passed on main
-at the tagged commit, or, when there is none, zips the tag run builds and tests itself first.
+Two kinds of run build, test and upload artifacts without publishing (a dry run): a push to main that
+changes the release tooling, and a manual run. Only a tag push publishes: the zips of the dry run that
+passed on main at the tagged commit, or, when there is none, zips that the tag run builds and tests
+itself first.
 
 ### Verifying a download
 
@@ -154,11 +155,12 @@ cargo test --release --workspace           # tests; some need a GPU or a Studio 
 cargo build --profile dist                 # whole-program build (thin LTO, stripped)
 ```
 
-`cargo build --release` is the everyday build: incremental, ror's crates with cargo's ThinLTO across
-their 256 codegen units (`lto = false`) and every dependency built as one unit. A clean build took
-141 s instead of 178 s with renders byte-identical and as fast or faster. `lto = "off"` would rebuild
-a one-line edit in `crates/ror` in 10-15 s instead of 24 s (ThinLTO re-optimises every unit importing
-from an edited one), but a 1536x1536 still then took 10-15 % longer, so the profile keeps ThinLTO.
+`cargo build --release` is the everyday build. It is incremental, builds ror's crates with cargo's
+ThinLTO across their 256 codegen units (`lto = false`) and builds every dependency as one unit. A
+clean build took 141 s instead of 178 s, with renders byte-identical and as fast or faster.
+`lto = "off"` would rebuild a one-line edit in `crates/ror` in 10-15 s instead of 24 s (ThinLTO
+re-optimises every unit that imports from an edited one), but a 1536x1536 still then took 10-15 %
+longer, so the profile keeps ThinLTO.
 
 ## Cargo features
 

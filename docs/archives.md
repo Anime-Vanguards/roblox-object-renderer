@@ -8,7 +8,7 @@ ror render Model.rbxm --map Lobby.rbx        # an archive as the backdrop
 ror cost Place.rbx
 ```
 
-An asset id whose download is an archive is read the same way. Nothing about a file's name matters: `ror` looks at its first bytes.
+An asset id whose download is an archive is read the same way. `ror` recognizes an archive by its first bytes, whatever the file is named.
 
 ## Archive layout
 

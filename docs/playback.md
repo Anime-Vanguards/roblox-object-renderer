@@ -43,7 +43,7 @@ ror video Effect.rbxm \
 - Places use their own `Lighting`. Models copy `--lighting-from` if supplied, or create a default `Lighting` environment whenever a playback references `Lighting`.
 - Post effects, `Sky`, and `Atmosphere` instances carried inside an effect model take effect as soon as they are parented into `Lighting` (a `Sky` or `Atmosphere` with `Enabled = false` remains inactive).
 - A `parent` action targeting `Lighting` with a `class` filter moves the scene's original instances of that class out (`""`) or back (`"Lighting"`). `ree` recordings emit this when a cutscene temporarily swaps out a map's lighting.
-- A `ParticleEmitter` parented out of the world (`""`), itself or through an ancestor, runs nothing until it is back: its particles are cleared and it emits nothing; back in the world it starts as if switched on in that frame, and an `emit` made while it was out leaves then. A `Trail`, a `Beam`, a `Fire`, a `Smoke` and a `Sparkles` alike: a trail starts again from where it is back, a beam's texture scroll from 0. An `Explosion` is gone out of the world and goes off again each time it is parented back in. A `ForceField` parented in or set `Visible` after the start fades in over about 1.9 s. A trail whose attachments' part is out of the world goes on as if it were in it.
+- A `ParticleEmitter` parented out of the world (`""`), itself or through an ancestor, runs nothing until it is back: its particles are cleared and it emits nothing; back in the world it starts as if switched on in that frame, and an `emit` made while it was out leaves then. A `Trail`, a `Beam`, a `Fire`, a `Smoke` and a `Sparkles` behave the same way: a trail starts again from where it is back, a beam's texture scroll from 0. An `Explosion` is gone out of the world and goes off again each time it is parented back in. A `ForceField` parented in or set `Visible` after the start fades in over about 1.9 s. A trail whose attachments' part is out of the world goes on as if it were in it.
 - Terrain clouds are targeted at `Workspace.Terrain.Clouds.<Property>` (`Color`, `Cover`, `Density`, `Enabled`). They initialize from `--lighting-from`, then the input file, else a disabled `Clouds` instance that a playback can enable. Video clips re-read clouds every frame.
 
 ## The playback JSON
@@ -130,7 +130,7 @@ streaming `ree` recorder to `ror::scene::live::Live`: `push` takes a take's new 
 they go under), the references it completes, its new playback entries (each target's keys go on its track) and the
 camera's new keys; `scene` gives the scene of the latest frame and `camera` its camera. The scene is the one `ror video`
 draws from the written recording at that frame's moment (`--camera-track` its `camera.json`): the recording so far is
-resolved as a clip resolves a moment, the history's scans taken up from the frame before, so earlier frames are never
+resolved as a clip resolves a moment, resuming the history's scans from the frame before, so earlier frames are never
 stepped again. `render::rur::draw_in_process` has `ror`'s GUIs drawn by such a program itself instead of a `rur`
 checkout.
 

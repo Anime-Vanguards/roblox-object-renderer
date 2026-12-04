@@ -8,7 +8,7 @@ Code lives in `crates/ror/src/studio/`: `mod.rs` (capture Studio management), `p
 
 ## Requirements
 
-- **Live captures:** Roblox Studio on Windows (viewport capture reads pixels from the Studio window) plus a local Studio MCP bridge—a newline-delimited JSON-RPC TCP server exposing `list_roblox_studios` and `execute_luau` (`studio_id`, `datamodel_type`, `code`). The bridge is not included in this repository; point `ROR_STUDIO_MCP` at `host:port` (or a port on `127.0.0.1`). Always keep the bridge bound to `localhost` ([SECURITY.md](../SECURITY.md)).
+- **Live captures:** Roblox Studio on Windows (viewport capture reads pixels from the Studio window) plus a local Studio MCP bridge, a newline-delimited JSON-RPC TCP server that exposes `list_roblox_studios` and `execute_luau` (`studio_id`, `datamodel_type`, `code`). The bridge is not included in this repository; point `ROR_STUDIO_MCP` at `host:port` (or a port on `127.0.0.1`). Always keep the bridge bound to `localhost` ([SECURITY.md](../SECURITY.md)).
 - **Offline reruns:** Replaying stored captures requires neither Studio nor a bridge.
 
 ## The capture Studio
@@ -78,9 +78,9 @@ Fitting scripts live in `tools/analysis/` (using `numpy` and `scipy`); each scri
 ```sh
 cargo run -p ror --release --example tools -- vfx_fuzz 500 1 out/vfx-fuzz extreme
 ```
-Generates randomized scenes across particle, beam, trail, light, decal, Glass, and Highlight properties (normal and edge values) and checks for panics, slow renders, non-determinism, blank effects (`sane`), and NaN/Inf radiance (`ROR_NAN_CHECK=1` highlights non-finite pixels in magenta in any render).
+The command generates randomized scenes across particle, beam, trail, light, decal, Glass, and Highlight properties (normal and edge values) and checks for panics, slow renders, non-determinism, blank effects (`sane`), and NaN/Inf radiance (`ROR_NAN_CHECK=1` highlights non-finite pixels in magenta in any render).
 
-Note: Maintainer experiments that depend on private/unpublished game assets are excluded from this repository, though the rules derived from them remain in code and documentation.
+Maintainer experiments that depend on private/unpublished game assets are excluded from this repository, though the rules derived from them remain in code and documentation.
 
 ## Reporting a visual difference
 

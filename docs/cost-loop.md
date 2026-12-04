@@ -1,6 +1,6 @@
 # The cost optimization loop
 
-`ror cost` breaks down every view's rendering cost down to individual Roblox instances, estimates the impact in phone frame milliseconds, suggests ranked edits, tests those edits in memory with visual diffs, and exports accepted changes as Lune scripts for your `.rbxl` place.
+`ror cost` breaks every view's rendering cost down to individual Roblox instances, estimates the impact in phone frame milliseconds, suggests ranked edits, tests those edits in memory with visual diffs, and exports accepted changes as Lune scripts for your `.rbxl` place.
 
 All JSON outputs include a schema version and use deterministic sorting and rounding so identical inputs produce byte-identical files and clean diffs.
 
@@ -32,7 +32,7 @@ ror cost Map-cut.rbxl --cameras cameras.json --preset phone --no-images --out ou
   --budget phone --fail-over-budget
 ```
 
-Runs execute through the warm render service, rendering each view at 1/3 phone resolution for pixel attribution. Evaluating 16 views of a large map takes a few seconds, each what-if trial takes roughly the same time, and `--look` adds two full-resolution renders per view.
+Runs go through the warm render service, which renders each view at 1/3 phone resolution for pixel attribution. Evaluating 16 views of a large map takes a few seconds, each what-if trial takes roughly the same time, and `--look` adds two full-resolution renders per view.
 
 ## Choosing cameras
 
@@ -51,7 +51,7 @@ Note: `--grid STUDS` only generates top-down maps ([cost.md](cost.md)) and does 
 
 - `--preset phone`: 2532 x 1170 px (844 x 390 pt at 3x) at Studio edit graphics quality **2** (300-stud culling horizon; pass `--client-quality 2` for the Roblox client 10-bar slider bar 2, which maps to engine quality 4 / 450 studs with shadows and bloom still off).
 - `--preset desktop`: 1920 x 1080 px at graphics quality **21**.
-- Without `--preset`, `ror` uses `--size` and `--quality` (or `--client-quality <1-10>`) and prices the frame with the calibrated phone model so baselines and GPU-led finding rankings stay unchanged unless `--preset desktop` is requested. `analysis.json` records `quality.scale` (`"edit"` or `"client"`), `quality.clientLevel` (when client-scale), and `quality.viewDistance`.
+- Without `--preset`, `ror` uses `--size` and `--quality` (or `--client-quality <1-10>`) and prices the frame with the calibrated phone model so baselines and the ranking of GPU-led findings change only when `--preset desktop` is requested. `analysis.json` records `quality.scale` (`"edit"` or `"client"`), `quality.clientLevel` (when client-scale), and `quality.viewDistance`.
 
 What Roblox renders at each graphics quality level under `Future` lighting (measured in Studio):
 
@@ -65,7 +65,7 @@ What Roblox renders at each graphics quality level under `Future` lighting (meas
 
 The cost model enables sun shadows at quality 12+, per-pixel local lights at 16+, and bloom at 6+. It also applies quality-based view distance culling (300 studs at quality 1–3) and small-part culling ([cost.md](cost.md)), and caps phone particle emission at an estimated 100 particles/s per emitter.
 
-Only `--preset desktop` applies desktop pricing: it estimates CPU prices by scaling the phone fit by one reference-PC main-thread ratio (`1 / 2.224`, `fidelity.cpuCalibrated: false`, `fidelity.cpuBasis: "estimated"`), refuses desktop GPU milliseconds (`gpuMs: null`, `prices` `gpuUnit`/`gpuToFrame` `value: null`, `fidelity.gpuCalibrated: false`), reports shader and overdraw work in `gpuUnits`, and ranks findings by combined CPU + `gpuUnits` share so GPU findings are not hidden behind smaller CPU savings. `analysis.json` includes `fidelity` and `unmodeled` sections on every preset so callers know which costs are calibrated versus unmodeled and what measurement settles each gap.
+Only `--preset desktop` applies desktop pricing: it estimates CPU prices by scaling the phone fit by one reference-PC main-thread ratio (`1 / 2.224`, `fidelity.cpuCalibrated: false`, `fidelity.cpuBasis: "estimated"`), reports no desktop GPU milliseconds (`gpuMs: null`, `prices` `gpuUnit`/`gpuToFrame` `value: null`, `fidelity.gpuCalibrated: false`), reports shader and overdraw work in `gpuUnits`, and ranks findings by combined CPU + `gpuUnits` share so GPU findings are not hidden behind smaller CPU savings. `analysis.json` includes `fidelity` and `unmodeled` sections on every preset so callers know which costs are calibrated versus unmodeled and what measurement settles each gap.
 
 ## Cost attribution
 
@@ -83,7 +83,7 @@ Every unit of work in each view is billed back to the instance responsible (`att
 | Environment & post FX | Sky pixels and each enabled full-screen effect pass (`Sky`, `Clouds`, `Atmosphere`, post effects) | The `Lighting` child (or `(shared passes)` if lent via `--lighting-from`) |
 | Legacy effects | Particle draws and fill from `Fire`, `Smoke`, `Sparkles`, and `Explosion` | The effect instance |
 
-`tree.json` rolls costs up through parent models and folders so you can drill down from the top of the hierarchy. Raw counts (draws, triangles, blended pixels) are kept alongside milliseconds so findings can be cross-checked with `ror cost --check`.
+`tree.json` rolls costs up through parent models and folders so you can drill down from the top of the hierarchy. Raw counts (draws, triangles, blended pixels) are kept alongside milliseconds so findings can be checked against Studio's counters with `ror cost --check`.
 
 ## Pricing model
 
@@ -115,11 +115,11 @@ Contains `nodes` sorted by `mean.ms` descending then `id` ascending on calibrate
 
 ### `timeline.json` (`ror-cost-timeline/1`)
 
-Written by multi-frame timeline runs (`--duration SECONDS|auto`, `--start`, `--fps`, `--times`, optional `--camera-track`, optional `--all-emitters-running`). Steps one loaded document through each sampled moment. By default, `Playback.viewer` follows `--camera-track` (or the fixed camera) so emitters out of the camera's view stand still (neither emit nor age, matching Roblox's client rule); pass `--all-emitters-running` for the worst case where every emitter runs regardless of view. Every run records the active rule in `offscreenEmitters`, `fidelity.offscreenEmitters`, and `analysis.txt`.
+Written by multi-frame timeline runs (`--duration SECONDS|auto`, `--start`, `--fps`, `--times`, optional `--camera-track`, optional `--all-emitters-running`). A timeline run steps one loaded document through each sampled moment. By default, `Playback.viewer` follows `--camera-track` (or the fixed camera) so emitters out of the camera's view stand still (neither emit nor age, matching Roblox's client rule); pass `--all-emitters-running` for the worst case where every emitter runs regardless of view. Every run records the active rule in `offscreenEmitters`, `fidelity.offscreenEmitters`, and `analysis.txt`.
 
-`durationSource` records where the end time came from (`actions`, `tweens`, `infinite-tween`, `motion`, `looping-emitters`, `looping-emitters-and-playback`, `fallback-empty` 2 s default, `explicit-duration`, or `explicit-times`). When continuous emitters (`ParticleEmitter` with `Rate > 0`, `Fire`, `Smoke`, `Sparkles`) stay enabled past the playback's last event, `looping` records them (`emittersStillRunning`, `emitterPaths`, `steadyStateAt`, `steadyStateReached`, `fileEnabledStartEmpty`) and splits sampled frames into `climb` (`t < steadyStateAt`) and `steadyState` (`t >= steadyStateAt`). `--duration auto` extends to `steadyStateAt + 1 s` so looping effects capture steady state; in `analysis.txt`, steady-state mean is the headline figure while climb is reported separately (noting file-enabled emitters start empty at `t=0` unless `prewarm > 0`). If an explicit `--duration` or `--times` ends before `steadyStateAt`, `analysis.txt` prints a prominent `WARNING: steady state NOT reached` line and labels the numbers `climb-only`.
+`durationSource` records where the end time came from (`actions`, `tweens`, `infinite-tween`, `motion`, `looping-emitters`, `looping-emitters-and-playback`, `fallback-empty` 2 s default, `explicit-duration`, or `explicit-times`). When continuous emitters (`ParticleEmitter` with `Rate > 0`, `Fire`, `Smoke`, `Sparkles`) stay enabled past the playback's last event, `looping` records them (`emittersStillRunning`, `emitterPaths`, `steadyStateAt`, `steadyStateReached`, `fileEnabledStartEmpty`) and splits sampled frames into `climb` (`t < steadyStateAt`) and `steadyState` (`t >= steadyStateAt`). `--duration auto` extends to `steadyStateAt + 1 s` so the run reaches the looping effects' steady state; in `analysis.txt`, the steady-state mean is the headline figure and climb is reported separately, with a note that file-enabled emitters start empty at `t=0` unless `prewarm > 0`. If an explicit `--duration` or `--times` ends before `steadyStateAt`, `analysis.txt` prints a prominent `WARNING: steady state NOT reached` line and labels the numbers `climb-only`.
 
-Top-level fields: `schema`, `input`, `start`, `duration`, `fps`, `frameCount`, `preset`, `quality`, `technology`, `prices`, `fidelity`, `unmodeled`, `durationSource`, `offscreenEmitters`, optional `looping`, `pixelsCounted`, optional `memory` (only when `--memory` is passed, in the same honest `upper-bound-estimate` format; missing texture IDs print warning lines on stdout and in `analysis.txt` mirroring missing meshes), optional `budget` (`--budget` / `--fail-over-budget` checked against both `worstFrame` and the named steady/climb/overall `mean`, exiting status `2` when `--fail-over-budget` trips), `summary` (`mean`, `peak`, `peakTime`, `peakFrame`, nearest-rank `p50`/`p95`/`p99`, `top1PctMean`, `integral` for `draws`, `triangles`, `particles`, `particleFill`, `blendedViewports`, `gpuUnits`, `cpuMs`, `gpuMs` [`null` on desktop], `ms`), `topInstances` (capped by `--top`), and `frames`. `--times` requires moments in non-decreasing order (out-of-order lists are refused). Timelines also honour `--explain ID` (`explain-<id>.json`, `ror-cost-timeline-explain/1`) and `--compare DIR` (comparing two timeline output directories), and refuse single-frame / multi-view flags (`--edits`/`--look`/`--export`, `--check`/`--profile`, `--items`, `--heat`, `--grid`/`--region`, `--all-emitters`, `--paths`/`--sweep`/`--cameras`/multi-`--views`, `--duration`+`--times`).
+Top-level fields: `schema`, `input`, `start`, `duration`, `fps`, `frameCount`, `preset`, `quality`, `technology`, `prices`, `fidelity`, `unmodeled`, `durationSource`, `offscreenEmitters`, optional `looping`, `pixelsCounted`, optional `memory` (only when `--memory` is passed, in the same `upper-bound-estimate` format; each missing texture ID gets a warning line on stdout and in `analysis.txt`, as missing meshes do), optional `budget` (`--budget` / `--fail-over-budget` checked against both `worstFrame` and the named steady/climb/overall `mean`, exiting status `2` when `--fail-over-budget` trips), `summary` (`mean`, `peak`, `peakTime`, `peakFrame`, nearest-rank `p50`/`p95`/`p99`, `top1PctMean`, `integral` for `draws`, `triangles`, `particles`, `particleFill`, `blendedViewports`, `gpuUnits`, `cpuMs`, `gpuMs` [`null` on desktop], `ms`), `topInstances` (capped by `--top`), and `frames`. `--times` requires moments in non-decreasing order (out-of-order lists are refused). Timelines also honour `--explain ID` (`explain-<id>.json`, `ror-cost-timeline-explain/1`) and `--compare DIR` (comparing two timeline output directories), and refuse single-frame / multi-view flags (`--edits`/`--look`/`--export`, `--check`/`--profile`, `--items`, `--heat`, `--grid`/`--region`, `--all-emitters`, `--paths`/`--sweep`/`--cameras`/multi-`--views`, `--duration`+`--times`).
 
 ### Instance IDs
 
@@ -144,7 +144,7 @@ Each finding includes: `id`, `rank`, `kind`, `title`, `targets` (sample) and `ta
 | `castShadow` | Small shadow casters (< 1 stud across) when sun shadows are active | `CastShadow = false` |
 
 > [!NOTE]
-> `unseen` checks visibility at quality 21 without preset distance culling so you don't delete parts that are hidden on mobile but visible on desktop. Still, make sure your camera set covers all playable areas—and test with `--edits`, because hiding an occluder can reveal geometry behind it and increase draw calls.
+> `unseen` checks visibility at quality 21 without preset distance culling so you don't delete parts that are hidden on mobile but visible on desktop. Still, make sure your camera set covers all playable areas, and test with `--edits`: hiding an occluder can reveal geometry behind it and increase draw calls.
 
 ## Testing edits (`--edits` and `--look`)
 

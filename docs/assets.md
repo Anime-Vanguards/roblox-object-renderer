@@ -24,13 +24,13 @@ When Roblox refuses an asset, `ror` records it as missing with the reason return
 `ror` asks for every asset without a credential first. Only when Roblox answers that the asset needs authentication (401, 403) does it try a credential, in this order, until one gets the asset:
 
 1. An [Open Cloud API key](#open-cloud-api-key), when one is set: it is the narrower credential.
-2. The account: an [account broker](#account-broker)'s token when broker credentials are found, else the `.ROBLOSECURITY` cookie: from the environment or env files, else, only with `ROR_STUDIO_COOKIE=1`, [Roblox Studio's account](#roblox-studios-account).
+2. The account: an [account broker](#account-broker)'s token when broker credentials are found; else the `.ROBLOSECURITY` cookie from the environment or env files; else, only with `ROR_STUDIO_COOKIE=1`, [Roblox Studio's account](#roblox-studios-account).
 
 A refusal is remembered for a day once a credential was tried too; `--refresh` asks again.
 
 ### Open Cloud API key
 
-An [Open Cloud API key](https://create.roblox.com/docs/cloud/auth/api-keys) with the `legacy-asset:manage` scope downloads the assets its owner can access, without a cookie. Lookup order:
+With an [Open Cloud API key](https://create.roblox.com/docs/cloud/auth/api-keys) that has the `legacy-asset:manage` scope, `ror` downloads the assets the key's owner can access, without a cookie. Lookup order:
 
 1. The `ROBLOX_ASSET_DELIVERY_API_KEY` environment variable.
 2. A `ROBLOX_ASSET_DELIVERY_API_KEY=<key>` line in the env files the cookie is read from: the file named by `ROR_COOKIE_ENV`, then a source checkout's `.env`.
@@ -40,7 +40,7 @@ A value that is not a usable header value (whitespace, `;`, `,`, `"`) is skipped
 How the key is used:
 - It is sent only as the `x-api-key` header, only over HTTPS to `https://apis.roblox.com/asset-delivery-api/v1/assetId/{id}` (or `.../version/{n}` for a versioned asset), with the same query `ror` sends assetdelivery for KTX2 transcodes, and only after the request without a credential was refused.
 - Redirects are followed without the header. The asset bytes come from the returned CDN URL without it.
-- That route has no batch endpoint, so prefetching asks the key one asset at a time: a batch without a credential first, then the key for each asset that batch refused, then a batch with the account's credential (if any) for what the key could not get.
+- That route has no batch endpoint, so the prefetch uses the key one asset at a time: a batch without a credential first, then the key for each asset that batch refused, then a batch with the account's credential (if any) for what the key could not get.
 - Roblox documents a limit of 1000 requests a minute per key owner. `ror` paces its requests by the `x-ratelimit-remaining` and `x-ratelimit-reset` response headers, and on `HTTP 429` holds back every request with the key until `Retry-After` (or the window's reset) before retrying, never longer than a minute at a time.
 - Child processes `ror` starts (ffmpeg, Studio, rur, ree) do not inherit `ROBLOX_ASSET_DELIVERY_API_KEY`. `ror`'s own render service does, since it downloads for its callers. rur and ree are still given the env files' paths, as for the cookie.
 
@@ -57,13 +57,13 @@ When `ror` finds broker credentials, it ignores any local cookie. Lookup order:
    ```
    (Extra keys are ignored.)
 
-The broker URL must use `https://`, or `http://` targeting `127.0.0.1` or `localhost` (e.g., an SSH tunnel). Any other URL is rejected as unusable rather than falling back to a cookie.
+The broker URL must use `https://`, or `http://` targeting `127.0.0.1` or `localhost` (e.g., an SSH tunnel). `ror` rejects any other URL as unusable and does not fall back to a cookie.
 
 **Broker protocol:**
 - `ror` only sends requests to the broker after an unauthenticated Roblox request fails.
 - Requests targeting `https://assetdelivery.roblox.com/<path>?<query>` are sent to `<url>/rbx/assetdelivery.roblox.com/<path>?<query>` with `Authorization: Bearer <token>`, preserving the HTTP method, body, and `Content-Type`, and omitting cookies and CSRF tokens (the broker handles Roblox CSRF challenges).
 - `ror` proxies `GET /v1/assetId/{id}[/version/{n}]` (with query parameters) and `POST /v1/assets/batch`. The actual asset bytes are downloaded directly from the returned CDN URL without sending the bearer token.
-- Forward Roblox's HTTP status and response body as-is. If the broker itself rejects a request, include an `X-Broker-Error: <code>` header and a JSON body `{ "error", "message" }`. `ror` surfaces that message (e.g., `account broker: the shared account is signed out (HTTP 503)`) without caching it as a Roblox refusal. `HTTP 429` responses with `Retry-After` are retried after waiting.
+- The broker must forward Roblox's HTTP status and response body as-is. If the broker itself rejects a request, it must include an `X-Broker-Error: <code>` header and a JSON body `{ "error", "message" }`. `ror` surfaces that message (e.g., `account broker: the shared account is signed out (HTTP 503)`) without caching it as a Roblox refusal. `HTTP 429` responses with `Retry-After` are retried after waiting.
 
 ### Roblox Studio's account
 
@@ -76,7 +76,7 @@ With `ROR_STUDIO_COOKIE=1`, `ror` uses the account signed in to Roblox Studio on
 
 From there it is handled like any other cookie: sent only to `https://assetdelivery.roblox.com`, never printed, logged, cached or written anywhere. `ror` reports where the account came from (`studio (Windows Credential Manager)`) and the source's status (`off (set ROR_STUDIO_COOKIE=1)`, `not found`, `found (<store>)`, `unreadable: <reason>`), never the value.
 
-Child processes keep `ROR_STUDIO_COOKIE` itself, which holds no credential, so `ror`'s render service and rur read the account themselves; the cookie never leaves the process that read it. A render service that is already running keeps the setting it was started with.
+Child processes still get `ROR_STUDIO_COOKIE` itself, which is only a setting and not a credential, so `ror`'s render service and rur read the account themselves; the cookie never leaves the process that read it. A render service that is already running keeps the setting it was started with.
 
 The cookie is your own account, with all its access: turn this on only on a machine you alone use, and prefer an [Open Cloud API key](#open-cloud-api-key) where one is enough.
 
@@ -84,15 +84,15 @@ The cookie is your own account, with all its access: turn this on only on a mach
 
 - **KTX2 transcodes:** Image assets and `SurfaceAppearance` texture packs use Roblox's KTX2 transcodes (BC1/BC3 with Roblox-generated mipmaps) to match Studio, falling back to the uploaded image if no transcode exists. Set `ROR_TRANSCODES=0` to force raw uploaded images, or `ROR_TRANSCODES=phone` to draw the transcodes phones draw (ETC2, decoded on the CPU) instead of the desktop ones. `ror` asks for the transcode version today's Roblox clients ask for (8) and, where Roblox has no version-8 transcode yet, uses the older one (7rdo) as a client does; set `ROR_TRANSCODE_VERSION=7rdo` to draw the older ones (what Roblox Studio 0.741 drew).
 - **Transcodes still being made:** Roblox makes a transcode the first time anyone asks for it: half of those measured were ready within 10 seconds, nine in ten within 25. `ror` waits up to 30 seconds for one (the prefetch asks for all of a scene's together, so a scene waits 30 seconds at most). If it is still not ready, or not cached when running `--offline`, `ror` draws the uploaded image in its place and lists it under `missing` (for example `rbxassetid://N: Roblox is still making its texture transcode (HTTP 406); drew the uploaded image instead`). The upload is never kept in the texture cache in place of the transcode, so the transcode is drawn once it exists (Roblox is asked again after ten minutes, or longer for one that has been in the making longer). A `SurfaceAppearance` whose texture pack layers did not load draws its individual maps and is listed the same way.
-- **Full-size uploads:** A `MaterialVariant`'s maps that no texture pack lists are downloaded at their full size (assetdelivery's `Original` representation, up to 4096 x 4096; the default download of an image is at most 1024 x 1024), as Roblox clients make their pack from them ([materials.md](materials.md)). An image uploaded at 1024 x 1024 or less has none apart from its download, which is then used. A full-size upload not to be had now (offline and not cached, or refused) is replaced by the download and listed under `missing`, and never kept in the texture cache in its place.
-- **Mesh levels of detail:** A mesh is downloaded in the form Roblox clients draw it: the level-of-detail representation Roblox makes of it, which holds the mesh at full detail and, for a mesh uploaded without levels or with older ones, the levels Roblox generated (`--lod` draws those levels). Where it cannot be had, the uploaded file is used, at full detail the same mesh. Set `ROR_MESH_LODS=0` to use the uploaded files only.
-- **Mipmaps of image files:** A colour image `ror` has no transcode for (a local content or `file://` image, or an upload without a transcode) gets the mip chain a Roblox client builds for an image file it loads: averaged on the stored values, the colour under transparent texels included as it is, pairs rounded half up, and a side of odd length halved by a two-tap filter (`ror_image::generate_mips_client`). Minified, such textures keep the client's light: thin lines on transparent texels are within a few percent of it at 1 to 16 texels a pixel.
-- **Prepared GPU textures:** Decoded GPU-ready textures are cached in `<state dir>/textures/<code>` (4 GB LRU budget by default; override with `ROR_TEXTURE_FILES_MB`) so uploads require a single read and copy per mip level. `<code>` is a hash of the texture-decoding code and locked dependencies (`render/texels.rs`, transcode joining, `ror-image`), so incompatible builds never share bad cache files while unrelated rebuilds keep the cache intact.
-- **Mip residency:** Material maps stream only from the finest mip level sampled by the current camera views, leaving visual output unchanged (for example, viewing a large place from a distance reads ~100 MB instead of 1.46 GB). Set `ROR_RESIDENCY=off` to load full mip chains. For static-camera videos, feedback is gathered once for visible parts and remaining parts load in full.
+- **Full-size uploads:** A `MaterialVariant`'s maps that no texture pack lists are downloaded at their full size (assetdelivery's `Original` representation, up to 4096 x 4096; the default download of an image is at most 1024 x 1024), as Roblox clients make their pack from them ([materials.md](materials.md)). An image uploaded at 1024 x 1024 or less has no full-size upload apart from its download, which is then used. A full-size upload that cannot be had (offline and not cached, or refused) is replaced by the download and listed under `missing`, and never kept in the texture cache in its place.
+- **Mesh levels of detail:** A mesh is downloaded in the form Roblox clients draw it: the level-of-detail representation Roblox makes of it, which holds the mesh at full detail and, for a mesh uploaded without levels or with older ones, the levels Roblox generated (`--lod` draws those levels). Where that representation cannot be had, `ror` uses the uploaded file, which at full detail is the same mesh. Set `ROR_MESH_LODS=0` to use the uploaded files only.
+- **Mipmaps of image files:** A colour image `ror` has no transcode for (a local content or `file://` image, or an upload without a transcode) gets the mip chain a Roblox client builds for an image file it loads: averaged on the stored values, the colour under transparent texels included as it is, pairs rounded half up, and a side of odd length halved by a two-tap filter (`ror_image::generate_mips_client`). Minified, such textures stay as bright as the client draws them: thin lines on transparent texels are within a few percent of the client's brightness at 1 to 16 texels a pixel.
+- **Prepared GPU textures:** Decoded GPU-ready textures are cached in `<state dir>/textures/<code>` (4 GB LRU budget by default; override with `ROR_TEXTURE_FILES_MB`) so uploads require a single read and copy per mip level. `<code>` is a hash of the texture-decoding code and locked dependencies (`render/texels.rs`, transcode joining, `ror-image`), so builds whose texture code differs never share cache files, and a rebuild that leaves that code alone keeps the cache.
+- **Mip residency:** Material maps stream only from the finest mip level that the current camera views sample, and the visual output is unchanged. Viewing a large place from a distance, for example, reads ~100 MB instead of 1.46 GB. Set `ROR_RESIDENCY=off` to load full mip chains. For static-camera videos, feedback is gathered once for visible parts and remaining parts load in full.
 
 ## Disk use and shared storage
 
-Renders, Studio captures, and downloaded assets can accumulate tens of gigabytes. Several mechanisms keep disk usage under control:
+Renders, Studio captures, and downloaded assets can accumulate tens of gigabytes. The sections below cover what `ror` does to keep disk use down.
 
 ### Shared content store
 
@@ -100,14 +100,14 @@ By default, checkouts, builds, and state directories on the same machine share d
 
 - When a state directory needs a file, it hard-links it from the store (validating asset metadata/size or texture/GUI headers) or from another state directory registered in `state-dirs.txt`. New downloads and prepared files are published back to the store via atomic rename.
 - Eviction is LRU with a default limit of 4096 MB (`ROR_STORE_MB`), checked at most once per hour.
-- Sharing cuts cold startup dramatically (for example, a fresh clone's first 4K map clip drops from 49–89 s to 4.4–4.8 s).
+- Sharing cuts cold startup: a fresh clone's first 4K map clip, for example, drops from 49–89 s to 4.4–4.8 s.
 - To link downloads from another tool's cache directory without moving them into the store, set `ROR_SHARED_STATE_DIRS=<dir>;<dir>`.
 
 ### Output and capture deduplication
 
 - **Calibration images:** Calibration runs only write `studio.png` and `ror.png` by default. `diff.png` and `side-by-side.png` are generated only when `ROR_DIFF_IMAGES=1` (always enabled for `ror compare`), or on demand with `python tools/analysis/side_by_side.py <experiment or dir>`.
-- **Keeping snapshots:** `python tools/keep.py <tag> [filter]` saves `ror.png` and `background.png` as `<tag>.png` / `<tag>-background.png` using hard links, costing zero extra disk space until overwritten.
-- **Unchanged writes:** Rewriting a file with identical bytes updates its timestamp without rewriting disk blocks, preserving hard links. Fast PNG outputs use adaptive row filtering (23–37% smaller than the Up filter for ~1 ms extra per image).
+- **Keeping snapshots:** `python tools/keep.py <tag> [filter]` saves `ror.png` and `background.png` as hard links named `<tag>.png` / `<tag>-background.png`, which take zero extra disk space until overwritten.
+- **Unchanged writes:** Rewriting a file with identical bytes updates its timestamp without rewriting disk blocks, so its hard links stay intact. Fast PNG outputs use adaptive row filtering (23–37% smaller than the Up filter for ~1 ms extra per image).
 - **Cleanup (`ror clean`):** Deduplicates identical files within each category (`out/` PNGs, downloaded assets including shared state dirs, Studio captures, and decoded material packs; never linking captures against `out/`). Flags:
   - `--dry-run`: report savings without changing files.
   - `--older-than <days>`: delete `diff.png` and `side-by-side.png` under `out/` older than `<days>`.

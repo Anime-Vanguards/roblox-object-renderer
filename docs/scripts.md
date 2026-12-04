@@ -1,6 +1,6 @@
 # Running Luau scripts as input
 
-Both `ror render` and `ror video` accept a `.luau` script directly. `ror` executes the script in [roblox-engine-emulator](https://github.com/Anime-Vanguards/roblox-engine-emulator) (`ree`) and renders whatever it places in `Workspace`, letting you iterate on procedural models or scripted effects offline before bringing the same script into Studio.
+Both `ror render` and `ror video` accept a `.luau` script directly. `ror` executes the script in [roblox-engine-emulator](https://github.com/Anime-Vanguards/roblox-engine-emulator) (`ree`) and renders whatever it places in `Workspace`. You can iterate on procedural models or scripted effects offline this way before bringing the same script into Studio.
 
 Implementation: `crates/ror/src/script.rs`.
 
@@ -32,11 +32,11 @@ ror video Build.luau --duration 2
 
 - **Harness format:** Write a `ModuleScript` returning `function(Context)` (or `{ Run = function(Context) ... end }`). `Context` receives the JSON fields passed via `--context`. The script may yield (`task.wait`, etc.).
 - **Simulation scope:** Scripts run in play mode at 60 FPS with `TweenService`, `task`, `RunService` events, `:Emit()`, and `AnimationTrack`s active. Physics simulation, server scripts, and CSG (`UnionAsync`) are not emulated (see `ree`'s [What is not simulated](https://github.com/Anime-Vanguards/roblox-engine-emulator/blob/main/docs/cli.md#what-is-not-simulated)).
-- **Timeline capture:** `ror render` records up to `--time` (default `0`, capturing what the script builds synchronously) and renders that timestamp. `ror video` records through the clip duration. The generated recording serves as the playback—passing `--playback` is rejected, while CLI overrides like `--emit`, `--set`, and `--tween` layer on top ([playback.md](playback.md)). A script's clip plays the sounds its run recorded ([video.md](video.md#sound)).
+- **Timeline capture:** `ror render` records up to `--time` (default `0`, which captures what the script builds synchronously) and renders that timestamp. `ror video` records through the clip duration. The generated recording is the playback. Passing `--playback` is rejected, while CLI overrides like `--emit`, `--set`, and `--tween` layer on top ([playback.md](playback.md)). A script's clip plays the sounds its run recorded ([video.md](video.md#sound)).
 - **`EditableMesh` and `EditableImage`:** `ree` records a `MeshPart` bound to an `EditableMesh` as a snapshot of the mesh (a `file://` FileMesh under its state dir's `editable-meshes`) and an `EditableImage` as a PNG under `editable-images`. `ror` draws such a `MeshPart` without any shadow, as Roblox does. A part made from the mesh's `CreateDataModelContentAsync` copy casts shadows in Roblox: `ree` (after v0.15.0) records its snapshot under `mesh-copies` instead, and `ror` draws it with them.
-- **Mounting dependencies (`--mount`):** Pass `--mount Service/Name=<dir|file>` (repeatable) to mount Luau directories or model files for `require`, matching `ree --mount`. Script runs always start in a clean world without mounting unrelated default projects or Studio snapshots. `--offline` is forwarded to `ree`.
+- **Mounting dependencies (`--mount`):** Pass `--mount Service/Name=<dir|file>` (repeatable) to mount Luau directories or model files for `require`, as `ree --mount` does. Script runs always start in a clean world without mounting unrelated default projects or Studio snapshots. `--offline` is forwarded to `ree`.
 - **Outputs:** Standard render/video outputs go to `--out` (default `<state dir>/out/<script>`, or `<script>-video` for video), along with the raw recording (`scene.rbxm`, `playback.json`, `events.json`, and `script.json`) under `<out>/record/`. The CLI summary includes a `script` block with status, frame count, instance count, and errors (also printed as `ror: script error: ...`). A script that errors is still drawn, with status `error`, although `ree record` exits `1` for it. If the script leaves `Workspace` empty, `ror` fails with an error explaining why.
 
 ## Locating `ree`
 
-`ror` looks for a release build (`cargo build --release`) of `ree` in `ROR_REE`, falling back to `../roblox-engine-emulator` alongside the `ror` checkout.
+`ror` looks for a release build (`cargo build --release`) of `ree` in `ROR_REE`, else in `../roblox-engine-emulator` beside the `ror` checkout.
