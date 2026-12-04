@@ -7,6 +7,13 @@ Output targets Roblox Studio at maximum graphics quality (quality level 21, `Fut
 > [!NOTE]
 > Nearly all of the code in this repository was written by Anthropic's Claude under maintainer direction. The output is measured against Roblox Studio captures and backed by automated tests, but Claude wrote almost all of the implementation.
 
+<a href="https://anime-vanguards.github.io/roblox-object-renderer/">
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="https://anime-vanguards.github.io/roblox-object-renderer/summary-dark.svg">
+<img src="https://anime-vanguards.github.io/roblox-object-renderer/summary.svg" width="640" alt="ror's share of CI checks that match Roblox, per category">
+</picture>
+</a>
+
 [![A unit's attack effect playing in a match map, rendered by ror](docs/media/effect-in-a-map.webp)](docs/media/effect-in-a-map.mp4)
 
 An attack effect running inside a match map, rendered frame by frame with no Studio open. The game's own Luau ran inside [ree](https://github.com/Anime-Vanguards/roblox-engine-emulator) to record the scene and timeline, and `ror` rendered the particles, beams, trails, and lighting. [Full-size MP4](docs/media/effect-in-a-map.mp4) (1920x1080, 3 s, looping).
