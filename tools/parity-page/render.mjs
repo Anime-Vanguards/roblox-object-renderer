@@ -41,8 +41,9 @@ export function validate(data) {
 			else if (g.failing.length > g.total - g.match) problems.push(`${where}, group ${g.name}: more failing cases listed than counted`);
 			else for (const f of g.failing) {
 				if (!f || typeof f.name !== 'string') { problems.push(`${where}, group ${g.name}: a failing case has no name`); continue; }
-				// (a case made of several results may give their counts, and then it is drawn as a small bar)
+				// (a case made of several results or frames may give their counts, and then it is drawn as a small bar)
 				if ((f.total !== undefined || f.match !== undefined) && !(isCount(f.total) && isCount(f.match) && f.match < f.total)) problems.push(`${where}, group ${g.name}: case ${f.name} has bad counts ${f.match} / ${f.total}`);
+				if (f.unit !== undefined && (typeof f.unit !== 'string' || !/^[a-z ]+$/.test(f.unit))) problems.push(`${where}, group ${g.name}: case ${f.name} has a bad unit`);
 			}
 		}
 	}
@@ -98,7 +99,7 @@ function caseLink(data, failing) {
 function caseItem(data, f) {
 	const name = `<span class="case">${caseLink(data, f)}</span>`;
 	if (Number.isInteger(f.total)) {
-		const says = `${count(f.match)} of ${count(f.total)} results match`;
+		const says = `${count(f.match)} of ${count(f.total)} ${f.unit ?? 'results'} match`;
 		return `<li title="${esc(says)}">${name}${meter(f.match, f.total)}<span class="share">${percent(f.match, f.total)}</span></li>`;
 	}
 	return `<li class="noted">${name}${f.note ? `<span class="note">${esc(f.note)}</span>` : ''}</li>`;

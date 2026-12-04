@@ -83,11 +83,11 @@ summary.row:focus-visible { outline: 2px solid var(--fill); outline-offset: 2px;
 .groups details[open] > summary.row .name { font-weight: 700; }
 .cases { font-size: 14px; padding: 4px 12px 12px calc(12px + 1.25em); columns: 2 18rem; column-gap: 32px; }
 /* A failing case is its name, then a small bar and its share (or a short note), lined up down each column. */
-.cases li { break-inside: avoid; display: grid; grid-template-columns: 1fr 4.5rem 4.5ch; align-items: center; gap: 12px; padding: 2px 0; }
+.cases li { break-inside: avoid; display: grid; grid-template-columns: minmax(12ch, 1fr) 4.5rem 4.5ch; align-items: center; gap: 12px; padding: 2px 0; }
 .cases .case { overflow-wrap: anywhere; }
 .cases .bar { height: 6px; }
 .cases .share { text-align: right; font-variant-numeric: tabular-nums; }
-.cases li.noted { grid-template-columns: 1fr auto; }
+.cases li.noted { grid-template-columns: minmax(12ch, 1fr) minmax(0, max-content); }
 .cases .note { text-align: right; overflow-wrap: anywhere; }
 .cases a { text-decoration: none; }
 .cases a:hover { text-decoration: underline; }

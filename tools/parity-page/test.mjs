@@ -104,16 +104,21 @@ test('a failing case with counts is a small bar and its share, and one without s
 	data.categories[0].groups[1].failing = [
 		{ name: 'clips', path: 'p/clips.luau', match: 219, total: 236 },
 		{ name: 'lifetime', path: 'p/lifetime.luau', note: 'diverged' },
+		{ name: 'chain', path: 'p/chain.luau', match: 7, total: 142, unit: 'frames' },
 	];
 	const html = renderEngine(ENGINES[0], data, null);
 	assert.match(html, /<li title="219 of 236 results match"><span class="case"><a [^>]+>clips<\/a><\/span><span class="bar warning" aria-hidden="true"><span style="width:92\.80%"><\/span><\/span><span class="share">92\.7%<\/span><\/li>/);
 	assert.match(html, /<li class="noted"><span class="case"><a [^>]+>lifetime<\/a><\/span><span class="note">diverged<\/span><\/li>/);
 	assert.doesNotMatch(html, /results differ/);
+	assert.match(html, /<li title="7 of 142 frames match"><span class="case"><a [^>]+>chain<\/a><\/span><span class="bar critical"/);
 	for (const bad of [{ match: 5, total: 5 }, { match: 1 }, { match: -1, total: 3 }]) {
 		const broken = sample();
 		broken.categories[0].groups[1].failing = [{ name: 'x', ...bad }];
 		assert.match(validate(broken).join('\n'), /case x has bad counts/);
 	}
+	const unit = sample();
+	unit.categories[0].groups[1].failing = [{ name: 'x', match: 1, total: 3, unit: '<b>' }];
+	assert.match(validate(unit).join('\n'), /case x has a bad unit/);
 });
 
 test('the page has no release history', () => {
