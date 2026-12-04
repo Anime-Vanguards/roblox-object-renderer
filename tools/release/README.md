@@ -64,18 +64,18 @@ the source is.
 
 A subject that went out wrong stays in the public history, which is never rewritten.
 `notes-corrections.json` maps the full SHA of such a commit to the subject to print instead,
-`{ "<sha>": "<subject>" }`, for these notes and the canary's. It is read as JSON data, never run; an
-entry that is not a full SHA and one line of text fails the notes, and a SHA outside the listed range
-is ignored.
+`{ "<sha>": "<subject>" }`, for these notes and the canary's. It is read as JSON data, never run. An
+entry whose key is not a full SHA, or whose subject is not one line of text, makes the notes fail,
+and a SHA outside the listed range is ignored.
 
 ## dry-run.mjs
 
-It lists the runs of the release workflow at one commit of main and takes the newest that a push, a
-manual start or the nightly schedule started, that passed every job but the tag-only ones and still
-has every zip. A version tag publishes that run's zips instead of building them again, and builds them
-itself when there is none. The canary tag passes `--required`: it only ever publishes such a run's
-zips, so without one, or when the API cannot be read, it fails. It prints `run-id=` and `run-date=`
-(when that run started) for `$GITHUB_OUTPUT`.
+It lists the runs of the release workflow at one commit of main and takes the newest run that meets
+three conditions: a push, a manual start or the nightly schedule started it; it passed every job but
+the tag-only ones; and it still has every zip. A version tag publishes that run's zips instead of
+building them again, and builds them itself when there is none. The canary tag passes `--required`:
+it only ever publishes such a run's zips, so without one, or when the API cannot be read, it fails.
+It prints `run-id=` and `run-date=` (when that run started) for `$GITHUB_OUTPUT`.
 
 ## nightly.mjs
 
@@ -84,7 +84,7 @@ first-parent history with a run that `dry-run.mjs` would take, and builds nothin
 the head or when no path that ships changed since it (`git diff --name-only`, a renamed file counted
 under both names). Otherwise, or with no such commit among the newest passing runs, it builds. A
 nightly run that builds nothing uploads nothing, and its summary names the run that built that
-commit; one that builds names the changed paths that ship. Any failure to decide builds, with a
+commit; one that builds names the changed paths that ship. If it fails to decide, it builds, with a
 warning.
 
 A path ships unless it is under `.github/`, a dot-file or in a dot-folder, Markdown, or under `docs/`,
@@ -95,13 +95,13 @@ when a release is due. It prints `build=` and `reason=` for `$GITHUB_OUTPUT`.
 
 ## canary.mjs
 
-The canary tag, moved by the export to the newest commit of main with a passing run, publishes that
-run's zips as a prerelease named canary. Its notes give the commit, when the run built the zips, a link
-to the run, and the commits since the newest version tag the commit contains, with a compare link; the
-canary tag itself never counts as a release. The workflow names the zips `ror-canary-<os>-<arch>.zip`,
-writes `SHA256SUMS` and replaces the assets under those names, so links to them never change, then
-deletes the assets the build no longer has. The prerelease is never marked latest, and nothing that
-reads release tags (`version.mjs --tag`, `notes.mjs`) takes it for one.
+The export moves the canary tag to the newest commit of main with a passing run, and the tag publishes
+that run's zips as a prerelease named canary. Its notes give the commit, when the run built the zips, a
+link to the run, and the commits since the newest version tag that the commit contains, with a compare
+link; the canary tag itself never counts as a release. The workflow names the zips
+`ror-canary-<os>-<arch>.zip`, writes `SHA256SUMS` and replaces the assets under those names, so links
+to them never change, then deletes the assets the build no longer has. The prerelease is never marked
+latest, and nothing that reads release tags (`version.mjs --tag`, `notes.mjs`) takes it for one.
 
 ## smoke.mjs
 
@@ -119,8 +119,8 @@ defaults to `GITHUB_WORKSPACE`, else this checkout. In the redirected home, only
 named Mesa, NVIDIA, AMD and Direct3D cache folders are allowed. Driver cache files are never opened
 for hashing, and the real user folders are never scanned.
 
-It needs a GPU or a software adapter; the workflow installs Mesa on Linux, from the packages an
-earlier run on main downloaded where apt finds them still current, else from Ubuntu's mirror.
+It needs a GPU or a software adapter; the workflow installs Mesa on Linux, from the packages that an
+earlier run on main downloaded, where apt finds them still current, or else from Ubuntu's mirror.
 
 ## Tests
 

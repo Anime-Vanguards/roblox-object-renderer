@@ -22,7 +22,7 @@ cargo run --release --bin fixtures -- <out dir>        # small archives for othe
 - `roundtrip <min bytes> <file>...` wraps each binary `.rbxl` or `.rbxm` twice, once moving out text
   and bytes of at least that size and once moving out every string value, flattens both, and
   compares everything a DOM parser reads before and after by one hash. The draft reader must agree
-  on the first archive; it types its properties and refuses the second by design.
+  on the first archive; it types its properties and rejects the second by design.
 - `fixtures <out dir>` writes the archives another reader's tests can embed, with the plain files
   they hold.
 

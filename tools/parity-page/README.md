@@ -53,7 +53,7 @@ browsers do not load module scripts from `file://`. The numbers are in the HTML 
 ```
 
 A category's bar is the sum of its groups. `failing` may list fewer cases than `total - match`; the page says how
-many it leaves out. `path` and `line` link a case to its source at `commit`. `build.mjs` refuses data that does not
+many it leaves out. `path` and `line` link a case to its source at `commit`. `build.mjs` rejects data that does not
 validate (`validate()` in `render.mjs`).
 
 `history.json` keeps one point per version: the first measurement made while main carried it, which is normally the
