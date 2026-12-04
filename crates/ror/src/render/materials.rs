@@ -10,6 +10,9 @@ pub const SHADING_GLASS: u32 = 2;
 pub const SHADING_FORCEFIELD: u32 = 3;
 /// A Hinge's or Motor's pin and disc (`Renderer::push_joints`): their own light (shaders/mesh.wgsl).
 pub const SHADING_JOINT: u32 = 5;
+/// A constraint's pieces (`scene::constraints::is_piece`): a part's light without its specular, and none of the
+/// ambient occlusion (shaders/mesh.wgsl).
+pub const SHADING_ADORN: u32 = 6;
 
 /// `Enum.Material` values.
 pub const PLASTIC: u32 = 256;

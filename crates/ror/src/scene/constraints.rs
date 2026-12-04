@@ -1,5 +1,6 @@
 //! What a Roblox client draws of a Visible constraint, as parts made in code: pieces on its attachments, or
-//! a rod, rope or spring between them, in its Color, shaded as SmoothPlastic and casting no shadow
+//! a rod, rope or spring between them, in its Color, lit as a part is without its specular ([`is_piece`]) and casting
+//! no shadow
 //! (telephoto captures of every class on a 0.747 client, the same in Studio 0.749's edit view;
 //! notes/render.md "Constraints"). A disabled constraint, one without both attachments, and the classes
 //! a client draws nothing of (Universal, TorsionSpring, SlidingBall, Plane, NoCollision and the movers)
@@ -24,14 +25,20 @@ const BEND_BALL: f32 = 0.1;
 const RIGID_BALL: f32 = 0.2;
 const RIGID_ROD: f32 = 0.1;
 
+/// The classes a client draws pieces of
+const DRAWN: [&str; 8] = ["RopeConstraint", "RodConstraint", "SpringConstraint", "HingeConstraint", "BallSocketConstraint", "PrismaticConstraint", "CylindricalConstraint", "RigidConstraint"];
+
+/// Whether `part` is a constraint's piece ([`parts`]: its class the constraint's). A client lights them as
+/// SmoothPlastic without its specular, and they neither cast nor take ambient occlusion
+/// (render::Renderer::prepare_part, mesh.wgsl SHADING_ADORN).
+pub(crate) fn is_piece(part: &Part) -> bool {
+	DRAWN.contains(&part.class.as_str())
+}
+
 /// The pieces a client draws of the constraint `instance` (none when it draws none).
 pub(super) fn parts(document: &Document, referent: Ref, instance: &Instance) -> Vec<Part> {
 	let class = instance.class.as_str();
-	let drawn = matches!(
-		class,
-		"RopeConstraint" | "RodConstraint" | "SpringConstraint" | "HingeConstraint" | "BallSocketConstraint" | "PrismaticConstraint" | "CylindricalConstraint" | "RigidConstraint"
-	);
-	if !drawn || !props::bool(instance, "Visible", false) || !props::bool(instance, "Enabled", true) {
+	if !DRAWN.contains(&class) || !props::bool(instance, "Visible", false) || !props::bool(instance, "Enabled", true) {
 		return Vec::new();
 	}
 	let attachment = |name: &str| props::reference(instance, name).and_then(|target| Some((target, super::beams::world_cframe(document, target)?)));
@@ -217,17 +224,27 @@ impl Pieces<'_> {
 		self.piece(Affine3A::from_rotation_translation(turn, (a + b) * 0.5), Vec3::new((b - a).length(), diameter, diameter), Geometry::Cylinder);
 	}
 
-	/// A tube through `points`: a rod between each two, its ends flat, a ball where it bends sharply.
+	/// A tube through `points`: a rod between each two, its ends flat, a ball where it bends sharply. Where it bends
+	/// gently each rod reaches past the bend by r tan(turn / 2), so the two rods' outer edges meet on the bend's
+	/// outside (flush, they left a hairline wedge there that showed the wall through a thick rope; inside the bend
+	/// the longer end stays within its neighbour).
 	fn tube(&mut self, points: &[Vec3], diameter: f32) {
-		for pair in points.windows(2) {
-			self.rod(pair[0], pair[1], diameter);
-		}
-		for three in points.windows(3) {
-			let (Some(into), Some(out)) = ((three[1] - three[0]).try_normalize(), (three[2] - three[1]).try_normalize()) else {
+		let turn = |i: usize| {
+			let into = i.checked_sub(1).and_then(|before| (points[i] - points[before]).try_normalize());
+			let out = points.get(i + 1).and_then(|after| (*after - points[i]).try_normalize());
+			into.zip(out).map_or(0.0, |(into, out)| into.dot(out).clamp(-1.0, 1.0).acos())
+		};
+		let reach = |i: usize| 0.5 * diameter * (0.5 * turn(i).min(BEND_BALL)).tan();
+		for i in 1..points.len() {
+			let (a, b) = (points[i - 1], points[i]);
+			let Some(along) = (b - a).try_normalize() else {
 				continue;
 			};
-			if into.angle_between(out) > BEND_BALL {
-				self.ball(three[1], diameter);
+			self.rod(a - along * reach(i - 1), b + along * reach(i), diameter);
+		}
+		for i in 1..points.len().saturating_sub(1) {
+			if turn(i) > BEND_BALL {
+				self.ball(points[i], diameter);
 			}
 		}
 	}
@@ -245,6 +262,27 @@ mod tests {
 
 	fn close(a: Vec3, b: Vec3) -> bool {
 		(a - b).length() < 2e-3
+	}
+
+	/// Over a gentle bend two rods' end faces meet at the bend's outside (a thick rope showed the wall through
+	/// a hairline wedge there when they ended flush at the bend)
+	#[test]
+	fn a_tube_has_no_gap_outside_a_gentle_bend() {
+		let turn = 0.08f32;
+		let points = [Vec3::new(-1.0, 0.0, 0.0), Vec3::ZERO, Vec3::new(turn.cos(), -turn.sin(), 0.0)];
+		let path = String::new();
+		let mut pieces = super::Pieces { path: &path, class: "RopeConstraint", color: Vec3::ONE, parts: Vec::new() };
+		pieces.tube(&points, 0.3);
+		assert_eq!(pieces.parts.len(), 2, "no ball at a turn under BEND_BALL");
+		// the outer edge (+Y, the bend turns down) of the first rod's far face and of the second's near face
+		let edge = |part: &crate::scene::Part, end: f32| part.cframe.transform_point3(Vec3::new(end * 0.5 * part.size.x, 0.5 * part.size.y, 0.0));
+		let (first, second) = (&pieces.parts[0], &pieces.parts[1]);
+		let (a, b) = (edge(first, 1.0), edge(second, -1.0));
+		assert!((a - b).length() < 1e-5, "{a} {b}");
+		// and the inner edge of each longer end stays inside the other rod
+		let inner = first.cframe.transform_point3(Vec3::new(0.5 * first.size.x, -0.5 * first.size.y, 0.0));
+		let axis = Vec3::new(turn.cos(), -turn.sin(), 0.0);
+		assert!(inner.cross(axis).length() < 0.15, "{inner}");
 	}
 
 	/// constraint-visuals ms-rope: 3 apart, Length 5: sags 1.811 at its middle (the catenary's 1.813)

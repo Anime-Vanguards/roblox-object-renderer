@@ -5320,6 +5320,9 @@ impl Renderer {
 			let local_mesh = mesh_uri.is_some_and(names_local_file);
 			// a MeshPart without a mesh draws its box darker (MESHLESS_BOX_ALBEDO)
 			let box_albedo = if part.class == "MeshPart" && matches!(part.geometry, Geometry::Block) { MESHLESS_BOX_ALBEDO } else { 1.0 };
+			// a constraint's piece is lit as a part is without its specular (SHADING_ADORN) and leaves the occlusion out
+			// (constraint-visuals in a 0.747 client: the wall behind the pieces stays as bright beside them as away from them)
+			let adornment = crate::scene::constraints::is_piece(part);
 			let (mesh, local, is_mesh) = match mesh {
 				Ok((mesh, skin_stable)) => {
 					stable &= skin_stable;
@@ -5644,7 +5647,7 @@ impl Renderer {
 				color: [base.x, base.y, base.z, opacity],
 				params: [params.roughness, params.metalness, reflectance, emissive],
 				size: [drawn_size.x, drawn_size.y, drawn_size.z, studs_per_tile],
-				flags: [params.shading, flags, surfaces, uv_mode],
+				flags: [if adornment { materials::SHADING_ADORN } else { params.shading }, flags, surfaces, uv_mode],
 				// parts: the material texture offset in tiles and the Organic noise's (decals use these for
 				// their tiling)
 				tiling: [offset[0], offset[1], noise_offset[0], noise_offset[1]],
@@ -5729,7 +5732,7 @@ impl Renderer {
 				glass: params.shading == materials::SHADING_GLASS && opacity < 1.0 && !part.shadow_only,
 				decal_order: (0, 0, 0),
 				highlight_only: highlight_only || part.shadow_only,
-				occludes: true,
+				occludes: !adornment,
 			});
 			if !highlight_only && !part.shadow_only {
 				self.push_joints(part, instances, draws, missing);

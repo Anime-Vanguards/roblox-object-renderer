@@ -221,6 +221,8 @@ struct Surface {
 	sky_share: f32,
 	// how much of the albedo light that asks no half vector keeps (the lights' voxels, faces turned from the sun)
 	diffuse_weight: vec3<f32>,
+	// 1, or 0 where the lights give no specular (SHADING_ADORN)
+	glossy: f32,
 }
 
 // Image-based lighting (notes/render.md "Sky", "Metals"; ibl-spheres, ibl-scale): the sky specular is
@@ -516,7 +518,7 @@ fn direct_light(surface: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, radi
 		return lit;
 	}
 	let lobe = direct_lobe(max(dot(n, h), 0.0), v_dot_h, surface.roughness) * n_dot_l;
-	lit.light = (diffuse + lobe * f) * radiance;
+	lit.light = (diffuse + lobe * f * surface.glossy) * radiance;
 	if (bare) {
 		let bare_f0 = surface.f0 * (1.0 - surface.metalness);
 		lit.glint = (lobe * (bare_f0 + (1.0 - bare_f0) * rise)) * radiance;
@@ -964,7 +966,12 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	// fade, for the sun's and the sky's specular and for its diffuse (ibl-scale at 150 studs, where the
 	// fade leaves 0.88: a white metal's sky specular grows as s (0.04 + 0.96 · 0.88 s), metals keep 12 %
 	// of their diffuse at s = 1; ibl-fade: none at 10 studs, 45 % at 700)
-	let specular_scale = frame.environment.y;
+	// a constraint's pieces (SHADING_ADORN) show none of the sky's specular nor the lights' (constraint-visuals in a 0.747
+	// client: Really red pieces read 216, 2, 2 where SmoothPlastic's specular gave ror's 217, 16, 20 before the sky), and
+	// take no occlusion
+	let adorn = shading == SHADING_ADORN;
+	let specular_scale = select(frame.environment.y, 0.0, adorn);
+	surface.glossy = select(1.0, 0.0, adorn);
 	let fade = specular_fade(input.world_position);
 	var map_metalness = surface.metalness;
 	// below the high-quality shading metals are drawn as any surface, their colour maps alone (each lower shading's
@@ -1104,7 +1111,7 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	// Transparency 0 but takes none itself (ao-sees: a bar half a stud in front of a Glass tile leaves
 	// it at 1.01 of its unoccluded light where ror's halo dimmed it to 0.76)
 	var occlusion = 1.0;
-	if (occluded && shading != SHADING_GLASS) {
+	if (occluded && shading != SHADING_GLASS && !adorn) {
 		// its square: the client's surfaces show the square of its occlusion (flat light at 8 to 145 studs,
 		// 0.2 % off where it darkens by a third)
 		occlusion = textureSampleLevel(ambient_occlusion, linear_sampler, input.clip.xy * frame.viewport.zw, 0.0).r;
