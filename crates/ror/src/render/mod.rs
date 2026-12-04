@@ -5745,7 +5745,9 @@ impl Renderer {
 	/// geo1: blocks of 1 to 16 studs, a 0.2-stud plate the pin shows under, Balls, Cylinders and
 	/// wedges at their box's faces, every material, a part at Transparency 0.5; nothing at 1).
 	fn push_joints(&self, part: &Part, instances: &mut Vec<InstanceData>, draws: &mut Vec<DrawItem>, missing: &mut Vec<String>) {
-		if part.transparency >= 1.0 || !matches!(part.geometry, Geometry::Block | Geometry::Ball | Geometry::Cylinder | Geometry::Wedge | Geometry::CornerWedge) {
+		// on a TrussPart and a part with a SpecialMesh too, on the part's box (a client, 0.747: a 2 x 4 x 2 truss
+		// and a Sphere SpecialMesh at Scale 1 in a 4-stud block, 2026-12-03)
+		if part.transparency >= 1.0 || !matches!(part.geometry, Geometry::Block | Geometry::Ball | Geometry::Cylinder | Geometry::Wedge | Geometry::CornerWedge | Geometry::Truss { .. } | Geometry::Special { .. }) {
 			return;
 		}
 		if !part.surfaces.iter().any(|&surface| matches!(surface, SURFACE_HINGE | SURFACE_MOTOR | SURFACE_STEPPING_MOTOR)) {
@@ -9080,6 +9082,14 @@ mod joint_and_fallback_tests {
 		assert!(face[0] > 150, "the face: {face:?}");
 		let hinge = draw("Part", &|part| part.surfaces[1] = SURFACE_HINGE);
 		assert_eq!(at(&hinge, 0.05), pin);
+		// a TrussPart's and a SpecialMesh part's on their box's face
+		for geometry in [Geometry::Truss { style: 0 }, Geometry::Special { mesh_type: 3, mesh: None, scale: Vec3::ONE, offset: Vec3::ZERO }] {
+			let drawn = draw("Part", &|part| {
+				part.surfaces[1] = SURFACE_MOTOR;
+				part.geometry = geometry.clone();
+			});
+			assert_eq!((at(&drawn, 0.05), at(&drawn, 0.32)), (pin, disc), "{geometry:?}");
+		}
 		assert!(at(&hinge, 0.32)[0] > 150, "a Hinge has no disc: {:?}", at(&hinge, 0.32));
 		let invisible = draw("Part", &|part| {
 			part.surfaces[1] = SURFACE_MOTOR;
