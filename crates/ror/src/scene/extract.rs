@@ -33,6 +33,9 @@ const SMOOTH_PLASTIC: u32 = 272;
 pub(crate) const GLASS: u32 = 1568;
 const FORCEFIELD: u32 = 1584;
 
+/// What marks a layered clothing item's warning in the walk, until [`noted`] sums them up.
+const UNFITTED: &str = " (layered clothing item, unfitted)";
+
 pub fn extract(document: &Document) -> Scene {
 	noted(document, extract_roots(document, &document.roots))
 }
@@ -42,6 +45,22 @@ pub fn extract(document: &Document) -> Scene {
 /// GUIs, after its own, as a client's PlayerGui holds them once its character spawns.
 fn noted(document: &Document, mut scene: Scene) -> Scene {
 	scene.warnings.splice(0..0, document.notes.iter().cloned());
+	// the layered clothing items, in one line
+	let mut unfitted = Vec::new();
+	scene.warnings.retain(|warning| match warning.strip_suffix(UNFITTED) {
+		Some(item) => {
+			unfitted.push(item.to_string());
+			false
+		}
+		None => true,
+	});
+	if let Some(first) = unfitted.first() {
+		let (what, them, they) = match unfitted.len() {
+			1 => (format!("{first}: layered clothing"), "it", "it"),
+			count => (format!("{count} layered clothing items ({first} and {} more)", count - 1), "them", "they"),
+		};
+		scene.warnings.push(format!("{what} not fitted to the body as Roblox fits it: ror draws {them} as made, so {they} may hide inside the body or stand off it"));
+	}
 	for &referent in document.starter_guis() {
 		if let Some(instance) = document.dom.get_by_ref(referent)
 			&& instance.class == "ScreenGui"
@@ -738,6 +757,12 @@ fn walk_one(
 		{
 			scene.beams.push(beam);
 		}
+		// layered clothing, drawn as its authored mesh: said once for the scene ([`noted`])
+		if class == "WrapLayer" && props::bool(instance, "Enabled", true) {
+			let handle = instance.parent();
+			let item = document.dom.get_by_ref(handle).map(|handle| handle.parent()).filter(|accessory| document.dom.get_by_ref(*accessory).is_some_and(|accessory| props::is_a(accessory, "Accoutrement"))).unwrap_or(handle);
+			scene.warnings.push(format!("{}{UNFITTED}", document.path_of(item)));
+		}
 		// a Visible constraint's pieces, as a client draws them
 		if props::class_is_a(class, "Constraint") {
 			scene.parts.extend(super::constraints::parts(document, referent, instance).into_iter().map(Arc::new));
@@ -1312,6 +1337,26 @@ mod tests {
 		model.child(root, builder);
 		let scene = super::extract(&model.into_document());
 		scene.parts.into_iter().next().map(|part| part.geometry.clone())
+	}
+
+	#[test]
+	fn layered_clothing_is_said_to_be_unfitted_once() {
+		let scene = |items: &[(&str, bool)]| {
+			let mut model = ModelBuilder::new("Avatar");
+			let root = model.model;
+			for (name, enabled) in items {
+				let accessory = model.child(root, InstanceBuilder::new("Accessory").with_name(*name));
+				let handle = model.child(accessory, InstanceBuilder::new("MeshPart").with_name("Handle"));
+				model.child(handle, InstanceBuilder::new("WrapLayer").with_property("Enabled", *enabled));
+			}
+			super::extract(&model.into_document()).warnings.into_iter().filter(|warning| warning.contains("layered clothing")).collect::<Vec<_>>()
+		};
+		// one line, naming the first item and counting the rest
+		let warnings = scene(&[("Jacket", true), ("Trousers", true), ("Off", false)]);
+		assert_eq!(warnings, ["2 layered clothing items (Avatar.Jacket and 1 more) not fitted to the body as Roblox fits it: ror draws them as made, so they may hide inside the body or stand off it"]);
+		let warnings = scene(&[("Jacket", true)]);
+		assert_eq!(warnings, ["Avatar.Jacket: layered clothing not fitted to the body as Roblox fits it: ror draws it as made, so it may hide inside the body or stand off it"]);
+		assert!(scene(&[("Off", false)]).is_empty());
 	}
 
 	#[test]
