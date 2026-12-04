@@ -193,20 +193,16 @@ impl Character {
 	pub fn composite(&self, limb: &str) -> Option<Composite> {
 		let color = |name: &str| self.colors.get(name).copied().unwrap_or(Vec3::splat(163.0 / 255.0)).to_array();
 		let (layout, colors, shirt, pants) = if self.rig_type == 1 {
-			// the templates' arm blocks dress a shirt's arms and a pants' legs, their torso both; an R15
-			// limb's texture holds its own colour (the parts of a group share it when their colours
-			// agree). Pants without a Shirt dress the arms instead of the legs, as a shirt would
-			// (characters: r15-pants, r15-pants-grid)
-			let (arms, legs) = match &self.shirt {
-				Some(shirt) => (Some(shirt), self.pants.as_ref()),
-				None => (self.pants.as_ref(), None),
-			};
+			// the templates' arm blocks dress a shirt's arms and a pants' legs, their torso both, with
+			// or without the other piece; an R15 limb's texture holds its own colour (the parts of a
+			// group share it when their colours agree)
+			let (shirt, pants) = (self.shirt.as_ref(), self.pants.as_ref());
 			let (layout, shirt, pants) = match limb {
-				"UpperTorso" | "LowerTorso" => (Layout::R15Torso, self.shirt.as_ref(), self.pants.as_ref()),
-				"LeftUpperArm" | "LeftLowerArm" | "LeftHand" => (Layout::R15LeftArm, arms, None),
-				"RightUpperArm" | "RightLowerArm" | "RightHand" => (Layout::R15RightArm, arms, None),
-				"LeftUpperLeg" | "LeftLowerLeg" | "LeftFoot" => (Layout::R15LeftLeg, None, legs),
-				"RightUpperLeg" | "RightLowerLeg" | "RightFoot" => (Layout::R15RightLeg, None, legs),
+				"UpperTorso" | "LowerTorso" => (Layout::R15Torso, shirt, pants),
+				"LeftUpperArm" | "LeftLowerArm" | "LeftHand" => (Layout::R15LeftArm, shirt, None),
+				"RightUpperArm" | "RightLowerArm" | "RightHand" => (Layout::R15RightArm, shirt, None),
+				"LeftUpperLeg" | "LeftLowerLeg" | "LeftFoot" => (Layout::R15LeftLeg, None, pants),
+				"RightUpperLeg" | "RightLowerLeg" | "RightFoot" => (Layout::R15RightLeg, None, pants),
 				_ => return None,
 			};
 			(layout, vec![color(self.representative(limb).unwrap_or(limb))], shirt, pants)

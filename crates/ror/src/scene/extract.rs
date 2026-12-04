@@ -1622,12 +1622,13 @@ mod tests {
 			};
 			assert_eq!(composite, expected, "{name}");
 		}
-		// R15 Pants without a Shirt dress the torso and, in a shirt's place, the arms; not the legs
-		// (characters: r15-pants-grid)
+		// R15 Pants without a Shirt dress the torso and the legs, and leave the arms bare (Studio's R15
+		// rig in AvatarEditor.png or grid16.png pants, ror's old r15-pants cases, in Studio 0.749's
+		// edit view and a 0.747 client, 2026-12-04; notes/render.md "Clothing")
 		for (name, composite) in dressed(1, &["UpperTorso", "LeftLowerArm", "RightFoot"], &["Pants"]) {
 			let expected = match name.as_str() {
 				"UpperTorso" => Some((Layout::R15Torso, None, pants.clone(), false)),
-				"LeftLowerArm" => Some((Layout::R15LeftArm, pants.clone(), None, false)),
+				"RightFoot" => Some((Layout::R15RightLeg, None, pants.clone(), false)),
 				_ => None,
 			};
 			assert_eq!(composite, expected, "{name}");
