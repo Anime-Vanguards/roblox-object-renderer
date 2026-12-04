@@ -1,8 +1,8 @@
 # ror — Offline Renderer for Roblox 3D Objects
 
-`ror` renders Roblox 3D assets offline without opening Roblox Studio or launching a client. It accepts `.rbxm` / `.rbxmx` models, `.rbxl` / `.rbxlx` places, `.rbx` archives of either, Roblox asset IDs, live exports from an open Studio window, and `.luau` scripts.
+`ror` renders Roblox 3D assets offline without opening Roblox Studio or launching a client. It accepts `.rbxm` / `.rbxmx` models, `.rbxl` / `.rbxlx` places, [`.rbx` archives](docs/archives.md) of either, Roblox asset IDs, live exports from an open Studio window, and `.luau` scripts.
 
-Output targets Roblox Studio at maximum graphics quality (quality level 21, `Future` lighting), calibrated against captures from a dedicated Studio instance. A background render service keeps the GPU device, pipelines, meshes, textures, and parsed models warm in memory so many processes can render in parallel.
+Output targets Roblox Studio at maximum graphics quality (quality level 21, `Future` lighting), calibrated against captures taken in Roblox Studio on a capture place that `ror studio open` launches ([docs/parity.md](docs/parity.md)). A background render service keeps the GPU device, pipelines, meshes, textures, and parsed models warm in memory so many processes can render in parallel.
 
 > [!NOTE]
 > Nearly all of the code in this repository was written by Anthropic's Claude under maintainer direction. The output is measured against Roblox Studio captures and backed by automated tests, but Claude wrote almost all of the implementation.
@@ -20,7 +20,7 @@ An attack effect running inside a match map, rendered frame by frame with no Stu
 
 ![Studio and ror side by side for three units and part of a scene](docs/media/studio-and-ror.jpg)
 
-Roblox Studio (left) vs. `ror` (right) with identical camera and lighting settings across three units and a scene slice. The labels report the percentage of pixels across the full 1644x1116 frame within 2/255 and 8/255 of Studio. Studio frames are stored captures from Studio 0.741; `ror` frames come from the current build (`ror compare`, see [docs/parity.md](docs/parity.md)).
+Roblox Studio (left) vs. `ror` (right) with identical camera and lighting settings across three units and a scene slice. The labels report the percentage of pixels across the full 1644x1116 frame within 2/255 and 8/255 of Studio. Studio frames are stored captures from Studio 0.741, and the `ror` frames were drawn by `ror` as it stood on 2026-11-06 (`ror compare`, see [docs/parity.md](docs/parity.md)).
 
 [![A unit on a glowing ring, the camera turning once round it](docs/media/unit-turntable.webp)](docs/media/unit-turntable.mp4)
 
@@ -31,18 +31,18 @@ An 8-second 360-degree turntable rendered with `ror video --orbit 360`. Specular
 
 - **Still renders (`ror render`)** — Render models, places, asset IDs, live Studio instances, and `.luau` scripts from any camera angle to PNG. Supports Parts, MeshParts, 2022 and pre-2022 materials, `SurfaceAppearance`, R6/R15 characters, local lights and shadows, sky, atmosphere, fog, post-processing, and GUIs via [rur](https://github.com/Anime-Vanguards/roblox-ui-renderer).
 - **Effect playback and video (`ror video`)** — Simulate particles, beams, trails, tweens, property changes, and motion over a timeline. Export stills or MP4, WebM, GIF, APNG, and PNG frame sequences.
-- **Luau script inputs** — Pass a `.luau` script that builds a model or plays an effect. `ror` runs it in `ree` and renders whatever it places in `Workspace`.
-- **Rendering cost analysis (`ror cost`)** — Estimate Roblox draw calls, triangles, LODs, and software occlusion per camera. Attribute costs to individual instances in estimated phone milliseconds, test edits in memory with visual diffs, and export changes as Lune scripts ([docs/cost-loop.md](docs/cost-loop.md)).
-- **Studio parity harness (`ror compare`, `ror studio`)** — Capture the same scene in a dedicated Studio instance and diff it pixel by pixel against `ror`.
-- **Shared render service (`ror service`)** — A persistent local daemon per state directory so multiple `ror` invocations share GPU resources and caches concurrently.
+- **Luau script inputs** — Pass a `.luau` script that builds a model or plays an effect. `ror` runs it in [ree](https://github.com/Anime-Vanguards/roblox-engine-emulator), the Roblox engine emulator, and renders whatever it places in `Workspace` ([docs/scripts.md](docs/scripts.md)).
+- **Rendering cost analysis (`ror cost`)** — Estimate Roblox draw calls, triangles, LODs, and software occlusion per camera. Attribute costs to individual instances in estimated phone milliseconds, test edits in memory with visual diffs, and export the accepted changes as Luau scripts that [Lune](https://github.com/lune-org/lune) runs on a place file ([docs/cost-loop.md](docs/cost-loop.md)).
+- **Studio parity harness (`ror compare`, `ror studio`)** — Load the same scene into the capture place that `ror studio open` launches in Studio, capture it and diff it pixel by pixel against `ror`. Needs Roblox Studio on Windows and a local Studio MCP bridge, which is not included ([docs/parity.md](docs/parity.md)).
+- **Shared render service (`ror service`)** — A persistent local daemon per [state directory](docs/building.md#standalone-commands-and-state) so multiple `ror` invocations share GPU resources and caches concurrently.
 
 ## Quick start
 
 ### Option 1: Install a release binary
 
-Download the archive for your platform from [Releases](https://github.com/Anime-Vanguards/roblox-object-renderer/releases) and place `ror` (or `ror.exe`) on your `PATH`.
+Download the zip for your platform from [Releases](https://github.com/Anime-Vanguards/roblox-object-renderer/releases) and place `ror` (or `ror.exe`) on your `PATH`.
 
-Or install via [Rokit](https://github.com/rojo-rbx/rokit) in `rokit.toml` (Aftman and Foreman also work with the same zip):
+Or install via [Rokit](https://github.com/rojo-rbx/rokit) in `rokit.toml`, with the [latest release](https://github.com/Anime-Vanguards/roblox-object-renderer/releases/latest)'s version in place of `0.1.0` (Aftman and Foreman also work with the same zip):
 
 ```toml
 [tools]
@@ -67,8 +67,8 @@ Release binaries store caches and output state in your user cache directory; sou
 Requirements:
 - **Rust 1.90+**
 - **A GPU** supporting Vulkan, Direct3D 12, or Metal
-- **Optional:** A local Roblox Player or Studio installation (it does not need to be running). `ror` reads built-in textures, skies, avatar meshes, and fonts from it, or from `ROR_ROBLOX_CONTENT`. Without it, `ror` still renders, but built-in skies, studs, and default particle textures will be missing.
-- **Optional:** Roblox Studio is only needed for `--studio` exports and parity checks (`ror compare`, `ror studio`). `ffmpeg`, `rur`, `ree`, and a Roblox Open Cloud API key, cookie or broker are optional; see [docs/building.md](docs/building.md) for details and Cargo feature flags.
+- **Optional:** A local Roblox Player or Studio installation (it does not need to be running). `ror` reads built-in textures, skies, avatar meshes, and fonts from it, or from the `content` folder that `ROR_ROBLOX_CONTENT` names. Without it, `ror` still renders, but built-in skies, studs, and default particle textures will be missing.
+- **Optional:** Roblox Studio and a local Studio MCP bridge are needed only for `--studio` exports and the parity tools (`ror compare`, `ror studio`, `ror cost --check`; see [docs/parity.md](docs/parity.md)). `ffmpeg`, `rur`, `ree`, and a Roblox [Open Cloud API key](docs/assets.md#open-cloud-api-key), `.ROBLOSECURITY` cookie or [account broker](docs/assets.md#account-broker) are optional: `ror` asks for every asset without a credential first and uses one only for an asset that needs it ([docs/assets.md](docs/assets.md#which-credential-is-tried)). See [docs/building.md](docs/building.md) for details and Cargo feature flags.
 
 ```sh
 cargo build --release
@@ -105,20 +105,20 @@ target/release/ror cost Map.rbxm --sweep 5                                      
 
 ## Status and known limitations
 
-`ror` is used daily in production workflows by its maintainers, with Windows (MSVC) as the primary development platform. Prebuilt releases cover Windows `x86_64`, Linux `x86_64`, and macOS `arm64`. It is not published on crates.io, and CLI flags, job JSON schemas, and `summary.json` fields may evolve between commits.
+`ror` is used daily in production workflows by its maintainers, with Windows (MSVC) as the primary development platform. Prebuilt releases cover Windows `x86_64`, Linux `x86_64`, and macOS `arm64`. It is not published on crates.io, and CLI flags, job JSON schemas, and the fields of a render's [`summary.json`](docs/render.md#output-files-and-pixel-ids) may evolve between commits.
 
 Current limitations:
 - **No smooth terrain or water:** `Workspace.Terrain` geometry, water, and grass are skipped. Only Terrain `Clouds` are rendered.
 - **No layered clothing fitting:** `WrapLayer` and `WrapTarget` meshes render as their raw authored geometry rather than fitted to the character rig.
-- **Public build omissions:**
-  - `--collision` requires a collision-data decoder not included in this repository, so public builds reject collision views.
+- **Parts not in this repository:** this repository is published from the maintainers' internal one (see [CONTRIBUTING.md](CONTRIBUTING.md#how-pull-requests-are-merged)), which keeps a few parts back:
+  - `--collision` requires a collision-data decoder that is not included here, so builds of this repository reject collision views.
   - Terrain `Clouds` use a generic volumetric model not calibrated to Studio ([docs/rendering.md](docs/rendering.md#clouds)).
   - Calibration experiments that depend on private/unpublished assets are omitted ([docs/parity.md](docs/parity.md)).
-- **Parity tooling requirements:** `ror compare`, `ror studio`, and `ror cost --check` require Roblox Studio on Windows and a local Studio MCP bridge (not included here).
+- **Parity tooling requirements:** `ror compare`, `ror studio`, and [`ror cost --check`](docs/cost.md) require Roblox Studio on Windows and a local Studio MCP bridge, which is not included here; [docs/parity.md](docs/parity.md#requirements) describes the protocol it speaks.
 
 ## Contributing, security, and license
 
-- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup, the rules, and how pull requests are synced from our internal repo. Coding agents should read [AGENTS.md](AGENTS.md).
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup, the pull request guidelines, what we cannot accept, and how pull requests are synced from our internal repo. Coding agents should read [AGENTS.md](AGENTS.md).
 - **Security:** See [SECURITY.md](SECURITY.md) for private vulnerability reporting, Roblox API key, cookie and broker handling, and local HTTP listener security.
 - **Support & conduct:** [SUPPORT.md](SUPPORT.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 - **License:** Licensed under GPL-2.0-or-later ([LICENSE](LICENSE)). Because `ror` links third-party crates under licenses including Apache-2.0, compiled binaries are distributed under GPL-3.0-or-later; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

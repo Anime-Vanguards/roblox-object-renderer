@@ -1,6 +1,6 @@
 # Contributing to ror
 
-Thanks for contributing. This guide explains how changes are accepted, how to set up a local build, and what we cannot merge.
+Thanks for contributing. This guide explains how changes are accepted, how to set up a local build, and what we cannot accept.
 
 ## How pull requests are merged
 
@@ -19,7 +19,7 @@ Search open issues before filing a new one.
 
 ## Development setup
 
-1. Install **Rust 1.90+** (on Windows, use the MSVC toolchain; the bundled `rust-lld` handles linking) and clone this repository.
+1. Install **Rust 1.90+** (on Windows, use the MSVC toolchain; `.cargo/config.toml` links with `rust-lld`, which comes with the Rust toolchain) and clone this repository.
 2. Build and test:
    ```sh
    cargo build --release --workspace --all-targets
@@ -29,12 +29,12 @@ Search open issues before filing a new one.
    (Run `cargo test --release -p ror -- --test-threads=1` to test just the `ror` crate.)
 3. **What different test suites need:**
    - **No extra dependencies:** `ror-image`, synthetic `ror-mesh` tests, `ror-assets` unit/mock-server tests, and most `ror` scene, playback, lint, budget, and cost tests.
-   - **GPU or software adapter:** `ror` render, video, service, and job tests (falls back to WARP on Windows if no hardware GPU is available). Tests that only draw share one device and its compiled pipelines (`render::test_gpu`): a software adapter compiles them on the CPU, 30-50 s on a CI runner. A test that checks the device's memory, its counters or what happens at its end makes a device of its own.
+   - **GPU or software adapter:** `ror` render, video, service, and job tests (falls back to WARP on Windows if no hardware GPU is available). Tests that only draw share one device and its compiled pipelines (`render::test_gpu`): a software adapter compiles them on the CPU once per test process, 30-50 s on a CI runner. A test that checks the device's memory, its counters or what happens at its end makes a device of its own.
    - **Installed Roblox Player or Studio:** one `ror-assets` test (auto-skips if absent) and renders relying on built-in skies, avatar meshes, or fonts.
    - **Local Roblox client cache:** `ror-mesh`'s `local_cache` test (auto-skips if absent).
-   - **Running Studio + MCP bridge:** not required by `cargo test`; only needed for parity work ([docs/parity.md](docs/parity.md)).
+   - **Running Studio + MCP bridge:** not required by `cargo test`; only needed for parity work. [docs/parity.md](docs/parity.md) describes the bridge, which this repository does not include.
 4. **Optional sibling tools:**
-   - [rur](https://github.com/Anime-Vanguards/roblox-ui-renderer) for GUI rendering and [ree](https://github.com/Anime-Vanguards/roblox-engine-emulator) for `.luau` inputs, checked out alongside this repo.
+   - [rur](https://github.com/Anime-Vanguards/roblox-ui-renderer) for GUI rendering and [ree](https://github.com/Anime-Vanguards/roblox-engine-emulator) for `.luau` inputs, checked out beside this repo as `../roblox-ui-renderer` and `../roblox-engine-emulator` (ree built with `cargo build --release`), or named by `ROR_RUR` and `ROR_REE`.
    - `ffmpeg` on `PATH` for WebM, GIF, and default MP4 encoding, or the optional `x264` feature ([docs/building.md](docs/building.md)).
 5. **Analysis scripts in `tools/`:** require Python 3.10+ with `numpy`, `scipy`, `Pillow`, and `opencv-python` (`tools/perf_suite.py` also needs `psutil` and `pywin32`).
 
@@ -42,7 +42,7 @@ Search open issues before filing a new one.
 
 - **One focused change per PR.** Split unrelated fixes into separate PRs.
 - **Include tests for behavior changes.** Run the full build, test, and clippy commands above before pushing, and note what you ran in the PR description.
-- **Match existing code style.** This repo uses hard tabs and long lines with no `rustfmt` config; do **not** run `cargo fmt`, as it will reformat the entire tree. Existing Clippy warnings are tolerated, but do not introduce new ones. Write doc comments explaining what code does, the Studio rule it implements, and the calibration experiment that measured it if applicable.
+- **Match existing code style.** This repo uses hard tabs and long lines with no `rustfmt` config; do **not** run `cargo fmt`, as it will reformat the entire tree. Existing Clippy warnings are tolerated, but do not introduce new ones. Write doc comments explaining what code does, the Studio rule it implements, and the calibration experiment that measured it if applicable (a `ror studio calibrate` experiment or a `fixtures/*.luau` script, with the Studio version).
 - **Update documentation.** Keep `README.md` and `docs/` in sync when flags, outputs, or behavior change.
 - **Clear titles and commit messages.** Use one plain sentence describing the change (e.g., `"Offset particle depth sorting by ZOffset"`).
 - **Keep the tree clean.** Do not commit build artifacts, renders, logs, or generated files.
@@ -51,15 +51,15 @@ Search open issues before filing a new one.
 
 Because `ror` aims to match Roblox Studio directly, parity PRs must include:
 
-- The Roblox Studio version and graphics settings used for comparison.
+- The Roblox Studio version and graphics settings used for comparison (`ror` targets quality level 21 with `Future` lighting).
 - A minimal, self-contained scene or script built from scratch (primitive parts, a small `.rbxm`, or a short script) that reproduces the difference.
-- Before-and-after metrics or images compared side by side against Studio.
+- Before-and-after metrics (such as `ror compare`'s share of pixels within 2/255 and 8/255 of Studio) or images compared side by side against Studio.
 
 Never copy code, shaders, lookup tables, or assets from Roblox binaries or installation directories. Fit constants from black-box measurements instead.
 
 ## What we cannot accept
 
-- Models, places, images, meshes, audio, fonts, or text you do not have the right to distribute, including assets from Roblox games (ours included) or Roblox's built-in content. Tests and fixtures must construct their own scenes.
+- Models, places, images, meshes, audio, fonts, or text you do not have the right to distribute, including assets from Roblox games (the maintainers' own included) or Roblox's built-in content. Tests and fixtures must construct their own scenes.
 - Code copied, decompiled, or reverse-engineered from Roblox binaries, or code under licenses incompatible with GPL-2.0-or-later.
 - Telemetry or outbound network requests to hosts other than the Roblox endpoints `ror` already uses.
 - Secrets or credentials anywhere in code, tests, logs, or screenshots (never paste a `.ROBLOSECURITY` cookie).
@@ -71,7 +71,7 @@ AI coding tools are welcome (the maintainers use them heavily as well) under the
 - **Disclose AI use.** Fill out the PR template section noting which tools you used and how.
 - **No drive-by bulk PRs.** Unattended agent PRs touching many files or opened in batches without a backing issue will be closed without review.
 - **Point agents at [AGENTS.md](AGENTS.md).**
-- **Tests are mandatory.** Generated fixes without a test that fails before the fix will not be merged.
+- **Tests are mandatory for changes in behavior.** Generated fixes without a test that fails before the fix will not be merged.
 
 ## Review process
 
