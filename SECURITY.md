@@ -36,7 +36,7 @@ Security fixes apply only to the latest commit on `main`. There are no long-term
 4. Only when `ROR_STUDIO_COOKIE=1` is set and none of the above has a cookie: the account signed in to Roblox Studio on this machine, read from where Studio keeps it (Windows Credential Manager, or the registry key of older Studio builds; Studio's cookie file on macOS). Off by default ([docs/assets.md](docs/assets.md#roblox-studios-account)).
 
 Handling rules:
-- Sent **only** to `https://assetdelivery.roblox.com`—never to CDNs, the thumbnails API, or across redirects.
+- Sent **only** to `https://assetdelivery.roblox.com`, never to CDNs, the thumbnails API, or across redirects.
 - Held in a memory type that cannot be printed/logged and is zeroed on drop.
 - Studio's cookie never leaves the process that read it: child processes get only the `ROR_STUDIO_COOKIE` switch, and read the account themselves.
 - Because a cookie grants full account access, use a dedicated throwaway account if possible. Studio's account is your own: turn it on only on a machine you alone use.
@@ -59,10 +59,10 @@ Instead of storing a cookie locally, `ror` supports an account broker that holds
 
 ### Local HTTP listeners and Studio bridge
 
-- **Render service:** Binds to `127.0.0.1` only. Every request needs an `X-ROR: 1` header and a local `Host`, which block browser cross-site requests, and an `X-ROR-Token` proof made from this account's service token (`<state dir>/services/service.token`, readable by this account alone), which keeps out other programs and accounts that can reach the port but cannot read the file. A request without them is refused before any of its body is read. The proof is an HMAC of the service's port and nonce, so it is good for that one service and the token itself is never sent ([docs/service.md](docs/service.md#http-api)). Jobs can reference arbitrary local file paths, so a program running as your own account, which can read the token, can still read your files through the service, as it can directly.
+- **Render service:** Binds to `127.0.0.1` only. Every request needs an `X-ROR: 1` header and a local `Host`, which block browser cross-site requests. It also needs an `X-ROR-Token` proof made from this account's service token (`<state dir>/services/service.token`, readable by this account alone), which keeps out other programs and accounts that can reach the port but cannot read the file. A request without them is refused before any of its body is read. The proof is an HMAC of the service's port and nonce, so it is good for that one service and the token itself is never sent ([docs/service.md](docs/service.md#http-api)). Jobs can reference arbitrary local file paths, so a program running as your own account, which can read the token, can still read your files through the service, as it can directly.
 - **rur's render service:** `ror` sends rur's service the same kind of proof, made from rur's token in rur's state dir.
 - **Studio MCP bridge:** Configured via `ROR_STUDIO_MCP`. Because the bridge can execute arbitrary Luau inside your open Roblox Studio, bind it to `localhost` only.
 
 ### Accidental leaks
 
-Never paste cookies, tokens, or keys into issues, PRs, or logs. If you accidentally expose a `.ROBLOSECURITY` cookie, immediately sign out of all sessions in your Roblox account settings to invalidate it, then contact us so we can scrub the post. An exposed Open Cloud API key is revoked or regenerated on the Creator Dashboard's API Keys page.
+Never paste cookies, tokens, or keys into issues, PRs, or logs. If you accidentally expose a `.ROBLOSECURITY` cookie, immediately sign out of all sessions in your Roblox account settings to invalidate it, then contact us so we can scrub the post. Revoke or regenerate an exposed Open Cloud API key on the Creator Dashboard's API Keys page.

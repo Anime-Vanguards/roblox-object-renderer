@@ -51,7 +51,7 @@ ror = "Anime-Vanguards/roblox-object-renderer@0.1.0"
 
 > Use Rokit 1.0+ on Linux and macOS. Rokit 0.2.x cannot locate the `ror` binary there because the executable name differs from the repository name.
 
-Need the latest changes on `main`? Download the nightly [canary](https://github.com/Anime-Vanguards/roblox-object-renderer/releases/tag/canary) prerelease (untested as a release and subject to breakage).
+For the latest changes on `main`, download the nightly [canary](https://github.com/Anime-Vanguards/roblox-object-renderer/releases/tag/canary) prerelease (untested as a release and subject to breakage).
 
 Verify your install and run a quick render:
 
@@ -67,7 +67,7 @@ Release binaries store caches and output state in your user cache directory; sou
 Requirements:
 - **Rust 1.90+**
 - **A GPU** supporting Vulkan, Direct3D 12, or Metal
-- **Optional:** A local Roblox Player or Studio installation (not running). `ror` reads built-in textures, skies, avatar meshes, and fonts from it, or from `ROR_ROBLOX_CONTENT`. Without it, `ror` still renders, but built-in skies, studs, and default particle textures will be missing.
+- **Optional:** A local Roblox Player or Studio installation (it does not need to be running). `ror` reads built-in textures, skies, avatar meshes, and fonts from it, or from `ROR_ROBLOX_CONTENT`. Without it, `ror` still renders, but built-in skies, studs, and default particle textures will be missing.
 - **Optional:** Roblox Studio is only needed for `--studio` exports and parity checks (`ror compare`, `ror studio`). `ffmpeg`, `rur`, `ree`, and a Roblox Open Cloud API key, cookie or broker are optional; see [docs/building.md](docs/building.md) for details and Cargo feature flags.
 
 ```sh
@@ -118,7 +118,7 @@ Current limitations:
 
 ## Contributing, security, and license
 
-- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for how pull requests are synced from our internal repo, dev setup, and rules. Coding agents should read [AGENTS.md](AGENTS.md).
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup, the rules, and how pull requests are synced from our internal repo. Coding agents should read [AGENTS.md](AGENTS.md).
 - **Security:** See [SECURITY.md](SECURITY.md) for private vulnerability reporting, Roblox API key, cookie and broker handling, and local HTTP listener security.
 - **Support & conduct:** [SUPPORT.md](SUPPORT.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 - **License:** Licensed under GPL-2.0-or-later ([LICENSE](LICENSE)). Because `ror` links third-party crates under licenses including Apache-2.0, compiled binaries are distributed under GPL-3.0-or-later; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
