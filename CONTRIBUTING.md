@@ -68,7 +68,6 @@ Never copy code, shaders, lookup tables, or assets from Roblox binaries or insta
 
 AI coding tools are welcome—the maintainers use them heavily as well—under these rules:
 
-- **You own every line.** Read, understand, and verify your changes before opening a PR. Don't submit code you cannot explain in review.
 - **Disclose AI use.** Fill out the PR template section noting which tools you used and how.
 - **No drive-by bulk PRs.** Unattended agent PRs touching many files or opened in batches without a backing issue will be closed without review.
 - **Point agents at [AGENTS.md](AGENTS.md).**

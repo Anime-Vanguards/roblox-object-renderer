@@ -19,5 +19,3 @@
 <!-- Pick one and fill it in. -->
 - [ ] None
 - [ ] Used (tool and how):  <!-- e.g. "Claude Code wrote the first draft; I rewrote the tests" -->
-
-I have read and understand every line of this change: <!-- yes -->
