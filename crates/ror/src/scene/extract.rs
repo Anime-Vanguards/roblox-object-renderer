@@ -738,6 +738,10 @@ fn walk_one(
 		{
 			scene.beams.push(beam);
 		}
+		// a Visible constraint's pieces, as a client draws them
+		if props::class_is_a(class, "Constraint") {
+			scene.parts.extend(super::constraints::parts(document, referent, instance).into_iter().map(Arc::new));
+		}
 		if class == "ParticleEmitter"
 			&& let Some((emitter, warnings)) = emitters.remove(&referent)
 		{

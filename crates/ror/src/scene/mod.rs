@@ -11,6 +11,7 @@ pub mod build;
 pub mod character;
 pub mod chrome;
 pub mod collision;
+mod constraints;
 pub mod environment;
 pub mod extract;
 pub mod follow;
