@@ -40,10 +40,10 @@ A file that was **first seen aged** (older than 2 seconds on a trusted volume) s
 Every cache enforces that what is kept under a key is what was read. Before reading a local file, `ror` captures a `FileSnapshot` that carries both the cache key and the raw OS metadata. After reading the bytes, `ror` verifies the read before it inserts anything into the in-memory asset cache, `FILE_HASHES`, GPU mesh/texture/pack/skin/sky/material/effect caches, prepared scene/part caches, parsed scene/map/place caches, or GUI disk/store caches:
 
 - **Content-stamped snapshot:** Checks that the exact bytes read match `(len, blake3(bytes))`.
-- **Settled trusted OS snapshot:** Re-reads the OS stamp after reading and requires the monotonic OS token (USN + file ID on Windows; `ctime` + inode on Unix) and byte length to match the pre-read snapshot.
+- **Trusted OS snapshot outside the 2-second window:** Re-reads the OS stamp after reading and requires the monotonic OS token (USN + file ID on Windows; `ctime` + inode on Unix) and byte length to match the pre-read snapshot.
 - **Untrusted or still-recent OS snapshot:** Without a content hash it cannot show that the file stayed unchanged, so it is treated as unverified.
 
-If a file changes between stamping and reading, the current draw finishes with the bytes it read, nothing is cached under the earlier key (memory, disk, or shared content store), and concurrent callers waiting on the same key retry instead of inheriting the unverified result. A subsequent draw after the file settles back to its earlier bytes (A -> B -> A) always reads and draws A.
+If a file changes between stamping and reading, the current draw finishes with the bytes it read, nothing is cached under the earlier key (memory, disk, or shared content store), and concurrent callers waiting on the same key retry instead of inheriting the unverified result. A subsequent draw after the file returns to its earlier bytes (A -> B -> A) always reads and draws A.
 
 ## Local files inside GUIs
 

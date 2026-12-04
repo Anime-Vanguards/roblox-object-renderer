@@ -39,4 +39,4 @@ ror video Build.luau --duration 2
 
 ## Locating `ree`
 
-`ror` looks for a release build (`cargo build --release`) of `ree` in `ROR_REE`, else in `../roblox-engine-emulator` beside the `ror` checkout.
+`ror` looks for a release build (`cargo build --release`) of `ree` in `ROR_REE`, else in `../roblox-engine-emulator` beside the `ror` checkout. A standalone `ror` binary has no checkout, so it finds `ree` only through `ROR_REE` ([building.md](building.md#what-needs-a-checkout)).

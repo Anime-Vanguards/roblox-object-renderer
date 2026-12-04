@@ -122,7 +122,7 @@ does not, and keeps the library's original defaults:
   (`ROR_ROBLOX_CONTENT` names a `content` folder anywhere else). Without one, renders lack those
   built-ins: no default sky or sun, studs or default particle texture.
 - Roblox Studio only to export instances from an open place (`--studio`) and for the parity work
-  (`ror compare`, `ror studio`).
+  (`ror compare`, `ror studio`, `ror cost --check`).
 - Optional: ffmpeg for WebM, GIF and MP4 without the `x264` feature (`ROR_FFMPEG`, else the PATH,
   else winget's `Gyan.FFmpeg`).
 - Optional, for SurfaceGuis, BillboardGuis and ScreenGuis: a checkout of
@@ -156,8 +156,9 @@ cargo build --profile dist                 # whole-program build (thin LTO, stri
 ```
 
 `cargo build --release` is the everyday build. It is incremental, builds ror's crates with cargo's
-ThinLTO across their 256 codegen units (`lto = false`) and builds every dependency as one unit. A
-clean build took 141 s instead of 178 s, with renders byte-identical and as fast or faster.
+ThinLTO across their 256 codegen units (`lto = false`) and builds every dependency as one unit.
+Building the dependencies as one unit each cut a clean build from 178 s to 141 s, with renders
+byte-identical and as fast or faster.
 `lto = "off"` would rebuild a one-line edit in `crates/ror` in 10-15 s instead of 24 s (ThinLTO
 re-optimises every unit that imports from an edited one), but a 1536x1536 still then took 10-15 %
 longer, so the profile keeps ThinLTO.

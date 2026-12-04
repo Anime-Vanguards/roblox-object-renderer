@@ -85,6 +85,7 @@ ror video Effect.rbxm \
 
 - **`time`:** Target render timestamp in seconds (for `ror render`).
 - **`prewarm`:** Seconds to pre-simulate emitters and trails that start enabled in the file before `t = 0`.
+- **`frames`:** When the world updates, in seconds after the start (Studio's rendered frames, as a capture recorded them). Trails take a point at each, and every event happens at the first frame at or after its time. `ror` sorts the times and ignores negative ones. Default: every 1/60 s from 0.
 - **`actions`:** Events firing at `at` seconds on `target` and matching descendants (optionally filtered by `class`, including subclasses):
   - `emit`: integer burst count or an [emit mode](#emit-modes). Numeric bursts may also include `cframe` (12-component world CFrame of the part/attachment at emit time) and `partSize`, as recordings write them; they are checked but not drawn from. A Roblox client spawns an `Emit`'s particles at the frame's particle step, from where the emitter is then: several emits in one frame from an attachment moved between them all leave from its last place, and a burst leaves from where the playback has its part or attachment at the burst's frame.
   - `enabled`: boolean toggle. A Rate emitter switched on counts `Rate` × each later frame's step and emits a particle once its count passes a whole one (Rate 60 from the second frame after it is switched on, Rate 30 every second frame from the third).
@@ -94,6 +95,11 @@ ror video Effect.rbxm \
   - `parent`: destination path (`""` removes from world).
 - **`tweens`:** Property animations over time, defined either as `keys` (keyframe segments eased by the end key's `easing` and `direction`) or `to` (TweenService-style: `at`, `duration`, `easing`, `direction`, `repeatCount`, `reverses`, `delay`). A `to` tween steps once a frame as a Roblox client steps it: the frame it is played in draws it one frame's step in, from the value the property has then; a later tween of the property takes over from what the earlier one last wrote; a set is lost in a frame the tween writes; a delay comes before every iteration, and a repeat starts again from the same value.
 - **`motion`:** Animates a part's `CFrame`, a model's pivot, or an attachment's world `CFrame` (moving all descendants along with it). Set `"relative": true` to interpret keyframes relative to the target's rest transform.
+- **`play`:** `true` for a recording of play (`ree record`'s), which `ror` draws as a running game draws it.
+- **`viewer`:** The camera the playback was watched through, as keys of `at`, `cframe` (12 components), `fov` (vertical, in degrees) and `aspect` (width over height), each holding from its moment until the next; `ror video --camera-track` fills it. Studio updates only the emitters it could draw, so an emitter out of that camera's view neither emits nor ages. Empty (the default): every emitter runs all along.
+- **`trailEye`:** Where the picture is drawn from when there is no `viewer`, as `[x, y, z]`: trails space their points by their distance from it. A render job fills it from a view's fixed camera. Default: as from up close.
+- **`salt`:** A string that draws every emitter's random stream anew, as another cast of the same effect would show; `ROR_PARTICLE_SALT` sets it. Empty (the default): the same streams as every other render.
+- **`textureStreaming`:** Seconds a texture is drawn from its transcode's first pack (32 x 32) after its first particles leave, as a Roblox client draws it until it has fetched the larger packs; `ROR_TEXTURE_STREAMING` sets it. Default `0`: whole mip chains from the start.
 
 ### JSON value encodings
 

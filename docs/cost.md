@@ -55,7 +55,7 @@ Files written to `--out`:
 
 ## How Roblox counts draws and triangles
 
-Roblox exposes renderer statistics directly to scripts in both edit and play mode:
+Roblox exposes renderer statistics in both edit and play mode. Scripts can read all of them except the Shift+F2 overlay:
 - `Stats.SceneDrawcallCount` and `Stats.SceneTriangleCount` (all passes from the previous frame)
 - `Stats.ShadowsDrawcallCount`
 - Shift+F2 render stats
@@ -65,7 +65,7 @@ Roblox exposes renderer statistics directly to scripts in both edit and play mod
 
 ## Batching rules
 
-Roblox batches static world geometry so that all copies sharing the same geometry and appearance submit as a single draw call, regardless of count or position.
+Roblox batches static world geometry so that all copies sharing the same geometry and appearance submit as a single draw call, however many there are. Their position matters only in relation to the camera: copies at different levels of detail, or in different distance bands from the camera, go in separate batches (listed below).
 
 **Merged into one draw call:**
 - Parts differing only in `Color`, `Size`, rotation, `Reflectance`, `DoubleSided`, `Anchored`, `CastShadow`, surface types, or non-zero transparency value (tested up to 6,000 meshes in a single draw call with no batch cap).
@@ -82,8 +82,9 @@ Roblox batches static world geometry so that all copies sharing the same geometr
 
 **Drawn individually (never batched):**
 - `ForceField` parts, transparent parts with decals, `ParticleEmitter`s, `Beam`s (even when invisible), `Trail`s, and `Humanoid` character clusters and their transparent parts.
-- Decals batch per image and face.
 - Each `SelectionBox` submits 12 draw calls.
+
+**Decals and textures:** a batch per class (`Decal`, `Texture`), image and face, split by the geometry, material and opacity of the part they lie on.
 
 **Primitive triangle counts:** Block `12`, Wedge / CornerWedge `10`, Cylinder `96`, Ball `432`, SpecialMesh Sphere `432`, Head `846`. MeshParts use the triangle count of their active LOD level.
 

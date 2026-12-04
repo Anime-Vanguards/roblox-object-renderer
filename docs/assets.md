@@ -21,7 +21,7 @@ When Roblox refuses an asset, `ror` records it as missing with the reason return
 
 ### Which credential is tried
 
-`ror` asks for every asset without a credential first. Only when Roblox answers that the asset needs authentication (401, 403) does it try a credential, in this order, until one gets the asset:
+`ror` asks for every asset without a credential first. Only when Roblox refuses it (401, 403 or 409, the permanent refusals above included) does it try a credential, in this order, until one gets the asset:
 
 1. An [Open Cloud API key](#open-cloud-api-key), when one is set: it is the narrower credential.
 2. The account: an [account broker](#account-broker)'s token when broker credentials are found; else the `.ROBLOSECURITY` cookie from the environment or env files; else, only with `ROR_STUDIO_COOKIE=1`, [Roblox Studio's account](#roblox-studios-account).

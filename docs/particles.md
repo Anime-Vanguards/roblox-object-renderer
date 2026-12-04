@@ -12,7 +12,7 @@ Without a playback timeline, a model renders as authored:
 - A `VelocityParallel` particle lays its image's right edge along its motion and its up across the motion and the camera's view axis: a flat quad seen in perspective, which narrows as the motion turns towards the view axis and is edge-on where the eye shares that plane. Moving straight along the view axis it lies across the camera's right.
 - `Beam`s render at rest.
 - `Trail`s draw nothing, since trails require attachment movement.
-- Legacy effects (`Fire`, `Smoke`, `Sparkles`, `ForceField` shields, and `Explosion`) render as particle bursts using Roblox Studio's built-in particle textures. As in a Roblox client, each `Sparkles` star carries a small white core that does not take `SparkleColor` (black `Sparkles` show faint white stars). A `Fire` sends a flame of `Color` and a spark of `SecondaryColor` every frame; its flames cover what is behind them in part and fade at random ages, so a far `Fire` dims as its flames pile up on a few pixels. `Smoke` puffs leave spread about the rise, so a fast plume widens.
+- Legacy effects (`Fire`, `Smoke`, `Sparkles`, `ForceField` shields, and `Explosion`) render as particle bursts using Roblox Studio's built-in particle textures. As in a Roblox client, each `Sparkles` star carries a small white core that does not take `SparkleColor` (black `Sparkles` show faint white stars). A `Fire` sends a flame of `Color` and a spark of `SecondaryColor` every frame; its flames cover what is behind them in part and fade at random ages, so a far `Fire` dims as its flames pile up on a few pixels. Each `Smoke` puff leaves at about `RiseVelocity` studs a second, in a direction spread about the emitter's up axis, so a fast plume widens.
 
 ## Timed renders (with playback)
 
