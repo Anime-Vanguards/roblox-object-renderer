@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { addToHistory, build } from './build.mjs';
+import { build } from './build.mjs';
 import { ENGINES, STANDING_COLORS, percent, renderEngine, renderPage, renderSummarySvg, standing, validate } from './render.mjs';
 
 const sample = () => ({
@@ -99,17 +99,26 @@ test('the page puts its own engine first and leaves room for siblings without da
 	assert.match(html, /Not published yet/);
 });
 
-test('history keeps the first measurement of each version', () => {
-	const first = addToHistory(null, sample());
-	assert.equal(first.entries.length, 1);
-	const later = sample();
-	later.commit = 'f'.repeat(40);
-	assert.equal(addToHistory(first, later).entries[0].commit, sample().commit);
-	later.version = '1.2.4';
-	const next = addToHistory(first, later);
-	assert.deepEqual(next.entries.map((e) => e.version), ['1.2.3', '1.2.4']);
-	assert.deepEqual(next.entries[1].categories['script-api'], { match: 13, total: 15 });
-	assert.equal(addToHistory({ schema: 1, engine: 'ror', entries: first.entries }, later).entries.length, 1);
+test('a failing case with counts is a small bar and its share, and one without shows its note', () => {
+	const data = sample();
+	data.categories[0].groups[1].failing = [
+		{ name: 'clips', path: 'p/clips.luau', match: 219, total: 236 },
+		{ name: 'lifetime', path: 'p/lifetime.luau', note: 'diverged' },
+	];
+	const html = renderEngine(ENGINES[0], data, null);
+	assert.match(html, /<li title="219 of 236 results match"><span class="case"><a [^>]+>clips<\/a><\/span><span class="bar warning" aria-hidden="true"><span style="width:92\.80%"><\/span><\/span><span class="share">92\.7%<\/span><\/li>/);
+	assert.match(html, /<li class="noted"><span class="case"><a [^>]+>lifetime<\/a><\/span><span class="note">diverged<\/span><\/li>/);
+	assert.doesNotMatch(html, /results differ/);
+	for (const bad of [{ match: 5, total: 5 }, { match: 1 }, { match: -1, total: 3 }]) {
+		const broken = sample();
+		broken.categories[0].groups[1].failing = [{ name: 'x', ...bad }];
+		assert.match(validate(broken).join('\n'), /case x has bad counts/);
+	}
+});
+
+test('the page has no release history', () => {
+	const html = renderPage(ENGINES[0], { ree: { data: sample() } });
+	assert.doesNotMatch(html, /At each release|class="trend"/);
 });
 
 test('build writes the page and refuses invalid data', async () => {
@@ -119,7 +128,7 @@ test('build writes the page and refuses invalid data', async () => {
 		await build({ data: join(dir, 'in.json'), out: join(dir, 'site') });
 		const html = readFileSync(join(dir, 'site', 'index.html'), 'utf8');
 		assert.match(html, /<section id="ree" data-engine="ree" data-commit="0123/);
-		assert.equal(JSON.parse(readFileSync(join(dir, 'site', 'history.json'), 'utf8')).entries.length, 1);
+		assert.equal(JSON.parse(readFileSync(join(dir, 'site', 'parity.json'), 'utf8')).commit, sample().commit);
 		assert.match(readFileSync(join(dir, 'site', 'summary.svg'), 'utf8'), /fill:#1f2328/);
 		assert.match(readFileSync(join(dir, 'site', 'summary-dark.svg'), 'utf8'), /fill:#e6edf3/);
 		writeFileSync(join(dir, 'bad.json'), JSON.stringify({ ...sample(), categories: 'x' }));

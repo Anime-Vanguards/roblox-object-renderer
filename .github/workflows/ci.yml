@@ -15,9 +15,10 @@ on:
 permissions:
   contents: read
 
+# (a newer push to a pull request replaces its running checks; on main every run finishes, so each one publishes)
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   workspace:

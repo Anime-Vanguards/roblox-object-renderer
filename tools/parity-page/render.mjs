@@ -39,7 +39,11 @@ export function validate(data) {
 			if (!isCount(g.total) || !isCount(g.match) || g.match > g.total) problems.push(`${where}, group ${g.name}: bad counts ${g.match} / ${g.total}`);
 			if (!Array.isArray(g.failing)) problems.push(`${where}, group ${g.name}: failing is not a list`);
 			else if (g.failing.length > g.total - g.match) problems.push(`${where}, group ${g.name}: more failing cases listed than counted`);
-			else for (const f of g.failing) if (!f || typeof f.name !== 'string') problems.push(`${where}, group ${g.name}: a failing case has no name`);
+			else for (const f of g.failing) {
+				if (!f || typeof f.name !== 'string') { problems.push(`${where}, group ${g.name}: a failing case has no name`); continue; }
+				// (a case made of several results may give their counts, and then it is drawn as a small bar)
+				if ((f.total !== undefined || f.match !== undefined) && !(isCount(f.total) && isCount(f.match) && f.match < f.total)) problems.push(`${where}, group ${g.name}: case ${f.name} has bad counts ${f.match} / ${f.total}`);
+			}
 		}
 	}
 	return problems;
@@ -90,59 +94,36 @@ function caseLink(data, failing) {
 	return `<a href="${esc(href)}">${esc(failing.name)}</a>`;
 }
 
+// A failing case: its name, then a small bar and its share when it gives counts, else its note.
+function caseItem(data, f) {
+	const name = `<span class="case">${caseLink(data, f)}</span>`;
+	if (Number.isInteger(f.total)) {
+		const says = `${count(f.match)} of ${count(f.total)} results match`;
+		return `<li title="${esc(says)}">${name}${meter(f.match, f.total)}<span class="share">${percent(f.match, f.total)}</span></li>`;
+	}
+	return `<li class="noted">${name}${f.note ? `<span class="note">${esc(f.note)}</span>` : ''}</li>`;
+}
+
 function groupRow(data, g) {
 	const head = `<span class="name">${esc(g.name)}</span>${meter(g.match, g.total)}${figure(g.match, g.total)}`;
 	const missing = g.total - g.match;
 	if (missing === 0) return `<li><div class="row">${head}</div></li>`;
-	const items = g.failing.map((f) => `<li>${caseLink(data, f)}${f.note ? ` <span class="note">${esc(f.note)}</span>` : ''}</li>`).join('');
+	const items = g.failing.map((f) => caseItem(data, f)).join('');
 	const unlisted = missing - g.failing.length;
 	const more = unlisted > 0 ? `<li>${count(unlisted)} more not listed</li>` : '';
 	return `<li><details><summary class="row">${head}</summary><ul class="cases">${items}${more}</ul></details></li>`;
 }
 
-// A small line of the category's percentage at each release in history.json, the current measurement last.
-// Hover and keyboard focus on a point give its release, date and figures (page.js); the same figures are in the
-// table beside it for readers without a pointer.
-function trend(cat, entries) {
-	const points = [];
-	for (const e of entries) {
-		const t = e.categories?.[cat.id];
-		if (t && t.total > 0) points.push({ label: e.version ? `v${e.version}` : 'main', date: day(e.measured), match: t.match, total: t.total });
-	}
-	if (points.length < 2) return '';
-	// (a fixed 0 to 100% scale, so where the line sits is where the category stands)
-	const w = 480, h = 150, left = 48, right = 64, top = 10, bottom = 30;
-	const values = points.map((p) => p.match / p.total);
-	const x = (i) => left + (i * (w - left - right)) / (points.length - 1);
-	const y = (v) => top + (1 - v) * (h - top - bottom);
-	const path = values.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(' ');
-	const grid = [0, 0.5, 1].map((v) => `<line class="grid" x1="${left}" x2="${w - right}" y1="${y(v)}" y2="${y(v)}"></line><text class="axis" x="${left - 8}" y="${y(v) + 5}" text-anchor="end">${v * 100}%</text>`).join('');
-	const last = points.length - 1;
-	const ends = `<text class="axis" x="${x(0)}" y="${h - 6}" text-anchor="start">${esc(points[0].label)}</text>`
-		+ `<text class="axis" x="${x(last)}" y="${h - 6}" text-anchor="end">${esc(points[last].label)}</text>`
-		+ `<text class="now" x="${x(last) + 10}" y="${y(values[last]) + 5}">${percent(points[last].match, points[last].total)}</text>`;
-	const dots = points.map((p, i) => {
-		const text = `${p.label}, ${p.date}: ${percent(p.match, p.total)}, ${count(p.match)} / ${count(p.total)}`;
-		return `<g class="pt" tabindex="0" data-tip="${esc(text)}"><circle class="hit" cx="${x(i).toFixed(1)}" cy="${y(values[i]).toFixed(1)}" r="12"></circle><circle class="dot" cx="${x(i).toFixed(1)}" cy="${y(values[i]).toFixed(1)}" r="4"></circle><title>${esc(text)}</title></g>`;
-	}).join('');
-	const rows = points.map((p) => `<tr><td>${esc(p.label)}</td><td>${esc(p.date)}</td><td>${percent(p.match, p.total)}</td><td>${count(p.match)} / ${count(p.total)}</td></tr>`).join('');
-	return `<div class="trend"><h4>At each release</h4><svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" role="img" aria-label="${esc(cat.name)} at each release">${grid}<path d="${path}"></path>${ends}${dots}</svg>`
-		+ `<table><thead><tr><th>Release</th><th>Measured</th><th>Match</th><th>Cases</th></tr></thead><tbody>${rows}</tbody></table></div>`;
-}
-
-function categoryItem(data, cat, history) {
+function categoryItem(data, cat) {
 	const { match, total } = totals(cat);
 	const groups = cat.groups.map((g) => groupRow(data, g)).join('');
-	const entries = [...(history?.entries ?? [])];
-	const last = entries[entries.length - 1];
-	if (!last || last.commit !== data.commit) entries.push({ version: null, commit: data.commit, measured: data.measured, categories: { [cat.id]: { match, total } } });
 	return `<li class="category" id="${esc(data.engine)}-${esc(cat.id)}"><details><summary class="row"><span class="name">${esc(cat.name)}</span>${meter(match, total)}${figure(match, total)}</summary>`
 		+ `<div class="panel"><p>${esc(cat.match)} ${esc(cat.roblox)}.</p>`
-		+ `${trend(cat, entries)}<ul class="groups">${groups}</ul></div></details></li>`;
+		+ `<ul class="groups">${groups}</ul></div></details></li>`;
 }
 
 // One engine's section. data may be null when its page has not been published yet.
-export function renderEngine(engine, data, history) {
+export function renderEngine(engine, data) {
 	const pageHref = `../${engine.repo}/`;
 	const head = `<h2>${esc(engine.key)}: ${esc(engine.title)}</h2>`;
 	if (!data) return `${head}<p>Not published yet: <a href="${esc(pageHref)}">${esc(engine.repo)}</a></p>`;
@@ -150,7 +131,7 @@ export function renderEngine(engine, data, history) {
 	const repoHref = `https://github.com/${data.repo}`;
 	const meta = `<p><a href="${esc(repoHref)}">${esc(engine.repo)}</a> ${version}<a href="${esc(`${repoHref}/commit/${data.commit}`)}">${esc(shortSha(data.commit))}</a>, <span class="nowrap">${esc(day(data.measured))}</span></p>`;
 	if (data.categories.length === 0) return `${head}${meta}<p>Nothing scored yet.</p>`;
-	return `${head}${meta}<ul class="meters">${data.categories.map((c) => categoryItem(data, c, history)).join('')}</ul>`;
+	return `${head}${meta}<ul class="meters">${data.categories.map((c) => categoryItem(data, c)).join('')}</ul>`;
 }
 
 // The whole page for one engine: its own section first, then its siblings'.
@@ -162,7 +143,7 @@ export function renderPage(own, sections) {
 	const body = order.map((e) => {
 		const s = sections[e.key] ?? {};
 		const commit = s.data ? ` data-commit="${esc(s.data.commit)}"` : '';
-		return `<section id="${esc(e.key)}" data-engine="${esc(e.key)}"${commit}>${renderEngine(e, s.data ?? null, s.history ?? null)}</section>`;
+		return `<section id="${esc(e.key)}" data-engine="${esc(e.key)}"${commit}>${renderEngine(e, s.data ?? null)}</section>`;
 	}).join('');
 	return `<!doctype html>
 <html lang="en">

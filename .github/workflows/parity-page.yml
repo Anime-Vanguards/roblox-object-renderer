@@ -1,0 +1,63 @@
+# Publishes a change to the parity page's own code (tools/parity-page/) a minute or two after it reaches main, without
+# waiting for the tests: it rebuilds the page from the scores the page already publishes, which CI measured
+# (tools/parity-page/README.md). CI's pages job still publishes fresh scores after its tests. The build job runs the
+# page's code with read access only; the pages job checks out nothing. PARITY_PAGE=off turns this off too.
+name: Parity page
+
+on:
+  push:
+    branches: [main]
+    paths: ['tools/parity-page/**']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: parity-page-quick
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: ${{ !github.event.repository.private && vars.PARITY_PAGE != 'off' }}
+    name: Build the parity page from the published scores
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/parity-page
+      - name: Build the parity page
+        env:
+          SITE: https://${{ github.repository_owner }}.github.io
+          REPO: ${{ github.event.repository.name }}
+        run: |
+          curl -fsSL --retry 3 "$SITE/$REPO/parity.json" -o "$RUNNER_TEMP/parity.json"
+          node tools/parity-page/build.mjs --data "$RUNNER_TEMP/parity.json" --out "$RUNNER_TEMP/parity-page" --site "$SITE"
+      # (named by attempt, as deploy-pages refuses a run with two artifacts of one name: a rerun)
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/parity-page
+          name: github-pages-${{ github.run_attempt }}
+
+  pages:
+    needs: build
+    name: Publish the parity page
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}

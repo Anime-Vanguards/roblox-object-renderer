@@ -1,4 +1,4 @@
-/* A neutral for text, surfaces and bar tracks, blue for links and trend lines, and four status steps for the bars
+/* A neutral for text, surfaces and bar tracks, blue for links, and four status steps for the bars
    (render.mjs standing()). Four type sizes: 28, 20, 16, 14. */
 :root {
 	color-scheme: light dark;
@@ -60,7 +60,7 @@ summary.row::-webkit-details-marker { display: none; }
 summary.row .name::before { content: "+"; display: inline-block; width: 1.25em; font-weight: 700; }
 details[open] > summary.row .name::before { content: "\2212"; }
 summary.row:hover, details[open] > summary.row { background: var(--panel); }
-summary.row:focus-visible, .pt:focus-visible { outline: 2px solid var(--fill); outline-offset: 2px; }
+summary.row:focus-visible { outline: 2px solid var(--fill); outline-offset: 2px; }
 .category > details > summary .name { font-weight: 700; }
 .groups .row .name { padding-left: 1.25em; }
 .groups summary.row .name { padding-left: 0; }
@@ -82,25 +82,15 @@ summary.row:focus-visible, .pt:focus-visible { outline: 2px solid var(--fill); o
 .groups summary.row:hover, .groups details[open] > summary.row { background: transparent; }
 .groups details[open] > summary.row .name { font-weight: 700; }
 .cases { font-size: 14px; padding: 4px 12px 12px calc(12px + 1.25em); columns: 2 18rem; column-gap: 32px; }
-.cases li { break-inside: avoid; display: flex; justify-content: space-between; gap: 16px; padding: 2px 0; overflow-wrap: anywhere; }
+/* A failing case is its name, then a small bar and its share (or a short note), lined up down each column. */
+.cases li { break-inside: avoid; display: grid; grid-template-columns: 1fr 4.5rem 4.5ch; align-items: center; gap: 12px; padding: 2px 0; }
+.cases .case { overflow-wrap: anywhere; }
+.cases .bar { height: 6px; }
+.cases .share { text-align: right; font-variant-numeric: tabular-nums; }
+.cases li.noted { grid-template-columns: 1fr auto; }
+.cases .note { text-align: right; overflow-wrap: anywhere; }
 .cases a { text-decoration: none; }
 .cases a:hover { text-decoration: underline; }
-.cases .note { white-space: nowrap; font-variant-numeric: tabular-nums; }
-
-.trend { display: flex; flex-wrap: wrap; gap: 8px 32px; align-items: flex-start; margin: 8px 0 16px; }
-.trend h4 { flex-basis: 100%; }
-.trend svg { overflow: visible; max-width: 100%; height: auto; }
-.trend path { fill: none; stroke: var(--fill); stroke-width: 2; vector-effect: non-scaling-stroke; }
-.trend .hit { fill: transparent; }
-.trend .grid { stroke: var(--track); stroke-width: 1; }
-.trend text { font-size: 14px; fill: var(--ink); }
-.trend .now { font-weight: 700; }
-.trend .dot { fill: var(--fill); stroke: var(--panel); stroke-width: 2; }
-.trend .pt:hover .dot, .trend .pt:focus .dot { fill: var(--ink); }
-.trend table { font-size: 14px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-.trend th { text-align: left; font-weight: 700; padding: 0 16px 4px 0; }
-.trend td { padding: 0 16px 2px 0; }
-.tip { position: fixed; z-index: 1; pointer-events: none; background: var(--ink); color: var(--bg); font-size: 14px; padding: 4px 8px; border-radius: 4px; }
 
 @media (max-width: 640px) {
 	header, main { padding: 0 16px; }

@@ -16,6 +16,9 @@ The workflow (`.github/workflows/ci.yml`) runs the tests with a records folder s
 job checks out nothing and has only `pages: write` and `id-token: write`. A failed publish does not fail the run, and
 the repository variable `PARITY_PAGE=off` turns publishing off.
 
+A push to main that changes this folder also starts `.github/workflows/parity-page.yml`, which rebuilds the page
+from the `parity.json` it already publishes and puts it live in a minute or two, without waiting for the tests.
+
 ## Run it locally
 
 ```sh
@@ -56,8 +59,8 @@ A category's bar is the sum of its groups. `failing` may list fewer cases than `
 many it leaves out. `path` and `line` link a case to its source at `commit`. `build.mjs` rejects data that does not
 validate (`validate()` in `render.mjs`).
 
-`history.json` keeps one point per version: the first measurement made while main carried it, which is normally the
-release commit's. The page draws a category's points as a small line with a table beside it once there are two.
+A failing case may give `match` and `total` instead of a `note`: how many of its results match Roblox, of how many.
+The page then draws it as a small bar with its share.
 
 ## Bar colors and the README picture
 
