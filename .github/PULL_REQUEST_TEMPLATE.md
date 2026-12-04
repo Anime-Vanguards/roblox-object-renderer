@@ -4,12 +4,12 @@
 
 ## How it was tested
 
-<!-- The commands you ran and what they printed. For rendering or layout changes, attach before and after images next to Studio's, with the Studio version. -->
+<!-- The commands you ran and what they printed. For rendering changes, attach before and after images next to Studio's, with the Studio version. -->
 
 ## Checklist
 
 - [ ] I read [CONTRIBUTING.md](https://github.com/Anime-Vanguards/roblox-object-renderer/blob/main/CONTRIBUTING.md), and this PR makes one focused change.
-- [ ] The full test command passes locally, and new behavior has a test that fails without it.
+- [ ] The [build, test and clippy commands](https://github.com/Anime-Vanguards/roblox-object-renderer/blob/main/CONTRIBUTING.md#development-setup) pass locally with no new Clippy warnings, and a change in behavior has a test that fails without it.
 - [ ] Docs are updated where flags, outputs or behavior changed.
 - [ ] It adds no assets, models, places, fonts or text I don't have the right to share, and no code copied from Roblox.
 - [ ] It contains no cookies, tokens, keys, personal paths or other personal data.
