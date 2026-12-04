@@ -427,6 +427,8 @@ fn refusing_server() -> MockServer {
 			"1" => r#"{"errors":[{"code":403,"message":"User is not authorized to access Asset.","customErrorCode":1}]}"#,
 			"409" => r#"{"errors":[{"code":409,"message":"User is not authorized to access Asset."}]}"#,
 			"401" => r#"{"errors":[{"code":401,"message":"Authentication required to access Asset."}]}"#,
+			// how public Creator Store meshes and unions answer an anonymous request since 2026-12
+			"11" => r#"{"errors":[{"code":401,"message":"Authentication required to access Asset.","customErrorCode":11}]}"#,
 			"77" => "{\"errors\":[{\"code\":403,\"message\":\"Something new\\u0007 \\u00e9\",\"customErrorCode\":77}]}",
 			"500" => r#"{"errors":[{"code":500,"message":"AssetFormatBinary Error"}]}"#,
 			_ => r#"{"errors":[{"code":404,"message":"Request asset was not found"}]}"#,
@@ -448,6 +450,7 @@ fn refusals_say_why() {
 		("1", 403, Some(RefusalReason::NotAuthorized), "HTTP 403, not authorized for this account"),
 		("409", 409, Some(RefusalReason::NotAuthorized), "HTTP 409, not authorized for this account"),
 		("401", 401, Some(RefusalReason::AuthenticationRequired), "HTTP 401, authentication required"),
+		("11", 401, Some(RefusalReason::AuthenticationRequired), "HTTP 401, authentication required"),
 		("77", 403, Some(RefusalReason::Other("Something new".into())), "HTTP 403, \"Something new\""),
 		("500", 500, None, "HTTP 500"),
 	];
@@ -2047,4 +2050,66 @@ fn local_file_replaced_with_same_size_and_mtime_invalidates_memory_cache() {
 	}
 	let _ = std::fs::remove_dir_all(&state);
 	assert!(failures.is_empty(), "stale Assets::fetch hits ({}):\n{}", failures.len(), failures.join("\n"));
+}
+
+#[test]
+fn account_advice_says_what_to_do() {
+	let ad = refusing_server();
+	let state = temp_state("advice");
+	let refused = [
+		"Workspace.Pipe: rbxassetid://5: HTTP 401, authentication required (not drawn)",
+		"Workspace.Valve: rbxassetid://6: HTTP 403, not authorized for this account (not drawn)",
+		"Workspace.Sign: rbxassetid://7: HTTP 403, rejected by Roblox moderation (not drawn)",
+	];
+	// without an account: why there was none, and what to set
+	let studio = crate::studiocookie::Lookup::Off.why_not();
+	let none = Assets::with_endpoints(AssetConfig::new(&state), endpoints(&ad, &ad), Some(Account { credential: None, source: None, problem: None, studio }), Some(Key::find(None)));
+	let advice = none.account_advice(&refused).unwrap();
+	assert_eq!(
+		advice,
+		"2 assets need a signed-in Roblox account, and ror had none: ror uses the account signed in to Roblox Studio only with ROR_STUDIO_COOKIE=1 (sign in to Studio and set it); or set ROBLOSECURITY to the account's cookie, or ROBLOX_ASSET_DELIVERY_API_KEY to an Open Cloud key (docs/assets.md)"
+	);
+	// a refusal everyone gets, or none at all: nothing to advise
+	assert_eq!(none.account_advice(&refused[2..]), None);
+	assert_eq!(none.account_advice::<&str>(&[]), None);
+	// with an account: which one ror used, and why it was not enough
+	let signed_in = assets(AssetConfig::new(&state), endpoints(&ad, &ad), true);
+	assert_eq!(
+		signed_in.account_advice(&refused[1..]).unwrap(),
+		"1 asset is not shared with the Roblox account ror used (env TEST): Roblox gives it only to the accounts its creator allows, such as the account that took the model from the Creator Store (docs/assets.md)"
+	);
+	let advice = signed_in.account_advice(&refused).unwrap();
+	assert!(advice.starts_with("1 asset needs a signed-in Roblox account, and Roblox did not accept the sign-in of the account ror used (env TEST)"), "{advice}");
+	assert!(!advice.contains(TEST_COOKIE));
+}
+
+#[test]
+fn old_avatar_meshes_read_the_files_they_match() {
+	let install = temp_state("moved-install");
+	let content = install.join("content");
+	std::fs::create_dir_all(content.join("avatar").join("heads")).unwrap();
+	std::fs::create_dir_all(content.join("avatar").join("meshes")).unwrap();
+	std::fs::write(content.join("avatar").join("heads").join("head.mesh"), b"head").unwrap();
+	std::fs::write(content.join("avatar").join("meshes").join("leftleg.mesh"), b"leg").unwrap();
+	let ad = MockServer::start(|_| Reply::status(500));
+	let config = AssetConfig { studio_content: Some(content.clone()), ..AssetConfig::new(temp_state("moved")) };
+	let a = assets(config, endpoints(&ad, &ad), false);
+	let head = a.fetch("rbxasset://fonts/head.mesh").unwrap();
+	assert_eq!((head.uri.as_str(), head.bytes.as_slice(), head.source), ("rbxasset://fonts/head.mesh", b"head".as_slice(), Source::StudioInstall));
+	assert_eq!(a.fetch("rbxasset://Fonts/LeftLeg.mesh").unwrap().bytes, b"leg");
+	// a file the install has is read as it is, and an old path with no match is not found
+	std::fs::create_dir_all(content.join("fonts")).unwrap();
+	std::fs::write(content.join("fonts").join("torso.mesh"), b"own torso").unwrap();
+	assert_eq!(a.fetch("rbxasset://fonts/torso.mesh").unwrap().bytes, b"own torso");
+	assert!(matches!(a.fetch("rbxasset://fonts/rightarm.mesh"), Err(AssetError::NotFound(_))));
+	assert!(matches!(a.fetch("rbxasset://fonts/sword.mesh"), Err(AssetError::NotFound(_))));
+
+	// with no install at all, built-in files say why they could not load
+	let config = AssetConfig { studio_content: Some(install.join("absent")), ..AssetConfig::new(temp_state("moved-none")) };
+	let error = assets(config, endpoints(&ad, &ad), false).fetch("rbxasset://fonts/head.mesh").unwrap_err();
+	assert!(matches!(error, AssetError::NoInstall(_)), "{error:?}");
+	assert_eq!(
+		error.to_string(),
+		"rbxasset://fonts/head.mesh: no Roblox Studio or Player install found to read it from (install one, or set ROR_ROBLOX_CONTENT to a Roblox content folder)"
+	);
 }

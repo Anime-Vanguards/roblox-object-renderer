@@ -628,6 +628,9 @@ pub struct VideoStats {
 	/// Frames that drew no particle while the scene has emitters (an effect not started or over).
 	pub frames_without_particles: usize,
 	pub missing: Vec<String>,
+	/// When some of `missing` need a Roblox account, what to do (`RenderStats::account`).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub account: Option<String>,
 	/// Local files hashed in full because their volume provided no trusted OS change token
 	/// (docs/local-files.md).
 	pub untrusted_stamp_hashes: usize,
@@ -3164,6 +3167,7 @@ fn run_admitted(
 	};
 	timings.sheet_ms = sheet_start.elapsed().as_secs_f64() * 1000.0;
 	let frame_stats = build_frame_stats(&brightness, &times, &frame_timings, &encoder_readbacks, profile_frames);
+	stats.account = renderer.assets.account_advice(&stats.missing);
 	let lint = effects.lint(&builder.fades, &stats.missing);
 	let counts = effects.counts(&builder.roots);
 	let mut lines: Vec<String> = frames_line(&frame_stats, view.width as u64 * view.height as u64).into_iter().chain(counts.line()).collect();

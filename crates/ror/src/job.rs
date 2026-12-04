@@ -1251,7 +1251,8 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &Job, gpu: Option
 	if job.frame.is_none() && job.focus.is_none() && scene.setting.is_some() {
 		stats.framed = framed.map(|(min, max)| [min.into(), max.into()]);
 	}
-	for warning in &stats.warnings {
+	stats.account = renderer.assets.account_advice(&stats.missing);
+	for warning in stats.warnings.iter().chain(&stats.account) {
 		if !warnings.contains(warning) {
 			warnings.push(warning.clone());
 		}

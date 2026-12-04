@@ -1198,6 +1198,9 @@ fn render(mut args: RenderArgs) -> Result<()> {
 	if let Some(missing) = result.pointer("/stats/missing").and_then(|value| value.as_array()) {
 		eprint_missing(missing);
 	}
+	if let Some(line) = result.pointer("/stats/account").and_then(|value| value.as_str()) {
+		eprintln!("ror: {line}");
+	}
 	if let Some(count) = result.pointer("/stats/untrustedStampHashes").and_then(|value| value.as_u64()).filter(|&count| count > 0) {
 		eprintln!("ror: note: {count} local file(s) hashed in full because their volume provided no trusted OS stamp (docs/local-files.md)");
 	}
@@ -1412,6 +1415,9 @@ fn video(mut args: VideoArgs) -> Result<()> {
 	};
 	if let Some(missing) = result.pointer("/stats/missing").and_then(|value| value.as_array()) {
 		eprint_missing(missing);
+	}
+	if let Some(line) = result.pointer("/stats/account").and_then(|value| value.as_str()) {
+		eprintln!("ror: {line}");
 	}
 	if let Some(count) = result.pointer("/stats/untrustedStampHashes").and_then(|value| value.as_u64()).filter(|&count| count > 0) {
 		eprintln!("ror: note: {count} local file(s) hashed in full because their volume provided no trusted OS stamp (docs/local-files.md)");

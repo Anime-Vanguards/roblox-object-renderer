@@ -12,6 +12,9 @@ Assets are downloaded from Roblox on first use and cached under `<state dir>/ass
 
 Built-in textures, skies, and avatar meshes are read directly from your local Roblox installation (Studio first, falling back to Player). Pass `--offline` to disable network access and use cached files only.
 
+- **No Roblox install:** `rbxasset://` files cannot be read, and each one says so (`no Roblox Studio or Player install found to read it from`); `ROR_ROBLOX_CONTENT` can name a Roblox `content` folder instead.
+- **Old avatar meshes:** places still carry `rbxasset://fonts/head.mesh`, `fonts/torso.mesh` and the four limbs, which Roblox no longer installs. A Roblox client (0.747) draws a part with one of them exactly as with the file Roblox now installs (`avatar/heads/head.mesh`, `avatar/meshes/torso.mesh`, ...), so `ror` reads that file. Other built-in files Roblox has removed (old gear meshes and textures) are not found, and the render lists them as missing.
+
 ### Refused assets
 
 When Roblox refuses an asset, `ror` records it as missing with the reason returned by `assetdelivery`:
@@ -27,6 +30,18 @@ When Roblox refuses an asset, `ror` records it as missing with the reason return
 2. The account: an [account broker](#account-broker)'s token when broker credentials are found; else the `.ROBLOSECURITY` cookie from the environment or env files; else, only with `ROR_STUDIO_COOKIE=1`, [Roblox Studio's account](#roblox-studios-account).
 
 A refusal is remembered for a day once a credential was tried too; `--refresh` asks again.
+
+### What that means in practice
+
+Roblox no longer gives many public assets to a request without an account: as of December 2026, most meshes and every union in Creator Store models, classic clothing images, the default dynamic head and avatar body meshes answer `HTTP 401, authentication required` unless someone is signed in. Roblox Studio and the Roblox client are always signed in, so they show these; `ror` shows them only with a credential:
+
+- **Nothing set up (the default):** `ror` asks as nobody. Public assets that Roblox still serves to everyone draw; the rest are listed as missing, and one line says how many need a signed-in account, why `ror` had none and what to set. With Roblox Studio signed in on the machine, setting `ROR_STUDIO_COOKIE=1` is the shortest way.
+- **`ROR_STUDIO_COOKIE=1`, Studio signed in:** `ror` uses that account for the assets Roblox refuses without one, as Studio would. If Roblox does not take the sign-in (it has expired), the line says so: sign in to Studio again.
+- **`ROR_STUDIO_COOKIE=1`, Studio not signed in or not installed:** there is no account to use, and the line says that Studio has no signed-in account.
+- **A cookie, broker or API key set:** that credential is used, as listed above; Studio's account is never read while a cookie or broker is set.
+- **An asset the account may not have** (`HTTP 403, not authorized for this account`): Roblox gives it only to the accounts its creator allows. Models taken from the Creator Store since 2026 often carry meshes only the account that took them can download, and a Roblox client cannot load those either.
+
+The render's `summary.json` holds that line as `stats.account` (and the command line prints it after the missing assets); it names the source used (`studio (Windows Credential Manager)`, `env ROBLOSECURITY`), never a value.
 
 ### Open Cloud API key
 

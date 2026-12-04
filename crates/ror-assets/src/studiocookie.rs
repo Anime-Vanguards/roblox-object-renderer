@@ -76,6 +76,18 @@ impl Lookup {
 		}
 	}
 
+	/// Why Roblox Studio's account could not be used, in words for a user with what to do about it; `None`
+	/// when it was found.
+	pub(crate) fn why_not(&self) -> Option<String> {
+		Some(match self {
+			Lookup::Off => format!("ror uses the account signed in to Roblox Studio only with {SWITCH}=1 (sign in to Studio and set it)"),
+			Lookup::Unsupported => "reading Roblox Studio's account is not available on this platform".into(),
+			Lookup::NotFound => format!("{SWITCH}=1 is set, but no account is signed in to Roblox Studio on this machine (sign in to Studio)"),
+			Lookup::Found(..) => return None,
+			Lookup::Unreadable(why) => format!("Roblox Studio's account could not be read ({why}; signing in to Studio again may help)"),
+		})
+	}
+
 	pub(crate) fn into_found(self) -> Option<(Secret, Store)> {
 		match self {
 			Lookup::Found(secret, store) => Some((secret, store)),
@@ -481,6 +493,9 @@ mod tests {
 	#[test]
 	fn statuses_never_hold_a_value() {
 		assert_eq!(Lookup::Off.status(), "off (set ROR_STUDIO_COOKIE=1)");
+		assert_eq!(Lookup::Off.why_not().unwrap(), "ror uses the account signed in to Roblox Studio only with ROR_STUDIO_COOKIE=1 (sign in to Studio and set it)");
+		assert!(Lookup::NotFound.why_not().unwrap().starts_with("ROR_STUDIO_COOKIE=1 is set, but no account is signed in to Roblox Studio"));
+		assert_eq!(Lookup::Found(Secret::new(COOKIE).unwrap(), Store::CredentialManager).why_not(), None);
 		assert_eq!(Lookup::NotFound.status(), "not found");
 		assert_eq!(Lookup::Unsupported.status(), "not available on this platform");
 		assert_eq!(Lookup::Found(Secret::new(COOKIE).unwrap(), Store::CredentialManager).status(), "found (Windows Credential Manager)");

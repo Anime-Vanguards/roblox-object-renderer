@@ -43,11 +43,25 @@ impl StudioInstall {
 		Some(StudioInstall { content, roots })
 	}
 
-	/// The file for a normalised `rbxasset://` path.
+	/// The file for a normalised `rbxasset://` path, or for an old avatar mesh the file it now ships as
+	/// ([`MOVED`]).
 	pub(crate) fn find(&self, path: &str) -> Option<PathBuf> {
-		self.roots.iter().map(|root| root.join(path)).find(|candidate| candidate.is_file())
+		let at = |path: &str| self.roots.iter().map(|root| root.join(path)).find(|candidate| candidate.is_file());
+		at(path).or_else(|| MOVED.iter().find(|(old, _)| old.eq_ignore_ascii_case(path)).and_then(|(_, now)| at(now)))
 	}
 }
+
+/// Old avatar meshes Roblox no longer installs, with the installed file each matches. Places still
+/// carry `rbxasset://fonts/head.mesh` and its siblings; a 0.747 client draws a part with one exactly as
+/// it draws the same part with the file here (notes/assets.md "Old avatar meshes").
+const MOVED: [(&str, &str); 6] = [
+	("fonts/head.mesh", "avatar/heads/head.mesh"),
+	("fonts/torso.mesh", "avatar/meshes/torso.mesh"),
+	("fonts/leftarm.mesh", "avatar/meshes/leftarm.mesh"),
+	("fonts/rightarm.mesh", "avatar/meshes/rightarm.mesh"),
+	("fonts/leftleg.mesh", "avatar/meshes/leftleg.mesh"),
+	("fonts/rightleg.mesh", "avatar/meshes/rightleg.mesh"),
+];
 
 pub(crate) fn detect(explicit: Option<&Path>) -> Option<StudioInstall> {
 	if let Some(dir) = explicit {

@@ -1,7 +1,8 @@
 //! Roblox content resolution and downloads.
 //!
 //! - `rbxasset://path` → the local Roblox Studio install, looked up in `PlatformContent/pc/`, then
-//!   `content/`, then `ExtraContent/` (see `studio.rs` for detection and the evidence for the order)
+//!   `content/`, then `ExtraContent/` (see `studio.rs` for detection and the evidence for the order);
+//!   the old avatar meshes (`fonts/head.mesh`, ...) → the installed files they match
 //! - `rbxassetid://N`, `rbxassetid://N&version=V` (or `?version=V`),
 //!   `http(s)://www.roblox.com/asset/?id=N` (and the other asset URL spellings), bare numeric ids →
 //!   assetdelivery.roblox.com (public route first, then an Open Cloud API key's route, then the
@@ -233,7 +234,7 @@ pub enum RefusalReason {
 	Moderated,
 	/// `customErrorCode` 22, "Requested asset is archived"
 	Archived,
-	/// 401, "Authentication required to access Asset."
+	/// 401, "Authentication required to access Asset." (`customErrorCode` 11, or none)
 	AuthenticationRequired,
 	/// 403 (`customErrorCode` 1 or none) or 409, "User is not authorized to access Asset."
 	NotAuthorized,
@@ -250,6 +251,9 @@ impl RefusalReason {
 		}
 		let custom = error.and_then(|error| error.custom_code);
 		Some(match custom {
+			// "Authentication required to access Asset." (2026-12: public Creator Store meshes and unions
+			// without an account)
+			Some(11) => RefusalReason::AuthenticationRequired,
 			Some(18) => RefusalReason::Unreviewed,
 			Some(19) => RefusalReason::Moderated,
 			Some(22) => RefusalReason::Archived,
@@ -279,6 +283,13 @@ impl std::fmt::Display for RefusalReason {
 			RefusalReason::Other(message) => write!(f, "{message:?}"),
 		}
 	}
+}
+
+/// Whether a missing line ([`Assets::account_advice`]) is an asset Roblox refused for want of an account: an
+/// [`AssetError::Http`] of 401, or of 403 / 409 for no reason that refuses everyone.
+fn needs_account(line: &str) -> bool {
+	let universal = [RefusalReason::Unreviewed, RefusalReason::Moderated, RefusalReason::Archived].map(|reason| format!(", {reason}"));
+	line.contains(": HTTP 401") || ((line.contains(": HTTP 403") || line.contains(": HTTP 409")) && !universal.iter().any(|reason| line.contains(reason.as_str())))
 }
 
 /// `, <reason>` after an HTTP status, when there is one.
@@ -317,6 +328,9 @@ pub enum AssetError {
 	InvalidUri(String),
 	#[error("{0} not found")]
 	NotFound(String),
+	/// An `rbxasset://` file, with no Roblox Studio or Player install on this machine to read it from.
+	#[error("{0}: no Roblox Studio or Player install found to read it from (install one, or set ROR_ROBLOX_CONTENT to a Roblox content folder)")]
+	NoInstall(String),
 	#[error("{uri}: offline and not cached")]
 	Offline { uri: String },
 	/// An HTTP status, or an assetdelivery error code (401 authentication required, 403 / 409
@@ -386,14 +400,16 @@ struct Account {
 	source: Option<String>,
 	/// A broker's credentials were found but cannot be used: why. No cookie stands in for them.
 	problem: Option<String>,
+	/// Without any account: why Roblox Studio's was not used ([`studiocookie::Lookup::why_not`]).
+	studio: Option<String>,
 }
 
 impl Account {
 	/// The broker's credentials when there are any (`cookie` is then never asked), else the cookie.
 	fn find(broker: Option<broker::Found>, cookie: impl FnOnce() -> Option<(cookie::Secret, cookie::CookieSource)>) -> Account {
 		match broker {
-			Some(Ok((broker, source))) => Account { credential: Some(Credential::Broker(broker)), source: Some(format!("account broker ({})", source.label())), problem: None },
-			Some(Err(unusable)) => Account { credential: None, source: None, problem: Some(format!("account broker credentials ({}) not usable: {}", unusable.source.label(), unusable.why)) },
+			Some(Ok((broker, source))) => Account { credential: Some(Credential::Broker(broker)), source: Some(format!("account broker ({})", source.label())), problem: None, studio: None },
+			Some(Err(unusable)) => Account { credential: None, source: None, problem: Some(format!("account broker credentials ({}) not usable: {}", unusable.source.label(), unusable.why)), studio: None },
 			None => match cookie() {
 				Some((secret, source)) => {
 					let source = match source {
@@ -401,9 +417,9 @@ impl Account {
 						cookie::CookieSource::File(path) => format!("file {}", path.display()),
 						cookie::CookieSource::Studio(store) => format!("studio ({})", store.label()),
 					};
-					Account { credential: Some(Credential::Cookie(secret)), source: Some(source), problem: None }
+					Account { credential: Some(Credential::Cookie(secret)), source: Some(source), problem: None, studio: None }
 				}
-				None => Account { credential: None, source: None, problem: None },
+				None => Account { credential: None, source: None, problem: None, studio: None },
 			},
 		}
 	}
@@ -531,6 +547,47 @@ impl Assets {
 		self.account().source.clone()
 	}
 
+	/// One line telling a user what to do about the assets of `missing` (a render's missing lines, `<what>:
+	/// <uri>: HTTP <status>, <reason>`) that Roblox refused for want of an account (401, or 403 / 409 not
+	/// authorized) — not those it refuses everyone ([`RefusalReason::universal`]); `None` without any. Without an
+	/// account it says why there was none (Roblox Studio not signed in, its account switched off or unreadable, an
+	/// unusable broker) and what to set; with one, which source ror used. Never a value.
+	pub fn account_advice<S: AsRef<str>>(&self, missing: &[S]) -> Option<String> {
+		let signed_out = missing.iter().filter(|line| line.as_ref().contains(": HTTP 401")).count();
+		let refused = missing.iter().filter(|line| needs_account(line.as_ref())).count();
+		if refused == 0 {
+			return None;
+		}
+		let assets = |count: usize| if count == 1 { "1 asset".to_string() } else { format!("{count} assets") };
+		let them = |count: usize| if count == 1 { "it" } else { "them" };
+		let need = |count: usize| if count == 1 { "needs" } else { "need" };
+		if let Some(source) = self.cookie_source() {
+			// a 401 even with the account: Roblox did not take its sign-in
+			if signed_out > 0 {
+				return Some(format!(
+					"{} {} a signed-in Roblox account, and Roblox did not accept the sign-in of the account ror used ({source}): it has expired or been signed out (sign in to Roblox Studio again, or renew the cookie; docs/assets.md)",
+					assets(signed_out),
+					need(signed_out)
+				));
+			}
+			return Some(format!(
+				"{} {} not shared with the Roblox account ror used ({source}): Roblox gives {} only to the accounts {} creator allows, such as the account that took the model from the Creator Store (docs/assets.md)",
+				assets(refused),
+				if refused == 1 { "is" } else { "are" },
+				them(refused),
+				if refused == 1 { "its" } else { "their" }
+			));
+		}
+		let account = self.account();
+		let why = account.problem.clone().or_else(|| account.studio.clone()).unwrap_or_else(|| "no account was found".to_string());
+		let key = self.api_key_source().map(|source| format!(", and the Open Cloud API key ({source}) could not get {}", them(refused))).unwrap_or_default();
+		Some(format!(
+			"{} {} a signed-in Roblox account, and ror had none: {why}{key}; or set ROBLOSECURITY to the account's cookie, or ROBLOX_ASSET_DELIVERY_API_KEY to an Open Cloud key (docs/assets.md)",
+			assets(refused),
+			need(refused)
+		))
+	}
+
 	/// Whether an Open Cloud API key is configured (reads the sources; never reveals a value).
 	pub fn has_api_key(&self) -> bool {
 		self.api_key().is_some()
@@ -561,7 +618,20 @@ impl Assets {
 	}
 
 	fn account(&self) -> &Account {
-		self.inner.account.get_or_init(|| Account::find(broker::load(), || account_cookie(|| cookie::load(self.inner.config.repo_dir.as_deref()), studiocookie::load)))
+		self.inner.account.get_or_init(|| {
+			let mut studio = None;
+			let account = Account::find(broker::load(), || {
+				account_cookie(
+					|| cookie::load(self.inner.config.repo_dir.as_deref()),
+					|| {
+						let lookup = studiocookie::load();
+						studio = lookup.why_not();
+						lookup
+					},
+				)
+			});
+			Account { studio: account.credential.is_none().then_some(studio).flatten(), ..account }
+		})
 	}
 
 	fn credential(&self) -> Option<&Credential> {
@@ -911,9 +981,12 @@ impl Assets {
 	fn load(&self, id: &ContentId, key: &str, uri: &str) -> Result<Fetched, AssetError> {
 		match id {
 			ContentId::StudioAsset(path) => {
-				let file = self.studio().and_then(|s| s.find(path)).ok_or_else(|| AssetError::NotFound(uri.to_string()))?;
-				let bytes = std::fs::read(&file).map_err(|e| AssetError::Io(format!("{uri}: {e}")))?;
-				Ok(Fetched { uri: uri.to_string(), bytes, source: Source::StudioInstall })
+				let studio = self.studio();
+				if let Some(file) = studio.and_then(|s| s.find(path)) {
+					let bytes = std::fs::read(&file).map_err(|e| AssetError::Io(format!("{uri}: {e}")))?;
+					return Ok(Fetched { uri: uri.to_string(), bytes, source: Source::StudioInstall });
+				}
+				Err(if studio.is_some() { AssetError::NotFound(uri.to_string()) } else { AssetError::NoInstall(uri.to_string()) })
 			}
 			ContentId::File(path) => {
 				let bytes = std::fs::read(path).map_err(|e| match e.kind() {

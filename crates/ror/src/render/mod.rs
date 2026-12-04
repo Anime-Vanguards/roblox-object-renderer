@@ -361,6 +361,10 @@ pub struct RenderStats {
 	/// Assets that could not be loaded, with the reason (the part draws without them), each reason once
 	/// however many views met it.
 	pub missing: Vec<String>,
+	/// When some of `missing` need a Roblox account: one line saying which account ror used, or why it
+	/// had none, and what to do ([`ror_assets::Assets::account_advice`]).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub account: Option<String>,
 	/// Local files hashed in full because their volume provided no trusted OS change token
 	/// (docs/local-files.md).
 	pub untrusted_stamp_hashes: usize,
