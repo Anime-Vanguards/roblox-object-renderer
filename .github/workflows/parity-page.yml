@@ -1,5 +1,5 @@
 # Publishes a change to the parity page's own code (tools/parity-page/) a minute or two after it reaches main, without
-# waiting for the tests: it rebuilds the page from the scores the page already publishes, which CI measured
+# waiting for the tests: it rebuilds the site from the scores and results it already publishes, which CI measured
 # (tools/parity-page/README.md). CI's pages job still publishes fresh scores after its tests. The build job runs the
 # page's code with read access only; the pages job checks out nothing. PARITY_PAGE=off turns this off too.
 name: Parity page
@@ -33,9 +33,12 @@ jobs:
         env:
           SITE: https://${{ github.repository_owner }}.github.io
           REPO: ${{ github.event.repository.name }}
+        # (results.json.gz: the cases' results, published only by an engine whose cases have them)
         run: |
           curl -fsSL --retry 3 "$SITE/$REPO/parity.json" -o "$RUNNER_TEMP/parity.json"
-          node tools/parity-page/build.mjs --data "$RUNNER_TEMP/parity.json" --out "$RUNNER_TEMP/parity-page" --site "$SITE"
+          results=()
+          if curl -fsSL --retry 3 "$SITE/$REPO/results.json.gz" -o "$RUNNER_TEMP/results.json.gz"; then results=(--results "$RUNNER_TEMP/results.json.gz"); fi
+          node tools/parity-page/build.mjs --data "$RUNNER_TEMP/parity.json" --out "$RUNNER_TEMP/parity-page" "${results[@]}"
       # (named by attempt, as deploy-pages refuses a run with two artifacts of one name: a rerun)
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:

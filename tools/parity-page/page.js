@@ -1,27 +1,16 @@
-// What the page adds when scripts run: sibling engines' sections are redrawn from their own published data when it
-// is newer than the copy this page was built with. Without scripts the page still shows every number, as built.
-import { ENGINES, renderEngine, validate } from './render.mjs';
-
-async function load(url) {
-	try {
-		const response = await fetch(url, { cache: 'no-cache' });
-		return response.ok ? await response.json() : null;
-	} catch {
-		return null;
-	}
+// What scripts add: a touch screen shows no titles, so tapping a result square shows its line under the grid. Without
+// scripts every square still has its line as its title, and each line that differs has its row below the grid.
+const grid = document.querySelector('.results');
+if (grid) {
+	const readout = document.createElement('output');
+	readout.className = 'readout';
+	grid.after(readout);
+	grid.addEventListener('click', (event) => {
+		const square = event.target.closest('.results > *');
+		// (a red square is a link to its row, which shows both lines)
+		if (!square || square.tagName === 'A') return;
+		grid.querySelector('.picked')?.classList.remove('picked');
+		square.classList.add('picked');
+		readout.textContent = square.title;
+	});
 }
-
-async function refresh(section) {
-	const engine = ENGINES.find((e) => e.key === section.dataset.engine);
-	const data = await load(`../${engine.repo}/parity.json`);
-	if (!data || validate(data).length > 0 || data.engine !== engine.key) return;
-	if (section.dataset.commit === data.commit) return;
-	const open = new Set([...section.querySelectorAll('details[open]')].map((d) => d.closest('[id]')?.id));
-	section.innerHTML = renderEngine(engine, data);
-	section.dataset.commit = data.commit;
-	for (const id of open) if (id) section.querySelector(`[id="${CSS.escape(id)}"] > details`)?.setAttribute('open', '');
-}
-
-const own = document.querySelector('main > section');
-for (const section of document.querySelectorAll('main > section')) if (section !== own) refresh(section);
-

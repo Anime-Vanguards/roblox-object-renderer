@@ -52,12 +52,15 @@ export function collect(results, { repo, commit, measured = new Date().toISOStri
 		const prefix = `render::${module}::`;
 		const tests = [...results].filter(([test, result]) => test.startsWith(prefix) && result !== 'ignored');
 		if (tests.length === 0) throw new Error(`collect: no results for ${prefix}*: did every library test job write its log?`);
-		const failing = tests.filter(([, result]) => result !== 'ok').map(([test]) => {
+		const named = ([test]) => {
 			const fn = test.slice(prefix.length);
 			const line = source.split('\n').findIndex((text) => new RegExp(`\\bfn ${fn}\\(`).test(text));
 			return { name: fn.replaceAll('_', ' '), path, ...(line >= 0 ? { line: line + 1 } : {}) };
-		});
-		groups.push({ name, total: tests.length, match: tests.length - failing.length, failing });
+		};
+		// (the matching tests by name too, for the page's fold of matching cases)
+		const failing = tests.filter(([, result]) => result !== 'ok').map(named);
+		const passing = tests.filter(([, result]) => result === 'ok').map(named);
+		groups.push({ name, total: tests.length, match: passing.length, failing, passing });
 	}
 	return {
 		schema: 1,

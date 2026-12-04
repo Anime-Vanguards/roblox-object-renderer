@@ -227,7 +227,7 @@ jobs:
         run: |
           node --test tools/parity-page/test.mjs
           node tools/parity-page/collect.mjs --logs "$RUNNER_TEMP/test-logs" --out "$RUNNER_TEMP/parity.json"
-          node tools/parity-page/build.mjs --data "$RUNNER_TEMP/parity.json" --out "$RUNNER_TEMP/parity-page" --site "https://${{ github.repository_owner }}.github.io"
+          node tools/parity-page/build.mjs --data "$RUNNER_TEMP/parity.json" --out "$RUNNER_TEMP/parity-page"
       - name: Keep the parity page
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

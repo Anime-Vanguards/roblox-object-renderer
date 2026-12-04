@@ -1,69 +1,65 @@
 #!/usr/bin/env node
-// Builds the parity page for one engine from its parity.json (README.md here):
+// Builds one engine's parity site from its parity.json and, when its cases have them, their results (README.md here):
 //
-//   node tools/parity-page/build.mjs --data <parity.json> --out <dir> [--site <url>]
+//   node tools/parity-page/build.mjs --data <parity.json> --out <dir> [--results <results.json or results.json.gz>]
 //
-// <dir> receives index.html, parity.json, the page's CSS and scripts, and summary.svg and summary-dark.svg (this
-// engine's bars for the README, in GitHub's light and dark themes), ready for GitHub Pages. --site is where the three
-// engines' pages are published (https://<owner>.github.io). From there the build reads the other two engines'
-// published data, so their sections are in the built page too (page.js refreshes them when they are newer). Without
-// --site, or when a fetch fails, the page is built from this engine's data alone.
+// <dir> receives a page per level (index.html, <category>/, <category>/<group>/ and <category>/<group>/<case>/ for
+// each case with results), parity.json, results.json.gz (when there are results, so a later build can redraw the
+// pages from what is published), the page's CSS and script, and summary.svg and summary-dark.svg (this engine's bars
+// for the README, in GitHub's light and dark themes), ready for GitHub Pages. It refuses data or results that do not
+// validate.
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ENGINES, renderPage, renderSummarySvg, totals, validate } from './render.mjs';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { renderSite, renderSummarySvg, totals, validate, validateResults } from './render.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
+const USAGE = 'usage: build.mjs --data <parity.json> --out <dir> [--results <results.json[.gz]>]';
 
 function args(argv) {
 	const out = {};
 	for (let i = 0; i < argv.length; i += 2) {
 		const key = argv[i].replace(/^--/, '');
-		if (!['data', 'out', 'site'].includes(key) || argv[i + 1] === undefined) throw new Error(`usage: build.mjs --data <parity.json> --out <dir> [--site <url>] (bad argument ${argv[i]})`);
+		if (!['data', 'out', 'results'].includes(key) || argv[i + 1] === undefined) throw new Error(`${USAGE} (bad argument ${argv[i]})`);
 		out[key] = argv[i + 1];
 	}
-	if (!out.data || !out.out) throw new Error('usage: build.mjs --data <parity.json> --out <dir> [--site <url>]');
+	if (!out.data || !out.out) throw new Error(USAGE);
 	return out;
 }
 
-async function fetchJson(url) {
-	try {
-		const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
-		if (!response.ok) { console.log(`build: ${url}: HTTP ${response.status}`); return null; }
-		return await response.json();
-	} catch (error) {
-		console.log(`build: ${url}: ${error.message}`);
-		return null;
-	}
+// A JSON file, gzipped or not
+function readJson(file) {
+	const bytes = readFileSync(file);
+	return JSON.parse((bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes) : bytes).toString('utf8'));
 }
 
-export async function build({ data: dataPath, out, site }) {
-	const data = JSON.parse(readFileSync(dataPath, 'utf8'));
+export async function build({ data: dataPath, out, results: resultsPath }) {
+	const data = readJson(dataPath);
 	const problems = validate(data);
 	if (problems.length) throw new Error(`build: ${dataPath} is not valid parity data:\n  ${problems.join('\n  ')}`);
-	const own = ENGINES.find((e) => e.key === data.engine);
-	const base = site ? site.replace(/\/+$/, '') : null;
-
-	const sections = { [own.key]: { data } };
-	for (const e of ENGINES) {
-		if (e.key === own.key || !base) continue;
-		const sibling = await fetchJson(`${base}/${e.repo}/parity.json`);
-		const ok = sibling && validate(sibling).length === 0 && sibling.engine === e.key;
-		if (sibling && !ok) console.log(`build: ignoring ${e.key}'s published data: ${validate(sibling).join('; ') || 'another engine'}`);
-		sections[e.key] = ok ? { data: sibling } : {};
-	}
+	const results = resultsPath ? readJson(resultsPath) : null;
+	const wrong = results ? validateResults(data, results) : [];
+	if (wrong.length) throw new Error(`build: ${resultsPath} does not go with ${dataPath}:\n  ${wrong.join('\n  ')}`);
 
 	mkdirSync(out, { recursive: true });
-	writeFileSync(join(out, 'index.html'), renderPage(own, sections));
+	let resultPages = 0, resultBytes = 0;
+	for (const { dir, html } of renderSite(data, results)) {
+		mkdirSync(join(out, dir), { recursive: true });
+		writeFileSync(join(out, dir, 'index.html'), html);
+		if (dir.split('/').length > 3) { resultPages++; resultBytes += Buffer.byteLength(html); }
+	}
 	writeFileSync(join(out, 'parity.json'), `${JSON.stringify(data, null, '\t')}\n`);
+	if (results) writeFileSync(join(out, 'results.json.gz'), gzipSync(JSON.stringify(results), { level: 9 }));
 	writeFileSync(join(out, 'summary.svg'), renderSummarySvg(data, 'light'));
 	writeFileSync(join(out, 'summary-dark.svg'), renderSummarySvg(data, 'dark'));
-	for (const file of ['page.css', 'page.js', 'render.mjs']) copyFileSync(join(here, file), join(out, file));
+	for (const file of ['page.css', 'page.js']) copyFileSync(join(here, file), join(out, file));
 	writeFileSync(join(out, '.nojekyll'), '');
 	for (const cat of data.categories) {
 		const t = totals(cat);
-		console.log(`${own.key} ${cat.id}: ${t.match} / ${t.total}`);
+		console.log(`${data.engine} ${cat.id}: ${t.match} / ${t.total}`);
 	}
+	if (results) console.log(`${data.engine}: ${resultPages} results pages, ${(resultBytes / 1e6).toFixed(1)} MB`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

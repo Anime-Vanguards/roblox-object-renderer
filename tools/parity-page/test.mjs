@@ -1,17 +1,20 @@
 // node --test tools/parity-page/test.mjs
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { build } from './build.mjs';
-import { ENGINES, STANDING_COLORS, percent, renderEngine, renderPage, renderSummarySvg, standing, validate } from './render.mjs';
+import { STANDING_COLORS, marked, percent, renderSite, renderSummarySvg, slug, standing, validate, validateResults } from './render.mjs';
+
+const SHA = '0123456789abcdef0123456789abcdef01234567';
 
 const sample = () => ({
 	schema: 1,
 	engine: 'ree',
 	repo: 'owner/roblox-engine-emulator',
-	commit: '0123456789abcdef0123456789abcdef01234567',
+	commit: SHA,
 	version: '1.2.3',
 	measured: '2026-12-03T10:00:00Z',
 	categories: [{
@@ -26,6 +29,39 @@ const sample = () => ({
 	}],
 });
 
+// A group whose cases have results: two that differ (one of them without counts) and two that match
+const rich = () => {
+	const data = sample();
+	data.categories[0].groups.push({
+		name: 'Client and server',
+		total: 4,
+		match: 2,
+		failing: [{ name: 'clips_2', path: 'p/clips_2.luau', match: 2, total: 4 }, { name: 'broken', path: 'p/broken.luau', note: 'error' }],
+		passing: [{ name: 'lists', path: 'p/lists.luau' }, { name: 'zz', path: 'p/zz.luau' }],
+	});
+	return data;
+};
+
+const results = () => ({
+	schema: 1,
+	engine: 'ree',
+	commit: SHA,
+	categories: {
+		'script-api': {
+			'Client and server': {
+				clips_2: { lines: ['a 1', 'Length 1.2333333', 'c', 'd <x>'], differ: [[1, 'Length 1.2333334'], [3, null]] },
+				lists: { lines: ['x', 'y'], differ: [] },
+			},
+		},
+	},
+});
+
+const pageAt = (pages, dir) => {
+	const page = pages.find((p) => p.dir === dir);
+	assert.ok(page, `no page ${dir} among ${pages.map((p) => p.dir).join(', ')}`);
+	return page.html;
+};
+
 test('percent rounds down and never shows 100% for a miss', () => {
 	assert.equal(percent(999, 1000), '99.9%');
 	assert.equal(percent(9999, 10000), '99.9%');
@@ -35,8 +71,9 @@ test('percent rounds down and never shows 100% for a miss', () => {
 	assert.equal(percent(0, 7), '0%');
 });
 
-test('validate accepts the sample and rejects bad counts', () => {
+test('validate accepts the samples and rejects bad counts and case lists', () => {
 	assert.deepEqual(validate(sample()), []);
+	assert.deepEqual(validate(rich()), []);
 	const bad = sample();
 	bad.categories[0].groups[1].match = 6;
 	assert.match(validate(bad).join('\n'), /bad counts/);
@@ -44,17 +81,40 @@ test('validate accepts the sample and rejects bad counts', () => {
 	listed.categories[0].groups[1].failing.push({ name: 'a' }, { name: 'b' });
 	assert.match(validate(listed).join('\n'), /more failing cases listed/);
 	assert.match(validate({ ...sample(), schema: 2 }).join('\n'), /schema/);
+	const passing = rich();
+	passing.categories[0].groups[2].passing.push({ name: 'three' });
+	assert.match(validate(passing).join('\n'), /more matching cases listed than counted/);
+	const unnamed = rich();
+	unnamed.categories[0].groups[2].passing = [{ path: 'x' }];
+	assert.match(validate(unnamed).join('\n'), /a matching case has no name/);
+	const notList = rich();
+	notList.categories[0].groups[2].passing = 'lists';
+	assert.match(validate(notList).join('\n'), /passing is not a list/);
 });
 
-test('a section shows totals, escapes data and links failing cases to their source', () => {
-	const html = renderEngine(ENGINES[0], sample(), null);
-	assert.match(html, /86\.6%/);
-	assert.match(html, /<span>13 \/ 15<\/span>/);
-	assert.match(html, /Script API &lt;b&gt;/);
-	assert.match(html, /tween &quot;x&quot;/);
-	assert.match(html, /blob\/0123456789abcdef0123456789abcdef01234567\/tools\/parity\/probes\/tween%20x\.luau/);
-	assert.match(html, /1 more not listed/);
+test('the engine\'s page lists its categories as linked rows, under the tabs and its breadcrumb', () => {
+	const html = pageAt(renderSite(sample()), '');
+	assert.match(html, /<nav class="tabs" aria-label="Engines"><a href=".\/" aria-current="page">ree<\/a><a href="..\/roblox-object-renderer\/">ror<\/a><a href="..\/roblox-ui-renderer\/">rur<\/a><\/nav>/);
+	assert.match(html, /<h1 class="site">Parity with Roblox<\/h1>/);
+	assert.match(html, /<nav class="crumbs" aria-label="Breadcrumb"><ol><li aria-current="page">ree<\/li><\/ol><\/nav>/);
+	assert.match(html, /<a class="row" href="script-api\/"><span class="name">Script API &lt;b&gt;<\/span><span class="bar serious" aria-hidden="true"><span style="width:86\.67%"><\/span><\/span><span class="share">86\.6%<\/span><span class="count">13 \/ 15<\/span><\/a>/);
 	assert.doesNotMatch(html, /<b>Script/);
+	assert.match(html, /<link rel="stylesheet" href=".\/page.css">/);
+	assert.match(html, /<footer><a href="https:\/\/github.com\/owner\/roblox-engine-emulator">roblox-engine-emulator<\/a> v1\.2\.3 · <a href="[^"]+\/commit\/0123[^"]+">0123456<\/a> · 2026-12-03<\/footer>/);
+	// (one engine per site: no sections of the other two, no release history)
+	assert.doesNotMatch(html, /<section|At each release|class="trend"/);
+	assert.match(pageAt(renderSite({ ...sample(), categories: [] }), ''), /Nothing scored yet\./);
+});
+
+test('a category\'s page: breadcrumb, its own row, its match rule and its groups', () => {
+	const html = pageAt(renderSite(sample()), 'script-api/');
+	assert.match(html, /<ol><li><a href="..\/">ree<\/a><\/li><li aria-current="page">Script API &lt;b&gt;<\/li><\/ol>/);
+	assert.match(html, /<div class="own" style="--count:7ch"><div class="row"><h1 class="name">Script API &lt;b&gt;<\/h1><span class="bar serious"/);
+	assert.match(html, /<p class="rule">Exact output\. Roblox Studio 0\.747\.<\/p>/);
+	assert.match(html, /<ul class="rows" style="--count:7ch"><li><a class="row" href="signals\/"><span class="name">Signals<\/span><span class="bar good"/);
+	assert.match(html, /<a class="row" href="tweens\/"><span class="name">Tweens<\/span><span class="bar serious"/);
+	assert.match(html, /<link rel="stylesheet" href="..\/page.css">/);
+	assert.match(html, /<a href="..\/..\/roblox-ui-renderer\/">rur<\/a>/);
 });
 
 test('a bar is green only when every case matches, then amber, orange and red by share', () => {
@@ -65,12 +125,120 @@ test('a bar is green only when every case matches, then amber, orange and red by
 	assert.equal(standing(1, 2), 'serious');
 	assert.equal(standing(49, 100), 'critical');
 	assert.equal(standing(0, 0), 'critical');
-	const html = renderEngine(ENGINES[0], sample(), null);
-	// Signals 10 / 10; the category 13 / 15 and Tweens 3 / 5
-	assert.match(html, /<span class="name">Signals<\/span><span class="bar good"/);
-	assert.match(html, /<span class="name">Script API &lt;b&gt;<\/span><span class="bar serious"/);
-	assert.match(html, /<span class="name">Tweens<\/span><span class="bar serious"/);
-	assert.doesNotMatch(html, /class="bar"/);
+	for (const { html } of renderSite(rich(), results())) assert.doesNotMatch(html, /class="bar"/);
+});
+
+test('a group\'s page lists the cases that differ, worst first, then folds the matching ones into one row', () => {
+	const pages = renderSite(rich(), results());
+	const html = pageAt(pages, 'script-api/client-and-server/');
+	assert.match(html, /<ol><li><a href="..\/..\/">ree<\/a><\/li><li><a href="..\/">Script API &lt;b&gt;<\/a><\/li><li aria-current="page">Client and server<\/li><\/ol>/);
+	assert.match(html, /<h1 class="name">Client and server<\/h1>/);
+	// (the error has no share, so it reads as the worst; a case with results links to them)
+	const cases = /<ul class="cases" style="--count:5ch">(.*?)<\/ul>/.exec(html)[1];
+	assert.equal(cases, '<li><div class="row"><span class="name">broken</span><span class="note">error</span></div></li>'
+		+ '<li><a class="row" href="clips_2/"><span class="name">clips_<wbr>2</span><span class="bar serious" aria-hidden="true"><span style="width:50.00%"></span></span><span class="share">50.0%</span><span class="count">2 / 4</span></a></li>');
+	assert.match(html, /<details class="fold"><summary class="row"><span class="name">2 match<span class="matches" aria-hidden="true"><\/span><\/span><\/summary><ul class="names"><li><a href="lists\/">lists<\/a><\/li><li>zz<\/li><\/ul><\/details>/);
+	// (nothing differs: the fold is open; no names given: a plain row)
+	const open = rich();
+	open.categories[0].groups[2] = { name: 'All', total: 2, match: 2, failing: [], passing: [{ name: 'a' }, { name: 'b' }] };
+	assert.match(pageAt(renderSite(open), 'script-api/all/'), /<details class="fold" open><summary class="row"><span class="name">2 match<span class="matches"/);
+	const signals = pageAt(pages, 'script-api/signals/');
+	assert.match(signals, /<div class="row fold"><span class="name">10 match<span class="matches" aria-hidden="true"><\/span><\/span><\/div>/);
+	assert.doesNotMatch(signals, /<details|class="cases"/);
+	// (cases the data leaves out are counted, a case without results is a row without a link, and one without counts
+	// or a note is a red square)
+	const tweens = pageAt(pages, 'script-api/tweens/');
+	assert.match(tweens, /<li><div class="row"><span class="name">tween &quot;x&quot;<\/span><span class="differs" role="img" aria-label="differs"><\/span><\/div><\/li><\/ul><p class="more">1 more not listed<\/p><div class="row fold"><span class="name">3 match<span class="matches"/);
+});
+
+test('a failing case with counts is a small bar and its share, and one without shows its note', () => {
+	const data = sample();
+	data.categories[0].groups[1].failing = [
+		{ name: 'clips', path: 'p/clips.luau', match: 219, total: 236 },
+		{ name: 'lifetime', path: 'p/lifetime.luau', note: 'diverged' },
+		{ name: 'chain', path: 'p/chain.luau', match: 7, total: 142, unit: 'frames' },
+		{ name: 'none', match: 0, total: 9 },
+	];
+	data.categories[0].groups[1].match = 2;
+	const html = pageAt(renderSite(data), 'script-api/tweens/');
+	// (a bar with nothing matching has no fill; any other shows at least a sliver, in page.css)
+	assert.match(html, /<span class="name">none<\/span><span class="bar critical" aria-hidden="true"><\/span>/);
+	assert.match(html, /<div class="row"><span class="name">clips<\/span><span class="bar warning" aria-hidden="true"><span style="width:92\.80%"><\/span><\/span><span class="share">92\.7%<\/span><span class="count">219 \/ 236<\/span><\/div>/);
+	assert.match(html, /<div class="row"><span class="name">lifetime<\/span><span class="note">diverged<\/span><\/div>/);
+	assert.match(html, /<span class="name">chain<\/span><span class="bar critical"/);
+	assert.ok(html.indexOf('>lifetime<') < html.indexOf('>chain<') && html.indexOf('>chain<') < html.indexOf('>clips<'), 'worst share first');
+	assert.doesNotMatch(html, /results differ|of 236/);
+	for (const bad of [{ match: 5, total: 5 }, { match: 1 }, { match: -1, total: 3 }]) {
+		const broken = sample();
+		broken.categories[0].groups[1].failing = [{ name: 'x', ...bad }];
+		assert.match(validate(broken).join('\n'), /case x has bad counts/);
+	}
+	const unit = sample();
+	unit.categories[0].groups[1].failing = [{ name: 'x', match: 1, total: 3, unit: '<b>' }];
+	assert.match(validate(unit).join('\n'), /case x has a bad unit/);
+});
+
+test('a case\'s page: a square per result, then Roblox\'s line beside ree\'s for each that differs, and its source', () => {
+	const pages = renderSite(rich(), results());
+	assert.deepEqual(pages.map((p) => p.dir).filter((dir) => dir.split('/').length > 3), ['script-api/client-and-server/clips_2/', 'script-api/client-and-server/lists/']);
+	const html = pageAt(pages, 'script-api/client-and-server/clips_2/');
+	assert.match(html, /<ol><li><a href="..\/..\/..\/">ree<\/a><\/li><li><a href="..\/..\/">Script API &lt;b&gt;<\/a><\/li><li><a href="..\/">Client and server<\/a><\/li><li aria-current="page">clips_<wbr>2<\/li><\/ol>/);
+	assert.match(html, /<h1 class="name">clips_<wbr>2<\/h1><span class="bar serious" aria-hidden="true"><span style="width:50\.00%"><\/span><\/span><span class="share">50\.0%<\/span><span class="count">2 \/ 4<\/span>/);
+	assert.match(html, /<div class="results" aria-hidden="true"><i title="a 1"><\/i><a href="#r2" title="Length 1\.2333333" tabindex="-1"><\/a><i title="c"><\/i><a href="#r4" title="d &lt;x&gt;" tabindex="-1"><\/a><\/div>/);
+	assert.match(html, /<table class="pairs"><thead><tr><th>Roblox<\/th><th>ree<\/th><\/tr><\/thead><tbody>/);
+	assert.match(html, /<tr id="r2"><td data-side="Roblox">Length <mark>1\.2333333<\/mark><\/td><td data-side="ree">Length <mark>1\.2333334<\/mark><\/td><\/tr>/);
+	assert.match(html, /<tr id="r4"><td data-side="Roblox">d &lt;x&gt;<\/td><td data-side="ree"><\/td><\/tr><\/tbody><\/table>/);
+	assert.match(html, /<p class="source"><a href="https:\/\/github.com\/owner\/roblox-engine-emulator\/blob\/0123456789abcdef0123456789abcdef01234567\/p\/clips_2\.luau">p\/clips_2\.luau<\/a><\/p>/);
+	assert.match(html, /<link rel="stylesheet" href="..\/..\/..\/page.css">/);
+	assert.match(html, /<script type="module" src="..\/..\/..\/page.js"><\/script>/);
+	assert.match(html, /<a href="..\/..\/..\/..\/roblox-object-renderer\/">ror<\/a>/);
+	// (a case where every result matches: green squares and no rows)
+	const lists = pageAt(pages, 'script-api/client-and-server/lists/');
+	assert.match(lists, /<div class="results" aria-hidden="true"><i title="x"><\/i><i title="y"><\/i><\/div><p class="source">/);
+	assert.match(lists, /<span class="bar good"/);
+	assert.doesNotMatch(lists, /<table/);
+});
+
+test('the words where two lines differ are marked, whole numbers and each place apart', () => {
+	assert.deepEqual(marked('Size 1.25 2', 'Size 1.5 2'), ['Size <mark>1.25</mark> 2', 'Size <mark>1.5</mark> 2']);
+	assert.deepEqual(marked('A@later, B@later', 'A@1, B@1'), ['A@<mark>later</mark>, B@<mark>later</mark>', 'A@<mark>1</mark>, B@<mark>1</mark>']);
+	assert.deepEqual(marked('a b c', 'a c'), ['a <mark>b </mark>c', 'a c']);
+	assert.deepEqual(marked('state x y end', 'state p q end'), ['state <mark>x y</mark> end', 'state <mark>p q</mark> end']);
+	assert.deepEqual(marked('C=-0.5', 'C=-0.8'), ['C=<mark>-0.5</mark>', 'C=<mark>-0.8</mark>']);
+	assert.deepEqual(marked('one', 'two'), ['one', 'two']);
+	assert.deepEqual(marked('x <y>', null), ['x &lt;y&gt;', '']);
+	assert.deepEqual(marked('same <b>', 'same <b>'), ['same &lt;b&gt;', 'same &lt;b&gt;']);
+});
+
+test('results must go with the data: its commit, its cases and their counts', () => {
+	assert.deepEqual(validateResults(rich(), results()), []);
+	const check = (change, error) => {
+		const r = results();
+		change(r);
+		assert.match(validateResults(rich(), r).join('\n'), error);
+	};
+	const cases = (r) => r.categories['script-api']['Client and server'];
+	check((r) => { r.commit = 'f'.repeat(40); }, /measured at f+, the data at 0123/);
+	check((r) => { r.engine = 'rur'; }, /engine is rur/);
+	check((r) => { cases(r).clips_2.differ.pop(); }, /3 \/ 4 results, but the case counts 2 \/ 4/);
+	check((r) => { cases(r).clips_2.differ = [[3, null], [1, 'x']]; }, /bad differing results/);
+	check((r) => { cases(r).clips_2.differ = [[1, 'x'], [4, null]]; }, /bad differing results/);
+	check((r) => { cases(r).clips_2.lines = [1, 2, 3, 4]; }, /lines is not a list of lines/);
+	check((r) => { cases(r).nope = { lines: [], differ: [] }; }, /nope: no such case/);
+	check((r) => { cases(r).broken = { lines: ['a'], differ: [[0, null]] }; }, /broken: the case has results but no counts/);
+	check((r) => { cases(r).lists.differ = [[0, 'z']]; }, /a matching case has differing results/);
+	check((r) => { r.categories.physics = {}; }, /no category physics/);
+	check((r) => { r.categories['script-api'].Nope = {}; }, /no group Nope/);
+});
+
+test('folders are slugs, unique among siblings', () => {
+	assert.equal(slug('Client and server'), 'client-and-server');
+	assert.equal(slug('client/pile-0001'), 'client-pile-0001');
+	assert.equal(slug('animation_clips'), 'animation_clips');
+	assert.equal(slug('<>'), 'x');
+	const data = sample();
+	data.categories[0].groups = [{ name: 'a b', total: 1, match: 1, failing: [] }, { name: 'a-b', total: 1, match: 1, failing: [] }];
+	assert.deepEqual(renderSite(data).map((p) => p.dir), ['', 'script-api/', 'script-api/a-b/', 'script-api/a-b-2/']);
 });
 
 test('the README picture shows each category with its figures and standing, in both themes', () => {
@@ -92,52 +260,32 @@ test('the README picture shows each category with its figures and standing, in b
 	assert.throws(() => renderSummarySvg(sample(), 'sepia'), /no theme sepia/);
 });
 
-test('the page puts its own engine first and leaves room for siblings without data', () => {
-	const html = renderPage(ENGINES[1], { ree: { data: sample() } });
-	const order = [...html.matchAll(/<section id="(\w+)"/g)].map((m) => m[1]);
-	assert.deepEqual(order, ['ror', 'ree', 'rur']);
-	assert.match(html, /Not published yet/);
-});
-
-test('a failing case with counts is a small bar and its share, and one without shows its note', () => {
-	const data = sample();
-	data.categories[0].groups[1].failing = [
-		{ name: 'clips', path: 'p/clips.luau', match: 219, total: 236 },
-		{ name: 'lifetime', path: 'p/lifetime.luau', note: 'diverged' },
-		{ name: 'chain', path: 'p/chain.luau', match: 7, total: 142, unit: 'frames' },
-	];
-	const html = renderEngine(ENGINES[0], data, null);
-	assert.match(html, /<li title="219 of 236 results match"><span class="case"><a [^>]+>clips<\/a><\/span><span class="bar warning" aria-hidden="true"><span style="width:92\.80%"><\/span><\/span><span class="share">92\.7%<\/span><\/li>/);
-	assert.match(html, /<li class="noted"><span class="case"><a [^>]+>lifetime<\/a><\/span><span class="note">diverged<\/span><\/li>/);
-	assert.doesNotMatch(html, /results differ/);
-	assert.match(html, /<li title="7 of 142 frames match"><span class="case"><a [^>]+>chain<\/a><\/span><span class="bar critical"/);
-	for (const bad of [{ match: 5, total: 5 }, { match: 1 }, { match: -1, total: 3 }]) {
-		const broken = sample();
-		broken.categories[0].groups[1].failing = [{ name: 'x', ...bad }];
-		assert.match(validate(broken).join('\n'), /case x has bad counts/);
-	}
-	const unit = sample();
-	unit.categories[0].groups[1].failing = [{ name: 'x', match: 1, total: 3, unit: '<b>' }];
-	assert.match(validate(unit).join('\n'), /case x has a bad unit/);
-});
-
-test('the page has no release history', () => {
-	const html = renderPage(ENGINES[0], { ree: { data: sample() } });
-	assert.doesNotMatch(html, /At each release|class="trend"/);
-});
-
-test('build writes the page and refuses invalid data', async () => {
+test('build writes a page per level and the results, and refuses invalid data or results', async () => {
 	const dir = mkdtempSync(join(tmpdir(), 'parity-page-'));
 	try {
-		writeFileSync(join(dir, 'in.json'), JSON.stringify(sample()));
-		await build({ data: join(dir, 'in.json'), out: join(dir, 'site') });
-		const html = readFileSync(join(dir, 'site', 'index.html'), 'utf8');
-		assert.match(html, /<section id="ree" data-engine="ree" data-commit="0123/);
-		assert.equal(JSON.parse(readFileSync(join(dir, 'site', 'parity.json'), 'utf8')).commit, sample().commit);
-		assert.match(readFileSync(join(dir, 'site', 'summary.svg'), 'utf8'), /fill:#1f2328/);
-		assert.match(readFileSync(join(dir, 'site', 'summary-dark.svg'), 'utf8'), /fill:#e6edf3/);
+		writeFileSync(join(dir, 'in.json'), JSON.stringify(rich()));
+		writeFileSync(join(dir, 'results.json'), JSON.stringify(results()));
+		await build({ data: join(dir, 'in.json'), out: join(dir, 'site'), results: join(dir, 'results.json') });
+		const site = (...parts) => join(dir, 'site', ...parts);
+		for (const page of ['', 'script-api', 'script-api/signals', 'script-api/client-and-server', 'script-api/client-and-server/clips_2']) assert.ok(existsSync(site(page, 'index.html')), page);
+		assert.equal(JSON.parse(readFileSync(site('parity.json'), 'utf8')).commit, SHA);
+		assert.deepEqual(JSON.parse(gunzipSync(readFileSync(site('results.json.gz')))), results());
+		assert.match(readFileSync(site('summary.svg'), 'utf8'), /fill:#1f2328/);
+		assert.match(readFileSync(site('summary-dark.svg'), 'utf8'), /fill:#e6edf3/);
+		assert.ok(existsSync(site('page.css')) && existsSync(site('page.js')) && existsSync(site('.nojekyll')));
+		// (a later build redraws the same pages from what this one published)
+		await build({ data: site('parity.json'), out: join(dir, 'again'), results: site('results.json.gz') });
+		const clips = 'script-api/client-and-server/clips_2/index.html';
+		assert.equal(readFileSync(join(dir, 'again', clips), 'utf8'), readFileSync(site(clips), 'utf8'));
+		// (without results: no results pages, and no case row links to one)
+		await build({ data: join(dir, 'in.json'), out: join(dir, 'bare') });
+		assert.ok(!existsSync(join(dir, 'bare', 'script-api', 'client-and-server', 'clips_2')) && !existsSync(join(dir, 'bare', 'results.json.gz')));
+		assert.doesNotMatch(readFileSync(join(dir, 'bare', 'script-api', 'client-and-server', 'index.html'), 'utf8'), /href="clips_2\/"/);
 		writeFileSync(join(dir, 'bad.json'), JSON.stringify({ ...sample(), categories: 'x' }));
 		await assert.rejects(build({ data: join(dir, 'bad.json'), out: join(dir, 'site2') }), /not valid parity data/);
+		writeFileSync(join(dir, 'stale.json.gz'), gzipSync(JSON.stringify({ ...results(), commit: 'f'.repeat(40) })));
+		await assert.rejects(build({ data: join(dir, 'in.json'), out: join(dir, 'site3'), results: join(dir, 'stale.json.gz') }), /does not go with/);
+		assert.ok(!existsSync(join(dir, 'site3')));
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
