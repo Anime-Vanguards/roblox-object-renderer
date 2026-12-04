@@ -174,7 +174,7 @@ struct Pieces<'a> {
 
 impl Pieces<'_> {
 	fn piece(&mut self, cframe: Affine3A, size: Vec3, geometry: Geometry) {
-		if !(size.min_element() > 0.0) || !size.is_finite() || !cframe.is_finite() {
+		if !size.is_finite() || size.min_element() <= 0.0 || !cframe.is_finite() {
 			return;
 		}
 		self.parts.push(Part {
@@ -242,9 +242,9 @@ impl Pieces<'_> {
 			};
 			self.rod(a - along * reach(i - 1), b + along * reach(i), diameter);
 		}
-		for i in 1..points.len().saturating_sub(1) {
+		for (i, &point) in points.iter().enumerate().take(points.len().saturating_sub(1)).skip(1) {
 			if turn(i) > BEND_BALL {
-				self.ball(points[i], diameter);
+				self.ball(point, diameter);
 			}
 		}
 	}
@@ -356,7 +356,7 @@ mod tests {
 		assert!(pieces(&scene_of("HingeConstraint", &[visible.clone(), ("Attachment1", Variant::Ref(rbx_dom_weak::types::Ref::none()))], Affine3A::IDENTITY)).is_empty());
 		// classes a client draws nothing of
 		for class in ["UniversalConstraint", "TorsionSpringConstraint", "PlaneConstraint", "AlignPosition"] {
-			assert!(pieces(&scene_of(class, &[visible.clone()], Affine3A::IDENTITY)).is_empty(), "{class}");
+			assert!(pieces(&scene_of(class, std::slice::from_ref(&visible), Affine3A::IDENTITY)).is_empty(), "{class}");
 		}
 	}
 
@@ -373,10 +373,10 @@ mod tests {
 		assert!(drawn.len() >= 40 && drawn.iter().all(|part| part.size.y == 0.1 && !part.cast_shadow));
 		// Earth orange
 		assert!(close(drawn[0].color, Vec3::new(98.0, 71.0, 50.0) / 255.0));
-		let coil = scene_of("SpringConstraint", &[visible.clone()], Affine3A::IDENTITY);
+		let coil = scene_of("SpringConstraint", std::slice::from_ref(&visible), Affine3A::IDENTITY);
 		assert!(pieces(&coil).len() > 72);
 		// the cylindrical's rod runs along attachment 0's X axis as far as attachment 1 lies along it
-		let cylindrical = scene_of("CylindricalConstraint", &[visible.clone()], Affine3A::IDENTITY);
+		let cylindrical = scene_of("CylindricalConstraint", std::slice::from_ref(&visible), Affine3A::IDENTITY);
 		assert!(close(pieces(&cylindrical)[0].size, Vec3::new(3.0, 0.15, 0.15)));
 	}
 }

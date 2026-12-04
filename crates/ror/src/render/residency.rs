@@ -428,7 +428,7 @@ impl Renderer {
 		for plan in plans {
 			let frame = self.frame_uniform(Some(&plan.camera), plan.render.0, plan.render.1, 0);
 			let frame_buffer = lease.buffer("frame", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&frame));
-			let frame_group = self.frame_bind_group(prepared, &frame_buffer, &self.no_light_bindings(prepared), &self.defaults.empty_moments, &self.defaults.empty_shadow, &self.defaults.white.view, &self.defaults.black.view);
+			let frame_group = self.frame_bind_group(prepared, &frame_buffer, &self.no_light_bindings(prepared), self.plain_frame_views());
 			for raster in plan.rasters.iter().filter(|raster| !raster.draws.is_empty()) {
 				let depth = lease.scratch(&wgpu::TextureDescriptor {
 					label: Some("depth"),

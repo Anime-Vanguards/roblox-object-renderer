@@ -2148,7 +2148,7 @@ enum OutputFrame<'a> {
 	/// A frame drawn: its pixels once the GPU has them, its contact-sheet index, whether the encoder keeps
 	/// its pixels for a frame repeating it, and (`ROR_FRAME_REUSE=check`) whether they must be the kept
 	/// ones.
-	Drawn { view: PendingView<'a>, sheet: Option<usize>, keep: bool, compare: bool },
+	Drawn { view: Box<PendingView<'a>>, sheet: Option<usize>, keep: bool, compare: bool },
 	/// The frame before's image again: its scene and camera the same ([`same_scene`]).
 	Repeat,
 }
@@ -2296,7 +2296,7 @@ impl Encoder {
 		let mut held: Option<crate::render::Held<'r>> = None;
 		let mut consume = |frame: OutputFrame<'r>, write: &mut dyn FnMut(&[u8], &mut OutputProfile) -> Result<()>| -> Result<()> {
 			let (view, sheet_index, keep, compare) = match frame {
-				OutputFrame::Drawn { view, sheet, keep, compare } => (view, sheet, keep, compare),
+				OutputFrame::Drawn { view, sheet, keep, compare } => (*view, sheet, keep, compare),
 				OutputFrame::Repeat => {
 					// the same pixels, so the same brightness
 					let measured = *brightness.last().context("a repeated first frame")?;
@@ -3008,7 +3008,7 @@ fn run_admitted(
 						scene_start = Instant::now();
 						continue;
 					}
-					let readback = (format == VideoFormat::Mp4).then(|| VideoReadback { rgba: sheet, flatten });
+					let readback = (format == VideoFormat::Mp4).then_some(VideoReadback { rgba: sheet, flatten });
 					// admitted within the GPU's free memory until submitted (a count of draws at once made clips
 					// wait: four slots held through eight clips' CPU work cost each ~1 s)
 					// what the clip keeps from frame to frame while the camera holds still (render::ClipKept)
@@ -3108,7 +3108,7 @@ fn run_admitted(
 						});
 					}
 					let encoder_start = Instant::now();
-					let sent = frame_sender.send(OutputFrame::Drawn { view: pending, sheet: sheet.then_some(index), keep, compare: repeats });
+					let sent = frame_sender.send(OutputFrame::Drawn { view: Box::new(pending), sheet: sheet.then_some(index), keep, compare: repeats });
 					profile.encoder_wait_ms += encoder_start.elapsed().as_secs_f64() * 1000.0;
 					if sent.is_err() {
 						// the encoder stopped: its error says why

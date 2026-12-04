@@ -1359,6 +1359,9 @@ fn world_kind(gui: &Gui) -> Option<&'static str> {
 /// scale zero: none).
 type BatchScales = (u32, u32);
 
+/// A GUI image of a frame: the frame, its key, the GUI, its content and its snaps.
+type FrameImage<'a> = (usize, GuiKey, &'a Gui, &'a Arc<Vec<u8>>, &'a GuiSnaps);
+
 /// rur's batches for GUI images (frame, key, GUI, content) in frame order, made frame by frame as each
 /// frame alone would make them: one scale and glyph scale each (a call takes one of each for its whole
 /// atlas), at most BATCH_PIXELS of content, an image into the first of its frame's batches it fits
@@ -1366,7 +1369,7 @@ type BatchScales = (u32, u32);
 /// ViewportFrames, nearly the same content) go into one batch while they fit twice that: a rur call that
 /// finds no warm VM waiting runs in a new one, ~1 s, far more than drawing the second image (an emote's
 /// portrait, two images of 2.1 M pixels a frame: a 3 s clip made 63 more calls, 14 -> 65 s).
-fn frame_batches<'a>(guis: Vec<(usize, GuiKey, &'a Gui, &'a Arc<Vec<u8>>, &'a GuiSnaps)>) -> Vec<(BatchScales, Members<'a>, u64)> {
+fn frame_batches(guis: Vec<FrameImage<'_>>) -> Vec<(BatchScales, Members<'_>, u64)> {
 	let mut batches: Vec<(BatchScales, Members, u64)> = Vec::new();
 	// the frame being batched and where its batches start
 	let mut current = (usize::MAX, 0);
@@ -1477,7 +1480,7 @@ impl Renderer {
 		let mut images: HashMap<GuiKey, (Arc<GuiImage>, bool)> = HashMap::new();
 		let mut seen = std::collections::HashSet::new();
 		// (frame, key, GUI, content, snaps) of what the GPU cache misses, in frame order
-		let mut missing: Vec<(usize, GuiKey, &Gui, &Arc<Vec<u8>>, &GuiSnaps)> = Vec::new();
+		let mut missing: Vec<FrameImage> = Vec::new();
 		for (frame, members) in frames.iter().enumerate() {
 			for &(key, gui, content, snaps) in members {
 				if !seen.insert(key) {
@@ -2281,7 +2284,7 @@ impl Renderer {
 		overlays.sort_by(|a, b| overlay_order((a.screen, camera.depth(a.center)), (b.screen, camera.depth(b.center))));
 		let frame = self.frame_uniform(Some(camera), width, height, 0);
 		let frame_buffer = lease.buffer("gui overlay frame", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&frame));
-		let frame_group = self.frame_bind_group(prepared, &frame_buffer, &self.no_light_bindings(prepared), &self.defaults.empty_moments, &self.defaults.empty_shadow, &self.defaults.white.view, &self.defaults.black.view);
+		let frame_group = self.frame_bind_group(prepared, &frame_buffer, &self.no_light_bindings(prepared), self.plain_frame_views());
 		let texture = lease.scratch(&wgpu::TextureDescriptor {
 			label: Some("gui overlay"),
 			size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },

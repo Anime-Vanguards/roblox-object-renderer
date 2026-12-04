@@ -1235,10 +1235,10 @@ fn eprint_missing(missing: &[serde_json::Value]) {
 		}
 	}
 	for reason in order {
-		if let Some(&count) = seen.get(reason) {
-			if count > MAX_PER_REASON {
-				eprintln!("ror: missing: ... and {} more with: {reason}", count - MAX_PER_REASON);
-			}
+		if let Some(&count) = seen.get(reason)
+			&& count > MAX_PER_REASON
+		{
+			eprintln!("ror: missing: ... and {} more with: {reason}", count - MAX_PER_REASON);
 		}
 	}
 }

@@ -3584,15 +3584,13 @@ impl Renderer {
 		// and the clouds for itself, and a render of two views reported a sun that could not load twice
 		if stats.missing.len() > 1 {
 			use std::collections::hash_map::Entry;
-			use std::hash::{BuildHasher, Hash, Hasher};
+			use std::hash::BuildHasher;
 			let hasher = foldhash::fast::FixedState::default();
 			let mut buckets: HashMap<u64, usize, foldhash::fast::RandomState> = HashMap::with_capacity_and_hasher(stats.missing.len(), Default::default());
 			let mut overflow: Vec<(u64, usize)> = Vec::new();
 			let mut kept: Vec<String> = Vec::with_capacity(stats.missing.len());
 			for reason in std::mem::take(&mut stats.missing) {
-				let mut h = hasher.build_hasher();
-				reason.as_str().hash(&mut h);
-				let hash = h.finish();
+				let hash = hasher.hash_one(reason.as_str());
 				match buckets.entry(hash) {
 					Entry::Vacant(slot) => {
 						slot.insert(kept.len());
@@ -4052,7 +4050,7 @@ impl Renderer {
 							while light.size > SKY_LIGHT_TEXELS {
 								light = light.downsample();
 							}
-							self.upload_environment(&fallback, &fallback, None, None, &fallback, light.ambient_cube(), None)
+							self.upload_environment(&fallback, &fallback, None, None, &fallback, SkyLight { cube: light.ambient_cube(), haze: None })
 						}))
 					})
 				})
@@ -4119,7 +4117,7 @@ impl Renderer {
 		});
 		let skybox = upright.as_deref().unwrap_or(cube);
 		let drawn_cube = drawn_cube.as_ref().unwrap_or(if tint.is_some() { cube } else { reflected });
-		self.upload_environment(drawn_cube, reflected, faded.as_ref(), images, skybox, ambient, haze)
+		self.upload_environment(drawn_cube, reflected, faded.as_ref(), images, skybox, SkyLight { cube: ambient, haze })
 	}
 
 	/// A skybox's six images decoded: the cubes its maps start from and the images the sky pass draws.
@@ -4344,12 +4342,12 @@ impl Renderer {
 	/// Uploads the sky shown (the skybox, or the skybox through the Atmosphere) and the specular chain
 	/// of the sky `reflected` (the one shown but for the haze's light at night); `images` are the
 	/// skybox's own images the sky pass draws instead when there are, `skybox` (the skybox itself)
-	/// gives the irradiance particles, beams and GUIs read, `light` is the sky light's ambient cube and
-	/// `haze` what the shown haze adds to the reflected one's ([`environment::AtmosphereSky::light_over`])
+	/// gives the irradiance particles, beams and GUIs read, `light` is the sky light: its ambient cube and
+	/// its `haze`, what the shown haze adds to the reflected one's ([`environment::AtmosphereSky::light_over`])
 	/// with the reflected Atmosphere, whose haze share the chain's alpha holds, blurred as its colour;
 	/// `faded`, when it differs from `reflected` (the skybox unturned), gets a chain of its own that
 	/// distant surfaces fade into.
-	fn upload_environment(&self, cube: &CubeImage, reflected: &CubeImage, faded: Option<&CubeImage>, images: Option<SkyImages>, skybox: &CubeImage, light: [Vec3; 6], haze: Option<([Vec3; 6], environment::AtmosphereSky)>) -> EnvironmentMaps {
+	fn upload_environment(&self, cube: &CubeImage, reflected: &CubeImage, faded: Option<&CubeImage>, images: Option<SkyImages>, skybox: &CubeImage, light: SkyLight) -> EnvironmentMaps {
 		let device = &self.gpu.device;
 		let to_halves = |cube: &CubeImage, alpha: Option<&CubeImage>| -> Vec<u16> {
 			let mut halves = Vec::with_capacity(cube.faces.iter().map(|face| face.len() * 4).sum());
@@ -4382,7 +4380,7 @@ impl Renderer {
 			while base.size > 128 {
 				base = base.downsample();
 			}
-			let (chain, shares) = match &haze {
+			let (chain, shares) = match &light.haze {
 				Some((_, hazed)) => {
 					let [chain, shares] = environment::prefilter_specular_all([&base, &hazed.haze_cube(base.size)], levels);
 					(chain, Some(shares))
@@ -4426,8 +4424,8 @@ impl Renderer {
 			specular,
 			specular_levels: levels,
 			sh: small.sh9(),
-			cube: light,
-			haze: haze.map(|(light, _)| light),
+			cube: light.cube,
+			haze: light.haze.map(|(haze, _)| haze),
 			bytes: (cube.size * cube.size * 6 * 8) as u64 + chain_bytes + image_bytes,
 		}
 	}
@@ -4469,7 +4467,7 @@ impl Renderer {
 						normals: mesh.normals.clone(),
 						colors: mesh.colors.clone(),
 						indices: mesh.indices.clone(),
-						lods: vec![0..mesh.indices.len() as u32],
+						lods: std::iter::once(0..mesh.indices.len() as u32).collect(),
 						..Default::default()
 					};
 					Ok(GpuMesh::upload(&self.gpu, "collision", &geometry::from_mesh(&triangles)))
@@ -4780,7 +4778,7 @@ impl Renderer {
 	/// the others are prepared now and kept when their assets loaded. A live scene's parts are not
 	/// kept: its skinned meshes are written over in place.
 	#[allow(clippy::too_many_arguments)]
-	fn prepare_geometry(&self, scene: &Scene, stats: &mut RenderStats, neon_share: f32, key: Option<&prepared::SceneKey>, lease: &reuse::Lease, views: &[ViewRequest], defer_maps: bool, last: Option<prepared::LastFrame>, clip: Option<&ClipKept>) -> Result<(prepared::PreparedGeometry, bool, Option<prepared::FramePieces>, bool, bool, bool, bool)> {
+	fn prepare_geometry(&self, scene: &Scene, stats: &mut RenderStats, neon_share: f32, key: Option<&prepared::SceneKey>, lease: &reuse::Lease, views: &[ViewRequest], defer_maps: bool, last: Option<prepared::LastFrame>, clip: Option<&ClipKept>) -> Result<GeometryOutcome> {
 		let stand_ins = clip.map(|clip| &clip.stand_ins);
 		let assets_start = Instant::now();
 		let profile = std::env::var_os("ROR_PROFILE").is_some();
@@ -4806,7 +4804,7 @@ impl Renderer {
 		let highlighted: std::collections::HashSet<usize> = scene.highlights.iter().flat_map(|highlight| highlight.parts.iter().copied()).collect();
 		let kept_glass: std::collections::HashSet<usize> = scene.kept_glass.iter().copied().collect();
 		let flags: Vec<u8> = (0..scene.parts.len()).map(|position| u8::from(highlighted.contains(&position)) | (u8::from(kept_glass.contains(&position)) << 1)).collect();
-		let context = PartContext { neon_share, viewport: scene.environment.viewport.is_some(), surface_maps: surface_maps.is_some(), play: scene.play, stand_ins };
+		let context = PartContext { neon_share, viewport: scene.environment.viewport.is_some(), surface_maps: surface_maps.is_some(), play: scene.play, stand_ins, local_keys: key.map(|key| &key.local_keys) };
 		let table = key.map(|_| prepared::part_context(&scene.materials, neon_share, context.viewport, context.surface_maps, context.play));
 		// the parts the last frame of a clip prepared the same (prepared::ClipGeometry), the others looked
 		// for among the kept ones. When the part count changed (parts spawned or despawned mid-clip),
@@ -4859,7 +4857,7 @@ impl Renderer {
 		let phase = Instant::now();
 		let mesh_for = |index: usize, part: &Part| self.part_mesh(part).map(|drawn| self.skinned_checked(part, drawn, scene.live.then_some(index)));
 		let parallel_meshes = !scene.live && (crate::par::spread(fresh.len(), CLIP_PARTS) || fresh.iter().filter(|&&index| scene.parts[index].skeleton.is_some()).count() >= 2);
-		let meshes: Vec<Result<((Arc<GpuMesh>, Affine3A, bool), bool)>> = if parallel_meshes {
+		let meshes: Vec<PartMesh> = if parallel_meshes {
 			fresh.par_iter().map(|&index| mesh_for(index, &scene.parts[index])).collect()
 		} else {
 			fresh.iter().map(|&index| mesh_for(index, &scene.parts[index])).collect()
@@ -5033,11 +5031,10 @@ impl Renderer {
 		stats.assets_ms = assets_start.elapsed().as_secs_f64() * 1000.0;
 
 		let phase = Instant::now();
-		let local_keys = key.map(|key| &key.local_keys);
-		let inputs: Vec<(usize, Result<((Arc<GpuMesh>, Affine3A, bool), bool)>, PartMaterial, Vec<String>, Option<Part>)> =
+		let inputs: Vec<PartInput> =
 			fresh.iter().copied().zip(meshes).zip(keys).zip(material_missing).zip(plain).map(|((((position, mesh), material), mat_missing), plain)| (position, mesh, material, mat_missing, plain)).collect();
-		let prepare = |(position, mesh, material, mat_missing, plain): (usize, Result<((Arc<GpuMesh>, Affine3A, bool), bool)>, PartMaterial, Vec<String>, Option<Part>)| {
-			let (part, stable) = self.prepare_part(plain.as_ref().unwrap_or(&scene.parts[position]), mesh, material, mat_missing, flags[position], &context, local_keys);
+		let prepare = |(position, mesh, material, mat_missing, plain): PartInput| {
+			let (part, stable) = self.prepare_part(plain.as_ref().unwrap_or(&scene.parts[position]), mesh, material, mat_missing, flags[position], &context);
 			(Arc::new(part), stable)
 		};
 		// as each_part
@@ -5284,9 +5281,10 @@ impl Renderer {
 
 	/// One part's draws and instances, indexed from its own first instance and draw
 	/// ([`Renderer::prepare_geometry`] lays them out after the parts before it). Also returns
-	/// whether every local resource loaded for the part matched `local_keys` (the stamps encoded
-	/// into `SceneKey`).
-	fn prepare_part(&self, part: &Part, mesh: Result<((Arc<GpuMesh>, Affine3A, bool), bool)>, material: PartMaterial, material_missing: Vec<String>, place: u8, context: &PartContext<'_>, local_keys: Option<&HashMap<String, String>>) -> (prepared::PreparedPart, bool) {
+	/// whether every local resource loaded for the part matched `context.local_keys` (the stamps
+	/// encoded into `SceneKey`).
+	fn prepare_part(&self, part: &Part, mesh: PartMesh, material: PartMaterial, material_missing: Vec<String>, place: u8, context: &PartContext<'_>) -> (prepared::PreparedPart, bool) {
+		let local_keys = context.local_keys;
 		let mut out = prepared::PreparedPart {
 			id: prepared::PreparedPart::next_id(),
 			instances: Vec::new(),
@@ -5534,7 +5532,6 @@ impl Renderer {
 			let world = part.cframe * local;
 			let model = Mat4::from(world);
 			let normal_matrix = Mat4::from_mat3(glam::Mat3::from(world.matrix3).inverse().transpose());
-			let mut flags = flags;
 			let surfaces = if context.surface_maps { surface_groups(part) } else { 0 };
 			let uv_mode = uv_mode(flags, is_mesh, &part.geometry, surfaces);
 			// the drawn shape's size (a ball's diameter, a cylinder's length and diameter); meshes
@@ -5963,7 +5960,7 @@ impl Renderer {
 					frame.camera_position = [origin.x, origin.y, origin.z, 1.0];
 				}
 				let frame_buffer = lease.buffer("light shadow frame", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&frame));
-				let bind_group = self.frame_bind_group(prepared, &frame_buffer, &no_lights, &self.defaults.empty_moments, &self.defaults.empty_shadow, &self.defaults.white.view, &self.defaults.black.view);
+				let bind_group = self.frame_bind_group(prepared, &frame_buffer, &no_lights, self.plain_frame_views());
 				let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 					label: Some("light shadow"),
 					color_attachments: &[],
@@ -6332,7 +6329,7 @@ impl Renderer {
 		let keep = prepared.immutable && self.shadows.repeated(prepared.casters(), &key);
 		// the passes' pipelines made side by side where these cascades are the first the device draws
 		// (Pipelines::ensure): the moments' two, and the depth's for each side a caster of one of them has
-		let mut wanted = pipelines::Wanted { keys: vec![Key::SunMoments, Key::SunBlur], ..Default::default() };
+		let mut wanted = pipelines::Wanted { keys: vec![Key::SunMoments, Key::SunBlur] };
 		for (double_sided, pipeline) in [(false, Key::SunDepthFront), (true, Key::SunDepth)] {
 			let draws = |cascade: &SunCascade| {
 				let frustum = culling::Frustum::new(cascade.view_proj);
@@ -6403,7 +6400,7 @@ impl Renderer {
 			let mut frame = self.frame_uniform(None, 1, 1, 1);
 			frame.shadow_view_proj = cascade.view_proj.to_cols_array_2d();
 			let frame_buffer = lease.buffer("sun depth frame", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&frame));
-			let frame_group = self.frame_bind_group(prepared, &frame_buffer, &self.no_light_bindings(prepared), &self.defaults.empty_moments, &self.defaults.empty_shadow, &self.defaults.white.view, &self.defaults.black.view);
+			let frame_group = self.frame_bind_group(prepared, &frame_buffer, &self.no_light_bindings(prepared), self.plain_frame_views());
 			// (the row target's first texel holds the place's first column and the first row blurred; the atlas
 			// holds the place's first texel at its column and row 0)
 			let blur = SunBlurUniform {
@@ -6531,7 +6528,13 @@ impl Renderer {
 		LightBindings { lights: &prepared.no_lights, shadow_maps: &self.defaults.empty_light_shadows, shadow_moments: &self.defaults.empty_light_moments, point_moments: &self.defaults.empty_point_moments, shadow_matrices: &self.defaults.no_light_matrices, voxel_field: &self.defaults.no_voxel_field, clusters: &self.defaults.no_light_clusters }
 	}
 
-	fn frame_bind_group(&self, prepared: &Prepared, frame_buffer: &wgpu::Buffer, lights: &LightBindings, shadow: &wgpu::TextureView, scene_depth: &wgpu::TextureView, occlusion: &wgpu::TextureView, scene_color: &wgpu::TextureView) -> wgpu::BindGroup {
+	/// The views of a frame without the sun's shadow, a depth copy, occlusion or glass.
+	fn plain_frame_views(&self) -> FrameViews<'_> {
+		FrameViews { shadow: &self.defaults.empty_moments, scene_depth: &self.defaults.empty_shadow, occlusion: &self.defaults.white.view, scene_color: &self.defaults.black.view }
+	}
+
+	fn frame_bind_group(&self, prepared: &Prepared, frame_buffer: &wgpu::Buffer, lights: &LightBindings, views: FrameViews<'_>) -> wgpu::BindGroup {
+		let FrameViews { shadow, scene_depth, occlusion, scene_color } = views;
 		self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
 			label: Some("frame"),
 			layout: &self.pipelines.frame_layout,
@@ -6644,7 +6647,7 @@ impl Renderer {
 			// instances, nothing a shadow map, a light or the sky gives
 			let frame = self.frame_uniform(Some(&camera), render_width, render_height, 0);
 			let frame_buffer = lease.buffer("layers frame", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&frame));
-			let frame_group = self.frame_bind_group(prepared, &frame_buffer, &self.no_light_bindings(prepared), &self.defaults.empty_moments, &self.defaults.empty_shadow, &self.defaults.white.view, &self.defaults.black.view);
+			let frame_group = self.frame_bind_group(prepared, &frame_buffer, &self.no_light_bindings(prepared), self.plain_frame_views());
 			let layers = self.encode_view_layers(prepared, &mut encoder, &frame_group, (width, height), &profile);
 			let profile_readback = profile.resolve(device, &mut encoder);
 			let submission = self.gpu.submit([encoder.finish()]);
@@ -6974,11 +6977,11 @@ impl Renderer {
 			})
 		});
 		let glass_copy_view = glass_copy.as_ref().map(|texture| texture.create_view(&Default::default()));
-		let frame_group = self.frame_bind_group(prepared, &frame_buffer, &light_bindings, shadow_view, scene_depth.as_ref().unwrap_or(&self.defaults.empty_shadow), occlusion, glass_copy_view.as_ref().unwrap_or(&self.defaults.black.view));
+		let frame_group = self.frame_bind_group(prepared, &frame_buffer, &light_bindings, FrameViews { shadow: shadow_view, scene_depth: scene_depth.as_ref().unwrap_or(&self.defaults.empty_shadow), occlusion, scene_color: glass_copy_view.as_ref().unwrap_or(&self.defaults.black.view) });
 		// the opaque parts' pass resolves into the copy, so it binds the frame without it
-		let opaque_group = glass_copy_view.as_ref().map(|_| self.frame_bind_group(prepared, &frame_buffer, &light_bindings, shadow_view, scene_depth.as_ref().unwrap_or(&self.defaults.empty_shadow), occlusion, &self.defaults.black.view));
+		let opaque_group = glass_copy_view.as_ref().map(|_| self.frame_bind_group(prepared, &frame_buffer, &light_bindings, FrameViews { shadow: shadow_view, scene_depth: scene_depth.as_ref().unwrap_or(&self.defaults.empty_shadow), occlusion, scene_color: &self.defaults.black.view }));
 		// the depth pass binds the frame without the texture it draws into
-		let depth_group = scene_depth.as_ref().map(|_| self.frame_bind_group(prepared, &frame_buffer, &light_bindings, shadow_view, &self.defaults.empty_shadow, &self.defaults.white.view, &self.defaults.black.view));
+		let depth_group = scene_depth.as_ref().map(|_| self.frame_bind_group(prepared, &frame_buffer, &light_bindings, FrameViews { shadow: shadow_view, ..self.plain_frame_views() }));
 
 		let (sky_on, background) = match request.background {
 			Background::Sky => (1.0, [0.0, 0.0, 0.0, 1.0]),
@@ -7639,7 +7642,7 @@ impl Renderer {
 					}
 					Blended::Decal(draw) => {
 						pass.set_pipeline(self.pipelines.decal(samples, draw.mesh.bind.is_some()));
-						self.draw_decal(pass, &groups, draw);
+						self.draw_decal(pass, groups, draw);
 					}
 					Blended::Beam(draw) => self.draw_beam(pass, &beam_view, draw, &prepared.beam_textures, samples),
 					Blended::Trail(draw) => self.draw_trail(pass, &trail_view, draw, &prepared.trail_textures, samples),
@@ -7733,7 +7736,7 @@ impl Renderer {
 					pass.set_pipeline(self.pipelines.decal(samples, bind_pose));
 					set = Some(bind_pose);
 				}
-				self.draw_decal(&mut pass, &groups, draw);
+				self.draw_decal(&mut pass, groups, draw);
 			}
 			profile.end(&mut pass, decal_time);
 			if !split {
@@ -8740,6 +8743,37 @@ struct PartContext<'a> {
 	play: bool,
 	/// Clip-scoped cache of offline stand-in textures
 	stand_ins: Option<&'a ClipStandIns>,
+	/// The local resources' stamps the scene's key holds (`prepared::SceneKey::local_keys`), each loaded one
+	/// checked against them
+	local_keys: Option<&'a HashMap<String, String>>,
+}
+
+/// A part's mesh as [`Renderer::prepare_part`] takes it: [`Renderer::part_mesh`]'s, through
+/// [`Renderer::skinned_checked`].
+type PartMesh = Result<((Arc<GpuMesh>, Affine3A, bool), bool)>;
+
+/// A fresh part's position in the scene and the rest of its inputs to [`Renderer::prepare_part`].
+type PartInput = (usize, PartMesh, PartMaterial, Vec<String>, Option<Part>);
+
+/// [`Renderer::prepare_geometry`]'s geometry and, in order, whether it moves, the frame's pieces, whether it
+/// was remembered, whether an offline stand-in drew, whether every part was stable and whether missing parts
+/// were skipped.
+type GeometryOutcome = (prepared::PreparedGeometry, bool, Option<prepared::FramePieces>, bool, bool, bool, bool);
+
+/// The sky's light for [`Renderer::upload_environment`]: its ambient cube, and what the shown haze adds to the
+/// reflected sky's ([`environment::AtmosphereSky::light_over`]) with the reflected Atmosphere.
+struct SkyLight {
+	cube: [Vec3; 6],
+	haze: Option<([Vec3; 6], environment::AtmosphereSky)>,
+}
+
+/// The views a frame's bind group reads besides the scene's own ([`Renderer::frame_bind_group`]): the sun's
+/// shadow, the scene's depth, the ambient occlusion and the scene's colour behind glass.
+struct FrameViews<'a> {
+	shadow: &'a wgpu::TextureView,
+	scene_depth: &'a wgpu::TextureView,
+	occlusion: &'a wgpu::TextureView,
+	scene_color: &'a wgpu::TextureView,
 }
 
 fn drawn_boxes(meshes: &[Result<(Arc<GpuMesh>, Affine3A, bool)>]) -> Vec<Option<(Vec3, Vec3)>> {
@@ -11093,6 +11127,7 @@ mod camera_reuse_tests {
 	/// 1. File moves A -> B between `load_texture`'s snapshot and `std::fs::read`, then returns to A.
 	/// 2. File moves A -> B between `SceneKey` (`prepare_environment`) and `load_texture` (`render_with`),
 	///    then returns to A.
+	///
 	/// In both cases, what is kept under A's key must never be B, so the final render on A draws A.
 	#[test]
 	fn a_to_b_to_a_during_render_never_caches_b_under_a() {
@@ -11396,7 +11431,8 @@ mod blend_order_tests {
 		};
 		const SIZE: (u32, u32) = (320, 180);
 		// (the part's height, the eye, where it looks, the field of view, each row over the face)
-		let cases: [(f32, [f32; 3], [f32; 3], f32, [bool; 4]); 4] = [
+		type Case = (f32, [f32; 3], [f32; 3], f32, [bool; 4]);
+		let cases: [Case; 4] = [
 			(180.0, [-32.0, 6.0, 0.0], [0.0, 0.0, 0.0], 50.0, [true, true, true, true]),
 			(180.0, [-32.0, 6.0, 0.0], [0.0, 10.0, 0.0], 75.0, [true, false, false, false]),
 			(180.0, [-150.0, 12.0, 0.0], [0.0, 0.0, 0.0], 16.0, [true, true, true, false]),

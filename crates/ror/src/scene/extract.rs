@@ -528,11 +528,8 @@ fn extract_with(document: &Document, roots: &[Ref], reuse: Option<(&mut RootReus
 	let mut plan: Vec<(usize, bool)> = Vec::with_capacity(unit_count);
 	let mut order = Vec::new();
 	let mut spans: Vec<(usize, usize, std::ops::Range<usize>)> = Vec::new();
-	for index in 0..unit_count {
-		let unit = match reuse.as_ref() {
-			Some(reuse) => reuse.units[index],
-			None => fallback_units[index],
-		};
+	let units: &[Unit] = reuse.as_deref().map_or(&fallback_units, |reuse| &reuse.units);
+	for (index, &unit) in units.iter().enumerate() {
 		// a kept stretch's entries as its last walk left them, while the moment changes in it what that
 		// walk's did
 		let kept = reuse

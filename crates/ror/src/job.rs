@@ -253,7 +253,7 @@ struct PlaceSettings {
 pub struct SceneCache {
 	/// By file, selection, the folder its relative local paths are read from and whether it keeps the
 	/// invisible parts (the collisions-only view's: [`scene::load::Document::keep_invisible`])
-	entries: Mutex<HashMap<(PathBuf, Option<String>, Option<PathBuf>, bool), (FileStamp, Arc<Scene>)>>,
+	entries: Mutex<SceneEntries>,
 	places: Mutex<HashMap<PathBuf, (FileStamp, Arc<PlaceSettings>)>>,
 	maps: Mutex<HashMap<PathBuf, (FileStamp, Arc<scene::load::Document>)>>,
 	/// Videos' inputs ([`crate::video::FixedInput`]) by [`SceneCache::video_key`], the last used last
@@ -268,6 +268,9 @@ pub struct SceneCache {
 	stills: Mutex<HashMap<PathBuf, (Instant, u32)>>,
 }
 
+/// [`SceneCache`]'s scenes by file, selection, relative folder and whether invisible parts are kept.
+type SceneEntries = HashMap<(PathBuf, Option<String>, Option<PathBuf>, bool), (FileStamp, Arc<Scene>)>;
+
 /// Stills of one file's playback in [`STILL_WINDOW`] that make a timeline drawn frame by frame.
 const FRAME_BY_FRAME: u32 = 8;
 const STILL_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
@@ -277,8 +280,11 @@ const STILL_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 /// one 20 MB place parsed it a hundred times at once, 2026-10-17).
 #[derive(Default)]
 struct Loading {
-	files: Mutex<HashMap<(&'static str, PathBuf), Arc<Mutex<()>>>>,
+	files: Mutex<HashMap<(&'static str, PathBuf), Turn>>,
 }
+
+/// A file's turn to load in one cache ([`Loading`]).
+type Turn = Arc<Mutex<()>>;
 
 impl Loading {
 	/// Runs `load` holding the file's turn: `cached` is asked again once the turn is ours, since the job
@@ -986,10 +992,10 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &Job, gpu: Option
 		if let Some(folder) = &job.relative_to {
 			document.read_relative_to(folder);
 		}
-		if let Some(map) = &job.map {
-			if scenes.add_map(&mut document, map)?.is_some_and(|s| s.is_untrusted_hash()) {
-				input_untrusted += 1;
-			}
+		if let Some(map) = &job.map
+			&& scenes.add_map(&mut document, map)?.is_some_and(|s| s.is_untrusted_hash())
+		{
+			input_untrusted += 1;
 		}
 		// Multi-frame timeline costing steps one loaded document across moments without mutating it.
 		if let Some(options) = &job.cost
