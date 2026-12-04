@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { addToHistory, build } from './build.mjs';
-import { ENGINES, percent, renderEngine, renderPage, validate } from './render.mjs';
+import { ENGINES, STANDING_COLORS, percent, renderEngine, renderPage, renderSummarySvg, standing, validate } from './render.mjs';
 
 const sample = () => ({
 	schema: 1,
@@ -57,6 +57,41 @@ test('a section shows totals, escapes data and links failing cases to their sour
 	assert.doesNotMatch(html, /<b>Script/);
 });
 
+test('a bar is green only when every case matches, then amber, orange and red by share', () => {
+	assert.equal(standing(10, 10), 'good');
+	assert.equal(standing(9999, 10000), 'warning');
+	assert.equal(standing(9, 10), 'warning');
+	assert.equal(standing(899, 1000), 'serious');
+	assert.equal(standing(1, 2), 'serious');
+	assert.equal(standing(49, 100), 'critical');
+	assert.equal(standing(0, 0), 'critical');
+	const html = renderEngine(ENGINES[0], sample(), null);
+	// Signals 10 / 10; the category 13 / 15 and Tweens 3 / 5
+	assert.match(html, /<span class="name">Signals<\/span><span class="bar good"/);
+	assert.match(html, /<span class="name">Script API &lt;b&gt;<\/span><span class="bar serious"/);
+	assert.match(html, /<span class="name">Tweens<\/span><span class="bar serious"/);
+	assert.doesNotMatch(html, /class="bar"/);
+});
+
+test('the README picture shows each category with its figures and standing, in both themes', () => {
+	const data = sample();
+	data.categories.push({ id: 'whole', name: 'Whole', match: 'x', roblox: 'y', groups: [{ name: 'All', total: 4, match: 4, failing: [] }] });
+	const light = renderSummarySvg(data, 'light');
+	assert.match(light, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" width="640" height="\d+"/);
+	assert.match(light, /Script API &lt;b&gt;/);
+	assert.doesNotMatch(light, /<b>/);
+	assert.match(light, /86\.6%<\/tspan>  13 \/ 15/);
+	assert.match(light, new RegExp(`fill="${STANDING_COLORS.serious}"`));
+	assert.match(light, new RegExp(`fill="${STANDING_COLORS.good}"`));
+	assert.match(light, /v1\.2\.3, 2026-12-03/);
+	assert.match(light, /<title id="title">Parity with Roblox: Script API &lt;b&gt; 86\.6% \(13 \/ 15\), Whole 100% \(4 \/ 4\)<\/title>/);
+	const dark = renderSummarySvg(data, 'dark');
+	assert.match(dark, /fill:#e6edf3/);
+	assert.doesNotMatch(dark, /fill:#1f2328/);
+	assert.match(renderSummarySvg({ ...sample(), categories: [] }), /Nothing scored yet\./);
+	assert.throws(() => renderSummarySvg(sample(), 'sepia'), /no theme sepia/);
+});
+
 test('the page puts its own engine first and leaves room for siblings without data', () => {
 	const html = renderPage(ENGINES[1], { ree: { data: sample() } });
 	const order = [...html.matchAll(/<section id="(\w+)"/g)].map((m) => m[1]);
@@ -85,6 +120,8 @@ test('build writes the page and refuses invalid data', async () => {
 		const html = readFileSync(join(dir, 'site', 'index.html'), 'utf8');
 		assert.match(html, /<section id="ree" data-engine="ree" data-commit="0123/);
 		assert.equal(JSON.parse(readFileSync(join(dir, 'site', 'history.json'), 'utf8')).entries.length, 1);
+		assert.match(readFileSync(join(dir, 'site', 'summary.svg'), 'utf8'), /fill:#1f2328/);
+		assert.match(readFileSync(join(dir, 'site', 'summary-dark.svg'), 'utf8'), /fill:#e6edf3/);
 		writeFileSync(join(dir, 'bad.json'), JSON.stringify({ ...sample(), categories: 'x' }));
 		await assert.rejects(build({ data: join(dir, 'bad.json'), out: join(dir, 'site2') }), /not valid parity data/);
 	} finally {

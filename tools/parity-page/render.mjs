@@ -63,9 +63,20 @@ const count = (n) => n.toLocaleString('en-US');
 const day = (iso) => String(iso).slice(0, 10);
 const shortSha = (sha) => String(sha).slice(0, 7);
 
+// How close a bar is to Roblox, which picks its color on the page and in the README picture: every case matches
+// (good), 90% or more (warning), 50% or more (serious), less (critical). The figures beside each bar say the same in
+// text. The four steps are the same in light and dark, and page.css repeats them.
+export function standing(match, total) {
+	if (total > 0 && match === total) return 'good';
+	const share = total === 0 ? 0 : match / total;
+	return share >= 0.9 ? 'warning' : share >= 0.5 ? 'serious' : 'critical';
+}
+
+export const STANDING_COLORS = { good: '#0aac23', warning: '#fbc531', serious: '#f07a2a', critical: '#c42b2b' };
+
 function meter(match, total) {
 	const width = total === 0 ? 0 : (match / total) * 100;
-	return `<span class="bar" aria-hidden="true"><span style="width:${width.toFixed(2)}%"></span></span>`;
+	return `<span class="bar ${standing(match, total)}" aria-hidden="true"><span style="width:${width.toFixed(2)}%"></span></span>`;
 }
 
 function figure(match, total) {
@@ -174,5 +185,42 @@ ${body}
 </main>
 </body>
 </html>
+`;
+}
+
+// The picture a README embeds (build.mjs writes summary.svg and summary-dark.svg): this engine's categories as the
+// page's bars, each with its name and figures above it. The bars wear their standing's color, as on the page; the
+// text takes GitHub's own light and dark inks, as the picture sits on a GitHub page.
+const SUMMARY_THEMES = {
+	light: { ink: '#1f2328', muted: '#59636e', track: '#e4e7eb' },
+	dark: { ink: '#e6edf3', muted: '#9198a1', track: '#30363d' },
+};
+
+export function renderSummarySvg(data, theme = 'light') {
+	const c = SUMMARY_THEMES[theme];
+	if (!c) throw new Error(`renderSummarySvg: no theme ${theme}`);
+	const width = 640, top = 40, row = 52, barTop = 26, barHeight = 10;
+	const cats = data.categories.map((cat) => ({ name: cat.name, ...totals(cat) }));
+	const rows = Math.max(cats.length, 1);
+	const height = top + (rows - 1) * row + barTop + barHeight + 2;
+	const when = `${data.version ? `v${data.version}, ` : ''}${day(data.measured)}`;
+	const label = cats.length
+		? cats.map((t) => `${t.name} ${percent(t.match, t.total)} (${count(t.match)} / ${count(t.total)})`).join(', ')
+		: 'nothing scored yet';
+	const body = cats.length ? cats.map((t, i) => {
+		const y = top + i * row;
+		const w = t.total === 0 ? 0 : (t.match / t.total) * width;
+		const fill = w > 0 ? `<rect x="0" y="${y + barTop}" width="${w.toFixed(2)}" height="${barHeight}" rx="4" fill="${STANDING_COLORS[standing(t.match, t.total)]}"/>` : '';
+		return `<text x="0" y="${y + 16}">${esc(t.name)}</text>`
+			+ `<text x="${width}" y="${y + 16}" text-anchor="end" class="f"><tspan class="b">${percent(t.match, t.total)}</tspan>  ${count(t.match)} / ${count(t.total)}</text>`
+			+ `<rect x="0" y="${y + barTop}" width="${width}" height="${barHeight}" rx="4" fill="${c.track}"/>${fill}`;
+	}).join('\n') : `<text x="0" y="${top + 16}" class="m">Nothing scored yet.</text>`;
+	return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-labelledby="title">
+<title id="title">Parity with Roblox: ${esc(label)}</title>
+<style>text{font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;font-size:14px;fill:${c.ink}}.t{font-size:16px;font-weight:700}.m{fill:${c.muted}}.b{font-weight:700}.f{font-variant-numeric:tabular-nums;white-space:pre}</style>
+<text x="0" y="18" class="t">Parity with Roblox</text>
+<text x="${width}" y="18" text-anchor="end" class="m">${esc(when)}</text>
+${body}
+</svg>
 `;
 }

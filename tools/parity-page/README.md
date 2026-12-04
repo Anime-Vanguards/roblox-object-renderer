@@ -58,3 +58,12 @@ validate (`validate()` in `render.mjs`).
 
 `history.json` keeps one point per version: the first measurement made while main carried it, which is normally the
 release commit's. The page draws a category's points as a small line with a table beside it once there are two.
+
+## Bar colors and the README picture
+
+A bar's color is its standing (`standing()` in `render.mjs`): green when every case matches, amber from 90%, orange
+from 50% and red below. The figures beside each bar say the same in text.
+
+`build.mjs` also writes `summary.svg` and `summary-dark.svg`: this engine's bars as a picture for its README, in
+GitHub's light and dark themes. The README embeds them in a `<picture>` whose dark `<source>` has
+`media="(prefers-color-scheme: dark)"`, and links the picture to the page.

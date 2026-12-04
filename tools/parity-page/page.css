@@ -1,11 +1,12 @@
-/* Two hues: a neutral for text and surfaces, blue for the bars and links. Four type sizes: 28, 20, 16, 14. */
+/* A neutral for text, surfaces and bar tracks, blue for links and trend lines, and four status steps for the bars
+   (render.mjs standing()). Four type sizes: 28, 20, 16, 14. */
 :root {
 	color-scheme: light dark;
 	--bg: #ffffff;
 	--panel: #f3f3f1;
 	--ink: #1c1c1c;
 	--fill: #257de0;
-	--track: #cce3fd;
+	--track: #dededa;
 	--link: #257de0;
 	font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 	font-size: 16px;
@@ -20,7 +21,7 @@
 		--panel: #242424;
 		--ink: #ececec;
 		--fill: #338ced;
-		--track: #0e3d7e;
+		--track: #3a3a3a;
 		--link: #6aabf1;
 	}
 }
@@ -66,6 +67,11 @@ summary.row:focus-visible, .pt:focus-visible { outline: 2px solid var(--fill); o
 
 .bar { display: block; height: 10px; background: var(--track); border-radius: 4px; overflow: hidden; }
 .bar > span { display: block; height: 100%; background: var(--fill); border-radius: 0 4px 4px 0; }
+/* A bar's standing (render.mjs STANDING_COLORS): the same four steps in light and dark. */
+.bar.good > span { background: #0aac23; }
+.bar.warning > span { background: #fbc531; }
+.bar.serious > span { background: #f07a2a; }
+.bar.critical > span { background: #c42b2b; }
 .figure { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .figure b { display: inline-block; min-width: 4.5ch; text-align: right; margin-right: 8px; }
 
