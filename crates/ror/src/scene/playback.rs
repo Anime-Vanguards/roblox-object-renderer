@@ -435,18 +435,33 @@ pub fn resolve(document: &Document, path: &str) -> Result<Vec<Ref>> {
 /// of the folder per action took a second a document).
 struct Paths<'d> {
 	document: &'d Document,
-	children: std::cell::RefCell<std::collections::HashMap<Ref, std::collections::HashMap<String, Vec<Ref>>>>,
-	found: std::cell::RefCell<std::collections::HashMap<String, Vec<Ref>>>,
+	cache: std::cell::RefCell<PathCache>,
+}
+
+/// What [`Paths`] has found: each parent's children by name, and each path (a live scene keeps it from take to take
+/// while no instance comes: [`live`]).
+#[derive(Default)]
+struct PathCache {
+	children: std::collections::HashMap<Ref, std::collections::HashMap<String, Vec<Ref>>>,
+	found: std::collections::HashMap<String, Vec<Ref>>,
 }
 
 impl<'d> Paths<'d> {
 	fn new(document: &'d Document) -> Self {
-		Self { document, children: Default::default(), found: Default::default() }
+		Self::with(document, PathCache::default())
+	}
+
+	fn with(document: &'d Document, cache: PathCache) -> Self {
+		Self { document, cache: std::cell::RefCell::new(cache) }
+	}
+
+	fn into_cache(self) -> PathCache {
+		self.cache.into_inner()
 	}
 
 	/// What `path` names, as [`resolve`] finds it.
 	fn get(&self, path: &str) -> Result<Vec<Ref>> {
-		if let Some(found) = self.found.borrow().get(path) {
+		if let Some(found) = self.cache.borrow().found.get(path) {
 			return Ok(found.clone());
 		}
 		let document = self.document;
@@ -465,8 +480,8 @@ impl<'d> Paths<'d> {
 					next.extend(instance.children().iter().copied());
 					continue;
 				}
-				let mut children = self.children.borrow_mut();
-				let by_name = children.entry(referent).or_insert_with(|| {
+				let mut cache = self.cache.borrow_mut();
+				let by_name = cache.children.entry(referent).or_insert_with(|| {
 					let mut by_name: std::collections::HashMap<String, Vec<Ref>> = std::collections::HashMap::new();
 					for &child in instance.children() {
 						if let Some(child_instance) = document.dom.get_by_ref(child) {
@@ -485,7 +500,7 @@ impl<'d> Paths<'d> {
 			}
 			current = next;
 		}
-		self.found.borrow_mut().insert(path.to_string(), current.clone());
+		self.cache.borrow_mut().found.insert(path.to_string(), current.clone());
 		Ok(current)
 	}
 
@@ -1031,8 +1046,8 @@ fn tween_cycle(tween: &Tween) -> f32 {
 /// its steps reach its length (twice that reversing, the turn's time carried), writing its end, and a
 /// repeat starts again from the next frame, after the delay again when it has one, from the same start
 /// value. A set is lost in a frame the tween writes (fixtures: notes/render.md "Playback").
-struct Running<'a> {
-	tween: &'a Tween,
+struct Running {
+	tween: std::sync::Arc<Tween>,
 	/// The value it goes from, taken at its first playing step.
 	from: Option<serde_json::Value>,
 	/// Where the steps of the current phase are counted from: the frame before the one the tween was
@@ -1046,24 +1061,26 @@ struct Running<'a> {
 
 /// One property of one instance over a playback: what sets and tweens it, in time order, or a
 /// keyframe tween holding it at every moment.
-struct Channel<'a> {
+struct Channel {
 	referent: Ref,
 	/// A content value's Content name (`ImageContent` for `Image` too: one value, which ror draws).
-	property: &'a str,
+	property: &'static str,
 	/// That value's content ID name, set alike where the instance holds it (a model built in code).
 	alias: Option<&'static str>,
 	/// The value in the file (or the class's default).
 	initial: Option<serde_json::Value>,
-	events: Vec<(f32, Event<'a>)>,
-	keyframes: Option<&'a Tween>,
+	events: Vec<(f32, Event)>,
+	keyframes: Option<std::sync::Arc<Tween>>,
 	/// Pre-sorted and pre-resolved keyframe entries (populated in [`Channel::finalize`]).
-	sorted_keyframes: Vec<(f32, serde_json::Value, Option<&'a str>, Option<&'a str>)>,
+	sorted_keyframes: Vec<(f32, serde_json::Value, Option<String>, Option<String>)>,
 	/// Precomputed state immediately after each event in `events` (populated in [`Channel::finalize`]),
 	/// so [`Channel::at`] runs in O(log E) with bit-for-bit identical results.
-	states: Vec<(f32, ChannelState<'a>)>,
+	states: Vec<(f32, ChannelState)>,
+	/// How many of `events` (sorted) `states` follow: a live scene's later events go on from there ([`live`])
+	done: usize,
 }
 
-enum ChannelState<'a> {
+enum ChannelState {
 	Value {
 		json: Option<serde_json::Value>,
 		/// Lazily converted primary property Variant (base document state is invariant across frames)
@@ -1072,33 +1089,33 @@ enum ChannelState<'a> {
 		alias: std::sync::OnceLock<Option<Variant>>,
 	},
 	/// A TweenService tween's iteration: its value `t - start` into it from `from` ([`tweened`]).
-	Tween { start: f32, from: serde_json::Value, tween: &'a Tween },
+	Tween { start: f32, from: serde_json::Value, tween: std::sync::Arc<Tween> },
 }
 
-impl<'a> ChannelState<'a> {
+impl ChannelState {
 	fn value(json: Option<serde_json::Value>) -> Self {
 		Self::Value { json, primary: std::sync::OnceLock::new(), alias: std::sync::OnceLock::new() }
 	}
 }
 
-enum Event<'a> {
+enum Event {
 	/// The value from this time on (an action's `set` or `enabled`).
 	Set(serde_json::Value),
 	/// A TweenService tween starts.
-	Tween(&'a Tween),
+	Tween(std::sync::Arc<Tween>),
 }
 
-impl<'a> Channel<'a> {
+impl Channel {
 	fn finalize(&mut self, grid: &[f32]) {
 		let initial = self.initial.as_ref();
-		if let Some(tween) = self.keyframes {
+		if let Some(tween) = &self.keyframes {
 			let mut keys: Vec<&TweenKey> = tween.keys.iter().collect();
 			keys.sort_by(|a, b| a.at.total_cmp(&b.at));
 			self.sorted_keyframes = keys
 				.into_iter()
 				.map(|key| {
 					let value = resolved_value(&key.value, initial, initial).unwrap_or_else(|| key.value.clone());
-					(key.at, value, key.easing.as_deref(), key.direction.as_deref())
+					(key.at, value, key.easing.clone(), key.direction.clone())
 				})
 				.collect();
 			return;
@@ -1113,8 +1130,8 @@ impl<'a> Channel<'a> {
 			index => grid[index - 1],
 		};
 		let mut value: Option<serde_json::Value> = None;
-		let mut running: Option<Running<'a>> = None;
-		let mut states: Vec<(f32, ChannelState<'a>)> = Vec::with_capacity(events.len());
+		let mut running: Option<Running> = None;
+		let mut states: Vec<(f32, ChannelState)> = Vec::with_capacity(events.len());
 		let mut next = 0usize;
 		let mut last: Option<f32> = None;
 		loop {
@@ -1155,13 +1172,13 @@ impl<'a> Channel<'a> {
 							value = resolved_value(set, current(&value).as_ref(), initial).or(value);
 						}
 					}
-					Event::Tween(tween) => running = Some(Running { tween: *tween, from: None, origin: previous_frame(time), delaying: tween.delay > 0.0, done: 0 }),
+					Event::Tween(tween) => running = Some(Running { tween: tween.clone(), from: None, origin: previous_frame(time), delaying: tween.delay > 0.0, done: 0 }),
 				}
 			}
 			// the frame's tween step
 			let mut piece = None;
 			if let Some(run) = running.as_mut() {
-				let tween = run.tween;
+				let tween = run.tween.clone();
 				if run.delaying {
 					// the delay ends in the frame its steps reach it, which writes nothing
 					if time - run.origin >= tween.delay - FRAME_SLACK {
@@ -1183,10 +1200,10 @@ impl<'a> Channel<'a> {
 						}
 						Some(from) => {
 							let elapsed = time - run.origin;
-							let cycle = tween_cycle(tween);
+							let cycle = tween_cycle(&tween);
 							if cycle <= 0.0 || elapsed >= cycle - FRAME_SLACK {
 								// the iteration ends: its end value, then the next one from the next frame
-								value = Some(tweened(tween, &from, cycle, initial));
+								value = Some(tweened(&tween, &from, cycle, initial));
 								run.done += 1;
 								if tween.repeat_count < 0 || run.done <= tween.repeat_count {
 									run.origin = time;
@@ -1195,7 +1212,7 @@ impl<'a> Channel<'a> {
 									running = None;
 								}
 							} else {
-								value = Some(tweened(tween, &from, elapsed, initial));
+								value = Some(tweened(&tween, &from, elapsed, initial));
 								piece = Some(ChannelState::Tween { start: run.origin, from, tween });
 							}
 						}
@@ -1206,7 +1223,7 @@ impl<'a> Channel<'a> {
 			// the same piece goes on: one state per change
 			let same = match (states.last().map(|(_, state)| state), &state) {
 				(Some(ChannelState::Value { json: a, .. }), ChannelState::Value { json: b, .. }) => a == b,
-				(Some(ChannelState::Tween { start: a, tween: ta, .. }), ChannelState::Tween { start: b, tween: tb, .. }) => a.to_bits() == b.to_bits() && std::ptr::eq(*ta, *tb),
+				(Some(ChannelState::Tween { start: a, tween: ta, .. }), ChannelState::Tween { start: b, tween: tb, .. }) => a.to_bits() == b.to_bits() && std::sync::Arc::ptr_eq(ta, tb),
 				_ => false,
 			};
 			if !same {
@@ -1214,6 +1231,7 @@ impl<'a> Channel<'a> {
 			}
 		}
 		self.states = states;
+		self.done = self.events.len();
 	}
 
 	/// The property at `t`; None while nothing has changed it.
@@ -1230,7 +1248,7 @@ impl<'a> Channel<'a> {
 			let (t0, v0, _, _) = &self.sorted_keyframes[index - 1];
 			let (t1, v1, easing, direction) = &self.sorted_keyframes[index];
 			let span = t1 - t0;
-			let alpha = if span > 1e-6 { ease((t - t0) / span, *easing, *direction) } else { 1.0 };
+			let alpha = if span > 1e-6 { ease((t - t0) / span, easing.as_deref(), direction.as_deref()) } else { 1.0 };
 			return Some(lerp_value(v0, v1, alpha));
 		}
 		let index = self.states.partition_point(|(time, _)| *time <= t + 1e-6);
@@ -1484,6 +1502,11 @@ struct Timeline {
 }
 
 impl Timeline {
+	/// The lengths of its lists of events: enabled, time_scale, spawn_scale, emits, clears.
+	fn lens(&self) -> [usize; 5] {
+		[self.enabled.len(), self.time_scale.len(), self.spawn_scale.len(), self.emits.len(), self.clears.len()]
+	}
+
 	fn sorted(mut self, start: f32) -> Self {
 		self.enabled.sort_by(|a, b| a.0.total_cmp(&b.0));
 		self.time_scale.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1818,11 +1841,301 @@ impl Undo {
 	}
 }
 
+mod live;
+pub(crate) use live::{Changes, LiveState};
+
+/// A property's name for as long as the process runs: a resolution keys its channels by it without
+/// borrowing the playback ([`Resolved`] outlives the playback's growth in a live scene).
+fn interned(name: &str) -> &'static str {
+	rbx_dom_weak::ustr(name).as_str()
+}
+
+/// A motion key as its track holds it: its moment, the target's world CFrame then, its easing.
+fn track_key(motion: &Motion, rest: Affine3A, key: &MotionKey) -> Result<(f32, Affine3A, Option<String>, Option<String>)> {
+	let pose = if motion.relative { rest * affine(&key.cframe, Affine3A::IDENTITY)? } else { affine(&key.cframe, rest)? };
+	Ok((key.at, pose, key.easing.clone(), key.direction.clone()))
+}
+
+/// An effect's timeline from the file's state, before the playback's events (None for what has none): an
+/// emitter, trail or legacy effect enabled in the file runs from the start (the prewarm before it), at its TimeScale.
+fn file_timeline(instance: &Instance, prewarm: f32) -> Option<Timeline> {
+	let class = instance.class.as_str();
+	if !matches!(class, "ParticleEmitter" | "Trail" | "Beam" | "Fire" | "Smoke" | "Sparkles" | "ForceField" | "Explosion") {
+		return None;
+	}
+	let mut timeline = Timeline::default();
+	// an Explosion is not switched on: it goes off (below); a ForceField's systems run on and it
+	// shows while Visible, fading in when shown after the start ([`Resolved::forcefield_onset`])
+	let on = match class {
+		"Explosion" => false,
+		"ForceField" => true,
+		_ => props::bool(instance, "Enabled", true),
+	};
+	if on {
+		timeline.enabled.push((-prewarm, true));
+	}
+	if timed(class) {
+		timeline.time_scale.push((-prewarm, props::f32(instance, "TimeScale", 1.0)));
+		timeline.spawn_scale.push((-prewarm, props::f32(instance, "TimeScale", 1.0)));
+	}
+	Some(timeline)
+}
+
+/// The keys of instances' Visible-like tracks out of the world, by instance (their timeline and its keys' moments and values)
+type OutOfWorld = std::collections::HashMap<Ref, (Timeline, Vec<(f32, bool)>)>;
+/// A reference property's keys: the instance, the property and each key's moment and referent
+type RefKeys = (Ref, &'static str, Vec<(f32, Ref)>);
+
+/// Where an action's effect events go: each effect's timeline, or, for an effect the playback takes out of the world
+/// and back, the timeline before that (`raw`, a live scene's: [`Resolved::out_of_world`]); each one given events is
+/// noted in `touched` with its lists' lengths before ([`Timeline::lens`]).
+struct TimelineSink<'m> {
+	timelines: &'m mut std::collections::HashMap<Ref, Timeline>,
+	raw: Option<&'m mut OutOfWorld>,
+	touched: Option<&'m mut std::collections::HashMap<Ref, [usize; 5]>>,
+}
+
+impl TimelineSink<'_> {
+	fn get(&mut self, referent: Ref) -> Option<&mut Timeline> {
+		let raw = self.raw.as_deref().is_some_and(|raw| raw.contains_key(&referent));
+		let timeline = if raw { self.raw.as_deref_mut().and_then(|map| map.get_mut(&referent)).map(|(timeline, _)| timeline) } else { self.timelines.get_mut(&referent) }?;
+		if let Some(touched) = self.touched.as_deref_mut() {
+			touched.entry(referent).or_insert_with(|| timeline.lens());
+		}
+		Some(timeline)
+	}
+}
+
+/// The instances at or under `target` an action reaches: all of them, or, for an action given again to instances that
+/// came later (a live scene's: [`live`]), those (each at or under it).
+fn reached<'r>(document: &Document, target: Ref, reach: Option<&'r [Ref]>) -> std::borrow::Cow<'r, [Ref]> {
+	match reach {
+		Some(reach) => std::borrow::Cow::Borrowed(reach),
+		None => std::borrow::Cow::Owned(descendants(document, target)),
+	}
+}
+
+/// What an action does to the effects at or under its target: their switches, TimeScales, bursts and clears (to those
+/// of `reach` only when it is given: [`reached`]).
+fn effect_events(action: &Action, document: &Document, paths: &Paths<'_>, grid: &[f32], sink: &mut TimelineSink<'_>, reach: Option<&[Ref]>) -> Result<()> {
+	let at = quantize(grid, action.at);
+	let by_attributes = match &action.emit {
+		Some(Emit::Mode(mode)) => Some(ByAttributes::parse(mode)?),
+		_ => None,
+	};
+	// where a count's burst leaves from, when the action says
+	// an emit's `cframe` and `partSize` (where a recording saw the emitter at the call) are checked but
+	// not used: a Roblox client spawns an Emit's particles at its next particle step, from where the
+	// emitter is then ([`Action::cframe`])
+	match &action.cframe {
+		Some(_) if !matches!(action.emit, Some(Emit::Count(_))) => bail!("playback: {}: a cframe goes with an emit count", action.target),
+		Some(components) if components.len() != 12 => bail!("playback: {}: an emit's cframe has 12 numbers, not {}", action.target, components.len()),
+		_ => {}
+	}
+	for target in paths.get(&action.target)? {
+		for &referent in reached(document, target, reach).iter() {
+			let Some(instance) = document.dom.get_by_ref(referent) else {
+				continue;
+			};
+			if action.class.as_deref().is_some_and(|class| !props::is_a(instance, class)) {
+				continue;
+			}
+			let Some(timeline) = sink.get(referent) else {
+				continue;
+			};
+			if let Some(enabled) = action.enabled
+				&& switchable(instance.class.as_str())
+			{
+				timeline.enabled.push((at, enabled));
+			}
+			if let Some(scale) = action.time_scale
+				&& timed(instance.class.as_str())
+			{
+				timeline.time_scale.push((quantize_step(grid, action.at), scale));
+				timeline.spawn_scale.push((at, scale));
+			}
+			// an Explosion goes off at each emit (a copy of it parented then)
+			if instance.class == "Explosion" && action.emit.is_some() {
+				timeline.emits.push(Burst::at(at, 1));
+			}
+			if instance.class == "ParticleEmitter" {
+				match (&action.emit, by_attributes) {
+					(Some(Emit::Count(count)), _) => timeline.emits.push(Burst::at(at, *count)),
+					(_, Some(by_attributes)) => by_attributes.schedule(instance, grid, action.at, timeline),
+					_ => {}
+				}
+			}
+			if action.clear {
+				timeline.clears.push(at);
+			}
+		}
+	}
+	Ok(())
+}
+
+/// Every property set or switched and every instance parented elsewhere or given another reference, their events in
+/// the actions' order (sorted by time after: [`Channel::finalize`]).
+#[derive(Default)]
+struct StateEvents {
+	channels: Vec<Channel>,
+	known: std::collections::HashMap<(Ref, &'static str), usize>,
+	parents: Vec<(Ref, Vec<(f32, Ref)>)>,
+	parent_by_ref: std::collections::HashMap<Ref, usize>,
+	refs: Vec<RefKeys>,
+	ref_by_key: std::collections::HashMap<(Ref, &'static str), usize>,
+}
+
+/// What [`StateEvents::add`] gave events (a live scene's take: [`live`]), each once or more.
+#[derive(Default)]
+struct StateTouched {
+	channels: Vec<usize>,
+	parents: Vec<usize>,
+	refs: Vec<usize>,
+}
+
+impl StateEvents {
+	/// The channel of a property of an instance, made when there is none.
+	fn channel(&mut self, document: &Document, referent: Ref, property: &str) -> usize {
+		// a content ID and the Content property that replaced it are one value in Roblox (`Image`
+		// sets ImageContent): one channel under the Content name, which files hold and ror draws
+		let names = document.dom.get_by_ref(referent).and_then(|instance| super::load::content_names(instance.class.as_str(), property));
+		let property: &'static str = match names {
+			Some(names) => names.content,
+			None => interned(property),
+		};
+		let channels = &mut self.channels;
+		*self.known.entry((referent, property)).or_insert_with(|| {
+			let initial = document.dom.get_by_ref(referent).and_then(|instance| authored(instance, property));
+			channels.push(Channel { referent, property, alias: names.map(|names| names.legacy), initial, events: Vec::new(), keyframes: None, sorted_keyframes: Vec::new(), states: Vec::new(), done: 0 });
+			channels.len() - 1
+		})
+	}
+
+	/// An action's sets, switches, new parents and references (to those of `reach` only when it is given: [`reached`]).
+	fn add(&mut self, action: &Action, document: &Document, paths: &Paths<'_>, grid: &[f32], reach: Option<&[Ref]>, mut touched: Option<&mut StateTouched>) -> Result<()> {
+		let at = quantize(grid, action.at);
+		let targets = paths.get(&action.target)?;
+		let own = if action.set.is_empty() && action.parent.is_none() {
+			Vec::new()
+		} else {
+			match (reach, action.class.as_deref()) {
+				(None, class) => of_class(document, targets.clone(), class),
+				(Some(_), None) => Vec::new(),
+				(Some(reach), Some(class)) => reach.iter().copied().filter(|&referent| document.dom.get_by_ref(referent).is_some_and(|instance| props::is_a(instance, class))).collect(),
+			}
+		};
+		for &referent in &own {
+			for (name, value) in &action.set {
+				// an instance reference names an instance by its path (null: none), as a beam is given
+				// its attachments after it appeared
+				if document.dom.get_by_ref(referent).is_some_and(|instance| props::is_reference(instance, name)) {
+					let named = match value {
+						serde_json::Value::Null => Ref::none(),
+						serde_json::Value::String(path) if path.trim().is_empty() || path.trim() == "nil" => Ref::none(),
+						serde_json::Value::String(path) => paths.get(path)?.first().copied().with_context(|| format!("playback: {}.{name}: no instance {path:?}", path_of(document, referent)))?,
+						other => bail!("playback: {}.{name} is an instance reference: the path of the instance it names, or null for none, not {}", path_of(document, referent), shown(other)),
+					};
+					let name = interned(name);
+					let refs = &mut self.refs;
+					let idx = *self.ref_by_key.entry((referent, name)).or_insert_with(|| {
+						refs.push((referent, name, Vec::new()));
+						refs.len() - 1
+					});
+					refs[idx].2.push((at, named));
+					if let Some(touched) = touched.as_deref_mut() {
+						touched.refs.push(idx);
+					}
+					continue;
+				}
+				let index = self.channel(document, referent, name);
+				self.channels[index].events.push((at, Event::Set(value.clone())));
+				if let Some(touched) = touched.as_deref_mut() {
+					touched.channels.push(index);
+				}
+			}
+		}
+		if let Some(path) = &action.parent {
+			let parent = paths.parent(path)?;
+			for &referent in &own {
+				if parent.is_some() && descendants(document, referent).contains(&parent) {
+					bail!("playback: {} cannot go under {path:?}, which is in it", path_of(document, referent));
+				}
+				let parents = &mut self.parents;
+				let idx = *self.parent_by_ref.entry(referent).or_insert_with(|| {
+					parents.push((referent, Vec::new()));
+					parents.len() - 1
+				});
+				parents[idx].1.push((at, parent));
+				if let Some(touched) = touched.as_deref_mut() {
+					touched.parents.push(idx);
+				}
+			}
+		}
+		if let Some(enabled) = action.enabled {
+			for &target in &targets {
+				for &referent in reached(document, target, reach).iter() {
+					if document.dom.get_by_ref(referent).is_some_and(|instance| switches(action, instance, referent, &targets)) {
+						let index = self.channel(document, referent, "Enabled");
+						self.channels[index].events.push((at, Event::Set(serde_json::Value::Bool(enabled))));
+						if let Some(touched) = touched.as_deref_mut() {
+							touched.channels.push(index);
+						}
+					}
+				}
+			}
+		}
+		Ok(())
+	}
+}
+
+/// What a [`Resolved`] reads of the playback it was resolved from, its own copy.
+#[derive(Clone, Debug, Default)]
+struct Settings {
+	prewarm: f32,
+	viewer: Vec<ViewerKey>,
+	trail_eye: Option<[f32; 3]>,
+	texture_streaming: f32,
+	device: Option<String>,
+	frames: Option<Vec<f32>>,
+	/// Whether it has an action or a tween (events the grid times)
+	events: bool,
+	/// The latest of its actions' and tweens' moments, ten seconds on ([`Playback::latest`]); None without any
+	events_latest: Option<f32>,
+}
+
+impl Settings {
+	fn of(playback: &Playback) -> Self {
+		let ats = playback.actions.iter().map(|action| action.at).chain(playback.tweens.iter().map(|tween| tween.at));
+		let events_latest = ats.map(|at| at + 10.0).reduce(f32::max);
+		Self {
+			prewarm: playback.prewarm,
+			viewer: playback.viewer.clone(),
+			trail_eye: playback.trail_eye,
+			texture_streaming: playback.texture_streaming,
+			device: playback.device.clone(),
+			frames: playback.frames.clone(),
+			events: !playback.actions.is_empty() || !playback.tweens.is_empty(),
+			events_latest,
+		}
+	}
+
+	/// [`Playback::latest`]
+	fn latest(&self, time: f32) -> f32 {
+		match self.events_latest {
+			Some(latest) => time.max(latest),
+			None => time,
+		}
+	}
+}
+
 /// Per-frame timing and substep counts from [`Resolved::apply_history_timed`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HistoryStats {
 	pub particle_ms: f64,
 	pub particle_substeps: u64,
+	/// Before the particles (the trails and what comes first), and after them (beams, Roblox's own GUI)
+	pub before_ms: f64,
+	pub after_ms: f64,
 }
 
 /// A playback ready to apply to one document: targets resolved, events at their frames. Only the
@@ -1830,7 +2143,8 @@ pub struct HistoryStats {
 /// moment of the same document (a clip's frames), which resolving again gave exactly (a barrage
 /// recording's 6,021 actions took 42 ms a frame to resolve).
 pub struct Resolved<'a> {
-	playback: &'a Playback,
+	/// What it reads of the playback it was resolved from: its own copy, which a live scene extends frame by frame
+	playback: Settings,
 	/// The moment drawn, seconds after the start
 	time: f32,
 	/// Every frame up to `latest`: the times events wait for
@@ -1838,27 +2152,34 @@ pub struct Resolved<'a> {
 	/// The last time `grid` covers: ten seconds past the last event, or the moment drawn after that
 	latest: f32,
 	tracks: Vec<Track>,
+	/// The tracks each of the playback's motions made, in its order (a live scene adds keys to them: [`live`])
+	motion_tracks: Vec<std::ops::Range<usize>>,
 	/// First index in `tracks` for each track target referent, for O(1) lookup.
 	track_by_ref: std::collections::HashMap<Ref, usize>,
 	/// Per instance, the nearest moving target at or above it (index into `tracks`).
 	moving: parking_lot::RwLock<std::collections::HashMap<Ref, Option<usize>>>,
+	/// What `moving` holds before a moment's own lookups, kept apart (a live scene's: [`live`]); empty otherwise.
+	moving_base: std::collections::HashMap<Ref, Option<usize>>,
 	/// What the tracks move, found at the first moment's state (every moment starts from the file's:
 	/// [`Undo::restore`]), so later moments need not walk the document again, and `moving` as that walk
 	/// left it (what a moment's history then reads, as when each moment walked)
 	movers: std::sync::OnceLock<Movers>,
 	timelines: std::collections::HashMap<Ref, Timeline>,
+	/// The effects the playback takes out of the world and back: their timelines before that, and when each is in the
+	/// world ([`Timeline::in_world`])
+	out_of_world: OutOfWorld,
 	frames: Vec<f32>,
 	/// Every property set, switched or tweened.
-	channels: Vec<Channel<'a>>,
+	channels: Vec<Channel>,
 	/// Index in `channels` by `(referent, property)` for O(1) lookup.
-	channel_by_key: std::collections::HashMap<(Ref, &'a str), usize>,
+	channel_by_key: std::collections::HashMap<(Ref, &'static str), usize>,
 	/// Every instance parented elsewhere: (time, parent; none out of the world), in time order.
 	parents: Vec<(Ref, Vec<(f32, Ref)>)>,
 	/// Index in `parents` by moved referent for O(1) lookup.
 	parent_by_ref: std::collections::HashMap<Ref, usize>,
 	/// Every instance reference set (a beam given its attachments after it appeared): (instance,
 	/// property, (time, the instance it names; none for null) in time order).
-	refs: Vec<(Ref, &'a str, Vec<(f32, Ref)>)>,
+	refs: Vec<RefKeys>,
 	/// Where the file has each of `parents`' instances, and what it has each of `refs`' references name.
 	homes: Vec<Ref>,
 	named: Vec<Ref>,
@@ -1879,10 +2200,14 @@ pub struct Resolved<'a> {
 	/// What Roblox's own GUI is read from over the recording, with the local player and the stats it was read
 	/// for ([`Resolved::chrome_track`]).
 	chrome: parking_lot::Mutex<Option<(ChromePlaces, std::sync::Arc<super::chrome::Track>)>>,
+	/// What a live scene keeps from frame to frame beside ([`live`])
+	live: Option<Box<live::Extra>>,
 	#[cfg(test)]
 	trail_full_scans: std::sync::atomic::AtomicUsize,
 	#[cfg(test)]
 	trail_frames_scanned: std::sync::atomic::AtomicUsize,
+	/// (made from the playback; it reads nothing of it after: [`Settings`])
+	_playback: std::marker::PhantomData<&'a Playback>,
 }
 
 /// The local player and its stats.
@@ -2566,11 +2891,23 @@ impl Playback {
 
 	/// [`Playback::resolve`] for the moment `time` (whatever `self.time` holds).
 	pub fn resolve_at<'a>(&'a self, document: &Document, time: f32) -> Result<Resolved<'a>> {
+		self.resolve_owned(document, time)
+	}
+
+	/// [`Playback::resolve_at`], holding nothing of the playback: a live scene keeps it while its recording grows
+	/// ([`live`]).
+	pub(crate) fn resolve_owned(&self, document: &Document, time: f32) -> Result<Resolved<'static>> {
+		self.resolve_with(document, time, &Paths::new(document))
+	}
+
+	/// [`Playback::resolve_owned`] finding the targets with `paths`.
+	fn resolve_with(&self, document: &Document, time: f32, paths: &Paths<'_>) -> Result<Resolved<'static>> {
 		let latest = self.latest(time);
-		let paths = Paths::new(document);
 		let grid = frame_times(self.frames.as_deref(), latest, self.prewarm);
 		let mut tracks = Vec::new();
+		let mut motion_tracks = Vec::with_capacity(self.motion.len());
 		for motion in &self.motion {
+			let first = tracks.len();
 			for referent in paths.get(&motion.target)? {
 				if let Some(tag) = &motion.tagged {
 					if !document.dom.get_by_ref(referent).is_some_and(|instance| super::follow::has_tag(instance, tag)) {
@@ -2580,87 +2917,24 @@ impl Playback {
 				let rest = rest_cframe(document, referent).with_context(|| format!("playback: {} has no CFrame to move", motion.target))?;
 				let mut keys = Vec::new();
 				for key in &motion.keys {
-					let pose = if motion.relative { rest * affine(&key.cframe, Affine3A::IDENTITY)? } else { affine(&key.cframe, rest)? };
-					keys.push((key.at, pose, key.easing.clone(), key.direction.clone()));
+					keys.push(track_key(motion, rest, key)?);
 				}
 				keys.sort_by(|a, b| a.0.total_cmp(&b.0));
 				tracks.push(Track { referent, rest, keys, physics_from: motion.physics_from });
 			}
+			motion_tracks.push(first..tracks.len());
 		}
 		// every emitter, trail and legacy effect's events, from the file's state and the actions
 		let mut timelines: std::collections::HashMap<Ref, Timeline> = std::collections::HashMap::new();
 		for instance in document.dom.descendants() {
-			let class = instance.class.as_str();
-			if matches!(class, "ParticleEmitter" | "Trail" | "Beam" | "Fire" | "Smoke" | "Sparkles" | "ForceField" | "Explosion") {
-				let timeline = timelines.entry(instance.referent()).or_default();
-				// an Explosion is not switched on: it goes off (below); a ForceField's systems run on and it
-				// shows while Visible, fading in when shown after the start ([`Resolved::forcefield_onset`])
-				let on = match class {
-					"Explosion" => false,
-					"ForceField" => true,
-					_ => props::bool(instance, "Enabled", true),
-				};
-				if on {
-					timeline.enabled.push((-self.prewarm, true));
-				}
-				if timed(class) {
-					timeline.time_scale.push((-self.prewarm, props::f32(instance, "TimeScale", 1.0)));
-					timeline.spawn_scale.push((-self.prewarm, props::f32(instance, "TimeScale", 1.0)));
-				}
+			if let Some(timeline) = file_timeline(instance, self.prewarm) {
+				timelines.insert(instance.referent(), timeline);
 			}
 		}
-		for action in &self.actions {
-			let at = quantize(&grid, action.at);
-			let by_attributes = match &action.emit {
-				Some(Emit::Mode(mode)) => Some(ByAttributes::parse(mode)?),
-				_ => None,
-			};
-			// where a count's burst leaves from, when the action says
-			// an emit's `cframe` and `partSize` (where a recording saw the emitter at the call) are checked but
-			// not used: a Roblox client spawns an Emit's particles at its next particle step, from where the
-			// emitter is then ([`Action::cframe`])
-			match &action.cframe {
-				Some(_) if !matches!(action.emit, Some(Emit::Count(_))) => bail!("playback: {}: a cframe goes with an emit count", action.target),
-				Some(components) if components.len() != 12 => bail!("playback: {}: an emit's cframe has 12 numbers, not {}", action.target, components.len()),
-				_ => {}
-			}
-			for target in paths.get(&action.target)? {
-				for referent in descendants(document, target) {
-					let Some(instance) = document.dom.get_by_ref(referent) else {
-						continue;
-					};
-					if action.class.as_deref().is_some_and(|class| !props::is_a(instance, class)) {
-						continue;
-					}
-					let Some(timeline) = timelines.get_mut(&referent) else {
-						continue;
-					};
-					if let Some(enabled) = action.enabled
-						&& switchable(instance.class.as_str())
-					{
-						timeline.enabled.push((at, enabled));
-					}
-					if let Some(scale) = action.time_scale
-						&& timed(instance.class.as_str())
-					{
-						timeline.time_scale.push((quantize_step(&grid, action.at), scale));
-						timeline.spawn_scale.push((at, scale));
-					}
-					// an Explosion goes off at each emit (a copy of it parented then)
-					if instance.class == "Explosion" && action.emit.is_some() {
-						timeline.emits.push(Burst::at(at, 1));
-					}
-					if instance.class == "ParticleEmitter" {
-						match (&action.emit, by_attributes) {
-							(Some(Emit::Count(count)), _) => timeline.emits.push(Burst::at(at, *count)),
-							(_, Some(by_attributes)) => by_attributes.schedule(instance, &grid, action.at, timeline),
-							_ => {}
-						}
-					}
-					if action.clear {
-						timeline.clears.push(at);
-					}
-				}
+		{
+			let mut sink = TimelineSink { timelines: &mut timelines, raw: None, touched: None };
+			for action in &self.actions {
+				effect_events(action, document, paths, &grid, &mut sink, None)?;
 			}
 		}
 		// an Explosion nothing emits goes off when the effect is placed in the world, at 0
@@ -2673,7 +2947,7 @@ impl Playback {
 			}
 		}
 		// forced switches win over the playback's own
-		let forced = self.forced_switches(document, &paths, &grid)?;
+		let forced = self.forced_switches(document, paths, &grid)?;
 		for (referent, switches) in &forced {
 			if let Some(timeline) = timelines.get_mut(referent) {
 				timeline.force(switches);
@@ -2683,88 +2957,27 @@ impl Playback {
 		let mut timelines: std::collections::HashMap<Ref, Timeline> = timelines.into_iter().map(|(referent, timeline)| (referent, timeline.sorted(start))).collect();
 		// every property set, switched or tweened, and every instance parented elsewhere, their events
 		// in time order (an action's before a tween's at the same time)
-		let mut channels: Vec<Channel<'a>> = Vec::new();
-		let mut known: std::collections::HashMap<(Ref, &'a str), usize> = std::collections::HashMap::new();
-		let mut channel = |channels: &mut Vec<Channel<'a>>, referent: Ref, property: &'a str| -> usize {
-			// a content ID and the Content property that replaced it are one value in Roblox (`Image`
-			// sets ImageContent): one channel under the Content name, which files hold and ror draws
-			let names = document.dom.get_by_ref(referent).and_then(|instance| super::load::content_names(instance.class.as_str(), property));
-			let property = names.map_or(property, |names| names.content);
-			*known.entry((referent, property)).or_insert_with(|| {
-				let initial = document.dom.get_by_ref(referent).and_then(|instance| authored(instance, property));
-				channels.push(Channel { referent, property, alias: names.map(|names| names.legacy), initial, events: Vec::new(), keyframes: None, sorted_keyframes: Vec::new(), states: Vec::new() });
-				channels.len() - 1
-			})
-		};
-		let mut parents: Vec<(Ref, Vec<(f32, Ref)>)> = Vec::new();
-		let mut parent_by_ref: std::collections::HashMap<Ref, usize> = std::collections::HashMap::new();
-		let mut refs: Vec<(Ref, &'a str, Vec<(f32, Ref)>)> = Vec::new();
-		let mut ref_by_key: std::collections::HashMap<(Ref, &'a str), usize> = std::collections::HashMap::new();
+		let mut state = StateEvents::default();
 		for action in &self.actions {
-			let at = quantize(&grid, action.at);
-			let targets = paths.get(&action.target)?;
-			let own = if action.set.is_empty() && action.parent.is_none() { Vec::new() } else { of_class(document, targets.clone(), action.class.as_deref()) };
-			for &referent in &own {
-				for (name, value) in &action.set {
-					// an instance reference names an instance by its path (null: none), as a beam is given
-					// its attachments after it appeared
-					if document.dom.get_by_ref(referent).is_some_and(|instance| props::is_reference(instance, name)) {
-						let named = match value {
-							serde_json::Value::Null => Ref::none(),
-							serde_json::Value::String(path) if path.trim().is_empty() || path.trim() == "nil" => Ref::none(),
-							serde_json::Value::String(path) => paths.get(path)?.first().copied().with_context(|| format!("playback: {}.{name}: no instance {path:?}", path_of(document, referent)))?,
-							other => bail!("playback: {}.{name} is an instance reference: the path of the instance it names, or null for none, not {}", path_of(document, referent), shown(other)),
-						};
-						let idx = *ref_by_key.entry((referent, name.as_str())).or_insert_with(|| {
-							refs.push((referent, name.as_str(), Vec::new()));
-							refs.len() - 1
-						});
-						refs[idx].2.push((at, named));
-						continue;
-					}
-					let index = channel(&mut channels, referent, name);
-					channels[index].events.push((at, Event::Set(value.clone())));
-				}
-			}
-			if let Some(path) = &action.parent {
-				let parent = paths.parent(path)?;
-				for &referent in &own {
-					if parent.is_some() && descendants(document, referent).contains(&parent) {
-						bail!("playback: {} cannot go under {path:?}, which is in it", path_of(document, referent));
-					}
-					let idx = *parent_by_ref.entry(referent).or_insert_with(|| {
-						parents.push((referent, Vec::new()));
-						parents.len() - 1
-					});
-					parents[idx].1.push((at, parent));
-				}
-			}
-			if let Some(enabled) = action.enabled {
-				for &target in &targets {
-					for referent in descendants(document, target) {
-						if document.dom.get_by_ref(referent).is_some_and(|instance| switches(action, instance, referent, &targets)) {
-							let index = channel(&mut channels, referent, "Enabled");
-							channels[index].events.push((at, Event::Set(serde_json::Value::Bool(enabled))));
-						}
-					}
-				}
-			}
+			state.add(action, document, paths, &grid, None, None)?;
 		}
-		for tween in &self.tweens {
+		let tweens: Vec<std::sync::Arc<Tween>> = self.tweens.iter().cloned().map(std::sync::Arc::new).collect();
+		for tween in &tweens {
 			if tween.keys.is_empty() && tween.to.is_none() {
 				bail!("playback: tween {}.{} has neither keys nor to", tween.target, tween.property);
 			}
 			// played in the frame at or after `at` (its delay is counted from there: [`Running`])
 			let start = quantize(&grid, tween.at);
 			for referent in of_class(document, paths.get(&tween.target)?, tween.class.as_deref()) {
-				let index = channel(&mut channels, referent, &tween.property);
+				let index = state.channel(document, referent, &tween.property);
 				if tween.keys.is_empty() {
-					channels[index].events.push((start, Event::Tween(tween)));
+					state.channels[index].events.push((start, Event::Tween(tween.clone())));
 				} else {
-					channels[index].keyframes = Some(tween);
+					state.channels[index].keyframes = Some(tween.clone());
 				}
 			}
 		}
+		let StateEvents { mut channels, known, mut parents, parent_by_ref, mut refs, ref_by_key: _ } = state;
 		for channel in &mut channels {
 			channel.finalize(&grid);
 		}
@@ -2773,8 +2986,10 @@ impl Playback {
 		}
 		// what a Roblox client runs of an emitter, a trail, a beam or a legacy effect the playback takes out of
 		// the world and back ([`Timeline::in_world`])
+		let mut out_of_world = std::collections::HashMap::new();
 		for (referent, spans) in world_spans(document, &parents, start, timelines.keys().copied().filter(|&referent| document.dom.get_by_ref(referent).is_some_and(|instance| world_runs(instance.class.as_str())))) {
 			if let Some(timeline) = timelines.get_mut(&referent) {
+				out_of_world.insert(referent, (timeline.clone(), spans.clone()));
 				let moved = std::mem::take(timeline).in_world(&spans);
 				let explosion = document.dom.get_by_ref(referent).is_some_and(|instance| instance.class == "Explosion");
 				*timeline = if explosion { moved.goes_off_entering(&spans) } else { moved }.sorted(start);
@@ -2792,14 +3007,17 @@ impl Playback {
 		let end = grid.partition_point(|&frame| frame <= time + 1e-4);
 		let frames = grid[..end].to_vec();
 		Ok(Resolved {
-			playback: self,
+			playback: Settings::of(self),
 			time,
 			grid,
 			latest,
 			tracks,
+			motion_tracks,
 			track_by_ref,
 			moving: Default::default(),
+			moving_base: Default::default(),
 			movers: Default::default(),
+			out_of_world,
 			timelines,
 			frames,
 			channels,
@@ -2815,10 +3033,12 @@ impl Playback {
 			beams: Default::default(),
 			views: Default::default(),
 			chrome: Default::default(),
+			live: None,
 			#[cfg(test)]
 			trail_full_scans: Default::default(),
 			#[cfg(test)]
 			trail_frames_scanned: Default::default(),
+			_playback: std::marker::PhantomData,
 		})
 	}
 
@@ -2935,7 +3155,7 @@ impl Resolved<'_> {
 		if latest.to_bits() != self.latest.to_bits() {
 			// with no action or tween nothing is timed by the grid: resolving again gives this but for
 			// the grid's end (a map clip without a playback resolved its whole document every frame)
-			if !self.playback.actions.is_empty() || !self.playback.tweens.is_empty() {
+			if self.playback.events {
 				return false;
 			}
 			let new_grid = frame_times(self.playback.frames.as_deref(), latest, self.playback.prewarm);
@@ -2965,6 +3185,9 @@ impl Resolved<'_> {
 		if let Some(known) = self.moving.read().get(&referent) {
 			return *known;
 		}
+		if let Some(known) = self.moving_base.get(&referent) {
+			return *known;
+		}
 		let found = match self.track_by_ref.get(&referent).copied() {
 			Some(index) => Some(index),
 			None => {
@@ -2981,10 +3204,13 @@ impl Resolved<'_> {
 	/// frame could draw the emitter's particles (a ball about where it emits as far as they reach),
 	/// else 0, masked into `time_scale` and `spawn_scale` with precomputed [`ScaleCurve`]s. Worked
 	/// out once per grid.
-	fn watched_timeline(&self, referent: Ref, base: &Timeline, emitter: &super::particles::ParticleEmitter, track: Option<(usize, Affine3A)>, parent_now: Affine3A, size_channel: Option<&Channel<'_>>) -> Option<std::sync::Arc<Timeline>> {
+	fn watched_timeline(&self, referent: Ref, base: &Timeline, emitter: &super::particles::ParticleEmitter, track: Option<(usize, Affine3A)>, parent_now: Affine3A, size_channel: Option<&Channel>) -> Option<std::sync::Arc<Timeline>> {
 		let viewer = &self.playback.viewer;
 		if viewer.is_empty() {
 			return None;
+		}
+		if let Some(live) = &self.live {
+			return Some(self.watched_live(live, referent, base, emitter, track, parent_now, size_channel));
 		}
 		// a legacy effect's systems that share a random stream (Sparkles' stars and their white cores) share
 		// its seed, so the key tells them apart by path
@@ -3266,7 +3492,7 @@ impl Resolved<'_> {
 	}
 
 	/// The channel of one property of one instance, if anything changes it.
-	fn channel(&self, referent: Ref, property: &str) -> Option<&Channel<'_>> {
+	fn channel(&self, referent: Ref, property: &str) -> Option<&Channel> {
 		self.channel_by_key.get(&(referent, property)).map(|&index| &self.channels[index])
 	}
 
@@ -3468,6 +3694,7 @@ impl Resolved<'_> {
 	/// [`Resolved::apply_history`], returning particle stepping time and evaluated emission substeps
 	/// for per-frame reporting.
 	pub fn apply_history_timed(&self, document: &Document, scene: &mut Scene) -> HistoryStats {
+		let history_start = std::time::Instant::now();
 		let time = self.time;
 		// the moment drawn, which the stars twinkle by (Environment::twinkle_at)
 		scene.time = time;
@@ -3699,6 +3926,7 @@ impl Resolved<'_> {
 		}
 		// each emitter's particles on every core: what one emits depends on no other
 		let particle_start = std::time::Instant::now();
+		let before_ms = (particle_start - history_start).as_secs_f64() * 1000.0;
 		let particle_substeps = std::sync::atomic::AtomicU64::new(0);
 		let play = |emitter: &mut super::particles::ParticleEmitter| {
 			let Some(referent) = emitter.referent else {
@@ -3957,6 +4185,7 @@ impl Resolved<'_> {
 			streamed_textures(&mut scene.particles, &firsts, time, self.playback.texture_streaming);
 		}
 		let particle_ms = particle_start.elapsed().as_secs_f64() * 1000.0;
+		let after_start = std::time::Instant::now();
 		// beams: TextureSpeed scrolls the texture frame by frame, each frame by its step times the speed
 		// set in that frame, from the frame the beam is enabled in; a disabled beam starts again at 0
 		// (beam-scroll: within 0.003 of a repeat in every mode, late, toggle and tween)
@@ -3998,10 +4227,12 @@ impl Resolved<'_> {
 			beam.texture_offset = final_offset.rem_euclid(1.0) as f32;
 		}
 		// a client's own GUI over the game's, last of the GUIs (a recording of play: a client's view)
-		if let Some(chrome) = super::chrome::read(document, self, self.device()) {
+		if !self.live.as_ref().is_some_and(|live| live.no_chrome)
+			&& let Some(chrome) = super::chrome::read(document, self, self.device())
+		{
 			scene.guis.push(super::guis::chrome(chrome));
 		}
-		HistoryStats { particle_ms, particle_substeps: particle_substeps.load(std::sync::atomic::Ordering::Relaxed) }
+		HistoryStats { particle_ms, particle_substeps: particle_substeps.load(std::sync::atomic::Ordering::Relaxed), before_ms, after_ms: after_start.elapsed().as_secs_f64() * 1000.0 }
 	}
 }
 
@@ -5887,7 +6118,7 @@ mod tests {
 			],
 			..Default::default()
 		};
-		let mut key_channel = Channel { referent: Ref::none(), property: "Transparency", alias: None, initial: Some(serde_json::json!(0.0)), events: Vec::new(), keyframes: Some(&tween), sorted_keyframes: Vec::new(), states: Vec::new() };
+		let mut key_channel = Channel { referent: Ref::none(), property: "Transparency", alias: None, initial: Some(serde_json::json!(0.0)), events: Vec::new(), keyframes: Some(std::sync::Arc::new(tween.clone())), sorted_keyframes: Vec::new(), states: Vec::new(), done: 0 };
 		key_channel.finalize(&[]);
 		for step in -2..=24 {
 			let t = step as f32 * 0.05;

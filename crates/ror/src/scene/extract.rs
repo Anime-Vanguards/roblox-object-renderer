@@ -12,6 +12,8 @@ use super::character::{Character, Characters};
 use super::load::Document;
 use super::{Decal, Environment, Geometry, Highlight, Light, LightKind, MaterialVariant, Materials, Part, Scene, SurfaceAppearance, Tiling, props};
 
+pub(crate) mod kept;
+
 /// `Enum.MeshType` values
 pub mod mesh_type {
 	pub const HEAD: u32 = 0;

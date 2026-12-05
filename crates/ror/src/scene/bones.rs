@@ -177,6 +177,11 @@ impl Joints {
 		Self { joined: Arc::new(joined), holders }
 	}
 
+	/// The parts joined to `part` (scene::extract::kept: what its skeleton reads).
+	pub(crate) fn joined_to(&self, part: Ref) -> impl Iterator<Item = Ref> + '_ {
+		self.joined.get(&part).into_iter().flatten().map(|joined| joined.part)
+	}
+
 	/// Whether the document with a moment's `changes` (scene::playback::Undo::changes) joins the parts this one
 	/// found, in the same order.
 	pub fn hold(&self, changes: impl Iterator<Item = super::playback::Change>) -> bool {

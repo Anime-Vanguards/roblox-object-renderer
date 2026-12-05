@@ -1624,6 +1624,9 @@ impl Renderer {
 		// inputs moved between key-stamp and read is drawn once without writing to disk, store, or the GPU cache); those of
 		// Roblox's own GUI while the clip has room for them there
 		let finish = |drawn: Vec<(GuiKey, &Gui, rur::Image)>, mut found: Vec<String>, chrome: bool| {
+			let finishing = Instant::now();
+			let (made_ns, written_ns) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
+			let count = drawn.len();
 			// rur may have rebuilt itself for these: its images go with its new build's (a folder that may not be there yet)
 			let revision = rur::revision(&rur);
 			let directory = guis_dir.join(images_folder(&revision));
@@ -1634,12 +1637,17 @@ impl Renderer {
 				.into_par_iter()
 				.filter_map(|(key, gui, piece)| {
 					let stable = piece.stable;
-					match GuiImage::from_rgba(piece.width, piece.height, piece.rgba) {
+					let making = Instant::now();
+					let made = GuiImage::from_rgba(piece.width, piece.height, piece.rgba);
+					made_ns.fetch_add(making.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+					match made {
 						Ok(image) => {
+							let writing = Instant::now();
 							let file = directory.join(key.file_name());
 							let bytes = image.file_bytes();
 							let room = room.filter(|_| chrome).is_none_or(|room| room.take(bytes.len() as u64));
 							let written = if !stable || !room || revision == UNBUILT { Ok(()) } else { crate::output::write_atomic(&file, &bytes).inspect(|_| publish(&images_folder(&revision), &file)) };
+							written_ns.fetch_add(writing.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 							let problem = written.err().map(|error| format!("{}: caching its GUI texture: {error:#}", gui.path));
 							Some((key, image, stable, problem))
 						}
@@ -1658,6 +1666,10 @@ impl Renderer {
 				finished.push((key, image, stable));
 			}
 			problems.lock().extend(found);
+			if profile {
+				let ms = |ns: &std::sync::atomic::AtomicU64| ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+				eprintln!("profile: GUI finish of {count} images {:.1} ms (made {:.1}, kept on disk {:.1})", finishing.elapsed().as_secs_f64() * 1000.0, ms(&made_ns), ms(&written_ns));
+			}
 		};
 		let draw_chrome = |job: &ChromeJob, timing: crate::scene::chrome::Timing| {
 			let chrome = |state: &ChromeState| match &state.gui.kind {
@@ -1752,8 +1764,10 @@ impl Renderer {
 			}
 			images.insert(key, (image, stable));
 		}
+		let pruning = Instant::now();
 		prune_disk_cache(&guis_dir.join(images_folder(&rur::revision(&rur))));
 		if profile {
+			eprintln!("profile: GUI prune {:.1} ms", pruning.elapsed().as_secs_f64() * 1000.0);
 			eprintln!("profile: {drawn} GUI images from rur in {calls} calls {:.1} ms", rur_start.elapsed().as_secs_f64() * 1000.0);
 		}
 		(textures, images)

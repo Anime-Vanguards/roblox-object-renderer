@@ -7,6 +7,49 @@ use super::gpu::Gpu;
 
 const QUERY_COUNT: u32 = 1024;
 
+/// CPU time between marks through a view's encoding, with `ROR_PROFILE`: `profile: view cpu setup 0.012 cull 0.034 ...`.
+pub(super) struct Spans {
+	last: Option<std::cell::Cell<std::time::Instant>>,
+	spans: RefCell<Vec<(&'static str, f64)>>,
+	note: RefCell<String>,
+}
+
+impl Spans {
+	pub fn new() -> Self {
+		Self { last: std::env::var_os("ROR_PROFILE").map(|_| std::cell::Cell::new(std::time::Instant::now())), spans: RefCell::new(Vec::new()), note: RefCell::new(String::new()) }
+	}
+
+	/// The time since the last mark (or the start) went to `name`.
+	pub fn mark(&self, name: &'static str) {
+		if let Some(last) = &self.last {
+			let now = std::time::Instant::now();
+			self.spans.borrow_mut().push((name, (now - last.get()).as_secs_f64() * 1000.0));
+			last.set(now);
+		}
+	}
+
+	/// What the print adds after the spans (made only when profiling).
+	pub fn note(&self, text: impl FnOnce() -> String) {
+		if self.last.is_some() {
+			*self.note.borrow_mut() = text();
+		}
+	}
+
+	/// Adds to what the print adds after the spans (made only when profiling).
+	pub fn note_more(&self, text: impl FnOnce() -> String) {
+		if self.last.is_some() {
+			self.note.borrow_mut().push_str(&text());
+		}
+	}
+
+	pub fn print(&self, what: &str) {
+		if self.last.is_some() {
+			let spans: Vec<String> = self.spans.borrow().iter().map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+			eprintln!("profile: {what} cpu {} ({})", spans.join(" | "), self.note.borrow());
+		}
+	}
+}
+
 pub(super) struct Profile {
 	queries: Option<wgpu::QuerySet>,
 	names: RefCell<Vec<String>>,

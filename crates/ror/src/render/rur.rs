@@ -714,10 +714,14 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 	let (logical_width, logical_height) = (width as f64 / scale as f64, height as f64 / scale as f64);
 	std::fs::create_dir_all(work).with_context(|| format!("creating {}", work.display()))?;
 	let work = plain(work);
+	let staging = Instant::now();
 	let (staged, stable) = stage_local_files(requests, &work);
+	let modelling = Instant::now();
 	let model = atlas_model(requests, cells, (width, height), scale, &staged)?;
 	let model_path = work.join("atlas.rbxm");
+	let writing = Instant::now();
 	std::fs::write(&model_path, &model)?;
+	let wrote = Instant::now();
 	let out = work.join("out");
 	// the directory is kept between calls: an earlier atlas's image must never be read as this one's
 	for stale in ["render.png", "scene.json", "manifest.json"] {
@@ -729,7 +733,8 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 	std::fs::create_dir_all(&empty)?;
 	let profile = std::env::var_os("ROR_PROFILE").is_some();
 	if profile {
-		eprintln!("profile: rur atlas {width}x{height} of {} GUIs built in {:.1} ms", requests.len(), started.elapsed().as_secs_f64() * 1000.0);
+		let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
+		eprintln!("profile: rur atlas {width}x{height} of {} GUIs built in {:.1} ms (directory {:.1}, staging {:.1}, model {:.1}, write {:.1}, clear {:.1})", requests.len(), started.elapsed().as_secs_f64() * 1000.0, ms(started, staging), ms(staging, modelling), ms(modelling, writing), ms(writing, wrote), ms(wrote, Instant::now()));
 	}
 	let call = Instant::now();
 	let atlas = Atlas { model: &model_path, viewport: format!("{logical_width}x{logical_height}"), scale: format!("{scale}"), glyph_scale: glyph_scale.map(|glyph_scale| format!("{glyph_scale}")), empty: &empty, out: &out, offline, play: None };
@@ -768,6 +773,7 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 	for (index, &(w, h)) in sizes.iter().enumerate() {
 		let (cell_x, cell_y) = cells[index];
 		let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+		// (cut back into its GUIs' images below)
 		for row in cell_y..cell_y + h {
 			let start = ((row * width + cell_x) * 4) as usize;
 			rgba.extend_from_slice(&pixels[start..start + (w * 4) as usize]);
@@ -775,6 +781,9 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 		images.push(Image { width: w, height: h, rgba, stable: stable[index] });
 	}
 	report.milliseconds = started.elapsed().as_secs_f64() * 1000.0;
+	if profile {
+		eprintln!("profile: rur atlas done in {:.1} ms, {:.1} after its call", report.milliseconds, call.elapsed().as_secs_f64() * 1000.0);
+	}
 	Ok((images, report))
 }
 
