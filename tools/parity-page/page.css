@@ -67,15 +67,14 @@ ul, ol { list-style: none; margin: 0; padding: 0; }
 .row .share, .row .count { font-variant-numeric: tabular-nums; }
 .row .note { grid-column: 2 / -1; }
 .row > .name:only-child { grid-column: 1 / -1; }
-/* A case that matches or not as a whole: a red square where it differs, as on a results page. */
-.row .differs, .fold .matches { display: inline-block; width: 12px; height: 12px; border-radius: 2px; background: #c42b2b; }
+/* A case that differs as a whole, without counts: a red square, as on a results page. */
+.row .differs { display: inline-block; width: 12px; height: 12px; border-radius: 2px; background: #c42b2b; }
 .row .differs { grid-column: -2; justify-self: end; }
 .row:has(> .differs) > .name { grid-column: 1 / -2; }
-.fold .matches { background: var(--good); margin-left: 12px; vertical-align: -1px; }
 a.row { text-decoration: none; }
 a.row .name { color: var(--link); }
 a.row:hover { background: var(--panel); }
-a.row:focus-visible, summary.row:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+a.row:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 
 .own { margin: 16px 0 8px; }
 .own .row { padding-left: 0; padding-right: 0; }
@@ -91,20 +90,13 @@ a.row:focus-visible, summary.row:focus-visible { outline: 2px solid var(--link);
 .bar.serious > span { background: #f07a2a; }
 .bar.critical > span { background: #c42b2b; }
 
-/* A group's cases: the ones that differ in two columns, then the matching ones folded into one row. */
+/* A group's cases in two columns: the ones that differ, then the matching ones with green bars. */
 .cases { font-size: 14px; columns: 2 20rem; column-gap: 32px; margin: 0 -8px; }
 .cases li { break-inside: avoid; }
 .cases .row { grid-template-columns: minmax(12ch, 1fr) 4.5rem 5ch var(--count, 9ch); gap: 12px; padding: 4px 8px; }
 .cases .bar { height: 6px; }
 .more { font-size: 14px; padding: 4px 0; }
-.fold { margin-top: 16px; }
-.fold > .row, .fold.row { display: block; margin: 0 -12px; }
-summary.row { cursor: pointer; list-style: none; }
-summary.row::-webkit-details-marker { display: none; }
-summary.row .name::before { content: "+"; display: inline-block; width: 1.25em; font-weight: 700; }
-details[open] > summary.row .name::before { content: "\2212"; }
-summary.row .name { color: var(--link); }
-summary.row:hover { background: var(--panel); }
+.cases.matching { margin-top: 16px; }
 .names { font-size: 14px; columns: 14rem; column-gap: 32px; padding: 4px 0 8px 1.25em; }
 .names li { break-inside: avoid; padding: 2px 0; overflow-wrap: break-word; }
 .names a, .cases a { text-decoration: none; }

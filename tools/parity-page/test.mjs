@@ -111,8 +111,8 @@ test('a category\'s page: breadcrumb, its own row, its match rule and its groups
 	assert.match(html, /<ol><li><a href="..\/">ree<\/a><\/li><li aria-current="page">Script API &lt;b&gt;<\/li><\/ol>/);
 	assert.match(html, /<div class="own" style="--count:7ch"><div class="row"><h1 class="name">Script API &lt;b&gt;<\/h1><span class="bar serious"/);
 	assert.match(html, /<p class="rule">Exact output\. Roblox Studio 0\.747\.<\/p>/);
-	assert.match(html, /<ul class="rows" style="--count:7ch"><li><a class="row" href="signals\/"><span class="name">Signals<\/span><span class="bar good"/);
-	assert.match(html, /<a class="row" href="tweens\/"><span class="name">Tweens<\/span><span class="bar serious"/);
+	// (a group that matches in full goes below the others, in green)
+	assert.match(html, /<ul class="rows" style="--count:7ch"><li><a class="row" href="tweens\/"><span class="name">Tweens<\/span><span class="bar serious".*?<\/li><li><a class="row" href="signals\/"><span class="name">Signals<\/span><span class="bar good"/);
 	assert.match(html, /<link rel="stylesheet" href="..\/page.css">/);
 	assert.match(html, /<a href="..\/..\/roblox-ui-renderer\/">rur<\/a>/);
 });
@@ -173,11 +173,12 @@ test('a cell another board scores says elsewhere in place of its counts, and its
 	assert.match(html, /<a class="row" href="ropeconstraint\/"><span class="name">RopeConstraint<\/span><span class="level covered">covered<\/span><span class="count">1 \/ 3<\/span><\/a>/);
 });
 
-test('a category without a coverage matrix renders as it did before coverage existed', async () => {
+test('a category without a coverage matrix renders the pinned pages', async () => {
 	const { createHash } = await import('node:crypto');
-	// (the pages this file's samples gave before coverage was added: ror and rur, which never set coverage, keep them)
+	// (the pages this file's samples give without coverage, pinned since matching cases became green rows below the
+	// others: ror and rur, which never set coverage, keep them)
 	const pages = [renderSite(sample()), renderSite(rich(), results())];
-	assert.equal(createHash('sha256').update(JSON.stringify(pages)).digest('hex'), '5b948104aa595281b39ed5547da01698d99264529c03c4f335bfe4fb38175a70');
+	assert.equal(createHash('sha256').update(JSON.stringify(pages)).digest('hex'), 'a7b7f4a804822438082ba75ab46150792b3a5d11ac5a786bf0498d1b262ab5d4');
 });
 
 test('validate rejects a coverage matrix whose cells or summary do not add up', () => {
@@ -207,7 +208,7 @@ test('a bar is green only when every case matches, then amber, orange and red by
 	for (const { html } of renderSite(rich(), results())) assert.doesNotMatch(html, /class="bar"/);
 });
 
-test('a group\'s page lists the cases that differ, worst first, then folds the matching ones into one row', () => {
+test('a group\'s page lists the cases that differ, worst first, then the matching ones with full green bars', () => {
 	const pages = renderSite(rich(), results());
 	const html = pageAt(pages, 'script-api/client-and-server/');
 	assert.match(html, /<ol><li><a href="..\/..\/">ree<\/a><\/li><li><a href="..\/">Script API &lt;b&gt;<\/a><\/li><li aria-current="page">Client and server<\/li><\/ol>/);
@@ -217,18 +218,29 @@ test('a group\'s page lists the cases that differ, worst first, then folds the m
 	// (each row's anchor is its case's folder name, so a link from elsewhere lands on it)
 	assert.equal(cases, '<li id="broken"><div class="row"><span class="name">broken</span><span class="note">error</span></div></li>'
 		+ '<li id="clips_2"><a class="row" href="clips_2/"><span class="name">clips_<wbr>2</span><span class="bar serious" aria-hidden="true"><span style="width:50.00%"></span></span><span class="share">50.0%</span><span class="count">2 / 4</span></a></li>');
-	assert.match(html, /<details class="fold"><summary class="row"><span class="name">2 match<span class="matches" aria-hidden="true"><\/span><\/span><\/summary><ul class="names"><li id="lists"><a href="lists\/">lists<\/a><\/li><li id="zz">zz<\/li><\/ul><\/details>/);
-	// (nothing differs: the fold is open; no names given: a plain row)
-	const open = rich();
-	open.categories[0].groups[2] = { name: 'All', total: 2, match: 2, failing: [], passing: [{ name: 'a' }, { name: 'b' }] };
-	assert.match(pageAt(renderSite(open), 'script-api/all/'), /<details class="fold" open><summary class="row"><span class="name">2 match<span class="matches"/);
+	// (then the matching ones, below, with the same N / M width: one with results has its counts and a link, one
+	// without has a full bar and no N / M)
+	const matching = /<ul class="cases matching" style="--count:5ch">(.*?)<\/ul>/.exec(html)[1];
+	assert.equal(matching, '<li id="lists"><a class="row" href="lists/"><span class="name">lists</span><span class="bar good" aria-hidden="true"><span style="width:100.00%"></span></span><span class="share">100%</span><span class="count">2 / 2</span></a></li>'
+		+ '<li id="zz"><div class="row"><span class="name">zz</span><span class="bar good" aria-hidden="true"><span style="width:100.00%"></span></span><span class="share">100%</span><span class="count"></span></div></li>');
+	assert.ok(html.indexOf('class="cases"') < html.indexOf('class="cases matching"'));
+	assert.doesNotMatch(html, /<details|class="fold"/);
+	// (nothing differs: only the matching list; no names given: one green row that counts them)
+	const all = rich();
+	all.categories[0].groups[2] = { name: 'All', total: 2, match: 2, failing: [], passing: [{ name: 'a' }, { name: 'b' }] };
+	const allPage = pageAt(renderSite(all), 'script-api/all/');
+	assert.match(allPage, /<ul class="cases matching"><li id="a"><div class="row"><span class="name">a<\/span><span class="bar good"/);
+	assert.doesNotMatch(allPage, /<ul class="cases"/);
 	const signals = pageAt(pages, 'script-api/signals/');
-	assert.match(signals, /<div class="row fold"><span class="name">10 match<span class="matches" aria-hidden="true"><\/span><\/span><\/div>/);
-	assert.doesNotMatch(signals, /<details|class="cases"/);
+	assert.match(signals, /<ul class="cases matching" style="--count:7ch"><li><div class="row"><span class="name">10 match, not listed by name<\/span><span class="bar good" aria-hidden="true"><span style="width:100\.00%"><\/span><\/span><span class="share">100%<\/span><span class="count">10 \/ 10<\/span><\/div><\/li><\/ul>/);
 	// (cases the data leaves out are counted, a case without results is a row without a link, and one without counts
-	// or a note is a red square)
+	// or a note is a red square; matching cases left unnamed beside named ones are "more")
 	const tweens = pageAt(pages, 'script-api/tweens/');
-	assert.match(tweens, /<li id="tween-x"><div class="row"><span class="name">tween &quot;x&quot;<\/span><span class="differs" role="img" aria-label="differs"><\/span><\/div><\/li><\/ul><p class="more">1 more not listed<\/p><div class="row fold"><span class="name">3 match<span class="matches"/);
+	assert.match(tweens, /<li id="tween-x"><div class="row"><span class="name">tween &quot;x&quot;<\/span><span class="differs" role="img" aria-label="differs"><\/span><\/div><\/li><\/ul><p class="more">1 more not listed<\/p><ul class="cases matching" style="--count:5ch"><li><div class="row"><span class="name">3 match, not listed by name<\/span><span class="bar good"/);
+	const some = rich();
+	some.categories[0].groups[2].total = 5;
+	some.categories[0].groups[2].match = 3;
+	assert.match(pageAt(renderSite(some, results()), 'script-api/client-and-server/'), /<li id="zz">.*?<\/li><li><div class="row"><span class="name">1 more matches, not listed by name<\/span><span class="bar good"[^>]*><span style="width:100\.00%"><\/span><\/span><span class="share">100%<\/span><span class="count">1 \/ 1<\/span>/);
 });
 
 test('a failing case with counts is a small bar and its share, and one without shows its note', () => {

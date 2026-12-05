@@ -193,11 +193,13 @@ function meter(match, total) {
 const tally = (match, total) => `${count(match)} / ${count(total)}`;
 
 // The one row of every level: a name, a bar in its standing's color, the share and N / M. A row with a page below it
-// is a link to that page. A failing case without counts has its one-word note in place of the bar, or a red square.
-function row({ label, match, total, href, note, tag = 'span' }) {
+// is a link to that page. A failing case without counts has its one-word note in place of the bar, or a red square; a
+// matching case without counts (`whole`) has a full green bar and 100%, with no N / M.
+function row({ label, match, total, href, note, whole, tag = 'span' }) {
 	const head = `<${tag} class="name">${label}</${tag}>`;
 	const figures = Number.isInteger(total)
 		? `${meter(match, total)}<span class="share">${percent(match, total)}</span><span class="count">${tally(match, total)}</span>`
+		: whole ? `${meter(1, 1)}<span class="share">100%</span><span class="count"></span>`
 		: note ? `<span class="note">${esc(note)}</span>` : '<span class="differs" role="img" aria-label="differs"></span>';
 	return href ? `<a class="row" href="${esc(href)}">${head}${figures}</a>` : `<div class="row">${head}${figures}</div>`;
 }
@@ -213,6 +215,11 @@ const anchor = (item) => (item.anchor ? ` id="${esc(item.anchor)}"` : '');
 function list(items, cls, width = countWidth(items)) {
 	return `<ul class="${cls}"${width}>${items.map((i) => `<li${anchor(i)}>${row(i)}</li>`).join('')}</ul>`;
 }
+
+// A list's rows with the ones that match in full moved below the rest, each part in its own order, so what still
+// differs leads and what matches is still there, in green.
+const met = (i) => i.total > 0 && i.match === i.total;
+const metLast = (items) => [...items.filter((i) => !met(i)), ...items.filter(met)];
 
 function source(data, item) {
 	if (!item.path) return '';
@@ -282,25 +289,21 @@ function resultsBody(data, item, r, depth) {
 	return `${grid}${pairs}${source(data, item)}`;
 }
 
-// A group's cases: the ones that differ first, worst share first, then the matching ones folded into one row that
-// opens to their names (open by itself when nothing differs).
+// A group's cases: the ones that differ first, worst share first, then the matching ones in their own order, each a
+// row with a full green bar, and last one green row for the matching cases the tests do not name. Both lists share
+// one N / M width, so their bars line up.
 function casesBody(g, kids) {
 	const share = (k) => (Number.isInteger(k.total) ? k.match / k.total : 0);
 	const failing = kids.filter((k) => !k.passing).sort((a, b) => share(a) - share(b));
-	const passing = kids.filter((k) => k.passing);
+	const passing = kids.filter((k) => k.passing).map((k) => (Number.isInteger(k.total) ? k : { ...k, whole: true }));
 	const unlisted = g.total - g.match - failing.length;
+	const unnamed = g.match - passing.length;
+	if (unnamed > 0) passing.push({ label: `${passing.length ? `${count(unnamed)} more` : count(unnamed)} ${unnamed === 1 ? 'matches' : 'match'}, not listed by name`, match: unnamed, total: unnamed });
+	const width = countWidth([...failing, ...passing]);
 	const more = unlisted > 0 ? `<p class="more">${count(unlisted)} more not listed</p>` : '';
-	const differ = failing.length ? list(failing, 'cases') : '';
-	let fold = '';
-	if (g.match > 0) {
-		const label = `${count(g.match)} match<span class="matches" aria-hidden="true"></span>`;
-		const names = passing.map((k) => `<li${anchor(k)}>${k.href ? `<a href="${esc(k.href)}">${k.label}</a>` : k.label}</li>`).join('');
-		const extra = g.match - passing.length;
-		fold = passing.length
-			? `<details class="fold"${failing.length || unlisted ? '' : ' open'}><summary class="row"><span class="name">${label}</span></summary><ul class="names">${names}${extra > 0 ? `<li>${count(extra)} more not listed</li>` : ''}</ul></details>`
-			: `<div class="row fold"><span class="name">${label}</span></div>`;
-	}
-	return `${differ}${more}${fold}`;
+	const differ = failing.length ? list(failing, 'cases', width) : '';
+	const matching = passing.length ? list(passing, 'cases matching', width) : '';
+	return `${differ}${more}${matching}`;
 }
 
 // A coverage matrix's row on its category's page: its graded cells (all but the parked ones) and how many are covered.
@@ -362,7 +365,7 @@ export function renderSite(data, results = null) {
 	const page = (dir, crumbs, body, width) => pages.push({ dir, html: shell(data, engine, crumbs, body, width) });
 
 	const catKids = data.categories.map((cat) => ({ cat, label: esc(cat.name), href: `${cat.id}/`, ...totals(cat) }));
-	page('', [], catKids.length ? list(catKids, 'rows') : '<p>Nothing scored yet.</p>');
+	page('', [], catKids.length ? list(metLast(catKids), 'rows') : '<p>Nothing scored yet.</p>');
 
 	for (const { cat } of catKids) {
 		const groupSlugs = slugs(cat.groups.map((g) => g.name));
@@ -372,7 +375,7 @@ export function renderSite(data, results = null) {
 		const cov = cat.coverage ? coverageCrumb(cat, slugs([...cat.groups.map((g) => g.name), 'Coverage']).at(-1)) : null;
 		// (the category's own row and its groups' share one N / M width, so all their bars line up)
 		const width = countWidth([catCrumb, ...groupKids, ...(cov ? [cov] : [])]);
-		page(`${cat.id}/`, [catCrumb], `<p class="rule">${esc(cat.match)} ${esc(cat.roblox)}.</p>${list(groupKids, 'rows', width)}${cov ? list([cov], 'rows coverage', width) : ''}`, width);
+		page(`${cat.id}/`, [catCrumb], `<p class="rule">${esc(cat.match)} ${esc(cat.roblox)}.</p>${list(metLast(groupKids), 'rows', width)}${cov ? list([cov], 'rows coverage', width) : ''}`, width);
 		if (cov) coveragePages(data, cat, catCrumb, cov, page);
 
 		for (const [i, { g }] of groupKids.entries()) {

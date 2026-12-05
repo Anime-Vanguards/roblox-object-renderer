@@ -93,7 +93,10 @@ entries; `build.mjs` refuses results that do not (`validateResults()`), and publ
 A bar's color is its standing (`standing()` in `render.mjs`): green when every case matches, amber from 90%, orange
 from 50% and red below. The figures beside each bar say the same in text. A result square is green or red; the rows
 below the grid list the red ones. A case that matches or not as a whole, with no counts or note, shows a red square
-where it differs. Dark mode takes a softer green (`--good` in `page.css`), which also stands further from the red for
+where it differs and a full green bar where it matches. What matches in full is listed, in green, below the rest: a
+group's page lists the cases that differ, worst share first, then the matching ones (and one row for those `passing`
+does not name); a category's groups and the engine's categories keep their order, with the ones that match in full
+moved last. Dark mode takes a softer green (`--good` in `page.css`), which also stands further from the red for
 colorblind readers.
 
 `build.mjs` also writes `summary.svg` and `summary-dark.svg`: this engine's bars as a picture for its README, in
