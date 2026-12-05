@@ -2137,8 +2137,8 @@ fn particles_box(particles: &[particles::Particle]) -> Option<(Vec3, Vec3)> {
 /// Roblox client's occlusion culling rasterizes from `camera` (cost::occluding, of the scene's parts that
 /// stand in the view nearer than the farthest effect; `meshes` loads their meshes).
 ///
-/// Only the occluders that may write the pixels the effects' boxes are tested by are rasterized
-/// ([`crate::cost::occluding_within`]: what the test reads is as with every one), and a clip keeps its parts' occluders
+/// Only the pixels the effects' boxes are tested by are rasterized, of the occluders that may change what a test finds
+/// there ([`crate::cost::occluding_for`]: each test finds what it does with every one), and a clip keeps its parts' occluders
 /// (`kept`) while the parts are: an occluder is its part's and its mesh's alone, and a part kept is unchanged (a
 /// changed part is another). Not kept: one whose mesh is not had (it may be later) or is a local file (which may change).
 fn hidden_effects(scene: &Scene, effects: &[(usize, (Vec3, Vec3))], camera: &Camera, aspect: f32, meshes: impl FnOnce(&[Arc<Part>]) -> crate::cost::meshes::Meshes, kept: Option<&KeptOccluders>, spans: &profile::Spans) -> Vec<usize> {
@@ -2151,10 +2151,6 @@ fn hidden_effects(scene: &Scene, effects: &[(usize, (Vec3, Vec3))], camera: &Cam
 	};
 	let farthest = effects.iter().map(|(_, bounds)| depths(*bounds).1).fold(f32::NEG_INFINITY, f32::max);
 	let view = crate::cost::cull::Culler::new(camera, aspect);
-	// the pixels the effects are tested by (none of an effect reaching the near plane: it shows)
-	let Some(region) = effects.iter().filter_map(|(_, bounds)| view.tested_pixels(*bounds)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))) else {
-		return Vec::new();
-	};
 	let near: Vec<&Arc<Part>> = scene
 		.parts
 		.iter()
@@ -2218,9 +2214,10 @@ fn hidden_effects(scene: &Scene, effects: &[(usize, (Vec3, Vec3))], camera: &Cam
 	if occluders.is_empty() {
 		return Vec::new();
 	}
-	let culler = crate::cost::occluding_within(&occluders, camera, aspect, region);
+	let boxes: Vec<(Vec3, Vec3)> = effects.iter().map(|(_, bounds)| *bounds).collect();
+	let (culler, rasterized) = crate::cost::occluding_for(&occluders, camera, aspect, &boxes);
 	spans.mark("hidden raster");
-	spans.note_more(|| format!(", {} parts near, {} occluders ({made} made), {} effects tested", near.len(), occluders.len(), effects.len()));
+	spans.note_more(|| format!(", {} parts near, {} occluders ({made} made, {rasterized} rasterized), {} effects tested", near.len(), occluders.len(), effects.len()));
 	effects.iter().filter(|(_, bounds)| !culler.visible(*bounds)).map(|(index, _)| *index).collect()
 }
 
@@ -4971,6 +4968,7 @@ impl Renderer {
 		// Skinned meshes perform substantial per-vertex CPU skinning with no shared lock contention, so
 		// parallelize across parts whenever two or more fresh parts have skeletons even on clip threads.
 		let loads_before = self.meshes.misses.load(std::sync::atomic::Ordering::Relaxed) + self.textures.misses.load(std::sync::atomic::Ordering::Relaxed);
+		let looked_up = Instant::now();
 		let phase = Instant::now();
 		let mesh_for = |index: usize, part: &Part| self.part_mesh(part).map(|drawn| self.skinned_checked(part, drawn, scene.live.then_some(index)));
 		let parallel_meshes = !scene.live && (crate::par::spread(fresh.len(), CLIP_PARTS) || fresh.iter().filter(|&&index| scene.parts[index].skeleton.is_some()).count() >= 2);
@@ -5226,6 +5224,7 @@ impl Renderer {
 		if profile {
 			eprintln!("profile: parts {:.1} ms ({} of {} prepared)", phase.elapsed().as_secs_f64() * 1000.0, fresh.len(), scene.parts.len());
 		}
+		let parts_at = Instant::now();
 		drop(preloaded);
 		// (one zeroed for a buffer that holds none; not the layout's, which the next frame starts from)
 		let none = instances.is_empty();
@@ -5247,12 +5246,14 @@ impl Renderer {
 			self.staging.read(&self.gpu, &whole, &|bytes| self.gpu_room(bytes)).map_err(|error| anyhow!("{} parts: {error:#}", scene.parts.len()))?;
 			self.memory_checkpoint("maps whole");
 		}
+		let maps_at = Instant::now();
 		// A cached preparation takes these out of the lease before it returns. Uncached renders
 		// still give their memory back to the pool, including live scenes and failed asset loads.
 		let instance_buffer = lease.buffer("instances", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&instances));
 		let no_lights = lease.buffer("no lights", wgpu::BufferUsages::STORAGE, bytemuck::bytes_of(&LightData::zeroed()));
 		// the light grid only exists with GlobalShadows (lg-terms: OutdoorAmbient lights a roofed
 		// floor fully without them)
+		let buffers_at = Instant::now();
 		self.memory_checkpoint("parts prepared");
 		let light_grid_start = Instant::now();
 		let grid = (scene.environment.global_shadows && light_grid_enabled()).then(|| self.light_grid(scene, lease, grid_sun_for(scene, views, bounds), clip.is_some())).flatten();
@@ -5292,6 +5293,18 @@ impl Renderer {
 			(instance.cluster_low, instance.cluster_high) = ([0.0; 4], [0.0; 4]);
 		}
 		let frame = table.map(|context| prepared::FramePieces { context, flags, reusable, had_failures, instances, drawn, offsets });
+		if profile {
+			let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
+			eprintln!(
+				"profile: geometry split lookup {:.2}, loads and parts {:.2}, maps {:.2}, buffers {:.2}, grid {:.2}, rest {:.2}",
+				ms(assets_start, looked_up),
+				ms(looked_up, parts_at),
+				ms(parts_at, maps_at),
+				ms(maps_at, buffers_at),
+				stats.light_grid_ms,
+				(Instant::now() - buffers_at).as_secs_f64() * 1000.0 - stats.light_grid_ms
+			);
+		}
 		Ok((prepared, moving, frame, remembered, offline_fallback, all_stable, skipped_missing))
 	}
 

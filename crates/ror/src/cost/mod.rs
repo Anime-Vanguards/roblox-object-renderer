@@ -1104,7 +1104,9 @@ fn occluder_budget() -> usize {
 }
 
 /// A culler for `camera` (a view of `aspect`) with what Roblox's occlusion culling rasterizes of
-/// `occluders` from there, as a view's cost takes them ([`Analysis::view`]).
+/// `occluders` from there, as a view's cost takes them ([`Analysis::view`]): every one the budget keeps, which
+/// [`occluding_for`] limits to what may hide the boxes tested (tests).
+#[cfg(test)]
 pub(crate) fn occluding(occluders: &[Occluder], camera: &Camera, aspect: f32) -> Culler {
 	let mut culler = Culler::new(camera, aspect);
 	let ranked: Vec<&Occluder> = ranked_occluders(occluders, &culler, camera, |_, _, _| {}).into_iter().take(occluder_budget()).map(|(_, occluder)| occluder).collect();
@@ -1114,21 +1116,27 @@ pub(crate) fn occluding(occluders: &[Occluder], camera: &Camera, aspect: f32) ->
 	culler
 }
 
-/// [`occluding`] as the boxes whose tested pixels lie in `region` see it (first and last x, then y, all in:
-/// [`Culler::tested_pixels`]), each occluder with the box its triangles lie in: those that may write none of those
-/// pixels are not rasterized. Such a box is visible or hidden as after [`occluding`]: [`Culler::visible`] reads the
-/// depths of its own pixels alone, each the nearest written there in whatever order (the occluders' owners as
-/// there too).
-pub(crate) fn occluding_within(occluders: &[&(Occluder, (Vec3, Vec3))], camera: &Camera, aspect: f32, region: (i64, i64, i64, i64)) -> Culler {
+/// [`occluding`] for testing `boxes` alone ([`Culler::visible`]), each occluder with the box its triangles lie in: only the
+/// pixels the boxes read are written ([`Culler::tests_only`]), and an occluder that cannot change what a test finds there
+/// ([`Culler::may_hide`]) is not rasterized. Each of them is visible or hidden as after [`occluding`]: [`Culler::visible`]
+/// reads the depths of its own pixels alone, each the nearest written there in whatever order, and asks only which side
+/// of its limit each lies (the occluders' owners differ). The occluders hiding something, and those rasterized.
+pub(crate) fn occluding_for(occluders: &[&(Occluder, (Vec3, Vec3))], camera: &Camera, aspect: f32, boxes: &[(Vec3, Vec3)]) -> (Culler, usize) {
 	let mut culler = Culler::new(camera, aspect);
+	let tests = culler.tests_only(boxes.iter().copied());
+	if tests.is_empty() {
+		return (culler, 0);
+	}
 	let shapes: HashMap<*const Occluder, (Vec3, Vec3)> = occluders.iter().map(|pair| (std::ptr::from_ref(&pair.0), pair.1)).collect();
 	let ranked: Vec<&Occluder> = ranked_occluders(occluders.iter().map(|pair| &pair.0), &culler, camera, |_, _, _| {}).into_iter().take(occluder_budget()).map(|(_, occluder)| occluder).collect();
+	let mut rasterized = 0;
 	for (rank, occluder) in ranked.into_iter().enumerate() {
-		if culler.may_write(shapes[&std::ptr::from_ref(occluder)], region) {
+		if culler.may_hide(shapes[&std::ptr::from_ref(occluder)], &tests) {
 			culler.occlude_as(&occluder.triangles, rank.min(u16::MAX as usize - 1) as u16);
+			rasterized += 1;
 		}
 	}
-	culler
+	(culler, rasterized)
 }
 
 /// The box an occluder's triangles lie in (an empty one when it has none: min above max).
@@ -2152,7 +2160,7 @@ mod tests {
 	/// Rasterizing only the occluders that may write the pixels boxes are tested by answers each of those boxes as
 	/// rasterizing all of them does: random blocks, cameras and boxes.
 	#[test]
-	fn occluders_within_the_tested_pixels_hide_what_all_of_them_hide() {
+	fn occluders_for_the_tested_boxes_hide_what_all_of_them_hide() {
 		let mut seed = 0x9e37_79b9_7f4a_7c15u64;
 		let mut random = move || {
 			seed ^= seed << 13;
@@ -2161,7 +2169,7 @@ mod tests {
 			(seed >> 40) as f32 / (1u64 << 24) as f32
 		};
 		let (mut compared, mut hidden, mut skipped) = (0, 0, 0);
-		for _ in 0..80 {
+		for _ in 0..160 {
 			let eye = [random() * 80.0 - 40.0, random() * 30.0 + 2.0, random() * 80.0 - 40.0];
 			let target = [random() * 20.0 - 10.0, random() * 5.0, random() * 20.0 - 10.0];
 			let camera = crate::render::camera::CameraSpec::LookAt { eye, target, fov: 40.0 + random() * 50.0 }.place(None, 1920, 1080);
@@ -2186,14 +2194,11 @@ mod tests {
 					(centre - half, centre + half)
 				})
 				.collect();
-			let view = cull::Culler::new(&camera, aspect);
-			let Some(region) = boxes.iter().filter_map(|bounds| view.tested_pixels(*bounds)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))) else {
-				continue;
-			};
 			let whole = occluding(&all, &camera, aspect);
 			let refs: Vec<&(Occluder, (Vec3, Vec3))> = paired.iter().collect();
-			let within = occluding_within(&refs, &camera, aspect, region);
-			skipped += paired.iter().filter(|(_, shape)| !view.may_write(*shape, region)).count();
+			let (within, rasterized) = occluding_for(&refs, &camera, aspect, &boxes);
+			let ranked = ranked_occluders(&all, &cull::Culler::new(&camera, aspect), &camera, |_, _, _| {}).len();
+			skipped += ranked - rasterized;
 			for bounds in &boxes {
 				assert_eq!(whole.visible(*bounds), within.visible(*bounds), "{bounds:?} from {eye:?} to {target:?}");
 				compared += 1;

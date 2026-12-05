@@ -24,6 +24,20 @@ const EDGE: f32 = 1e-5;
 const TILE: u32 = 8;
 const TILED_PIXELS: i64 = 4 * (TILE * TILE) as i64;
 
+/// The depth nearer than which an occluder hides a box whose nearest point lies at `nearest`: an occluder at the box's
+/// own nearest depth (its front face) does not hide it.
+fn hiding_limit(nearest: f32) -> f32 {
+	nearest * (1.0 - 1e-4) - 1e-3
+}
+
+/// What [`Culler::visible`] reads of a box: its screen rectangle (first and last x, then y, all in) and the depth a
+/// pixel there hides it nearer than ([`Culler::tests_only`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Test {
+	pixels: (i64, i64, i64, i64),
+	limit: f32,
+}
+
 /// The view as the culling sees it: world-to-view transform, projection and the depth buffer.
 #[derive(Clone)]
 pub struct Culler {
@@ -38,6 +52,9 @@ pub struct Culler {
 	owner: Vec<u16>,
 	/// The occluder [`Culler::occlude`] writes as.
 	writer: u16,
+	/// The first and last pixel of each row some box to be tested reads ([`Culler::tests_only`]; None: every pixel):
+	/// [`Culler::occlude`] writes no other.
+	rows: Option<Vec<(i32, i32)>>,
 	/// The furthest depth in each tile of TILE x TILE pixels, row by row: made when a box is first tested
 	/// after an occluder was drawn ([`Culler::furthest`]).
 	tiles: std::sync::OnceLock<Vec<f32>>,
@@ -46,6 +63,9 @@ pub struct Culler {
 	pub eye: Vec3,
 	pub forward: Vec3,
 }
+
+/// A world box as [`Culler::visible`] tests it: its nearest depth and its screen rectangle's first and last pixels.
+type Tested = (f32, (i64, i64), (i64, i64));
 
 impl Culler {
 	pub fn new(camera: &Camera, aspect: f32) -> Self {
@@ -65,6 +85,7 @@ impl Culler {
 			depth: vec![f32::INFINITY; (width * height) as usize],
 			owner: vec![u16::MAX; (width * height) as usize],
 			writer: u16::MAX,
+			rows: None,
 			tiles: std::sync::OnceLock::new(),
 			planes,
 			eye: camera.eye,
@@ -161,7 +182,14 @@ impl Culler {
 		}
 		for y in min_y..=max_y {
 			let py = y as f32 + 0.5;
-			for x in min_x..=max_x {
+			let (first, last) = match &self.rows {
+				Some(rows) => {
+					let (first, last) = rows[y as usize];
+					(min_x.max(first), max_x.min(last))
+				}
+				None => (min_x, max_x),
+			};
+			for x in first..=last {
 				let px = x as f32 + 0.5;
 				let w0 = ((b.0 - px) * (c.1 - py) - (b.1 - py) * (c.0 - px)) / area;
 				let w1 = ((c.0 - px) * (a.1 - py) - (c.1 - py) * (a.0 - px)) / area;
@@ -249,7 +277,7 @@ impl Culler {
 
 	/// The pixels [`Culler::visible`] reads for a world box: its screen rectangle (first and last, both in),
 	/// with the box's nearest depth; None for a box reaching the near plane, which shows without reading any.
-	fn tested(&self, (min, max): (Vec3, Vec3)) -> Option<(f32, (i64, i64), (i64, i64))> {
+	fn tested(&self, (min, max): (Vec3, Vec3)) -> Option<Tested> {
 		let mut nearest = f32::INFINITY;
 		let (mut low_x, mut low_y, mut high_x, mut high_y) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
 		for corner in 0..8 {
@@ -274,18 +302,33 @@ impl Culler {
 		Some((nearest, (x0, y0), (x1, y1)))
 	}
 
-	/// The pixels [`Culler::visible`] reads of a world box (first and last x, then y, all in): None when it reads none.
-	pub fn tested_pixels(&self, bounds: (Vec3, Vec3)) -> Option<(i64, i64, i64, i64)> {
-		self.tested(bounds).map(|(_, (x0, y0), (x1, y1))| (x0, y0, x1, y1))
+	/// Has the buffer hold what [`Culler::visible`] reads of `boxes` alone, the only boxes to be tested: a pixel none of
+	/// them reads is not written ([`Culler::occlude`]), the depth of every one they read is as before. Their tests, for
+	/// [`Culler::may_hide`] (none of a box reaching the near plane: it shows without reading a pixel).
+	pub fn tests_only(&mut self, boxes: impl IntoIterator<Item = (Vec3, Vec3)>) -> Vec<Test> {
+		let tests: Vec<Test> = boxes.into_iter().filter_map(|bounds| self.tested(bounds)).map(|(nearest, (x0, y0), (x1, y1))| Test { pixels: (x0, y0, x1, y1), limit: hiding_limit(nearest) }).collect();
+		let mut rows = vec![(i32::MAX, i32::MIN); self.height as usize];
+		for test in &tests {
+			let (x0, y0, x1, y1) = test.pixels;
+			for row in &mut rows[y0 as usize..=y1 as usize] {
+				*row = (row.0.min(x0 as i32), row.1.max(x1 as i32));
+			}
+		}
+		self.rows = Some(rows);
+		tests
 	}
 
-	/// Whether triangles within a world box may write a pixel of `region` (first and last x, then y, all in;
-	/// [`Culler::occlude`]): the box's rectangle on screen, a pixel wider on each side, crosses it. A box reaching the
-	/// near plane, or one that does not project to a rectangle, may write anywhere; an empty one nowhere.
-	pub fn may_write(&self, (min, max): (Vec3, Vec3), (x0, y0, x1, y1): (i64, i64, i64, i64)) -> bool {
+	/// Whether triangles within a world box may change what `tests` find ([`Culler::tests_only`]): write a pixel of a
+	/// test's rectangle (their box's rectangle on screen a pixel wider on each side crosses it) nearer than its limit
+	/// (their box's nearest corner is: what a triangle writes is no nearer than its nearest corner, 1/depth taken
+	/// within EDGE of the triangle, nor than the box's by the view transform's rounding at the box's and the eye's
+	/// distance from the origin). Writing no nearer than a test's limit, a pixel's depth stays on the same side of it.
+	/// A box reaching the near plane, or one that does not project to a rectangle, may; an empty one never does.
+	pub fn may_hide(&self, (min, max): (Vec3, Vec3), tests: &[Test]) -> bool {
 		if min.cmpgt(max).any() {
 			return false;
 		}
+		let mut nearest = f32::INFINITY;
 		let (mut low_x, mut low_y, mut high_x, mut high_y) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
 		for corner in 0..8 {
 			let point = Vec3::new(if corner & 1 == 0 { min.x } else { max.x }, if corner & 2 == 0 { min.y } else { max.y }, if corner & 4 == 0 { min.z } else { max.z });
@@ -293,19 +336,25 @@ impl Culler {
 			if -view_point.z <= self.near {
 				return true;
 			}
-			let (x, y, _) = self.project(view_point);
+			let (x, y, depth) = self.project(view_point);
+			nearest = nearest.min(depth);
 			low_x = low_x.min(x);
 			low_y = low_y.min(y);
 			high_x = high_x.max(x);
 			high_y = high_y.max(y);
 		}
-		if ![low_x, low_y, high_x, high_y].iter().all(|value| value.is_finite()) {
+		if ![low_x, low_y, high_x, high_y, nearest].iter().all(|value| value.is_finite()) {
 			return true;
 		}
 		// (a pixel is written when its centre lies in a triangle: within its rectangle's whole pixels)
 		let (left, right) = (low_x.floor() as i64 - 1, high_x.ceil() as i64 + 1);
 		let (top, bottom) = (low_y.floor() as i64 - 1, high_y.ceil() as i64 + 1);
-		left <= x1 && right >= x0 && top <= y1 && bottom >= y0
+		let slack = 1e-5 * (self.eye.abs().max_element() + min.abs().max(max.abs()).max_element()) + 1e-3;
+		let floor = nearest * (1.0 - 1e-4) - slack;
+		tests.iter().any(|test| {
+			let (x0, y0, x1, y1) = test.pixels;
+			left <= x1 && right >= x0 && top <= y1 && bottom >= y0 && floor < test.limit
+		})
 	}
 
 	/// Whether a world box shows past the occluders: some pixel of its screen rectangle has nothing
@@ -314,8 +363,7 @@ impl Culler {
 		let Some((nearest, (x0, y0), (x1, y1))) = self.tested(bounds) else {
 			return true;
 		};
-		// an occluder at the box's own nearest depth (its front face) does not hide it
-		let limit = nearest * (1.0 - 1e-4) - 1e-3;
+		let limit = hiding_limit(nearest);
 		if (x1 - x0 + 1) * (y1 - y0 + 1) < TILED_PIXELS {
 			return self.shows((x0, y0), (x1, y1), limit);
 		}
@@ -363,7 +411,7 @@ impl Culler {
 		let y0 = (low_y.floor().max(0.0) as i64).min(self.height as i64 - 1);
 		let y1 = (high_y.ceil() as i64 - 1).clamp(0, self.height as i64 - 1);
 		let (x1, y1) = (x1.max(x0), y1.max(y0));
-		let limit = nearest * (1.0 - 1e-4) - 1e-3;
+		let limit = hiding_limit(nearest);
 		for y in y0..=y1 {
 			let row = (y as u32 * self.width) as usize;
 			for x in x0..=x1 {
