@@ -9,7 +9,9 @@
 //! new entries only: a recording's entries come in time order, so what an earlier take worked out stays as it was, and the
 //! new events go after it. Where that does not hold (an entry before the last one, an action of a kind whose effect
 //! reaches back or forward in time, a new instance an earlier path could name) the take says so ([`Grown::anew`]) and
-//! the live scene resolves the recording anew.
+//! the live scene resolves the recording anew. One entry before the last is taken up: a parenting of an instance that came
+//! in the same take (a recorder hides an instance that appears later by taking it out of the world from the start), which
+//! changes nothing an earlier take worked out ([`parents_only`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -307,7 +309,10 @@ impl LiveState {
 		}
 		let new_actions = &playback.actions[self.actions.min(playback.actions.len())..];
 		let grid_end = self.resolved.grid.last().copied().unwrap_or(f32::NEG_INFINITY);
-		for action in new_actions {
+		// the actions before the last one, or parenting at the last parenting's frame: each taken up only when it parents
+		// what came in this take ([`parents_only`]), else why the take is made anew
+		let mut early: Vec<(usize, &'static str)> = Vec::new();
+		for (offset, action) in new_actions.iter().enumerate() {
 			// (an action ahead of the frames: the frame it waits for is not known yet)
 			if action.at - 1e-5 > grid_end {
 				grown.anew = Some("an action ahead of its frame");
@@ -315,19 +320,16 @@ impl LiveState {
 			}
 			let at = quantize(&self.resolved.grid, action.at);
 			if at < self.last_action {
-				grown.anew = Some("an action before the last");
-				return Ok(grown);
-			}
-			if action.parent.is_some() && at <= self.last_parent {
-				grown.anew = Some("a parenting at the last one's frame");
-				return Ok(grown);
+				early.push((offset, "an action before the last"));
+			} else if action.parent.is_some() && at <= self.last_parent {
+				early.push((offset, "a parenting at the last one's frame"));
 			}
 		}
 		if let Some(extra) = self.resolved.live.as_mut() {
 			extra.track_from.clear();
 		}
 		let mut paths = Paths::with(file, std::mem::take(&mut self.paths));
-		let result = self.grow_with(playback, file, &mut paths, new_actions, grafted, file_refs, start, &mut grown);
+		let result = self.grow_with(playback, file, &mut paths, new_actions, &early, grafted, file_refs, start, &mut grown);
 		self.paths = paths.into_cache();
 		result?;
 		if grown.anew.is_some() {
@@ -344,11 +346,32 @@ impl LiveState {
 	}
 
 	#[allow(clippy::too_many_arguments)]
-	fn grow_with(&mut self, playback: &Playback, file: &Document, paths: &mut Paths<'_>, new_actions: &[Action], grafted: &[Ref], file_refs: &[(Ref, &'static str)], start: f32, grown: &mut Grown) -> Result<()> {
+	fn grow_with(
+		&mut self,
+		playback: &Playback,
+		file: &Document,
+		paths: &mut Paths<'_>,
+		new_actions: &[Action],
+		early: &[(usize, &'static str)],
+		grafted: &[Ref],
+		file_refs: &[(Ref, &'static str)],
+		start: f32,
+		grown: &mut Grown,
+	) -> Result<()> {
 		if !grafted.is_empty() {
 			self.graft(playback, file, paths, grafted, start, grown)?;
 			if grown.anew.is_some() {
 				return Ok(());
+			}
+		}
+		if !early.is_empty() {
+			let came: HashSet<Ref> = grown.grafted.iter().flat_map(|&top| descendants(file, top)).collect();
+			for &(offset, reason) in early {
+				let action = &new_actions[offset];
+				if !parents_only(action) || !paths.get(&action.target)?.iter().all(|target| came.contains(target)) {
+					grown.anew = Some(reason);
+					return Ok(());
+				}
 			}
 		}
 		for &(referent, property) in file_refs {
@@ -443,7 +466,7 @@ impl LiveState {
 		grown.refs.extend(refs);
 		// what the new parentings take out of the world and back
 		if !parents.is_empty() {
-			self.parented(file, &parents, old_parents, start);
+			self.parented(file, &parents, old_parents, start, !early.is_empty());
 			grown.parents.extend(parents);
 		}
 		// the motion's new keys and new moving targets
@@ -490,16 +513,23 @@ impl LiveState {
 
 	/// What the take's parentings (`parents`, by index; those from `old` on new) take out of the world and back: each
 	/// effect with one in its line is looked at the take's parenting moments, and its timeline worked out again when it
-	/// came in or went out ([`world_spans`]).
-	fn parented(&mut self, file: &Document, parents: &[usize], old: usize, start: f32) {
+	/// came in or went out ([`world_spans`]). `early`: some of them came before the last parenting's frame (of what came
+	/// in this take, [`parents_only`]): the effects under the new ones are looked at every parenting moment, as resolving
+	/// looks at them.
+	fn parented(&mut self, file: &Document, parents: &[usize], old: usize, start: f32, early: bool) {
 		// the effects under what the playback parents for the first time
+		let mut whole: Vec<Ref> = Vec::new();
 		for index in old..self.resolved.parents.len() {
 			let referent = self.resolved.parents[index].0;
 			let effects: Vec<Ref> = descendants(file, referent)
 				.into_iter()
-				.filter(|effect| !self.world.contains_key(effect) && self.resolved.timelines.contains_key(effect) && file.dom.get_by_ref(*effect).is_some_and(|instance| world_runs(instance.class.as_str())))
+				.filter(|effect| (early || !self.world.contains_key(effect)) && self.resolved.timelines.contains_key(effect) && file.dom.get_by_ref(*effect).is_some_and(|instance| world_runs(instance.class.as_str())))
 				.collect();
 			for effect in effects {
+				if early {
+					whole.push(effect);
+					continue;
+				}
 				// (in the world as at the start until now: nothing in its line was parented before)
 				let inside = in_world(file, &self.resolved.parents, &self.resolved.parent_by_ref, effect, start);
 				self.world.insert(effect, inside);
@@ -540,6 +570,29 @@ impl LiveState {
 					let mut spans = vec![(start, first)];
 					spans.extend(changes);
 					r.out_of_world.insert(effect, (raw, spans));
+				}
+			}
+			self.settle_timeline(file, effect, None, start);
+		}
+		// (each effect under a new parenting, its spans from the start as resolving finds them: [`world_spans`] of the same
+		// parentings)
+		let mut seen: HashSet<Ref> = HashSet::new();
+		whole.retain(|&effect| seen.insert(effect));
+		for effect in whole {
+			let r = &mut self.resolved;
+			let raw = match r.out_of_world.remove(&effect) {
+				Some((raw, _)) => raw,
+				None => r.timelines.get(&effect).cloned().unwrap_or_default(),
+			};
+			match world_spans(file, &r.parents, start, std::iter::once(effect)).pop() {
+				Some((_, spans)) => {
+					self.world.insert(effect, spans.last().is_some_and(|&(_, inside)| inside));
+					r.out_of_world.insert(effect, (raw, spans));
+				}
+				None => {
+					let inside = in_world(file, &r.parents, &r.parent_by_ref, effect, start);
+					self.world.insert(effect, inside);
+					r.timelines.insert(effect, raw);
 				}
 			}
 			self.settle_timeline(file, effect, None, start);
@@ -1131,6 +1184,23 @@ fn mover_ref(mover: Mover) -> Ref {
 	match mover {
 		Mover::Part(referent, _) | Mover::Model(referent, _) | Mover::Attachment(referent, _) => referent,
 	}
+}
+
+/// Whether an action only parents its target (a path naming no wildcard) elsewhere: one before the last that parents what
+/// came in its take changes nothing an earlier take worked out (what it parents has no state, timeline or parenting from
+/// before, and nothing else is under it), and resolving takes each parenting in its time order whichever take it came in.
+fn parents_only(action: &Action) -> bool {
+	let wild = |path: &str| path.trim().is_empty() || path.contains('*');
+	action.parent.as_deref().is_some_and(|parent| !parent.contains('*'))
+		&& !wild(&action.target)
+		&& action.set.is_empty()
+		&& action.class.is_none()
+		&& action.enabled.is_none()
+		&& action.time_scale.is_none()
+		&& action.emit.is_none()
+		&& !action.clear
+		&& !action.force
+		&& action.cframe.is_none()
 }
 
 /// The parent an instance the playback parents has at `time`: the last one it was given by then, else the file's.

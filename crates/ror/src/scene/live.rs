@@ -104,6 +104,8 @@ pub struct Live {
 	differed: u64,
 	/// The frames `ROR_LIVE_CHECK` found the kept document different in
 	documents_differed: u64,
+	/// The frames whose kept resolution was made anew after the first (a take it could not be extended by)
+	remade: u64,
 }
 
 /// Whether a recording's path is in its `PlayerGui` (the scene's root of the local player's ScreenGuis).
@@ -150,6 +152,7 @@ impl Live {
 			drawn: 0,
 			differed: 0,
 			documents_differed: 0,
+			remade: 0,
 		}
 	}
 
@@ -324,6 +327,12 @@ impl Live {
 		self.documents_differed
 	}
 
+	/// The frames whose kept resolution was made anew after the first (tests).
+	#[cfg(test)]
+	fn remade(&self) -> u64 {
+		self.remade
+	}
+
 	/// Brings the kept scene to the latest frame: the kept resolution extended by the takes since the frame before, the
 	/// document set where they changed it, the walk stepped again where that reaches. With `compare`, a copy of the
 	/// document at the frame's state goes there.
@@ -361,6 +370,7 @@ impl Live {
 			}
 			None => {
 				let scans = self.kept.take().map(|(state, _, _)| state.into_scans());
+				self.remade += u64::from(scans.is_some());
 				let mut applied = self.document.copy();
 				let mut state = LiveState::new(&self.playback, &self.document, time, !self.screen, &mut applied)?;
 				if let Some(scans) = scans {
@@ -823,6 +833,19 @@ mod tests {
 					roots.push((InstanceBuilder::new("Explosion").with_name(name), "World".into()));
 				}
 				if self.chance(6) {
+					// a model with an emitter that appears now: the recorder hides it from the start (out of the world at 0)
+					// and shows it at its frame, in one take
+					let name = format!("Prop{}", self.parts);
+					self.parts += 1;
+					let base = InstanceBuilder::new("Part")
+						.with_name("Base")
+						.with_property("CFrame", CFrame::new(Vector3::new(-6.0, 1.0 + self.parts as f32, -3.0), Matrix3::identity()))
+						.with_child(InstanceBuilder::new("ParticleEmitter").with_name("Dust").with_property("Rate", 12.0f32));
+					roots.push((InstanceBuilder::new("Model").with_name(name.clone()).with_child(base), "World".into()));
+					actions.push(serde_json::json!({"at": 0.0, "parent": "", "target": format!("World.{name}")}));
+					actions.push(serde_json::json!({"at": t, "parent": "World", "target": format!("World.{name}")}));
+				}
+				if self.chance(6) {
 					let name = format!("Beam{}", self.beams);
 					self.beams += 1;
 					roots.push((InstanceBuilder::new("Beam").with_name(name.clone()).with_property("Width0", 0.5f32).with_property("Width1", 0.5f32), "World.Rig.Body".into()));
@@ -837,6 +860,49 @@ mod tests {
 			let playback = serde_json::json!({"actions": actions, "motion": motion, "frames": frames});
 			(roots, refs, playback, serde_json::Value::Array(camera))
 		}
+	}
+
+	/// What a recorder hides from the start as it appears later (parented out of the world at 0 and back at its frame, in
+	/// the take it came in) extends the kept resolution, after other actions and parentings, and draws what resolving anew
+	/// draws.
+	#[test]
+	fn what_came_hidden_from_the_start_extends_the_kept_resolution() {
+		let mut live = Live::new().with_mode(super::Mode::Check);
+		let mut frame = 0;
+		for index in 0..12 {
+			let t = at(frame);
+			let mut roots = Vec::new();
+			let mut actions = vec![
+				serde_json::json!({"at": t, "set": {"Transparency": (index % 3) as f64 / 4.0}, "target": "World.Pad"}),
+				serde_json::json!({"at": t, "parent": (["World.Store", "World"][index % 2]), "target": "World.Crate1"}),
+			];
+			if index == 0 {
+				roots.push((Stream::world(), String::new()));
+			} else if index % 3 == 0 {
+				let name = format!("Prop{index}");
+				let base = InstanceBuilder::new("Part")
+					.with_name("Base")
+					.with_property("CFrame", CFrame::new(Vector3::new(-6.0, 1.0, -3.0), Matrix3::identity()))
+					.with_child(InstanceBuilder::new("ParticleEmitter").with_name("Dust").with_property("Rate", 12.0f32));
+				roots.push((InstanceBuilder::new("Model").with_name(name.clone()).with_child(base), "World".into()));
+				actions.push(serde_json::json!({"at": 0.0, "parent": "", "target": format!("World.{name}")}));
+				actions.push(serde_json::json!({"at": t, "parent": "World", "target": format!("World.{name}")}));
+			}
+			frame += 1;
+			let parents: Vec<String> = roots.iter().map(|(_, parent)| parent.clone()).collect();
+			let scene = (!roots.is_empty()).then(|| model(roots.into_iter().map(|(root, _)| root).collect()));
+			let playback = serde_json::to_vec(&serde_json::json!({"actions": actions, "frames": [t]})).unwrap();
+			live.push(LiveFrame { scene: scene.as_deref(), parents: &parents, refs: &[], playback: &playback, camera: b"[]" }).unwrap();
+			live.scene().unwrap();
+		}
+		assert_eq!((live.differed(), live.documents_differed(), live.remade()), (0, 0, 0));
+		// (an earlier action on what was there before is still made anew)
+		let t = at(frame);
+		let actions = serde_json::json!([{"at": 0.0, "parent": "", "target": "World.Crate2"}]);
+		let playback = serde_json::to_vec(&serde_json::json!({"actions": actions, "frames": [t]})).unwrap();
+		live.push(LiveFrame { scene: None, parents: &[], refs: &[], playback: &playback, camera: b"[]" }).unwrap();
+		live.scene().unwrap();
+		assert_eq!((live.differed(), live.documents_differed(), live.remade()), (0, 0, 1));
 	}
 
 	#[test]
