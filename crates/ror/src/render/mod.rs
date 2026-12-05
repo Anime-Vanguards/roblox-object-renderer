@@ -16,6 +16,17 @@ pub(crate) struct FrameAhead<'r> {
 	stats: RenderStats,
 }
 
+/// A frame's GUIs found on a thread of their own while its scene was prepared ([`Renderer::render_kept`]): each view's
+/// plan, as [`Renderer::finish_views`] would make it (a view placed without the scene's bounds), and what the call that
+/// resolves all of their draws gave there (its textures, warnings and failures; None: no draws). finish_views takes
+/// them in place of planning and resolving them itself.
+struct AheadGuis {
+	plans: Vec<(Vec<guis::GuiDraw>, Vec<crate::scene::guis::SkippedGui>)>,
+	resolved: Option<(guis::GuiTextures, Vec<String>, HashMap<guis::GuiKey, String>)>,
+	/// How long they took on their thread
+	took: std::time::Duration,
+}
+
 /// What a clip keeps from frame to frame while its camera holds still: its occlusion
 /// ([`AoHistory`]), the parts its residency feedback has seen (`residency::ClipResidency`), its
 /// last frame's part preparation, its last effect bindings and any offline stand-in textures
@@ -3360,9 +3371,50 @@ impl Renderer {
 	/// occlusion where its depths and normals held, the material maps' levels while the camera holds, and the
 	/// shadow maps whose casters and projection held. The same picture as [`Renderer::render`] draws.
 	pub fn render_kept(&self, scene: &Scene, views: &[ViewRequest], kept: &ClipKept) -> Result<(Vec<ViewImage>, RenderStats)> {
-		let (pending, mut stats) = self.submit_views(scene, views, None, None, None, None, Some((kept, true)))?;
+		// (its GUIs on a thread of their own while the scene is prepared, a frame's longest wait (rur drawing an animated
+		// GUI) beside its preparation: where no view's camera is placed by the scene's bounds, which the preparation finds,
+		// and the scene is drawn as it is)
+		let ahead = !Self::draws_apart(scene) && views.iter().all(|view| view.layers_alone() || matches!(view.camera, camera::CameraSpec::CFrame { .. } | camera::CameraSpec::LookAt { .. }));
+		let (pending, mut stats) = if ahead { self.submit_views_guis_ahead(scene, views, kept)? } else { self.submit_views(scene, views, None, None, None, None, Some((kept, true)))? };
 		let images = pending.into_iter().map(|view| view.finish(&mut stats)).collect::<Result<Vec<_>>>()?;
 		Ok((images, stats))
+	}
+
+	/// [`Renderer::submit_views`] of a kept frame, its GUIs planned and resolved on a thread of their own while its scene is
+	/// prepared ([`AheadGuis`]): the same plans and the same call for the same draws as finish_views makes them.
+	fn submit_views_guis_ahead(&self, scene: &Scene, views: &[ViewRequest], kept: &ClipKept) -> Result<(Vec<PendingView<'_>>, RenderStats)> {
+		std::thread::scope(|scope| {
+			let found = std::thread::Builder::new().name("ror-guis-ahead".into()).spawn_scoped(scope, || self.guis_ahead(scene, views));
+			let ahead = self.prepare_views(scene, views, None, None, Some(kept));
+			let waiting = Instant::now();
+			let guis = match found {
+				Ok(found) => Some(found.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))),
+				// (no thread: finish_views finds them)
+				Err(_) => None,
+			};
+			let waited = waiting.elapsed();
+			if let Some(guis) = guis.as_ref().filter(|_| std::env::var_os("ROR_PROFILE").is_some()) {
+				eprintln!("profile: GUIs ahead {:.2} ms on their thread, {:.2} ms waited for", guis.took.as_secs_f64() * 1000.0, waited.as_secs_f64() * 1000.0);
+			}
+			let (pending, mut stats) = self.finish_views_with(ahead?, scene, views, None, None, Some((kept, true)), &mut || {}, guis)?;
+			stats.gui_ms += waited.as_secs_f64() * 1000.0;
+			Ok((pending, stats))
+		})
+	}
+
+	/// The GUIs [`Renderer::finish_views`] plans and resolves first, for views placed without the scene's bounds
+	/// ([`AheadGuis`])
+	fn guis_ahead(&self, scene: &Scene, views: &[ViewRequest]) -> AheadGuis {
+		let started = Instant::now();
+		let plans: Vec<(Vec<guis::GuiDraw>, Vec<crate::scene::guis::SkippedGui>)> =
+			views.iter().filter(|view| !view.layers_alone()).map(|view| guis::plan_with_skips(scene, &view.camera.place(None, view.width.max(1), view.height.max(1)), view)).collect();
+		let draws: Vec<&guis::GuiDraw> = plans.iter().flat_map(|(draws, _)| draws).collect();
+		let resolved = (!draws.is_empty()).then(|| {
+			let (mut warnings, mut failures) = (Vec::new(), HashMap::new());
+			let textures = self.gui_textures_reported(scene, &draws, &mut warnings, &mut failures);
+			(textures, warnings, failures)
+		});
+		AheadGuis { plans, resolved, took: started.elapsed() }
 	}
 
 	/// [`Renderer::render`], admitted within the GPU's free memory by `gate` from its start until its views
@@ -3503,6 +3555,28 @@ impl Renderer {
 		kept: Option<(&ClipKept, bool)>,
 		before_draw: &mut dyn FnMut(),
 	) -> Result<(Vec<PendingView<'_>>, RenderStats)> {
+		self.finish_views_with(ahead, scene, views, video, guis, kept, before_draw, None)
+	}
+
+	/// [`Renderer::finish_views`], the GUIs planned and resolved ahead (`found`, none given in `guis`) taken in place of
+	/// its own
+	#[allow(clippy::too_many_arguments)]
+	fn finish_views_with(
+		&self,
+		ahead: FrameAhead<'_>,
+		scene: &Scene,
+		views: &[ViewRequest],
+		video: Option<VideoReadback>,
+		guis: Option<(guis::GuiTextures, HashMap<guis::GuiKey, String>)>,
+		kept: Option<(&ClipKept, bool)>,
+		before_draw: &mut dyn FnMut(),
+		found: Option<AheadGuis>,
+	) -> Result<(Vec<PendingView<'_>>, RenderStats)> {
+		debug_assert!(found.is_none() || guis.is_none(), "GUIs found ahead and given");
+		let (mut found_plans, mut found_resolved) = match found {
+			Some(AheadGuis { plans, resolved, .. }) => (Some(plans.into_iter()), resolved),
+			None => (None, None),
+		};
 		let FrameAhead { admission, lease: _lease, mut prepared, mut stats } = ahead;
 		let ao = kept.map(|(kept, keep)| ao::HistoryUse { history: &kept.ao, keep });
 		// a frame of one view keeps its shadow maps (kept_shadows); of more, none
@@ -3528,7 +3602,10 @@ impl Renderer {
 				gui_plans.push(Vec::new());
 				continue;
 			}
-			let (draws, skips) = guis::plan_with_skips(scene, &view.camera.place(prepared.bounds, view.width.max(1), view.height.max(1)), view);
+			let (draws, skips) = match found_plans.as_mut().map(|plans| plans.next().expect("a plan found ahead for each view drawing GUIs")) {
+				Some(plan) => plan,
+				None => guis::plan_with_skips(scene, &view.camera.place(prepared.bounds, view.width.max(1), view.height.max(1)), view),
+			};
 			for skip in skips {
 				stats.gui_report.record_skipped(skip.path, skip.reason);
 			}
@@ -3561,9 +3638,19 @@ impl Renderer {
 				})
 				.collect();
 			if !rest.is_empty() {
-				let mut retry_warnings = Vec::new();
-				let mut retry_failures = HashMap::new();
-				let recovered = self.gui_textures_reported(scene, &rest, &mut retry_warnings, &mut retry_failures);
+				// (resolved ahead: every draw, none given in `guis`)
+				let (recovered, retry_warnings, retry_failures) = match found_resolved.take() {
+					Some(resolved) => {
+						debug_assert_eq!(rest.len(), gui_draws.len(), "GUIs resolved ahead for every draw");
+						resolved
+					}
+					None => {
+						let mut retry_warnings = Vec::new();
+						let mut retry_failures = HashMap::new();
+						let recovered = self.gui_textures_reported(scene, &rest, &mut retry_warnings, &mut retry_failures);
+						(recovered, retry_warnings, retry_failures)
+					}
+				};
 				for key in recovered.keys() {
 					gui_failures.remove(key);
 				}
