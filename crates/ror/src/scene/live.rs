@@ -144,7 +144,7 @@ impl Live {
 		}
 		let entries: Entries = if frame.playback.is_empty() { Entries::default() } else { serde_json::from_slice(frame.playback).context("a live frame's playback")? };
 		self.playback.actions.extend(entries.actions.into_iter().filter(|action| screen || !in_player_gui(&action.target)));
-		for motion in entries.motion {
+		for motion in entries.motion.into_iter().filter(|motion| screen || !in_player_gui(&motion.target)) {
 			match self.motion.get(&motion.target) {
 				Some(&index) => {
 					let kept = &mut self.playback.motion[index];
@@ -357,6 +357,32 @@ mod tests {
 		assert!(document.dom.descendants().all(|instance| instance.class != "PlayerGui" && instance.class != "ScreenGui"));
 		assert_eq!(playback.actions.len(), 1);
 		assert_eq!(playback.actions[0].target, "Mover");
+		assert!(live.scene().is_ok());
+	}
+
+	/// A rig moving in a ViewportFrame of a ScreenGui: its motion is left out with the PlayerGui it moves in, as its
+	/// actions are (a track kept would move an instance the scene does not hold).
+	#[test]
+	fn a_live_scene_without_the_screen_leaves_a_rig_moving_in_the_player_gui_out() {
+		let mut live = Live::new().without_screen();
+		let rig = InstanceBuilder::new("Model").with_name("Rig").with_child(InstanceBuilder::new("Part").with_name("Torso").with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())));
+		let world_model = InstanceBuilder::new("WorldModel").with_name("WorldModel").with_child(rig);
+		let viewport = InstanceBuilder::new("ViewportFrame").with_name("ViewportFrame").with_child(world_model);
+		let gui = InstanceBuilder::new("PlayerGui").with_name("PlayerGui").with_child(InstanceBuilder::new("ScreenGui").with_name("Rewards").with_child(viewport));
+		let scene = model(vec![mover(), gui]);
+		let parents = [String::new(), String::new()];
+		let key = |x: f64| serde_json::json!([x, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+		let playback = serde_json::to_vec(&serde_json::json!({
+			"motion": [{"keys": [{"at": 0.0, "cframe": key(0.0)}], "target": "PlayerGui.Rewards.ViewportFrame.WorldModel.Rig.Torso"}, {"keys": [{"at": 0.0, "cframe": key(1.0)}], "target": "Mover"}],
+			"frames": [0.0]
+		}))
+		.unwrap();
+		live.push(LiveFrame { scene: Some(&scene), parents: &parents, refs: &[], playback: &playback, camera: b"[]" }).unwrap();
+		let more = serde_json::to_vec(&serde_json::json!({"motion": [{"keys": [{"at": 0.01667, "cframe": key(2.0)}], "target": "PlayerGui.Rewards.ViewportFrame.WorldModel.Rig.Torso"}], "frames": [0.01667]})).unwrap();
+		live.push(LiveFrame { scene: None, parents: &[], refs: &[], playback: &more, camera: b"[]" }).unwrap();
+		let (_, playback) = live.recording();
+		assert_eq!(playback.motion.len(), 1);
+		assert_eq!(playback.motion[0].target, "Mover");
 		assert!(live.scene().is_ok());
 	}
 
