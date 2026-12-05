@@ -38,6 +38,7 @@ use crate::scene::guis::{GRADIENT_KEYS, Gui, GuiKind, ScreenArea, ViewportKind};
 const COMMON: &str = include_str!("../../shaders/common.wgsl");
 const GUI: &str = include_str!("../../shaders/gui.wgsl");
 const GUI_COMPOSITE: &str = include_str!("../../shaders/gui_composite.wgsl");
+const GUI_PREMULTIPLY: &str = include_str!("../../shaders/gui_premultiply.wgsl");
 
 /// Device pixels per canvas pixel of Studio's SurfaceGui images: its edit viewport snaps a SurfaceGui's rects to 1/1.5
 /// canvas pixel and rasterises its glyphs at 1.5 x TextSize (gui-surface-basics: magnified, one-pixel frames come out
@@ -419,6 +420,8 @@ pub struct GuiPipelines {
 	overlay: std::sync::OnceLock<wgpu::RenderPipeline>,
 	composite_layout: wgpu::BindGroupLayout,
 	composite: std::sync::OnceLock<wgpu::RenderPipeline>,
+	/// An in-process rur's atlas made GUI texels (shaders/gui_premultiply.wgsl), with its texture's layout.
+	premultiply: std::sync::OnceLock<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
 }
 
 impl GuiPipelines {
@@ -524,7 +527,7 @@ impl GuiPipelines {
 				},
 			],
 		});
-		Self { layout, sampler, window_layout, window_sampler, no_window, no_texture, blank, module, pipeline_layout, scene: Default::default(), overlay: std::sync::OnceLock::new(), composite_layout, composite: std::sync::OnceLock::new(), maker }
+		Self { layout, sampler, window_layout, window_sampler, no_window, no_texture, blank, module, pipeline_layout, scene: Default::default(), overlay: std::sync::OnceLock::new(), composite_layout, composite: std::sync::OnceLock::new(), premultiply: std::sync::OnceLock::new(), maker }
 	}
 
 	fn pipeline(&self, label: &str, entry: &str, samples: u32, format: wgpu::TextureFormat, depth: Option<wgpu::DepthStencilState>) -> wgpu::RenderPipeline {
@@ -600,6 +603,48 @@ impl GuiPipelines {
 			})
 		})
 	}
+
+	fn premultiply(&self) -> &(wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+		self.maker.once(&self.premultiply, &"gui premultiply", || {
+			let device = &self.maker.device;
+			let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gui premultiply"), source: wgpu::ShaderSource::Wgsl(super::pipelines::shader_source("gui_premultiply.wgsl", GUI_PREMULTIPLY)) });
+			let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+				label: Some("gui premultiply"),
+				entries: &[wgpu::BindGroupLayoutEntry {
+					binding: 0,
+					visibility: wgpu::ShaderStages::FRAGMENT,
+					ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+					count: None,
+				}],
+			});
+			let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gui premultiply"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
+			let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+				label: Some("gui premultiply"),
+				layout: Some(&pipeline_layout),
+				vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
+				primitive: wgpu::PrimitiveState::default(),
+				depth_stencil: None,
+				multisample: wgpu::MultisampleState::default(),
+				fragment: Some(wgpu::FragmentState {
+					module: &module,
+					entry_point: Some("fs_main"),
+					targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+					compilation_options: Default::default(),
+				}),
+				multiview: None,
+				cache: self.maker.cache.as_ref(),
+			});
+			(layout, pipeline)
+		})
+	}
+}
+
+/// The share of a GUI's texture of `width` x `height` texels its canvas and margins cover (u, v), from its top-left
+/// corner: the texture is whole device pixels, rounded up.
+fn texture_uv(key: &GuiKey, width: u32, height: u32) -> [f32; 2] {
+	let [margin_x, margin_y] = key.margin().map(|margin| 2.0 * margin as f32);
+	let [canvas_width, canvas_height] = key.canvas().map(|size| size * key.scale());
+	[((canvas_width + margin_x) / width as f32).min(1.0), ((canvas_height + margin_y) / height as f32).min(1.0)]
 }
 
 /// How far a SurfaceGui's image lies behind its face in the order transparent geometry blends in,
@@ -1459,12 +1504,93 @@ impl Renderer {
 				(texture, group)
 			}
 		};
-		// the canvas and its margins cover the texture from its top-left corner (whole device pixels
-		// rounded up)
-		let [margin_x, margin_y] = key.margin().map(|margin| 2.0 * margin as f32);
-		let [canvas_width, canvas_height] = key.canvas().map(|size| size * key.scale());
-		let uv = [((canvas_width + margin_x) / width as f32).min(1.0), ((canvas_height + margin_y) / height as f32).min(1.0)];
-		Ok(GuiTexture { texture, group, uv, recycle: recycle.cloned() })
+		Ok(GuiTexture { texture, group, uv: texture_uv(key, width, height), recycle: recycle.cloned() })
+	}
+
+	/// The GUI textures of images an in-process rur left on the GPU ([`rur::AtlasCell`]), in their order: each atlas made
+	/// GUI texels once (shaders/gui_premultiply.wgsl: bit for bit what [`GuiImage::from_rgba`] makes of its pixels read
+	/// back), then each image's cell copied out of it into a texture of its own, in one submission (queued after the
+	/// atlases were drawn, before the frame that draws with them); nothing comes back to the CPU.
+	fn gui_textures_on_gpu<'a>(&self, drawn: impl IntoIterator<Item = (&'a GuiKey, &'a rur::Image)>) -> Result<Vec<GuiTexture>> {
+		let device = &self.gpu.device;
+		let max_dimension = device.limits().max_texture_dimension_2d;
+		let (layout, pipeline) = self.guis.premultiply();
+		let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gui premultiply") });
+		// each atlas's GUI texels, by its texture
+		let mut atlases: Vec<(*const wgpu::Texture, wgpu::Texture)> = Vec::new();
+		let mut made = Vec::new();
+		for (key, image) in drawn {
+			let cell = image.texture.as_ref().ok_or_else(|| anyhow::anyhow!("a GUI image not on the GPU"))?;
+			let (width, height) = (image.width, image.height);
+			anyhow::ensure!(width <= max_dimension && height <= max_dimension, "gui: texture size {width}x{height} unsupported");
+			anyhow::ensure!(cell.at[0] + width <= cell.atlas.width() && cell.at[1] + height <= cell.atlas.height(), "a GUI's {width}x{height} at {:?} outside its {}x{} atlas", cell.at, cell.atlas.width(), cell.atlas.height());
+			let source = Arc::as_ptr(&cell.atlas);
+			let atlas = match atlases.iter().position(|(drawn, _)| *drawn == source) {
+				Some(index) => index,
+				None => {
+					let texels = device.create_texture(&wgpu::TextureDescriptor {
+						label: Some("gui atlas"),
+						size: wgpu::Extent3d { width: cell.atlas.width(), height: cell.atlas.height(), depth_or_array_layers: 1 },
+						mip_level_count: 1,
+						sample_count: 1,
+						dimension: wgpu::TextureDimension::D2,
+						format: wgpu::TextureFormat::Rgba8Unorm,
+						usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+						view_formats: &[],
+					});
+					let drawn_view = cell.atlas.create_view(&wgpu::TextureViewDescriptor::default());
+					let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("gui atlas"), layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&drawn_view) }] });
+					let view = texels.create_view(&wgpu::TextureViewDescriptor::default());
+					{
+						let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+							label: Some("gui premultiply"),
+							color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+								view: &view,
+								depth_slice: None,
+								resolve_target: None,
+								ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+							})],
+							depth_stencil_attachment: None,
+							timestamp_writes: None,
+							occlusion_query_set: None,
+						});
+						pass.set_pipeline(pipeline);
+						pass.set_bind_group(0, &group, &[]);
+						pass.draw(0..3, 0..1);
+					}
+					atlases.push((source, texels));
+					atlases.len() - 1
+				}
+			};
+			let raw = device.create_texture(&wgpu::TextureDescriptor {
+				label: Some("gui"),
+				size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: wgpu::TextureDimension::D2,
+				format: wgpu::TextureFormat::Rgba8Unorm,
+				usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+				view_formats: &[],
+			});
+			encoder.copy_texture_to_texture(
+				wgpu::TexelCopyTextureInfo { texture: &atlases[atlas].1, mip_level: 0, origin: wgpu::Origin3d { x: cell.at[0], y: cell.at[1], z: 0 }, aspect: wgpu::TextureAspect::All },
+				raw.as_image_copy(),
+				wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+			);
+			let view = raw.create_view(&wgpu::TextureViewDescriptor::default());
+			let texture = GpuTexture::whole(raw, view, width, height, [true, false, false], u64::from(width) * u64::from(height) * 4);
+			let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+				label: Some("gui"),
+				layout: &self.guis.layout,
+				entries: &[
+					wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&texture.view()) },
+					wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.guis.sampler) },
+				],
+			});
+			made.push(GuiTexture { texture, group, uv: texture_uv(key, width, height), recycle: None });
+		}
+		self.gpu.submit([encoder.finish()]);
+		Ok(made)
 	}
 
 	/// What the GUIs of `frames` (each frame's GUIs in its draws' order) draw with: the textures the GPU
@@ -1585,6 +1711,8 @@ impl Renderer {
 		let batches = frame_batches(left);
 		let offline = self.assets.offline();
 		let finished: Mutex<Vec<(GuiKey, GuiImage, bool)>> = Mutex::new(Vec::new());
+		// (an in-process rur's, made on the GPU)
+		let finished_on_gpu: Mutex<Vec<(GuiKey, GuiTexture, bool)>> = Mutex::new(Vec::new());
 		let problems: Mutex<Vec<String>> = Mutex::new(Vec::new());
 		let key_errors: Mutex<Vec<(GuiKey, String)>> = Mutex::new(Vec::new());
 		let failed = |key: GuiKey, gui: &Gui, snaps: &[(PathBuf, Option<ror_assets::FileSnapshot>)], error: &anyhow::Error| {
@@ -1625,12 +1753,25 @@ impl Renderer {
 		// Roblox's own GUI while the clip has room for them there
 		let finish = |drawn: Vec<(GuiKey, &Gui, rur::Image)>, mut found: Vec<String>, chrome: bool| {
 			let finishing = Instant::now();
+			// an in-process rur's images left on the GPU become textures there (kept on disk by no other process)
+			let (on_gpu, drawn): (Vec<_>, Vec<_>) = drawn.into_iter().partition(|(_, _, piece)| piece.texture.is_some());
+			if !on_gpu.is_empty() {
+				match self.gui_textures_on_gpu(on_gpu.iter().map(|(key, _, piece)| (key, piece))) {
+					Ok(textures) => finished_on_gpu.lock().extend(on_gpu.iter().zip(textures).map(|((key, _, piece), texture)| (*key, texture, piece.stable))),
+					Err(error) => {
+						for (key, gui, _) in &on_gpu {
+							problems.lock().push(format!("{}: making its GUI texture: {error:#}", gui.path));
+							key_errors.lock().push((*key, format!("texture on the GPU failed: {error:#}")));
+						}
+					}
+				}
+			}
 			let (made_ns, written_ns) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
 			let count = drawn.len();
 			// rur may have rebuilt itself for these: its images go with its new build's (a folder that may not be there yet)
 			let revision = rur::revision(&rur);
 			let directory = guis_dir.join(images_folder(&revision));
-			if let Err(error) = std::fs::create_dir_all(&directory) {
+			if !drawn.is_empty() && let Err(error) = std::fs::create_dir_all(&directory) {
 				found.push(format!("caching GUI textures in {}: {error}", directory.display()));
 			}
 			let done: Vec<(GuiKey, GuiImage, bool, Option<String>)> = drawn
@@ -1668,7 +1809,7 @@ impl Renderer {
 			problems.lock().extend(found);
 			if profile {
 				let ms = |ns: &std::sync::atomic::AtomicU64| ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
-				eprintln!("profile: GUI finish of {count} images {:.1} ms (made {:.1}, kept on disk {:.1})", finishing.elapsed().as_secs_f64() * 1000.0, ms(&made_ns), ms(&written_ns));
+				eprintln!("profile: GUI finish of {count} images and {} on the GPU {:.1} ms (made {:.1}, kept on disk {:.1})", on_gpu.len(), finishing.elapsed().as_secs_f64() * 1000.0, ms(&made_ns), ms(&written_ns));
 			}
 		};
 		let draw_chrome = |job: &ChromeJob, timing: crate::scene::chrome::Timing| {
@@ -1699,6 +1840,10 @@ impl Renderer {
 		let draw_atlas = |members: &Members| {
 			// (one batch, one scale and glyph scale: its first member's)
 			let first = members[0].0;
+			if profile {
+				let line = format!("profile: GUI atlas of {}", members.iter().map(|(key, gui, ..)| format!("{} {:?} at {}", gui.path, key.canvas(), key.scale())).collect::<Vec<_>>().join(", "));
+				eprintln!("{line}");
+			}
 			let requests: Vec<rur::Request> = members
 				.iter()
 				.map(|(key, gui, content, snaps)| rur::Request { content: laid_out(key, content), canvas: key.canvas(), margin: key.margin(), z_index_behavior: gui.z_index_behavior, local_snaps: (*snaps).clone(), world: world_kind(gui) })
@@ -1752,7 +1897,8 @@ impl Renderer {
 			skipped.entry(key).or_insert(reason);
 		}
 		let finished = finished.into_inner();
-		let drawn = finished.len();
+		let finished_on_gpu = finished_on_gpu.into_inner();
+		let drawn = finished.len() + finished_on_gpu.len();
 		let to_come: std::collections::HashSet<GuiKey> = chromes.iter().flat_map(|job| &job.states).map(|(state, _)| state.key).collect();
 		if let Some(clip) = clip.as_deref_mut().filter(|_| !to_come.is_empty()) {
 			clip.ahead.clear();
@@ -1763,6 +1909,18 @@ impl Renderer {
 				clip.ahead.insert(key, image.clone());
 			}
 			images.insert(key, (image, stable));
+		}
+		// (a stable one kept in the GPU cache, as an image uploaded is)
+		for (key, texture, stable) in finished_on_gpu {
+			match if stable { self.gui_textures.get_or_load(&key, || Ok(texture)) } else { Ok(Arc::new(texture)) } {
+				Ok(texture) => {
+					textures.insert(key, texture);
+				}
+				Err(error) => {
+					warnings.push(format!("GUI texture: {error:#}"));
+					skipped.entry(key).or_insert_with(|| format!("texture upload failed: {error:#}"));
+				}
+			}
 		}
 		let pruning = Instant::now();
 		prune_disk_cache(&guis_dir.join(images_folder(&rur::revision(&rur))));
@@ -1869,10 +2027,7 @@ impl Renderer {
 						(texture, group)
 					}
 				};
-				let [margin_x, margin_y] = key.margin().map(|margin| 2.0 * margin as f32);
-				let [canvas_width, canvas_height] = key.canvas().map(|size| size * key.scale());
-				let uv = [((canvas_width + margin_x) / width as f32).min(1.0), ((canvas_height + margin_y) / height as f32).min(1.0)];
-				made.push((key, cached, GuiTexture { texture, group, uv, recycle: recycle.cloned() }));
+				made.push((key, cached, GuiTexture { texture, group, uv: texture_uv(&key, width, height), recycle: recycle.cloned() }));
 			}
 			for (key, cached, texture) in made {
 				let texture = if cached { self.gui_textures.get_or_load(&key, || Ok(texture)) } else { Ok(Arc::new(texture)) };
@@ -2657,6 +2812,81 @@ mod tests {
 		assert_eq!(over, vec![false, true, false, true], "plates 0.09 / 0.11 / 0 / 0.5 studs before particle squares: {seen:?}");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// An in-process rur's atlas left on the GPU makes GUI textures holding what the CPU makes of its pixels read back:
+	/// every premultiplied value at every alpha (and values over their alpha too), in cells anywhere in the atlas.
+	#[test]
+	fn gui_textures_made_on_the_gpu_hold_what_the_cpu_makes() {
+		let state = std::env::temp_dir().join(format!("ror-gui-on-gpu-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu.clone(), assets).expect("a renderer");
+		// the atlas as rur's frame target holds it: x the value, y the alpha
+		let (width, height) = (256u32, 260u32);
+		let drawn: Vec<u8> = (0..height).flat_map(|y| (0..width).flat_map(move |x| [x as u8, 255 - x as u8, ((x * 37 + y * 11) % 256) as u8, y.min(255) as u8])).collect();
+		let atlas = gpu.device.create_texture(&wgpu::TextureDescriptor {
+			label: Some("test atlas"),
+			size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+			mip_level_count: 1,
+			sample_count: 1,
+			dimension: wgpu::TextureDimension::D2,
+			format: wgpu::TextureFormat::Rgba8Unorm,
+			usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+			view_formats: &[],
+		});
+		gpu.queue.write_texture(atlas.as_image_copy(), &drawn, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) }, wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
+		let atlas = Arc::new(atlas);
+		let cells: [([u32; 2], (u32, u32)); 3] = [([0, 0], (256, 256)), ([13, 201], (40, 59)), ([255, 0], (1, 260))];
+		let keys: Vec<GuiKey> = cells.iter().enumerate().map(|(index, (_, (w, h)))| GuiKey::new(index as u64, [*w as f32, *h as f32], 1.0, true)).collect();
+		let images: Vec<rur::Image> = cells.iter().map(|(at, (w, h))| rur::Image { width: *w, height: *h, rgba: Vec::new(), texture: Some(rur::AtlasCell { atlas: atlas.clone(), at: *at }), stable: true }).collect();
+		let textures = renderer.gui_textures_on_gpu(keys.iter().zip(&images)).expect("textures made");
+		// what the CPU makes: rur's readback divides by alpha (its unpremultiply_table), GuiImage multiplies again
+		let straight = |value: u8, alpha: u8| if alpha == 0 { value } else { ((value as u32 * 255 + alpha as u32 / 2) / alpha as u32).min(255) as u8 };
+		for (((at, (w, h)), texture), key) in cells.iter().zip(&textures).zip(&keys) {
+			let mut rows = Vec::new();
+			for y in at[1]..at[1] + h {
+				for x in at[0]..at[0] + w {
+					let index = ((y * width + x) * 4) as usize;
+					let alpha = drawn[index + 3];
+					rows.extend([straight(drawn[index], alpha), straight(drawn[index + 1], alpha), straight(drawn[index + 2], alpha), alpha]);
+				}
+			}
+			let expected = GuiImage::from_rgba(*w, *h, rows).unwrap();
+			let size = expected.size() as usize;
+			let mut bytes = vec![0u8; size];
+			for (piece, start) in expected.pieces() {
+				let length = GUI_CHUNK.min(size - start);
+				GuiImage::unpack(piece, &mut bytes[start..start + length]).unwrap();
+			}
+			let (layout, _) = GuiImage::layout(*w, *h, 1);
+			let row = layout[0].2 as usize;
+			let expected: Vec<u8> = bytes.chunks(row).take(*h as usize).flat_map(|line| line[..*w as usize * 4].to_vec()).collect();
+			let held = texture.texture.held().expect("a texture of its own");
+			let made = read_rgba(&gpu, &held.texture);
+			let first = made.iter().zip(&expected).position(|(made, expected)| made != expected);
+			assert!(first.is_none(), "cell at {at:?}: texel {} differs: {:?} on the GPU, {:?} on the CPU", first.unwrap_or(0) / 4, &made[first.unwrap_or(0) / 4 * 4..][..4], &expected[first.unwrap_or(0) / 4 * 4..][..4]);
+			assert_eq!(texture.uv, texture_uv(key, *w, *h), "cell at {at:?}");
+		}
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A texture's texels, rows unpadded (COPY_SRC).
+	fn read_rgba(gpu: &crate::render::gpu::Gpu, texture: &wgpu::Texture) -> Vec<u8> {
+		let (width, height) = (texture.width(), texture.height());
+		let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+		let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("test read"), size: u64::from(row * height), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+		let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("test read") });
+		encoder.copy_texture_to_buffer(texture.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) } }, wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
+		let submitted = gpu.submit([encoder.finish()]);
+		let (sender, mapped) = std::sync::mpsc::channel();
+		buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+			let _ = sender.send(result);
+		});
+		gpu.wait_mapped(submitted, &mapped).unwrap().unwrap();
+		let data = buffer.slice(..).get_mapped_range();
+		data.chunks(row as usize).flat_map(|line| line[..width as usize * 4].to_vec()).collect()
 	}
 
 	#[test]

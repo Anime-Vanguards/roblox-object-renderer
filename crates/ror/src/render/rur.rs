@@ -172,6 +172,20 @@ pub trait InProcess: Send + Sync {
 	/// directory, `offline` no downloads. Its result as the service answers it (`width`, `height`, `summary`,
 	/// `renderErrors`, `phases`) and the straight-alpha RGBA rows.
 	fn render(&self, argv: &[String], out: &Path, offline: bool) -> Result<(serde_json::Value, Vec<u8>)>;
+	/// [`InProcess::render`] left on the GPU of the device ror draws with: its result and a texture of what it drew, the
+	/// premultiplied RGBA8 its frame target held, in a texture of its own the next render does not draw over (bound and
+	/// copied from), so ror's GUI textures are made of it there without the pixels coming back (render::guis); None when
+	/// it cannot.
+	fn render_texture(&self, _argv: &[String], _out: &Path, _offline: bool) -> Option<Result<(serde_json::Value, wgpu::Texture)>> {
+		None
+	}
+}
+
+/// Whether an in-process rur's GUIs stay on the GPU ([`InProcess::render_texture`]): unless `ROR_LIVE_GUI_GPU=0`, which
+/// has their pixels read back as rur's render service answers them.
+fn gui_textures_on_gpu() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ON.get_or_init(|| std::env::var("ROR_LIVE_GUI_GPU").map_or(true, |value| value != "0"))
 }
 
 static IN_PROCESS: std::sync::OnceLock<Arc<dyn InProcess>> = std::sync::OnceLock::new();
@@ -260,14 +274,24 @@ fn drew_world_guis(summary: &serde_json::Value, scene: impl FnOnce() -> Option<V
 }
 
 /// A GUI's pixels: straight-alpha RGBA8 (display values), the canvas covering `canvas · scale` device
-/// pixels from `margin`.
+/// pixels from `margin`; or, drawn by an in-process rur that leaves them on the GPU, where they lie there (`texture`,
+/// `rgba` then empty).
 pub struct Image {
 	pub width: u32,
 	pub height: u32,
 	pub rgba: Vec<u8>,
+	pub texture: Option<AtlasCell>,
 	/// True when every local file read for this GUI matched the snapshot taken when its key was
 	/// built; false when any local file moved, so the image is drawn once and not kept under that key.
 	pub stable: bool,
+}
+
+/// Where a GUI's image lies in an atlas an in-process rur left on the GPU ([`InProcess::render_texture`]): the atlas (the
+/// premultiplied RGBA8 rur's frame target held) and the cell's top-left texel.
+#[derive(Clone)]
+pub struct AtlasCell {
+	pub atlas: Arc<wgpu::Texture>,
+	pub at: [u32; 2],
 }
 
 /// What rur reported besides the pixels (missing images and fonts, script errors).
@@ -738,15 +762,26 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 	}
 	let call = Instant::now();
 	let atlas = Atlas { model: &model_path, viewport: format!("{logical_width}x{logical_height}"), scale: format!("{scale}"), glyph_scale: glyph_scale.map(|glyph_scale| format!("{glyph_scale}")), empty: &empty, out: &out, offline, play: None };
-	let (summary, pixels, how) = direct::render_or_node(rur, &atlas)?;
+	// (an in-process rur leaves what it drew on the GPU)
+	let on_gpu = if gui_textures_on_gpu() { direct::render_on_gpu(rur, &atlas) } else { None };
+	let (summary, pixels, texture, how) = match on_gpu {
+		Some(drawn) => {
+			let (summary, texture) = drawn?;
+			(summary, None, Some(texture), "in process, on the GPU")
+		}
+		None => {
+			let (summary, pixels, how) = direct::render_or_node(rur, &atlas)?;
+			(summary, pixels, None, how)
+		}
+	};
 	if profile {
-		eprintln!("profile: rur call {:.1} ms ({how}) seconds {} phases {}", call.elapsed().as_secs_f64() * 1000.0, summary["seconds"], summary["phases"]);
+		// (formatted whole first: stderr is unbuffered, and a JSON value writes itself a token at a time)
+		let line = format!("profile: rur call {:.1} ms ({how}) seconds {} phases {} steps {}", call.elapsed().as_secs_f64() * 1000.0, summary["seconds"], summary["phases"], summary["pngSteps"]);
+		eprintln!("{line}");
 	}
 	let mut report = Report::default();
 	// a rur without --glyph-scale skips it (its service and its CLI alike) and draws as without it
-	let has_glyph_scale = summary.get("glyphScale").is_some_and(|v| v.as_f64().is_some())
-		|| std::fs::read(out.join("scene.json")).is_ok_and(|scene| laid_out_at_glyph_scale(&scene));
-	if atlas.glyph_scale.is_some() && !has_glyph_scale {
+	if atlas.glyph_scale.is_some() && !(summary.get("glyphScale").is_some_and(|v| v.as_f64().is_some()) || std::fs::read(out.join("scene.json")).is_ok_and(|scene| laid_out_at_glyph_scale(&scene))) {
 		report.warnings.push(format!("rur at {} {OLD_RUR_GLYPHS}", rur.display()));
 	}
 	// (only a render that sent world GUIs reads the scene for it)
@@ -754,6 +789,19 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 		report.warnings.push(format!("rur at {} {OLD_RUR_WORLD}", rur.display()));
 	}
 	report_problems(&summary, &mut report, "");
+	if let Some(texture) = texture {
+		if (texture.width(), texture.height()) != (width, height) {
+			bail!("rur drew the GUI atlas at {}x{}, expected {width}x{height}", texture.width(), texture.height());
+		}
+		let images = sizes
+			.iter()
+			.zip(cells)
+			.zip(&stable)
+			.map(|((&(w, h), &(cell_x, cell_y)), &stable)| Image { width: w, height: h, rgba: Vec::new(), texture: Some(AtlasCell { atlas: texture.clone(), at: [cell_x, cell_y] }), stable })
+			.collect();
+		report.milliseconds = started.elapsed().as_secs_f64() * 1000.0;
+		return Ok((images, report));
+	}
 	// the service's pixels as they came (rur 261164e on), else its render.png
 	let (atlas_width, atlas_height, pixels) = match pixels {
 		Some(pixels) => pixels,
@@ -778,7 +826,7 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 			let start = ((row * width + cell_x) * 4) as usize;
 			rgba.extend_from_slice(&pixels[start..start + (w * 4) as usize]);
 		}
-		images.push(Image { width: w, height: h, rgba, stable: stable[index] });
+		images.push(Image { width: w, height: h, rgba, texture: None, stable: stable[index] });
 	}
 	report.milliseconds = started.elapsed().as_secs_f64() * 1000.0;
 	if profile {
@@ -974,7 +1022,7 @@ pub fn render_chrome(rur: &Path, chrome: &Chrome, base: &Path, offline: bool) ->
 		bail!("rur drew Roblox's own GUI at {drawn_width}x{drawn_height}, expected {width}x{height}");
 	}
 	report.milliseconds = started.elapsed().as_secs_f64() * 1000.0;
-	Ok((Image { width, height, rgba, stable: true }, report))
+	Ok((Image { width, height, rgba, texture: None, stable: true }, report))
 }
 
 /// Several states of Roblox's own GUI for rur to draw in one run ([`render_chrome_run`]): the fixture that goes through them
@@ -1049,7 +1097,7 @@ pub(crate) fn render_chrome_run(rur: &Path, chrome: &ChromeRun, base: &Path, off
 			if (drawn_width, drawn_height) != (width, height) {
 				bail!("rur drew Roblox's own GUI at {drawn_width}x{drawn_height}, expected {width}x{height}");
 			}
-			Ok(Image { width, height, rgba, stable: true })
+			Ok(Image { width, height, rgba, texture: None, stable: true })
 		})
 		.collect();
 	let _ = std::fs::remove_dir_all(&out);
@@ -1501,9 +1549,36 @@ mod direct {
 
 	/// The summary and the pixels of a render answered with its pixels: none unless it drew `width` x `height` over a
 	/// transparent background.
+	/// [`render_or_node`] by an in-process rur that leaves what it drew on the GPU ([`super::InProcess::render_texture`]): the
+	/// summary and the atlas texture; None without such a drawer.
+	pub(super) fn render_on_gpu(rur: &Path, atlas: &Atlas) -> Option<Result<(serde_json::Value, std::sync::Arc<wgpu::Texture>)>> {
+		let drawer = super::IN_PROCESS.get()?;
+		if atlas.sequence().is_some() {
+			return None;
+		}
+		let started = Instant::now();
+		let argv: Vec<String> = engine_argv(rur, atlas).into_iter().skip(1).collect();
+		let drawn = drawer.render_texture(&argv, atlas.out, atlas.offline)?;
+		Some(drawn.and_then(|(result, texture)| {
+			let size = (result["width"].as_u64(), result["height"].as_u64());
+			let summary = drawn_summary(&result, started.elapsed().as_secs_f64())
+				.filter(|_| size == (Some(u64::from(texture.width())), Some(u64::from(texture.height()))))
+				.with_context(|| format!("{} drew no transparent image of the expected size", drawer.name()))?;
+			Ok((summary, std::sync::Arc::new(texture)))
+		}))
+	}
+
 	fn pixel_summary(result: &serde_json::Value, rows: Vec<u8>, seconds: f64) -> Option<(serde_json::Value, Rows)> {
 		let (width, height) = (result["width"].as_u64()? as u32, result["height"].as_u64()? as u32);
-		if rows.len() != width as usize * height as usize * 4 || result["summary"]["transparent"] != serde_json::Value::Bool(true) {
+		if rows.len() != width as usize * height as usize * 4 {
+			return None;
+		}
+		Some((drawn_summary(result, seconds)?, (width, height, rows)))
+	}
+
+	/// The summary of an in-process render, as the service's: none of one not drawn over a transparent background.
+	fn drawn_summary(result: &serde_json::Value, seconds: f64) -> Option<serde_json::Value> {
+		if result["summary"]["transparent"] != serde_json::Value::Bool(true) {
 			return None;
 		}
 		let drawn = &result["summary"];
@@ -1514,11 +1589,13 @@ mod direct {
 			"scriptErrors": drawn["scriptErrors"],
 			"renderErrors": result["renderErrors"].as_array().cloned().unwrap_or_default(),
 			"glyphScale": drawn["glyphScale"],
+			"worldGuis": drawn["worldGuis"],
 			"roblox": drawn["roblox"],
 			"seconds": (seconds * 1000.0).round() / 1000.0,
 			"phases": result["phases"],
+			"pngSteps": result["pngSteps"],
 		});
-		Some((summary, (width, height, rows)))
+		Some(summary)
 	}
 
 	/// The engine's environment as Node sends it.
