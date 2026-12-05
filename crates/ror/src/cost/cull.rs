@@ -52,9 +52,9 @@ pub struct Culler {
 	owner: Vec<u16>,
 	/// The occluder [`Culler::occlude`] writes as.
 	writer: u16,
-	/// The first and last pixel of each row some box to be tested reads ([`Culler::tests_only`]; None: every pixel):
-	/// [`Culler::occlude`] writes no other.
-	rows: Option<Vec<(i32, i32)>>,
+	/// The pixels some box to be tested reads, a bit each, row by row in [`Culler::words`] words a row (x 0 the lowest bit
+	/// of a row's first word) ([`Culler::tests_only`]; None: every pixel): [`Culler::occlude`] writes no other.
+	reads: Option<Vec<u64>>,
 	/// The furthest depth in each tile of TILE x TILE pixels, row by row: made when a box is first tested
 	/// after an occluder was drawn ([`Culler::furthest`]).
 	tiles: std::sync::OnceLock<Vec<f32>>,
@@ -62,6 +62,15 @@ pub struct Culler {
 	planes: [Vec4; 6],
 	pub eye: Vec3,
 	pub forward: Vec3,
+}
+
+/// The bits of a 64-pixel word from pixel `first` to `last` of it (either may lie past the word's ends)
+fn span_bits(first: i32, last: i32) -> u64 {
+	let (first, last) = (first.max(0), last.min(63));
+	if first > last {
+		return 0;
+	}
+	(u64::MAX >> (63 - last)) & (u64::MAX << first)
 }
 
 /// A world box as [`Culler::visible`] tests it: its nearest depth and its screen rectangle's first and last pixels.
@@ -85,7 +94,7 @@ impl Culler {
 			depth: vec![f32::INFINITY; (width * height) as usize],
 			owner: vec![u16::MAX; (width * height) as usize],
 			writer: u16::MAX,
-			rows: None,
+			reads: None,
 			tiles: std::sync::OnceLock::new(),
 			planes,
 			eye: camera.eye,
@@ -180,16 +189,12 @@ impl Culler {
 		if self.tiles.get().is_some() {
 			self.tiles = std::sync::OnceLock::new();
 		}
+		let words = self.words();
+		let (width, writer) = (self.width, self.writer);
+		let (depths, owners) = (&mut self.depth, &mut self.owner);
 		for y in min_y..=max_y {
 			let py = y as f32 + 0.5;
-			let (first, last) = match &self.rows {
-				Some(rows) => {
-					let (first, last) = rows[y as usize];
-					(min_x.max(first), max_x.min(last))
-				}
-				None => (min_x, max_x),
-			};
-			for x in first..=last {
+			let mut write = |x: i32| {
 				let px = x as f32 + 0.5;
 				let w0 = ((b.0 - px) * (c.1 - py) - (b.1 - py) * (c.0 - px)) / area;
 				let w1 = ((c.0 - px) * (a.1 - py) - (c.1 - py) * (a.0 - px)) / area;
@@ -198,16 +203,36 @@ impl Culler {
 				// either way left it to neither, a crack the wall's diagonal let a box behind it show through
 				// (a 4:3 view's centre column and row run through pixel centres)
 				if w0 < -EDGE || w1 < -EDGE || w2 < -EDGE {
-					continue;
+					return;
 				}
 				let depth = 1.0 / (w0 * inverse[0] + w1 * inverse[1] + w2 * inverse[2]);
-				let index = (y as u32 * self.width + x as u32) as usize;
-				if depth < self.depth[index] {
-					self.depth[index] = depth;
-					self.owner[index] = self.writer;
+				let index = (y as u32 * width + x as u32) as usize;
+				if depth < depths[index] {
+					depths[index] = depth;
+					owners[index] = writer;
 				}
+			};
+			match &self.reads {
+				// (each pixel of the row's span some test reads, left to right)
+				Some(reads) => {
+					let row = &reads[y as usize * words..(y as usize + 1) * words];
+					for word in min_x as usize / 64..=max_x as usize / 64 {
+						let base = (word * 64) as i32;
+						let mut bits = row[word] & span_bits(min_x - base, max_x - base);
+						while bits != 0 {
+							write(base + bits.trailing_zeros() as i32);
+							bits &= bits - 1;
+						}
+					}
+				}
+				None => (min_x..=max_x).for_each(write),
 			}
 		}
+	}
+
+	/// The words of a row of [`Culler::reads`]
+	fn words(&self) -> usize {
+		self.width.div_ceil(64) as usize
 	}
 
 	/// The pixels of the occlusion buffer a world box covers on screen (its projected rectangle,
@@ -307,14 +332,19 @@ impl Culler {
 	/// [`Culler::may_hide`] (none of a box reaching the near plane: it shows without reading a pixel).
 	pub fn tests_only(&mut self, boxes: impl IntoIterator<Item = (Vec3, Vec3)>) -> Vec<Test> {
 		let tests: Vec<Test> = boxes.into_iter().filter_map(|bounds| self.tested(bounds)).map(|(nearest, (x0, y0), (x1, y1))| Test { pixels: (x0, y0, x1, y1), limit: hiding_limit(nearest) }).collect();
-		let mut rows = vec![(i32::MAX, i32::MIN); self.height as usize];
+		let words = self.words();
+		let mut reads = vec![0u64; words * self.height as usize];
 		for test in &tests {
 			let (x0, y0, x1, y1) = test.pixels;
-			for row in &mut rows[y0 as usize..=y1 as usize] {
-				*row = (row.0.min(x0 as i32), row.1.max(x1 as i32));
+			for y in y0 as usize..=y1 as usize {
+				let row = &mut reads[y * words..(y + 1) * words];
+				for word in x0 as usize / 64..=x1 as usize / 64 {
+					let base = (word * 64) as i32;
+					row[word] |= span_bits(x0 as i32 - base, x1 as i32 - base);
+				}
 			}
 		}
-		self.rows = Some(rows);
+		self.reads = Some(reads);
 		tests
 	}
 

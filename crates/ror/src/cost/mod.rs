@@ -2187,7 +2187,7 @@ mod tests {
 				let shape = triangles_box(&occluder);
 				(occluder, shape)
 			}).collect();
-			let boxes: Vec<(Vec3, Vec3)> = (0..1 + (random() * 3.0) as usize)
+			let boxes: Vec<(Vec3, Vec3)> = (0..1 + (random() * 12.0) as usize)
 				.map(|_| {
 					let centre = Vec3::new(random() * 70.0 - 35.0, random() * 12.0, random() * 70.0 - 35.0);
 					let half = Vec3::splat(random() * 2.0 + 0.1);
