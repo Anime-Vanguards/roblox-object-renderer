@@ -59,7 +59,32 @@ export function validate(data) {
 				else if (p.path !== undefined && typeof p.path !== 'string') problems.push(`${at}: case ${p.name} has a bad path`);
 			}
 		}
+		if (cat.coverage !== undefined) problems.push(...coverageProblems(cat.coverage, where));
 	}
+	return problems;
+}
+
+// A category may carry a coverage matrix (ree's physics: tools/physics/coverage-matrix.mjs): the scenes it counts, and
+// cells in groups, each with a level, its scenes (indices into the scenes) and how many of them are exact. A cell may
+// also name boards this page does not show that score scenes for it (`elsewhere`: { boards, scenes }, names).
+const LEVELS = { 0: 'none', thin: 'thin', covered: 'covered', parked: 'parked' };
+
+function coverageProblems(cov, where) {
+	const at = `${where}, coverage`;
+	if (!isMap(cov) || !Array.isArray(cov.scenes) || !Array.isArray(cov.cells) || cov.cells.length === 0 || !isMap(cov.summary)) return [`${at}: not a matrix`];
+	const problems = [];
+	if (!cov.scenes.every((s) => typeof s === 'string' && s)) problems.push(`${at}: a scene has no name`);
+	for (const c of cov.cells) {
+		if (!isMap(c) || typeof c.group !== 'string' || !c.group || typeof c.cell !== 'string' || !c.cell) { problems.push(`${at}: a cell has no group or name`); continue; }
+		if (!Object.hasOwn(LEVELS, c.level)) problems.push(`${at}: cell ${c.cell} has the unknown level ${c.level}`);
+		if (!Array.isArray(c.scenes) || !c.scenes.every((i) => isCount(i) && i < cov.scenes.length)) problems.push(`${at}: cell ${c.cell} lists a scene it does not have`);
+		else if (!isCount(c.exact) || c.exact > c.scenes.length) problems.push(`${at}: cell ${c.cell} has bad counts ${c.exact} / ${c.scenes.length}`);
+		const names = (x) => Array.isArray(x) && x.length > 0 && x.every((s) => typeof s === 'string' && s);
+		if (c.elsewhere !== undefined && !(isMap(c.elsewhere) && names(c.elsewhere.boards) && names(c.elsewhere.scenes))) problems.push(`${at}: cell ${c.cell} names no board or scene elsewhere`);
+	}
+	const graded = cov.cells.filter((c) => c.level !== 'parked');
+	const covered = graded.filter((c) => c.level === 'covered').length;
+	if (cov.summary.graded !== graded.length || cov.summary.covered !== covered) problems.push(`${at}: the summary does not count its cells`);
 	return problems;
 }
 
@@ -278,8 +303,59 @@ function casesBody(g, kids) {
 	return `${differ}${more}${fold}`;
 }
 
+// A coverage matrix's row on its category's page: its graded cells (all but the parked ones) and how many are covered.
+function coverageCrumb(cat, dir) {
+	const graded = cat.coverage.cells.filter((c) => c.level !== 'parked');
+	return { label: 'Coverage', match: graded.filter((c) => c.level === 'covered').length, total: graded.length, href: `${dir}/`, dir };
+}
+
+const levelWord = (c) => `<span class="level ${LEVELS[c.level]}">${LEVELS[c.level]}</span>`;
+
+// The coverage page: exact and parked counts, then each group's row (its graded cells, how many covered) and its cells,
+// each with its level word and exact / scenes, linking to the cell's page. A cell's page lists its scenes, each linking
+// to its file (the matrix's scenePath with the scene's name in place of %s). A cell with no scenes here that another
+// board scores says "elsewhere" in place of its counts, and its page names that board and lists those scenes.
+function coveragePages(data, cat, catCrumb, cov, page) {
+	const m = cat.coverage;
+	const graded = m.cells.filter((c) => c.level !== 'parked');
+	const parked = m.cells.length - graded.length;
+	const why = Array.isArray(m.summary.parkedFor) && m.summary.parkedFor.length ? ` (${m.summary.parkedFor.map(esc).join(', ')})` : '';
+	const rule = `<p class="rule">Exact ${count(graded.filter((c) => c.exact > 0).length)}${parked ? ` · parked ${count(parked)}${why}` : ''}</p>`;
+	const cellSlugs = slugs(m.cells.map((c) => c.cell));
+	const cells = m.cells.map((c, k) => ({ c, dir: cellSlugs[k], match: c.exact, total: c.scenes.length }));
+	const groups = [...new Set(m.cells.map((c) => c.group))].map((group) => {
+		const own = cells.filter((x) => x.c.group === group);
+		const counted = own.filter((x) => x.c.level !== 'parked');
+		return { group, own, match: counted.filter((x) => x.c.level === 'covered').length, total: counted.length };
+	});
+	// (the counts column fits "elsewhere" when a cell says it)
+	const fit = countWidth([cov, ...cells, ...groups]);
+	const width = cells.some((x) => !x.total && x.c.elsewhere) && Number(/(\d+)ch/.exec(fit)?.[1] ?? 0) < 9 ? ' style="--count:9ch"' : fit;
+	const cellRow = ({ c, dir, match, total }) => {
+		const counts = total || !c.elsewhere ? tally(match, total) : 'elsewhere';
+		const inner = `<span class="name">${name(c.cell)}</span>${levelWord(c)}<span class="count">${counts}</span>`;
+		return total || c.elsewhere ? `<a class="row" href="${esc(dir)}/">${inner}</a>` : `<div class="row">${inner}</div>`;
+	};
+	const sections = groups.map((g) => `<section>${row({ label: esc(g.group), match: g.match, total: g.total, tag: 'h2' })}<ul class="cells">${g.own.map((x) => `<li>${cellRow(x)}</li>`).join('')}</ul></section>`).join('');
+	const head = '<div class="row cells-head"><span class="name">Cell</span><span>Level</span><span class="count">Exact / scenes</span></div>';
+	const dir = `${cat.id}/${cov.dir}/`;
+	page(dir, [catCrumb, cov], `${rule}<div class="matrix"${width}>${head}${sections}</div>`, width);
+	const file = (scene) => (typeof m.scenePath === 'string' ? m.scenePath.replace('%s', scene) : null);
+	const sceneList = (scenes) => `<ul class="names">${scenes.map((scene) => {
+		const path = file(scene);
+		const href = path ? `https://github.com/${data.repo}/blob/${data.commit}/${path.split('/').map(encodeURIComponent).join('/')}` : null;
+		return `<li>${href ? `<a href="${esc(href)}">${name(scene)}</a>` : name(scene)}</li>`;
+	}).join('')}</ul>`;
+	for (const x of cells.filter((x) => x.total || x.c.elsewhere)) {
+		const here = x.total ? sceneList(x.c.scenes.map((i) => m.scenes[i])) : '';
+		const away = x.c.elsewhere ? `<p class="rule">Scored on the ${x.c.elsewhere.boards.map(esc).join(', ')} board${x.c.elsewhere.boards.length > 1 ? 's' : ''}, not on this page yet</p>${sceneList(x.c.elsewhere.scenes)}` : '';
+		page(`${dir}${x.dir}/`, [catCrumb, cov, { label: x.c.cell, match: x.match, total: x.total }], `<p class="rule">${levelWord(x.c)}</p>${here}${away}`);
+	}
+}
+
 // Every page of the site: [{ dir, html }], dir '' for the engine's page, then '<category>/', '<category>/<group>/' and
-// '<category>/<group>/<case>/' for each case that has results.
+// '<category>/<group>/<case>/' for each case that has results, and for a category with a coverage matrix
+// '<category>/coverage/' and '<category>/coverage/<cell>/' for each cell with scenes.
 export function renderSite(data, results = null) {
 	const engine = ENGINES.find((e) => e.key === data.engine);
 	const pages = [];
@@ -292,9 +368,12 @@ export function renderSite(data, results = null) {
 		const groupSlugs = slugs(cat.groups.map((g) => g.name));
 		const groupKids = cat.groups.map((g, i) => ({ g, label: esc(g.name), href: `${groupSlugs[i]}/`, match: g.match, total: g.total }));
 		const catCrumb = { label: cat.name, ...totals(cat) };
+		// (a coverage matrix is its own page beside the groups', its folder unique among theirs)
+		const cov = cat.coverage ? coverageCrumb(cat, slugs([...cat.groups.map((g) => g.name), 'Coverage']).at(-1)) : null;
 		// (the category's own row and its groups' share one N / M width, so all their bars line up)
-		const width = countWidth([catCrumb, ...groupKids]);
-		page(`${cat.id}/`, [catCrumb], `<p class="rule">${esc(cat.match)} ${esc(cat.roblox)}.</p>${list(groupKids, 'rows', width)}`, width);
+		const width = countWidth([catCrumb, ...groupKids, ...(cov ? [cov] : [])]);
+		page(`${cat.id}/`, [catCrumb], `<p class="rule">${esc(cat.match)} ${esc(cat.roblox)}.</p>${list(groupKids, 'rows', width)}${cov ? list([cov], 'rows coverage', width) : ''}`, width);
+		if (cov) coveragePages(data, cat, catCrumb, cov, page);
 
 		for (const [i, { g }] of groupKids.entries()) {
 			const groupDir = `${cat.id}/${groupSlugs[i]}/`;

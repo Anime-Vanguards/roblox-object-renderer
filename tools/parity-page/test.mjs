@@ -117,6 +117,85 @@ test('a category\'s page: breadcrumb, its own row, its match rule and its groups
 	assert.match(html, /<a href="..\/..\/roblox-ui-renderer\/">rur<\/a>/);
 });
 
+// A category with a coverage matrix: three graded cells (one covered, one thin, one with no scenes) and a parked one
+const covered = () => {
+	const data = sample();
+	data.categories[0].groups.push({ name: 'Coverage', total: 1, match: 1, failing: [] });
+	data.categories[0].coverage = {
+		summary: { scenes: 4, cells: 4, graded: 3, zero: 1, thin: 1, covered: 1, parked: 1, withExact: 1, parkedFor: ['Terrain'] },
+		scenePath: 'tools/physics/scenarios/%s.luau',
+		scenes: ['drop/ball', 'drop/cube', 'fuzz/seed 1', 'ropes/swing'],
+		cells: [
+			{ group: 'Constraints', cell: 'RopeConstraint', level: 'covered', legacy: false, scenes: [0, 1, 3], targeted: 3, exact: 1, matched: 2 },
+			{ group: 'Constraints', cell: 'Plane', level: '0', legacy: false, scenes: [], targeted: 0, exact: 0, matched: 0 },
+			{ group: 'Shapes', cell: 'Ball <x>', level: 'thin', legacy: false, scenes: [0, 2], targeted: 1, exact: 0, matched: 0 },
+			{ group: 'Shapes', cell: 'Terrain', level: 'parked', legacy: false, scenes: [], targeted: 0, exact: 0, matched: 0 },
+		],
+	};
+	return data;
+};
+
+test('a category with a coverage matrix links its page: groups, cells with their level word and exact / scenes, each cell\'s scenes', () => {
+	const data = covered();
+	assert.deepEqual(validate(data), []);
+	const pages = renderSite(data);
+	// (its folder stays unique beside a group of the same name)
+	const cat = pageAt(pages, 'script-api/');
+	assert.match(cat, /<ul class="rows coverage" style="--count:7ch"><li><a class="row" href="coverage-2\/"><span class="name">Coverage<\/span><span class="bar critical"[^>]*><span style="width:33\.33%"><\/span><\/span><span class="share">33\.3%<\/span><span class="count">1 \/ 3<\/span>/);
+	const html = pageAt(pages, 'script-api/coverage-2/');
+	assert.match(html, /<li><a href="..\/">Script API &lt;b&gt;<\/a><\/li><li aria-current="page">Coverage<\/li>/);
+	assert.match(html, /<p class="rule">Exact 1 · parked 1 \(Terrain\)<\/p>/);
+	assert.match(html, /<section><div class="row"><h2 class="name">Constraints<\/h2><span class="bar serious"[^>]*>.*?<span class="count">1 \/ 2<\/span><\/div>/);
+	assert.match(html, /<a class="row" href="ropeconstraint\/"><span class="name">RopeConstraint<\/span><span class="level covered">covered<\/span><span class="count">1 \/ 3<\/span><\/a>/);
+	assert.match(html, /<div class="row"><span class="name">Plane<\/span><span class="level none">none<\/span><span class="count">0 \/ 0<\/span><\/div>/);
+	assert.match(html, /<span class="name">Ball &lt;x&gt;<\/span><span class="level thin">thin<\/span>/);
+	assert.match(html, /<span class="name">Terrain<\/span><span class="level parked">parked<\/span>/);
+	// (a cell's page: its level, then its scenes, each linking to its file at this commit)
+	const cell = pageAt(pages, 'script-api/coverage-2/ball-x/');
+	assert.match(cell, /<h1 class="name">Ball &lt;x&gt;<\/h1>/);
+	assert.match(cell, /<p class="rule"><span class="level thin">thin<\/span><\/p><ul class="names"><li><a href="https:\/\/github\.com\/owner\/roblox-engine-emulator\/blob\/0123456789abcdef0123456789abcdef01234567\/tools\/physics\/scenarios\/drop\/ball\.luau">drop\/<wbr>ball<\/a><\/li><li><a href="[^"]*fuzz\/seed%201\.luau">/);
+	// (no page for a cell without scenes)
+	assert.ok(!pages.some((p) => p.dir === 'script-api/coverage-2/plane/'));
+});
+
+test('a cell another board scores says elsewhere in place of its counts, and its page names that board', () => {
+	const data = covered();
+	data.categories[0].coverage.cells[1].elsewhere = { boards: ['streaming 256'], scenes: ['edge/stream <far>'] };
+	assert.deepEqual(validate(data), []);
+	const pages = renderSite(data);
+	const html = pageAt(pages, 'script-api/coverage-2/');
+	// (the counts column is wide enough for the word)
+	assert.match(html, /<div class="matrix" style="--count:9ch">/);
+	assert.match(html, /<a class="row" href="plane\/"><span class="name">Plane<\/span><span class="level none">none<\/span><span class="count">elsewhere<\/span><\/a>/);
+	const cell = pageAt(pages, 'script-api/coverage-2/plane/');
+	assert.match(cell, /<p class="rule"><span class="level none">none<\/span><\/p><p class="rule">Scored on the streaming 256 board, not on this page yet<\/p><ul class="names"><li><a href="[^"]*\/tools\/physics\/scenarios\/edge\/stream%20%3Cfar%3E\.luau">edge\/<wbr>stream &lt;far&gt;<\/a><\/li><\/ul>/);
+	// (the other cells render as before)
+	assert.match(html, /<a class="row" href="ropeconstraint\/"><span class="name">RopeConstraint<\/span><span class="level covered">covered<\/span><span class="count">1 \/ 3<\/span><\/a>/);
+});
+
+test('a category without a coverage matrix renders as it did before coverage existed', async () => {
+	const { createHash } = await import('node:crypto');
+	// (the pages this file's samples gave before coverage was added: ror and rur, which never set coverage, keep them)
+	const pages = [renderSite(sample()), renderSite(rich(), results())];
+	assert.equal(createHash('sha256').update(JSON.stringify(pages)).digest('hex'), '5b948104aa595281b39ed5547da01698d99264529c03c4f335bfe4fb38175a70');
+});
+
+test('validate rejects a coverage matrix whose cells or summary do not add up', () => {
+	const cases = [
+		[(c) => { c.cells[0].scenes.push(9); }, /cell RopeConstraint lists a scene it does not have/],
+		[(c) => { c.cells[0].level = 'some'; }, /unknown level some/],
+		[(c) => { c.cells[0].exact = 4; }, /bad counts 4 \/ 3/],
+		[(c) => { c.summary.covered = 2; }, /the summary does not count its cells/],
+		[(c) => { c.cells = []; }, /not a matrix/],
+		[(c) => { c.cells[1].elsewhere = { boards: [], scenes: ['a'] }; }, /cell Plane names no board or scene elsewhere/],
+	];
+	for (const [edit, problem] of cases) {
+		const data = covered();
+		edit(data.categories[0].coverage);
+		assert.match(validate(data).join('\n'), problem);
+	}
+});
+
 test('a bar is green only when every case matches, then amber, orange and red by share', () => {
 	assert.equal(standing(10, 10), 'good');
 	assert.equal(standing(9999, 10000), 'warning');

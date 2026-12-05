@@ -111,6 +111,21 @@ summary.row:hover { background: var(--panel); }
 /* (a link to a case lands on its row: a cause on another case's results page) */
 .cases li:target > .row, .names li:target { background: var(--track); }
 
+/* A coverage matrix: each group's row, then its cells (name, level word, exact / scenes). A level is a word beside a
+   square in its standing's color: covered green, thin amber, none red, parked the track. */
+.coverage { margin-top: 24px; }
+.matrix { margin: 0 -12px; }
+.matrix section { margin-top: 24px; }
+.matrix h2.name { font-weight: 700; }
+.cells { font-size: 14px; }
+.cells .row, .row.cells-head { grid-template-columns: minmax(12ch, 1fr) 8rem var(--count, 9ch); gap: 12px; padding: 4px 12px; }
+.row.cells-head { font-size: 14px; font-weight: 700; }
+.row.cells-head .count { justify-self: end; }
+.level::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 8px; background: var(--track); }
+.level.covered::before { background: var(--good); }
+.level.thin::before { background: #fbc531; }
+.level.none::before { background: #c42b2b; }
+
 /* A case's results: one square per result, in order. */
 .results { display: flex; flex-wrap: wrap; gap: 2px; margin: 24px 0 16px; }
 .results > * { display: block; width: 12px; height: 12px; border-radius: 2px; background: var(--good); }
@@ -142,6 +157,7 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; }
 	.row .note { grid-column: 2 / -1; }
 	.cases .row { grid-template-columns: minmax(12ch, 1fr) 3rem 5ch var(--count, 9ch); gap: 8px; }
 	.cases .row .bar { grid-column: auto; grid-row: auto; }
+	.cells .row, .row.cells-head { grid-template-columns: minmax(0, 1fr) auto var(--count, 9ch); }
 	.pairs, .pairs tbody, .pairs tr, .pairs td { display: block; width: auto; margin: 0; }
 	.pairs thead { display: none; }
 	.pairs tr { margin-bottom: 8px; }
