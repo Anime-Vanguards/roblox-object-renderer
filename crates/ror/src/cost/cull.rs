@@ -10,6 +10,7 @@
 //! nearest point.
 
 use glam::{Affine3A, Mat4, Vec3, Vec4};
+use rayon::prelude::*;
 
 use crate::render::camera::Camera;
 
@@ -82,6 +83,104 @@ fn span_bits(first: i32, last: i32) -> u64 {
 /// A world box as [`Culler::visible`] tests it: its nearest depth and its screen rectangle's first and last pixels.
 type Tested = (f32, (i64, i64), (i64, i64));
 
+/// A screen triangle's corner: pixel x and y, and depth
+type Corner = (f32, f32, f32);
+
+/// The rows of a band [`Culler::occlude_all`] fills on a thread of its own, and the fewest screen triangles it fills in
+/// bands (fewer are filled on the calling thread, in one band of every row)
+const BAND_ROWS: usize = 8;
+const BANDED_TRIANGLES: usize = 16;
+
+/// A screen triangle set up for filling ([`Culler::fill`]): its corners (pixel x and y, and depth), twice its signed
+/// area, its pixels' first and last columns and rows, its corners' 1/depth, and the depth no further than which a pixel
+/// keeps what it holds without being computed
+struct Fill {
+	corners: [(f32, f32, f32); 3],
+	area: f32,
+	columns: (i32, i32),
+	rows: (i32, i32),
+	inverse: [f32; 3],
+	below: f32,
+}
+
+impl Fill {
+	/// None for a triangle of no area or one off the buffer (`width` by `height` pixels)
+	fn new(a: (f32, f32, f32), b: (f32, f32, f32), c: (f32, f32, f32), width: u32, height: u32, skips_nearer: bool) -> Option<Self> {
+		let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+		if area.abs() < 1e-9 {
+			return None;
+		}
+		let min_x = a.0.min(b.0).min(c.0).floor().max(0.0) as i32;
+		let max_x = a.0.max(b.0).max(c.0).ceil().min(width as f32 - 1.0) as i32;
+		let min_y = a.1.min(b.1).min(c.1).floor().max(0.0) as i32;
+		let max_y = a.1.max(b.1).max(c.1).ceil().min(height as f32 - 1.0) as i32;
+		if min_x > max_x || min_y > max_y {
+			return None;
+		}
+		let inverse = [1.0 / a.2.max(1e-6), 1.0 / b.2.max(1e-6), 1.0 / c.2.max(1e-6)];
+		// What a pixel within EDGE of the triangle gets is at least its nearest corner's depth over 1 + 2 EDGE (the weights
+		// sum to 1, none below -EDGE), less rounding: a pixel holding a depth no further than `below` keeps it, and is not
+		// computed. Not when a corner is so much nearer than another that weights within EDGE could take the sum
+		// through 0 (a depth below 0 is written over anything).
+		let (low, high) = (inverse[0].min(inverse[1]).min(inverse[2]), inverse[0].max(inverse[1]).max(inverse[2]));
+		let below = if skips_nearer && high * 4.0 * EDGE <= low { (1.0 / high) * (1.0 - 1e-4) } else { f32::NEG_INFINITY };
+		Some(Self { corners: [a, b, c], area, columns: (min_x, max_x), rows: (min_y, max_y), inverse, below })
+	}
+
+	/// Fills its pixels in rows `from` to `to` (both in, within its own) as `writer` (keeping the nearest depth,
+	/// perspective-correct: 1/depth interpolated), of a band of rows from `first` on of a buffer `width` pixels wide
+	/// (`depths` and `owners` the band's), only those `reads` marks if given ([`Culler::reads`], `words` a row): the pixels
+	/// passed over as no nearer than it can write ([`Fill::below`])
+	#[allow(clippy::too_many_arguments)]
+	fn write_rows(&self, (from, to): (i32, i32), first: i32, width: u32, writer: u16, reads: Option<&[u64]>, words: usize, depths: &mut [f32], owners: &mut [u16]) -> usize {
+		let [a, b, c] = self.corners;
+		let (area, inverse, below) = (self.area, self.inverse, self.below);
+		let (min_x, max_x) = self.columns;
+		let mut passed_over = 0;
+		for y in from..=to {
+			let py = y as f32 + 0.5;
+			let mut write = |x: i32| {
+				let index = ((y - first) as u32 * width + x as u32) as usize;
+				if depths[index] <= below {
+					passed_over += 1;
+					return;
+				}
+				let px = x as f32 + 0.5;
+				let w0 = ((b.0 - px) * (c.1 - py) - (b.1 - py) * (c.0 - px)) / area;
+				let w1 = ((c.0 - px) * (a.1 - py) - (c.1 - py) * (a.0 - px)) / area;
+				let w2 = 1.0 - w0 - w1;
+				// a pixel centre on an edge two triangles share belongs to both: by exact signs a rounding
+				// either way left it to neither, a crack the wall's diagonal let a box behind it show through
+				// (a 4:3 view's centre column and row run through pixel centres)
+				if w0 < -EDGE || w1 < -EDGE || w2 < -EDGE {
+					return;
+				}
+				let depth = 1.0 / (w0 * inverse[0] + w1 * inverse[1] + w2 * inverse[2]);
+				if depth < depths[index] {
+					depths[index] = depth;
+					owners[index] = writer;
+				}
+			};
+			match reads {
+				// (each pixel of the row's span some test reads, left to right)
+				Some(reads) => {
+					let row = &reads[y as usize * words..(y as usize + 1) * words];
+					for word in min_x as usize / 64..=max_x as usize / 64 {
+						let base = (word * 64) as i32;
+						let mut bits = row[word] & span_bits(min_x - base, max_x - base);
+						while bits != 0 {
+							write(base + bits.trailing_zeros() as i32);
+							bits &= bits - 1;
+						}
+					}
+				}
+				None => (min_x..=max_x).for_each(write),
+			}
+		}
+		passed_over
+	}
+}
+
 impl Culler {
 	pub fn new(camera: &Camera, aspect: f32) -> Self {
 		let view = camera.world.inverse();
@@ -146,9 +245,58 @@ impl Culler {
 	/// away: Roblox's occluders are one-sided (a map's ceiling mesh under the camera hid only
 	/// what its upward faces cover; notes/cost.md "Occlusion").
 	pub fn occlude(&mut self, triangle: [Vec3; 3]) {
+		let (screen, count) = self.screen(triangle);
+		for [a, b, c] in screen.into_iter().take(count) {
+			self.fill(a, b, c);
+		}
+	}
+
+	/// [`Culler::occlude_as`] of each of `occluders` in turn (its triangles and owner), the buffer filled in bands of
+	/// [`BAND_ROWS`] rows at once on rayon's threads: a pixel is written by the triangles covering it in the same order
+	/// with the same numbers, a band's its own, so the buffer is the same.
+	pub fn occlude_all<'t>(&mut self, occluders: impl IntoIterator<Item = (&'t [[Vec3; 3]], u16)>) {
+		let mut fills = Vec::new();
+		for (triangles, owner) in occluders {
+			for triangle in triangles {
+				let (screen, count) = self.screen(*triangle);
+				fills.extend(screen.into_iter().take(count).filter_map(|[a, b, c]| Fill::new(a, b, c, self.width, self.height, self.skips_nearer)).map(|fill| (fill, owner)));
+			}
+		}
+		if fills.is_empty() {
+			return;
+		}
+		// (the tiles' furthest depths are of the buffer before these triangles)
+		self.tiles = std::sync::OnceLock::new();
+		let (width, words, reads) = (self.width, self.words(), self.reads.as_deref());
+		let band = |(index, (depths, owners)): (usize, (&mut [f32], &mut [u16])), rows: usize| {
+			let first = (index * rows) as i32;
+			let last = first + (depths.len() / width as usize) as i32 - 1;
+			fills
+				.iter()
+				.filter(|(fill, _)| fill.rows.0 <= last && fill.rows.1 >= first)
+				.map(|(fill, owner)| fill.write_rows((fill.rows.0.max(first), fill.rows.1.min(last)), first, width, *owner, reads, words, depths, owners))
+				.sum::<usize>()
+		};
+		let rows = if fills.len() < BANDED_TRIANGLES { self.height as usize } else { BAND_ROWS };
+		let pixels = width as usize * rows;
+		let passed_over: usize = if rows >= self.height as usize {
+			band((0, (&mut self.depth[..], &mut self.owner[..])), rows)
+		} else {
+			self.depth.par_chunks_mut(pixels).zip(self.owner.par_chunks_mut(pixels)).enumerate().map(|band_at| band(band_at, rows)).sum()
+		};
+		#[cfg(test)]
+		self.passed_over.set(self.passed_over.get() + passed_over);
+		#[cfg(not(test))]
+		let _ = passed_over;
+	}
+
+	/// The screen triangles of an occluder triangle (world space), pixel x and y and depth at each corner, and how many
+	/// there are: none when it faces away or lies before the near plane, two when the near plane cuts a corner off
+	fn screen(&self, triangle: [Vec3; 3]) -> ([[Corner; 3]; 2], usize) {
+		let mut screen = [[(0.0, 0.0, 0.0); 3]; 2];
 		let points = triangle.map(|point| self.view.transform_point3(point));
 		if (points[1] - points[0]).cross(points[2] - points[0]).dot(points[0]) >= 0.0 {
-			return;
+			return (screen, 0);
 		}
 		// clip against the near plane (view space looks down -Z)
 		let near = -self.near;
@@ -169,87 +317,33 @@ impl Culler {
 			}
 		}
 		if corners < 3 {
-			return;
+			return (screen, 0);
 		}
 		let mut projected = [(0.0, 0.0, 0.0); 4];
 		for (index, point) in polygon[..corners].iter().enumerate() {
 			projected[index] = self.project(*point);
 		}
 		for index in 1..corners - 1 {
-			self.fill(projected[0], projected[index], projected[index + 1]);
+			screen[index - 1] = [projected[0], projected[index], projected[index + 1]];
 		}
+		(screen, corners - 2)
 	}
 
 	/// Fills a screen triangle, keeping the nearest depth (perspective-correct: 1/depth interpolated).
 	fn fill(&mut self, a: (f32, f32, f32), b: (f32, f32, f32), c: (f32, f32, f32)) {
-		let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-		if area.abs() < 1e-9 {
+		let Some(fill) = Fill::new(a, b, c, self.width, self.height, self.skips_nearer) else {
 			return;
-		}
-		let min_x = a.0.min(b.0).min(c.0).floor().max(0.0) as i32;
-		let max_x = a.0.max(b.0).max(c.0).ceil().min(self.width as f32 - 1.0) as i32;
-		let min_y = a.1.min(b.1).min(c.1).floor().max(0.0) as i32;
-		let max_y = a.1.max(b.1).max(c.1).ceil().min(self.height as f32 - 1.0) as i32;
-		if min_x > max_x || min_y > max_y {
-			return;
-		}
-		let inverse = [1.0 / a.2.max(1e-6), 1.0 / b.2.max(1e-6), 1.0 / c.2.max(1e-6)];
+		};
 		// (the tiles' furthest depths are of the buffer before this triangle)
 		if self.tiles.get().is_some() {
 			self.tiles = std::sync::OnceLock::new();
 		}
-		// What a pixel within EDGE of the triangle gets is at least its nearest corner's depth over 1 + 2 EDGE (the weights
-		// sum to 1, none below -EDGE), less rounding: a pixel holding a depth no further than `below` keeps it, and is not
-		// computed. Not when a corner is so much nearer than another that weights within EDGE could take the sum
-		// through 0 (a depth below 0 is written over anything).
-		let (low, high) = (inverse[0].min(inverse[1]).min(inverse[2]), inverse[0].max(inverse[1]).max(inverse[2]));
-		let below = if self.skips_nearer && high * 4.0 * EDGE <= low { (1.0 / high) * (1.0 - 1e-4) } else { f32::NEG_INFINITY };
 		let words = self.words();
-		let (width, writer) = (self.width, self.writer);
-		let (depths, owners) = (&mut self.depth, &mut self.owner);
+		let passed_over = fill.write_rows(fill.rows, 0, self.width, self.writer, self.reads.as_deref(), words, &mut self.depth, &mut self.owner);
 		#[cfg(test)]
-		let passed_over = &self.passed_over;
-		for y in min_y..=max_y {
-			let py = y as f32 + 0.5;
-			let mut write = |x: i32| {
-				let index = (y as u32 * width + x as u32) as usize;
-				if depths[index] <= below {
-					#[cfg(test)]
-					passed_over.set(passed_over.get() + 1);
-					return;
-				}
-				let px = x as f32 + 0.5;
-				let w0 = ((b.0 - px) * (c.1 - py) - (b.1 - py) * (c.0 - px)) / area;
-				let w1 = ((c.0 - px) * (a.1 - py) - (c.1 - py) * (a.0 - px)) / area;
-				let w2 = 1.0 - w0 - w1;
-				// a pixel centre on an edge two triangles share belongs to both: by exact signs a rounding
-				// either way left it to neither, a crack the wall's diagonal let a box behind it show through
-				// (a 4:3 view's centre column and row run through pixel centres)
-				if w0 < -EDGE || w1 < -EDGE || w2 < -EDGE {
-					return;
-				}
-				let depth = 1.0 / (w0 * inverse[0] + w1 * inverse[1] + w2 * inverse[2]);
-				if depth < depths[index] {
-					depths[index] = depth;
-					owners[index] = writer;
-				}
-			};
-			match &self.reads {
-				// (each pixel of the row's span some test reads, left to right)
-				Some(reads) => {
-					let row = &reads[y as usize * words..(y as usize + 1) * words];
-					for word in min_x as usize / 64..=max_x as usize / 64 {
-						let base = (word * 64) as i32;
-						let mut bits = row[word] & span_bits(min_x - base, max_x - base);
-						while bits != 0 {
-							write(base + bits.trailing_zeros() as i32);
-							bits &= bits - 1;
-						}
-					}
-				}
-				None => (min_x..=max_x).for_each(write),
-			}
-		}
+		self.passed_over.set(self.passed_over.get() + passed_over);
+		#[cfg(not(test))]
+		let _ = passed_over;
 	}
 
 	/// The words of a row of [`Culler::reads`]
@@ -586,6 +680,60 @@ mod tests {
 			views += 1;
 		}
 		assert!(views == 120 && written > 100_000 && passed > 100_000, "{views} views, {written} pixels written, {passed} passed over");
+	}
+
+	#[test]
+	fn occluders_filled_in_bands_make_the_buffer_they_make_one_by_one() {
+		let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+		let mut random = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			(seed >> 40) as f32 / (1u64 << 24) as f32
+		};
+		let (mut written, mut passed, mut banded) = (0usize, 0usize, 0);
+		for view in 0..120 {
+			let eye = Vec3::new(random() * 60.0 - 30.0, random() * 20.0 + 1.0, random() * 60.0 - 30.0);
+			let world = Affine3A::look_at_rh(eye, Vec3::new(random() * 4.0 - 2.0, random() * 2.0, random() * 4.0 - 2.0), Vec3::Y).inverse();
+			let camera = Camera { eye, world, fov: 30.0 + random() * 70.0, near: 0.1 };
+			let aspect = [16.0 / 9.0, 4.0 / 3.0, 21.0 / 9.0, 1.0][view % 4];
+			let (mut bands, mut one_by_one) = (Culler::new(&camera, aspect), Culler::new(&camera, aspect));
+			if view % 2 == 1 {
+				// (half the views read a few boxes' pixels alone)
+				let boxes: Vec<(Vec3, Vec3)> = (0..1 + (random() * 8.0) as usize).map(|_| {
+					let centre = Vec3::new(random() * 40.0 - 20.0, random() * 8.0, random() * 40.0 - 20.0);
+					let half = Vec3::splat(random() * 3.0 + 0.1);
+					(centre - half, centre + half)
+				}).collect();
+				bands.tests_only(boxes.iter().copied());
+				one_by_one.tests_only(boxes.iter().copied());
+			}
+			// (a few views of a few blocks: filled on the calling thread)
+			let blocks = if view % 10 == 0 { 1 } else { 60 };
+			let occluders: Vec<([[Vec3; 3]; 12], u16)> = (0..blocks as u16).map(|rank| {
+				// blocks, thin walls, and corners near the eye (depths far apart within a triangle)
+				let place = Vec3::new(random() * 50.0 - 25.0, random() * 10.0, random() * 50.0 - 25.0);
+				let place = if rank % 7 == 0 { eye + (place - eye).normalize_or_zero() * (random() * 2.0 + 0.02) } else { place };
+				let rotation = glam::Quat::from_euler(glam::EulerRot::XYZ, random() * 6.3, random() * 6.3, random() * 6.3);
+				let size = Vec3::new(random() * 15.0 + 0.05, random() * 15.0 + 0.05, if rank % 3 == 0 { 0.05 } else { random() * 15.0 + 0.05 });
+				(block_triangles(&Affine3A::from_rotation_translation(rotation, place), size), rank % 5)
+			}).collect();
+			// (the tiles read before the occluders, made again after)
+			let probe = (Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 2.0, 1.0));
+			assert_eq!(bands.visible(probe), one_by_one.visible(probe));
+			for (triangles, owner) in &occluders {
+				one_by_one.occlude_as(triangles, *owner);
+			}
+			bands.occlude_all(occluders.iter().map(|(triangles, owner)| (&triangles[..], *owner)));
+			let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+			assert!(same(&bands.depth, &one_by_one.depth) && bands.owner == one_by_one.owner, "view {view} from {eye:?}");
+			assert_eq!(bands.passed_over.get(), one_by_one.passed_over.get(), "view {view}");
+			assert_eq!(bands.furthest(), one_by_one.furthest(), "view {view}");
+			assert_eq!(bands.visible(probe), one_by_one.visible(probe), "view {view}");
+			(written, passed) = (written + bands.depth.iter().filter(|depth| depth.is_finite()).count(), passed + bands.passed_over.get());
+			banded += usize::from(blocks > 1);
+		}
+		assert!(banded > 100 && written > 100_000 && passed > 10_000, "{banded} views in bands, {written} pixels written, {passed} passed over");
 	}
 
 	fn camera() -> Camera {

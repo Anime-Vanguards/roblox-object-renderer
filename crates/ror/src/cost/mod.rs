@@ -1129,14 +1129,16 @@ pub(crate) fn occluding_for(occluders: &[&(Occluder, (Vec3, Vec3))], camera: &Ca
 	}
 	let shapes: HashMap<*const Occluder, (Vec3, Vec3)> = occluders.iter().map(|pair| (std::ptr::from_ref(&pair.0), pair.1)).collect();
 	let ranked: Vec<&Occluder> = ranked_occluders(occluders.iter().map(|pair| &pair.0), &culler, camera, |_, _, _| {}).into_iter().take(occluder_budget()).map(|(_, occluder)| occluder).collect();
-	let mut rasterized = 0;
-	for (rank, occluder) in ranked.into_iter().enumerate() {
-		if culler.may_hide(shapes[&std::ptr::from_ref(occluder)], &tests) {
-			culler.occlude_as(&occluder.triangles, rank.min(u16::MAX as usize - 1) as u16);
-			rasterized += 1;
-		}
-	}
-	(culler, rasterized)
+	// (in bands of the buffer's rows at once: Culler::occlude_all)
+	let rasterized: Vec<(&[[Vec3; 3]], u16)> = ranked
+		.into_iter()
+		.enumerate()
+		.filter(|(_, occluder)| culler.may_hide(shapes[&std::ptr::from_ref(*occluder)], &tests))
+		.map(|(rank, occluder)| (&occluder.triangles[..], rank.min(u16::MAX as usize - 1) as u16))
+		.collect();
+	let count = rasterized.len();
+	culler.occlude_all(rasterized);
+	(culler, count)
 }
 
 /// The box an occluder's triangles lie in (an empty one when it has none: min above max).
