@@ -52,6 +52,12 @@ pub struct Culler {
 	owner: Vec<u16>,
 	/// The occluder [`Culler::occlude`] writes as.
 	writer: u16,
+	/// A pixel already nearer than anything a triangle can write there is passed over ([`Culler::fill`]; off in a test
+	/// comparing the buffers without it)
+	skips_nearer: bool,
+	/// The pixels passed over so (a test's count that it happens)
+	#[cfg(test)]
+	passed_over: std::cell::Cell<usize>,
 	/// The pixels some box to be tested reads, a bit each, row by row in [`Culler::words`] words a row (x 0 the lowest bit
 	/// of a row's first word) ([`Culler::tests_only`]; None: every pixel): [`Culler::occlude`] writes no other.
 	reads: Option<Vec<u64>>,
@@ -94,6 +100,9 @@ impl Culler {
 			depth: vec![f32::INFINITY; (width * height) as usize],
 			owner: vec![u16::MAX; (width * height) as usize],
 			writer: u16::MAX,
+			skips_nearer: true,
+			#[cfg(test)]
+			passed_over: Default::default(),
 			reads: None,
 			tiles: std::sync::OnceLock::new(),
 			planes,
@@ -189,12 +198,26 @@ impl Culler {
 		if self.tiles.get().is_some() {
 			self.tiles = std::sync::OnceLock::new();
 		}
+		// What a pixel within EDGE of the triangle gets is at least its nearest corner's depth over 1 + 2 EDGE (the weights
+		// sum to 1, none below -EDGE), less rounding: a pixel holding a depth no further than `below` keeps it, and is not
+		// computed. Not when a corner is so much nearer than another that weights within EDGE could take the sum
+		// through 0 (a depth below 0 is written over anything).
+		let (low, high) = (inverse[0].min(inverse[1]).min(inverse[2]), inverse[0].max(inverse[1]).max(inverse[2]));
+		let below = if self.skips_nearer && high * 4.0 * EDGE <= low { (1.0 / high) * (1.0 - 1e-4) } else { f32::NEG_INFINITY };
 		let words = self.words();
 		let (width, writer) = (self.width, self.writer);
 		let (depths, owners) = (&mut self.depth, &mut self.owner);
+		#[cfg(test)]
+		let passed_over = &self.passed_over;
 		for y in min_y..=max_y {
 			let py = y as f32 + 0.5;
 			let mut write = |x: i32| {
+				let index = (y as u32 * width + x as u32) as usize;
+				if depths[index] <= below {
+					#[cfg(test)]
+					passed_over.set(passed_over.get() + 1);
+					return;
+				}
 				let px = x as f32 + 0.5;
 				let w0 = ((b.0 - px) * (c.1 - py) - (b.1 - py) * (c.0 - px)) / area;
 				let w1 = ((c.0 - px) * (a.1 - py) - (c.1 - py) * (a.0 - px)) / area;
@@ -206,7 +229,6 @@ impl Culler {
 					return;
 				}
 				let depth = 1.0 / (w0 * inverse[0] + w1 * inverse[1] + w2 * inverse[2]);
-				let index = (y as u32 * width + x as u32) as usize;
 				if depth < depths[index] {
 					depths[index] = depth;
 					owners[index] = writer;
@@ -519,6 +541,52 @@ pub fn block_triangles(cframe: &Affine3A, size: Vec3) -> [[Vec3; 3]; 12] {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_pixel_nearer_than_a_triangle_can_write_is_passed_over_with_the_same_buffer() {
+		let mut seed = 0x2545_f491_4f6c_dd1du64;
+		let mut random = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			(seed >> 40) as f32 / (1u64 << 24) as f32
+		};
+		let (mut views, mut written, mut passed) = (0, 0usize, 0usize);
+		for view in 0..120 {
+			let eye = Vec3::new(random() * 60.0 - 30.0, random() * 20.0 + 1.0, random() * 60.0 - 30.0);
+			let world = Affine3A::look_at_rh(eye, Vec3::new(0.0, 1.0, 0.0), Vec3::Y).inverse();
+			let camera = Camera { eye, world, fov: 30.0 + random() * 70.0, near: 0.1 };
+			let (mut skipping, mut plain) = (Culler::new(&camera, 16.0 / 9.0), Culler::new(&camera, 16.0 / 9.0));
+			plain.skips_nearer = false;
+			if view % 2 == 1 {
+				// (half the views read a few boxes' pixels alone)
+				let boxes: Vec<(Vec3, Vec3)> = (0..1 + (random() * 8.0) as usize).map(|_| {
+					let centre = Vec3::new(random() * 40.0 - 20.0, random() * 8.0, random() * 40.0 - 20.0);
+					let half = Vec3::splat(random() * 3.0 + 0.1);
+					(centre - half, centre + half)
+				}).collect();
+				skipping.tests_only(boxes.iter().copied());
+				plain.tests_only(boxes.iter().copied());
+			}
+			for rank in 0..60u16 {
+				// blocks, thin walls, and corners near the eye (depths far apart within a triangle)
+				let place = Vec3::new(random() * 50.0 - 25.0, random() * 10.0, random() * 50.0 - 25.0);
+				let near_eye = rank % 7 == 0;
+				let place = if near_eye { eye + (place - eye).normalize_or_zero() * (random() * 2.0 + 0.02) } else { place };
+				let rotation = glam::Quat::from_euler(glam::EulerRot::XYZ, random() * 6.3, random() * 6.3, random() * 6.3);
+				let size = Vec3::new(random() * 15.0 + 0.05, random() * 15.0 + 0.05, if rank % 3 == 0 { 0.05 } else { random() * 15.0 + 0.05 });
+				let triangles = block_triangles(&Affine3A::from_rotation_translation(rotation, place), size);
+				skipping.occlude_as(&triangles, rank);
+				plain.occlude_as(&triangles, rank);
+			}
+			let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+			assert!(same(&skipping.depth, &plain.depth) && skipping.owner == plain.owner, "view {view} from {eye:?}");
+			(written, passed) = (written + plain.depth.iter().filter(|depth| depth.is_finite()).count(), passed + skipping.passed_over.get());
+			assert_eq!(plain.passed_over.get(), 0);
+			views += 1;
+		}
+		assert!(views == 120 && written > 100_000 && passed > 100_000, "{views} views, {written} pixels written, {passed} passed over");
+	}
 
 	fn camera() -> Camera {
 		// at the origin looking down -Z
