@@ -247,16 +247,16 @@ impl Culler {
 		counts.into_iter().max_by_key(|(owner, count)| (*count, u16::MAX - *owner)).map(|(owner, _)| owner)
 	}
 
-	/// Whether a world box shows past the occluders: some pixel of its screen rectangle has nothing
-	/// in front of the box's nearest point. A box reaching the near plane always shows.
-	pub fn visible(&self, (min, max): (Vec3, Vec3)) -> bool {
+	/// The pixels [`Culler::visible`] reads for a world box: its screen rectangle (first and last, both in),
+	/// with the box's nearest depth; None for a box reaching the near plane, which shows without reading any.
+	fn tested(&self, (min, max): (Vec3, Vec3)) -> Option<(f32, (i64, i64), (i64, i64))> {
 		let mut nearest = f32::INFINITY;
 		let (mut low_x, mut low_y, mut high_x, mut high_y) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
 		for corner in 0..8 {
 			let point = Vec3::new(if corner & 1 == 0 { min.x } else { max.x }, if corner & 2 == 0 { min.y } else { max.y }, if corner & 4 == 0 { min.z } else { max.z });
 			let view_point = self.view.transform_point3(point);
 			if -view_point.z <= self.near {
-				return true;
+				return None;
 			}
 			let (x, y, depth) = self.project(view_point);
 			nearest = nearest.min(depth);
@@ -271,6 +271,49 @@ impl Culler {
 		let y1 = (high_y.ceil() as i64 - 1).clamp(0, self.height as i64 - 1);
 		// boxes thinner than a pixel still cover the one they fall in
 		let (x1, y1) = (x1.max(x0), y1.max(y0));
+		Some((nearest, (x0, y0), (x1, y1)))
+	}
+
+	/// The pixels [`Culler::visible`] reads of a world box (first and last x, then y, all in): None when it reads none.
+	pub fn tested_pixels(&self, bounds: (Vec3, Vec3)) -> Option<(i64, i64, i64, i64)> {
+		self.tested(bounds).map(|(_, (x0, y0), (x1, y1))| (x0, y0, x1, y1))
+	}
+
+	/// Whether triangles within a world box may write a pixel of `region` (first and last x, then y, all in;
+	/// [`Culler::occlude`]): the box's rectangle on screen, a pixel wider on each side, crosses it. A box reaching the
+	/// near plane, or one that does not project to a rectangle, may write anywhere; an empty one nowhere.
+	pub fn may_write(&self, (min, max): (Vec3, Vec3), (x0, y0, x1, y1): (i64, i64, i64, i64)) -> bool {
+		if min.cmpgt(max).any() {
+			return false;
+		}
+		let (mut low_x, mut low_y, mut high_x, mut high_y) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+		for corner in 0..8 {
+			let point = Vec3::new(if corner & 1 == 0 { min.x } else { max.x }, if corner & 2 == 0 { min.y } else { max.y }, if corner & 4 == 0 { min.z } else { max.z });
+			let view_point = self.view.transform_point3(point);
+			if -view_point.z <= self.near {
+				return true;
+			}
+			let (x, y, _) = self.project(view_point);
+			low_x = low_x.min(x);
+			low_y = low_y.min(y);
+			high_x = high_x.max(x);
+			high_y = high_y.max(y);
+		}
+		if ![low_x, low_y, high_x, high_y].iter().all(|value| value.is_finite()) {
+			return true;
+		}
+		// (a pixel is written when its centre lies in a triangle: within its rectangle's whole pixels)
+		let (left, right) = (low_x.floor() as i64 - 1, high_x.ceil() as i64 + 1);
+		let (top, bottom) = (low_y.floor() as i64 - 1, high_y.ceil() as i64 + 1);
+		left <= x1 && right >= x0 && top <= y1 && bottom >= y0
+	}
+
+	/// Whether a world box shows past the occluders: some pixel of its screen rectangle has nothing
+	/// in front of the box's nearest point. A box reaching the near plane always shows.
+	pub fn visible(&self, bounds: (Vec3, Vec3)) -> bool {
+		let Some((nearest, (x0, y0), (x1, y1))) = self.tested(bounds) else {
+			return true;
+		};
 		// an occluder at the box's own nearest depth (its front face) does not hide it
 		let limit = nearest * (1.0 - 1e-4) - 1e-3;
 		if (x1 - x0 + 1) * (y1 - y0 + 1) < TILED_PIXELS {

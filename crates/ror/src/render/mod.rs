@@ -45,7 +45,14 @@ pub struct ClipKept {
 	kept_shadows: bool,
 	/// Its last view's camera, to say whether it moved (ROR_PROFILE's note)
 	last_camera: Mutex<Option<[u32; 14]>>,
+	/// What a client's occlusion culling rasterizes of its parts, kept while they are (hidden_effects)
+	occluders: KeptOccluders,
 }
+
+/// Each part's occluder ([`crate::cost::part_occluder`], with the box its triangles lie in; None: it occludes nothing)
+/// by the part's place in memory, kept with the part so that place is its own while it is kept.
+type KeptOccluders = Mutex<HashMap<usize, (Arc<Part>, Option<KeptOccluder>)>>;
+type KeptOccluder = Arc<(crate::cost::Occluder, (Vec3, Vec3))>;
 
 #[derive(Default)]
 struct ClipStandIns(Mutex<HashMap<(String, resources::TextureUse), Arc<resources::GpuTexture>>>);
@@ -65,6 +72,7 @@ impl ClipKept {
 			whole_maps: false,
 			kept_shadows: false,
 			last_camera: Mutex::new(None),
+			occluders: Default::default(),
 		}
 	}
 
@@ -2128,7 +2136,12 @@ fn particles_box(particles: &[particles::Particle]) -> Option<(Vec3, Vec3)> {
 /// Of `effects` (an emitter's or a beam's index and its box), those whose box lies wholly behind what a
 /// Roblox client's occlusion culling rasterizes from `camera` (cost::occluding, of the scene's parts that
 /// stand in the view nearer than the farthest effect; `meshes` loads their meshes).
-fn hidden_effects(scene: &Scene, effects: &[(usize, (Vec3, Vec3))], camera: &Camera, aspect: f32, meshes: impl FnOnce(&[Arc<Part>]) -> crate::cost::meshes::Meshes, spans: &profile::Spans) -> Vec<usize> {
+///
+/// Only the occluders that may write the pixels the effects' boxes are tested by are rasterized
+/// ([`crate::cost::occluding_within`]: what the test reads is as with every one), and a clip keeps its parts' occluders
+/// (`kept`) while the parts are: an occluder is its part's and its mesh's alone, and a part kept is unchanged (a
+/// changed part is another). Not kept: one whose mesh is not had (it may be later) or is a local file (which may change).
+fn hidden_effects(scene: &Scene, effects: &[(usize, (Vec3, Vec3))], camera: &Camera, aspect: f32, meshes: impl FnOnce(&[Arc<Part>]) -> crate::cost::meshes::Meshes, kept: Option<&KeptOccluders>, spans: &profile::Spans) -> Vec<usize> {
 	if effects.is_empty() {
 		return Vec::new();
 	}
@@ -2138,6 +2151,10 @@ fn hidden_effects(scene: &Scene, effects: &[(usize, (Vec3, Vec3))], camera: &Cam
 	};
 	let farthest = effects.iter().map(|(_, bounds)| depths(*bounds).1).fold(f32::NEG_INFINITY, f32::max);
 	let view = crate::cost::cull::Culler::new(camera, aspect);
+	// the pixels the effects are tested by (none of an effect reaching the near plane: it shows)
+	let Some(region) = effects.iter().filter_map(|(_, bounds)| view.tested_pixels(*bounds)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))) else {
+		return Vec::new();
+	};
 	let near: Vec<&Arc<Part>> = scene
 		.parts
 		.iter()
@@ -2162,16 +2179,48 @@ fn hidden_effects(scene: &Scene, effects: &[(usize, (Vec3, Vec3))], camera: &Cam
 	if near.is_empty() {
 		return Vec::new();
 	}
-	let meshes = meshes(&near.iter().filter(|part| matches!(part.geometry, Geometry::MeshPart { .. })).map(|part| Arc::clone(part)).collect::<Vec<_>>());
+	let mut kept = kept.map(|kept| kept.lock());
+	let key = |part: &Arc<Part>| Arc::as_ptr(part) as usize;
+	// each near part's occluder: kept, or made below
+	let mut found: Vec<Option<KeptOccluder>> = vec![None; near.len()];
+	let mut make = Vec::new();
+	for (index, part) in near.iter().enumerate() {
+		match kept.as_ref().and_then(|kept| kept.get(&key(part))) {
+			Some((_, occluder)) => found[index] = occluder.clone(),
+			None => make.push(index),
+		}
+	}
+	let made = make.len();
+	let meshes = meshes(&make.iter().map(|&index| near[index]).filter(|part| matches!(part.geometry, Geometry::MeshPart { .. })).map(Arc::clone).collect::<Vec<_>>());
 	spans.mark("hidden meshes");
-	let occluders: Vec<crate::cost::Occluder> = near.iter().filter_map(|part| crate::cost::part_occluder(part, &meshes)).collect();
+	for index in make {
+		let part = near[index];
+		let occluder = crate::cost::part_occluder(part, &meshes).map(|occluder| {
+			let shape = crate::cost::triangles_box(&occluder);
+			Arc::new((occluder, shape))
+		});
+		let settled = match &part.geometry {
+			Geometry::MeshPart { mesh, .. } => meshes.of(&part.geometry).is_some() && local_snapshot_for(mesh).is_none(),
+			_ => true,
+		};
+		if settled && let Some(kept) = kept.as_mut() {
+			kept.insert(key(part), (Arc::clone(part), occluder.clone()));
+		}
+		found[index] = occluder;
+	}
+	// (the parts gone from the scene: the clip held them alone)
+	if let Some(kept) = kept.as_mut() {
+		kept.retain(|_, (part, _)| Arc::strong_count(part) > 1);
+	}
+	drop(kept);
+	let occluders: Vec<&(crate::cost::Occluder, (Vec3, Vec3))> = found.iter().flatten().map(|occluder| occluder.as_ref()).collect();
 	spans.mark("hidden occluders");
 	if occluders.is_empty() {
 		return Vec::new();
 	}
-	let culler = crate::cost::occluding(&occluders, camera, aspect);
+	let culler = crate::cost::occluding_within(&occluders, camera, aspect, region);
 	spans.mark("hidden raster");
-	spans.note_more(|| format!(", {} parts near, {} occluders, {} effects tested", near.len(), occluders.len(), effects.len()));
+	spans.note_more(|| format!(", {} parts near, {} occluders ({made} made), {} effects tested", near.len(), occluders.len(), effects.len()));
 	effects.iter().filter(|(_, bounds)| !culler.visible(*bounds)).map(|(index, _)| *index).collect()
 }
 
@@ -7036,7 +7085,7 @@ impl Renderer {
 				// Tag each entry by position so emitters and beams share ONE part scan, ONE mesh-stat
 				// lookup and ONE CPU occlusion rasterisation instead of running twice per frame.
 				let tagged: Vec<(usize, (Vec3, Vec3))> = combined.iter().enumerate().map(|(pos, &(_, bounds))| (pos, bounds)).collect();
-				let hidden = hidden_effects(scene, &tagged, &camera, aspect, |parts| self.load_cost_meshes(parts), &spans);
+				let hidden = hidden_effects(scene, &tagged, &camera, aspect, |parts| self.load_cost_meshes(parts), clip.map(|clip| &clip.occluders), &spans);
 				let mut hidden_emitters = Vec::new();
 				let mut hidden_beams = Vec::new();
 				for pos in hidden {
