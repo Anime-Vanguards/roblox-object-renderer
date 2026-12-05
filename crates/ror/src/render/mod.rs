@@ -6946,6 +6946,9 @@ impl Renderer {
 			let image = ViewImage { width, height, rgba: Vec::new(), texture: None, opaque_share: None, camera, ids: None, layers: None, lod: None };
 			return Ok(PendingView::new(self, image, submission, None, None, None, None).with_layers(Some(layers)));
 		}
+		// the shadow maps, the frame's first commands, in a command buffer of their own: it is finished beside the rest of
+		// the frame's (wgpu checks and records each pass's commands at its finish) and submitted with them, before them
+		let mut shadow_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view shadows") });
 		let frustum = culling::Frustum::new(camera.view_projection(width as f32 / height as f32));
 		let visible_draws: Vec<&DrawItem> = prepared.draws.iter().filter(|draw| draw.in_frustum(&frustum)).collect();
 		// a live view's frame keeps its shadow maps where their casters held (kept_shadows; other renders of a scene kept
@@ -6995,7 +6998,7 @@ impl Renderer {
 		let lights_buffer = (!lights.is_empty()).then(|| lease.buffer("lights", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&lights)));
 		spans.mark("lights");
 		let shadow_start = Instant::now();
-		let shadow_maps = (!shadow_lights.is_empty()).then(|| self.render_light_shadow_maps(prepared, &shadow_lights, shadow_size, groups, lease, &profile, &mut encoder, &mut publish, kept_frame.as_ref()));
+		let shadow_maps = (!shadow_lights.is_empty()).then(|| self.render_light_shadow_maps(prepared, &shadow_lights, shadow_size, groups, lease, &profile, &mut shadow_encoder, &mut publish, kept_frame.as_ref()));
 		stats.light_shadow_ms += shadow_start.elapsed().as_secs_f64() * 1000.0;
 		spans.mark("light shadows");
 		let shadow_matrices_buffer = (!shadow_matrices.is_empty()).then(|| {
@@ -7043,8 +7046,9 @@ impl Renderer {
 		// "Graphics quality levels")
 		let sun_cascades = view_sun_cascades(&camera, width as f32 / height as f32, prepared, environment, &quality);
 		let shadow_start = Instant::now();
-		let sun_atlas = (!sun_cascades.is_empty()).then(|| self.render_sun_shadows(prepared, &sun_cascades, groups, lease, &profile, &mut encoder, &mut publish, kept_frame.as_ref()));
+		let sun_atlas = (!sun_cascades.is_empty()).then(|| self.render_sun_shadows(prepared, &sun_cascades, groups, lease, &profile, &mut shadow_encoder, &mut publish, kept_frame.as_ref()));
 		stats.sun_shadow_ms += shadow_start.elapsed().as_secs_f64() * 1000.0;
+		let shadowed = shadow_maps.is_some() || sun_atlas.is_some();
 		spans.mark("sun shadows");
 		spans.note(|| {
 			let mut note = format!("{} of {} draws, {} triangles in view, {} lights, {} shadowed at {} texels, {} cascades", visible_draws.len(), prepared.draws.len(), visible_draws.iter().map(|draw| (draw.indices.len() / 3) as u64).sum::<u64>(), lights.len(), shadow_lights.len(), shadow_size, sun_cascades.len());
@@ -8361,9 +8365,21 @@ impl Renderer {
 		});
 		spans.mark("output");
 		let profile_readback = profile.resolve(device, &mut encoder);
-		let commands = encoder.finish();
+		let (shadow_commands, commands) = if shadowed {
+			let ((shadow_commands, shadows_took), commands) = rayon::join(
+				|| {
+					let started = Instant::now();
+					(shadow_encoder.finish(), started.elapsed())
+				},
+				|| encoder.finish(),
+			);
+			spans.note_more(|| format!(", shadows finished in {:.2} ms beside", shadows_took.as_secs_f64() * 1000.0));
+			(shadow_commands, commands)
+		} else {
+			(shadow_encoder.finish(), encoder.finish())
+		};
 		spans.mark("finish");
-		let submission = self.gpu.submit([commands]);
+		let submission = self.gpu.submit([shadow_commands, commands]);
 		if let Some(frame) = kept_frame {
 			frame.commit();
 		}
