@@ -1010,7 +1010,7 @@ fn in_environment(document: &Document, referent: Ref) -> bool {
 /// The name tags' occluders a step adds ([`guis::occluders`]): its own part's, or a GUI's parts'.
 fn step_occluders(document: &Document, referent: Ref, instance: &Instance, out: &mut Vec<Occluder>) {
 	let gui = props::class_is_a(instance.class.as_str(), "LayerCollector");
-	if !gui && !(props::is_a(instance, "BasePart") && instance.class != "Terrain") {
+	if !(gui || (props::is_a(instance, "BasePart") && instance.class != "Terrain")) {
 		return;
 	}
 	// the Humanoid's model it belongs to: the nearest above it, up to its root

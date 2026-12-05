@@ -165,9 +165,10 @@ impl Fill {
 				// (each pixel of the row's span some test reads, left to right)
 				Some(reads) => {
 					let row = &reads[y as usize * words..(y as usize + 1) * words];
-					for word in min_x as usize / 64..=max_x as usize / 64 {
+					let (first, last) = (min_x as usize / 64, max_x as usize / 64);
+					for (word, read) in (first..=last).zip(&row[first..=last]) {
 						let base = (word * 64) as i32;
-						let mut bits = row[word] & span_bits(min_x - base, max_x - base);
+						let mut bits = read & span_bits(min_x - base, max_x - base);
 						while bits != 0 {
 							write(base + bits.trailing_zeros() as i32);
 							bits &= bits - 1;
@@ -454,9 +455,10 @@ impl Culler {
 			let (x0, y0, x1, y1) = test.pixels;
 			for y in y0 as usize..=y1 as usize {
 				let row = &mut reads[y * words..(y + 1) * words];
-				for word in x0 as usize / 64..=x1 as usize / 64 {
+				let (first, last) = (x0 as usize / 64, x1 as usize / 64);
+				for (word, read) in (first..=last).zip(&mut row[first..=last]) {
 					let base = (word * 64) as i32;
-					row[word] |= span_bits(x0 as i32 - base, x1 as i32 - base);
+					*read |= span_bits(x0 as i32 - base, x1 as i32 - base);
 				}
 			}
 		}
