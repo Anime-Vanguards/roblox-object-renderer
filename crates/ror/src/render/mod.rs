@@ -2341,6 +2341,18 @@ impl Prepared {
 	}
 }
 
+/// The thread a kept frame's GUIs are found on beside its preparation ([`Renderer::submit_views_guis_ahead`]) when an
+/// in-process rur draws them in memory ([`rur::drawn_in_memory`]): one thread kept for every frame (its parallel work
+/// stays on it: what such a frame's GUIs do in parallel is trivial). None otherwise, and when it cannot start: a thread
+/// started for each frame then, as under `ROR_WORLD_GUI_DISK=1`.
+fn guis_ahead_pool() -> Option<&'static rayon::ThreadPool> {
+	static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+	if !rur::drawn_in_memory() {
+		return None;
+	}
+	POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(1).thread_name(|_| "ror-guis-ahead".into()).build().ok()).as_ref()
+}
+
 /// A thread pool for parallel work inside cache loaders (see [`Renderer::environment`]).
 pub(crate) fn inner_pool() -> &'static rayon::ThreadPool {
 	INNER_POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(crate::worker_threads()).thread_name(|index| format!("ror-inner-{index}")).build().expect("inner thread pool"))
@@ -3383,6 +3395,21 @@ impl Renderer {
 	/// [`Renderer::submit_views`] of a kept frame, its GUIs planned and resolved on a thread of their own while its scene is
 	/// prepared ([`AheadGuis`]): the same plans and the same call for the same draws as finish_views makes them.
 	fn submit_views_guis_ahead(&self, scene: &Scene, views: &[ViewRequest], kept: &ClipKept) -> Result<(Vec<PendingView<'_>>, RenderStats)> {
+		// (an in-process rur's frames, drawn one after another in memory: on the thread kept for them, not one started for
+		// each frame)
+		if let Some(pool) = guis_ahead_pool() {
+			return pool.in_place_scope(|scope| {
+				let (send, found) = std::sync::mpsc::sync_channel(1);
+				scope.spawn(move |_| {
+					let _ = send.send(self.guis_ahead(scene, views));
+				});
+				let ahead = self.prepare_views(scene, views, None, None, Some(kept));
+				let waiting = Instant::now();
+				// (none when its job panicked: the scope's end raises the panic)
+				let Ok(guis) = found.recv() else { anyhow::bail!("the GUIs ahead ended without their textures") };
+				self.finish_guis_ahead(ahead, scene, views, kept, Some(guis), waiting.elapsed())
+			});
+		}
 		std::thread::scope(|scope| {
 			let found = std::thread::Builder::new().name("ror-guis-ahead".into()).spawn_scoped(scope, || self.guis_ahead(scene, views));
 			let ahead = self.prepare_views(scene, views, None, None, Some(kept));
@@ -3392,14 +3419,19 @@ impl Renderer {
 				// (no thread: finish_views finds them)
 				Err(_) => None,
 			};
-			let waited = waiting.elapsed();
-			if let Some(guis) = guis.as_ref().filter(|_| std::env::var_os("ROR_PROFILE").is_some()) {
-				eprintln!("profile: GUIs ahead {:.2} ms on their thread, {:.2} ms waited for", guis.took.as_secs_f64() * 1000.0, waited.as_secs_f64() * 1000.0);
-			}
-			let (pending, mut stats) = self.finish_views_with(ahead?, scene, views, None, None, Some((kept, true)), &mut || {}, guis)?;
-			stats.gui_ms += waited.as_secs_f64() * 1000.0;
-			Ok((pending, stats))
+			self.finish_guis_ahead(ahead, scene, views, kept, guis, waiting.elapsed())
 		})
+	}
+
+	/// The end of [`Renderer::submit_views_guis_ahead`]: the frame prepared (`ahead`) finished with the GUIs found beside
+	/// it, `waited` for after its preparation.
+	fn finish_guis_ahead(&self, ahead: Result<FrameAhead<'_>>, scene: &Scene, views: &[ViewRequest], kept: &ClipKept, guis: Option<AheadGuis>, waited: std::time::Duration) -> Result<(Vec<PendingView<'_>>, RenderStats)> {
+		if let Some(guis) = guis.as_ref().filter(|_| std::env::var_os("ROR_PROFILE").is_some()) {
+			eprintln!("profile: GUIs ahead {:.2} ms on their thread, {:.2} ms waited for", guis.took.as_secs_f64() * 1000.0, waited.as_secs_f64() * 1000.0);
+		}
+		let (pending, mut stats) = self.finish_views_with(ahead?, scene, views, None, None, Some((kept, true)), &mut || {}, guis)?;
+		stats.gui_ms += waited.as_secs_f64() * 1000.0;
+		Ok((pending, stats))
 	}
 
 	/// The GUIs [`Renderer::finish_views`] plans and resolves first, for views placed without the scene's bounds
