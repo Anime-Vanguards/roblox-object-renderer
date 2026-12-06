@@ -1475,6 +1475,20 @@ fn content(document: &Document, referent: Ref, allow_solid_fill: bool, allow_sca
 	Ok(GuiContent { bytes, base_hash, dom: gui_dom, local_files, solid, scale_invariant })
 }
 
+/// A world GUI in the form a kept scene holds it, for comparing a kept scene with one read anew: a SurfaceGui or
+/// BillboardGui with no ViewportFrame is kept by its pruned DOM's hash, without serialised bytes ([`content`]'s
+/// `direct_dom_only`), where a scene read anew serialises it. A GUI drawn as a solid fill has no DOM to hash and is
+/// compared by its fill alone.
+pub(crate) fn kept_world_form(gui: &mut Gui) {
+	if !gui.viewports.is_empty() || !matches!(gui.kind, GuiKind::Surface(_) | GuiKind::Billboard(_)) {
+		return;
+	}
+	let base = gui.dom.as_ref().map_or(0, |dom| hash_gui_dom_and_local_files(&dom.dom, dom.root).0);
+	gui.base_content_hash = base;
+	gui.content_hash = if gui.dom.is_some() { stamp_gui_hash(base, &gui.local_files).0 } else { 0 };
+	gui.content = Arc::new(Vec::new());
+}
+
 /// Copies a GUI subtree directly without ViewportFrame worlds and with ViewportFrames rewritten to
 /// plain Frames (omitting [`VIEWPORT_ONLY`] properties), matching [`subtree`] + [`encode`] without
 /// cloning and immediately destroying potentially large 3D worlds on every frame.

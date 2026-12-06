@@ -582,6 +582,7 @@ fn compared(scene: &Scene) -> String {
 	// (a name tag tests its occluders as a set: guis.rs NameTag)
 	let mut guis = scene.guis.clone();
 	for gui in &mut guis {
+		super::guis::kept_world_form(gui);
 		if let super::guis::GuiKind::NameTag(tag) = &mut gui.kind {
 			let mut occluders: Vec<String> = tag.occluders.iter().map(|occluder| format!("{occluder:?}")).collect();
 			occluders.sort();
