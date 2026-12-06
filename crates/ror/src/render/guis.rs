@@ -1663,10 +1663,13 @@ impl Renderer {
 		let folder = images_folder(&revision);
 		let guis_dir = crate::output::state_dir().join("guis");
 		let directory = guis_dir.join(&folder);
+		// (an in-process rur's GUIs drawn in memory stay on the GPU: none of them is ever on disk; Roblox's own GUI's and
+		// those with local files still go through it)
+		let in_memory = rur::drawn_in_memory();
 		let from_disk: Vec<Option<GuiImage>> = missing
 			.par_iter()
-			.map(|(_, key, _, _, _)| {
-				if revision == UNBUILT {
+			.map(|(_, key, gui, _, snaps)| {
+				if revision == UNBUILT || (in_memory && snaps.is_empty() && !matches!(gui.kind, GuiKind::Chrome(_))) {
 					return None;
 				}
 				let file = directory.join(key.file_name());
@@ -1865,26 +1868,31 @@ impl Renderer {
 				draw_chrome(job, *timing);
 			}
 		};
-		std::thread::scope(|scope| {
-			let mut workers = RUR_WORKERS;
-			if !missing.is_empty() {
-				workers -= 1;
-				scope.spawn(|| {
-					let jobs = planned.get_or_init(plan).0.len();
-					for _ in 1..RUR_WORKERS.min(jobs) {
-						scope.spawn(draw_chromes);
-					}
-					draw_chromes();
-				});
-			}
-			for _ in 0..workers.min(batches.len()) {
-				scope.spawn(|| {
-					while let Some((_, members, _)) = batches.get(take(1)) {
-						draw_atlas(members);
-					}
-				});
-			}
-		});
+		// (one atlas and none of Roblox's own GUI, as a live view's frame has: drawn on this thread)
+		if missing.is_empty() && batches.len() == 1 && !rur::world_guis_through_disk() {
+			draw_atlas(&batches[0].1);
+		} else {
+			std::thread::scope(|scope| {
+				let mut workers = RUR_WORKERS;
+				if !missing.is_empty() {
+					workers -= 1;
+					scope.spawn(|| {
+						let jobs = planned.get_or_init(plan).0.len();
+						for _ in 1..RUR_WORKERS.min(jobs) {
+							scope.spawn(draw_chromes);
+						}
+						draw_chromes();
+					});
+				}
+				for _ in 0..workers.min(batches.len()) {
+					scope.spawn(|| {
+						while let Some((_, members, _)) = batches.get(take(1)) {
+							draw_atlas(members);
+						}
+					});
+				}
+			});
+		}
 		let chromes = planned.into_inner().unwrap_or_default().0;
 		let calls = chromes.len() + batches.len();
 		// (what every call reports, such as a rur without an option, once)
@@ -1923,7 +1931,9 @@ impl Renderer {
 			}
 		}
 		let pruning = Instant::now();
-		prune_disk_cache(&guis_dir.join(images_folder(&rur::revision(&rur))));
+		if !in_memory {
+			prune_disk_cache(&guis_dir.join(images_folder(&rur::revision(&rur))));
+		}
 		if profile {
 			eprintln!("profile: GUI prune {:.1} ms", pruning.elapsed().as_secs_f64() * 1000.0);
 			eprintln!("profile: {drawn} GUI images from rur in {calls} calls {:.1} ms", rur_start.elapsed().as_secs_f64() * 1000.0);

@@ -179,6 +179,27 @@ pub trait InProcess: Send + Sync {
 	fn render_texture(&self, _argv: &[String], _out: &Path, _offline: bool) -> Option<Result<(serde_json::Value, wgpu::Texture)>> {
 		None
 	}
+	/// [`InProcess::render_texture`] of an atlas model held in memory, with nothing on disk: `model` the rbxm bytes a
+	/// `--model` file would hold, `args` the engine arguments but `--repo` and `--model` (`--roots`, the view, the time,
+	/// the background). The same result and texture as `render_texture` of the model written to a file; None when it
+	/// cannot (the model then goes through a file).
+	fn render_model_texture(&self, _model: &[u8], _args: &[String], _offline: bool) -> Option<Result<(serde_json::Value, wgpu::Texture)>> {
+		None
+	}
+}
+
+/// Whether an in-process rur is given its atlases through files (`ROR_WORLD_GUI_DISK=1`: the model written into a work
+/// directory and named on its command line, as before [`InProcess::render_model_texture`]) rather than in memory.
+pub(crate) fn world_guis_through_disk() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ON.get_or_init(|| std::env::var("ROR_WORLD_GUI_DISK").is_ok_and(|value| value == "1"))
+}
+
+/// Whether an in-process rur draws this process's GUIs in memory and leaves them on the GPU
+/// ([`InProcess::render_model_texture`]): none of them is then read from or kept in the disk cache. Not under
+/// `ROR_WORLD_GUI_DISK=1` or `ROR_LIVE_GUI_GPU=0`.
+pub(crate) fn drawn_in_memory() -> bool {
+	IN_PROCESS.get().is_some() && gui_textures_on_gpu() && !world_guis_through_disk()
 }
 
 /// Whether an in-process rur's GUIs stay on the GPU ([`InProcess::render_texture`]): unless `ROR_LIVE_GUI_GPU=0`, which
@@ -732,9 +753,90 @@ fn atlas_model(requests: &[Request], cells: &[(u32, u32)], (width, height): (u32
 	Ok(model)
 }
 
+/// The empty project an atlas is drawn in (no story roots, no Studio snapshots), the same directory every time: rur keeps a
+/// preloaded VM per startup configuration. Made once per state directory.
+fn empty_project() -> Result<PathBuf> {
+	static MADE: Mutex<Option<PathBuf>> = Mutex::new(None);
+	let empty = plain(&crate::output::state_dir().join("guis").join("project"));
+	let mut made = MADE.lock();
+	if made.as_ref() != Some(&empty) || !empty.is_dir() {
+		std::fs::create_dir_all(&empty)?;
+		*made = Some(empty.clone());
+	}
+	Ok(empty)
+}
+
+/// [`render_atlas`]'s model handed to an in-process rur in memory ([`InProcess::render_model_texture`]): no work
+/// directory, no file written, read or removed. None when there is no such rur, when a request reads local files (they are
+/// staged into the work directory) or when the rur cannot (the file path then).
+fn render_atlas_in_memory(requests: &[Request], cells: &[(u32, u32)], (width, height): (u32, u32), (scale, glyph_scale): (f32, Option<f32>), offline: bool) -> Option<Result<(serde_json::Value, Arc<wgpu::Texture>, Duration)>> {
+	if world_guis_through_disk() || !gui_textures_on_gpu() || requests.iter().any(|request| !request.local_snaps.is_empty()) {
+		return None;
+	}
+	let drawer = IN_PROCESS.get()?;
+	let started = Instant::now();
+	let (logical_width, logical_height) = (width as f64 / scale as f64, height as f64 / scale as f64);
+	let model = match atlas_model(requests, cells, (width, height), scale, &HashMap::new()) {
+		Ok(model) => model,
+		Err(error) => return Some(Err(error)),
+	};
+	let empty = match empty_project() {
+		Ok(empty) => empty,
+		Err(error) => return Some(Err(error)),
+	};
+	// (the arguments the file's call has, but --repo and --model: the same view, time and background)
+	let atlas = Atlas { model: Path::new(""), viewport: format!("{logical_width}x{logical_height}"), scale: format!("{scale}"), glyph_scale: glyph_scale.map(|glyph_scale| format!("{glyph_scale}")), empty: &empty, out: Path::new(""), offline, play: None };
+	let mut args = vec!["--roots".to_string(), empty.to_string_lossy().into_owned()];
+	args.extend(atlas.draw_args());
+	let built = started.elapsed();
+	let drawn = drawer.render_model_texture(&model, &args, offline)?;
+	Some(drawn.and_then(|(result, texture)| {
+		let size = (result["width"].as_u64(), result["height"].as_u64());
+		let summary = direct::drawn_summary(&result, started.elapsed().as_secs_f64())
+			.filter(|_| size == (Some(u64::from(texture.width())), Some(u64::from(texture.height()))))
+			.with_context(|| format!("{} drew no transparent image of the expected size", drawer.name()))?;
+		Ok((summary, Arc::new(texture), built))
+	}))
+}
+
+/// An atlas an in-process rur left on the GPU cut into its GUIs' images: each its cell of the atlas ([`AtlasCell`]).
+fn atlas_cells(texture: Arc<wgpu::Texture>, sizes: &[(u32, u32)], cells: &[(u32, u32)], stable: &[bool], (width, height): (u32, u32), mut report: Report, started: Instant) -> Result<(Vec<Image>, Report)> {
+	if (texture.width(), texture.height()) != (width, height) {
+		bail!("rur drew the GUI atlas at {}x{}, expected {width}x{height}", texture.width(), texture.height());
+	}
+	let images = sizes
+		.iter()
+		.zip(cells)
+		.zip(stable)
+		.map(|((&(w, h), &(cell_x, cell_y)), &stable)| Image { width: w, height: h, rgba: Vec::new(), texture: Some(AtlasCell { atlas: texture.clone(), at: [cell_x, cell_y] }), stable })
+		.collect();
+	report.milliseconds = started.elapsed().as_secs_f64() * 1000.0;
+	Ok((images, report))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &[(u32, u32)], (width, height): (u32, u32), (scale, glyph_scale): (f32, Option<f32>), work: &Path, offline: bool) -> Result<(Vec<Image>, Report)> {
 	let started = Instant::now();
+	let profile = std::env::var_os("ROR_PROFILE").is_some();
+	// (an in-process rur takes the model in memory: nothing is written)
+	if let Some(drawn) = render_atlas_in_memory(requests, cells, (width, height), (scale, glyph_scale), offline) {
+		let (summary, texture, built) = drawn?;
+		if profile {
+			// (the lines the call through a file prints, the model's build and the call apart)
+			eprintln!("profile: rur atlas {width}x{height} of {} GUIs built in {:.1} ms (in memory)", requests.len(), built.as_secs_f64() * 1000.0);
+			let line = format!("profile: rur call {:.1} ms (in process, in memory, on the GPU) seconds {} phases {} steps {}", started.elapsed().saturating_sub(built).as_secs_f64() * 1000.0, summary["seconds"], summary["phases"], summary["pngSteps"]);
+			eprintln!("{line}");
+		}
+		let mut report = Report::default();
+		if glyph_scale.is_some() && summary.get("glyphScale").is_none_or(|v| v.as_f64().is_none()) {
+			report.warnings.push(format!("rur at {} {OLD_RUR_GLYPHS}", rur.display()));
+		}
+		if requests.iter().any(|request| request.world.is_some()) && !drew_world_guis(&summary, || None) {
+			report.warnings.push(format!("rur at {} {OLD_RUR_WORLD}", rur.display()));
+		}
+		report_problems(&summary, &mut report, "");
+		return atlas_cells(texture, sizes, cells, &vec![true; requests.len()], (width, height), report, started);
+	}
 	let (logical_width, logical_height) = (width as f64 / scale as f64, height as f64 / scale as f64);
 	std::fs::create_dir_all(work).with_context(|| format!("creating {}", work.display()))?;
 	let work = plain(work);
@@ -751,11 +853,7 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 	for stale in ["render.png", "scene.json", "manifest.json"] {
 		let _ = std::fs::remove_file(out.join(stale));
 	}
-	// an empty project (no story roots, no Studio snapshots), the same directory every time: rur keeps a
-	// preloaded VM per startup configuration
-	let empty = plain(&crate::output::state_dir().join("guis").join("project"));
-	std::fs::create_dir_all(&empty)?;
-	let profile = std::env::var_os("ROR_PROFILE").is_some();
+	let empty = empty_project()?;
 	if profile {
 		let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
 		eprintln!("profile: rur atlas {width}x{height} of {} GUIs built in {:.1} ms (directory {:.1}, staging {:.1}, model {:.1}, write {:.1}, clear {:.1})", requests.len(), started.elapsed().as_secs_f64() * 1000.0, ms(started, staging), ms(staging, modelling), ms(modelling, writing), ms(writing, wrote), ms(wrote, Instant::now()));
@@ -790,17 +888,7 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 	}
 	report_problems(&summary, &mut report, "");
 	if let Some(texture) = texture {
-		if (texture.width(), texture.height()) != (width, height) {
-			bail!("rur drew the GUI atlas at {}x{}, expected {width}x{height}", texture.width(), texture.height());
-		}
-		let images = sizes
-			.iter()
-			.zip(cells)
-			.zip(&stable)
-			.map(|((&(w, h), &(cell_x, cell_y)), &stable)| Image { width: w, height: h, rgba: Vec::new(), texture: Some(AtlasCell { atlas: texture.clone(), at: [cell_x, cell_y] }), stable })
-			.collect();
-		report.milliseconds = started.elapsed().as_secs_f64() * 1000.0;
-		return Ok((images, report));
+		return atlas_cells(texture, sizes, cells, &stable, (width, height), report, started);
 	}
 	// the service's pixels as they came (rur 261164e on), else its render.png
 	let (atlas_width, atlas_height, pixels) = match pixels {
@@ -1577,7 +1665,7 @@ mod direct {
 	}
 
 	/// The summary of an in-process render, as the service's: none of one not drawn over a transparent background.
-	fn drawn_summary(result: &serde_json::Value, seconds: f64) -> Option<serde_json::Value> {
+	pub(super) fn drawn_summary(result: &serde_json::Value, seconds: f64) -> Option<serde_json::Value> {
 		if result["summary"]["transparent"] != serde_json::Value::Bool(true) {
 			return None;
 		}
