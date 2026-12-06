@@ -68,6 +68,28 @@ pub const FACE_NORMAL: [Vec3; 6] = [Vec3::X, Vec3::Y, Vec3::Z, Vec3::NEG_X, Vec3
 pub const FACE_RIGHT: [Vec3; 6] = [Vec3::NEG_Z, Vec3::NEG_Z, Vec3::X, Vec3::Z, Vec3::NEG_Z, Vec3::NEG_X];
 pub const FACE_DOWN: [Vec3; 6] = [Vec3::NEG_Y, Vec3::X, Vec3::NEG_Y, Vec3::NEG_Y, Vec3::NEG_X, Vec3::NEG_Y];
 
+/// A GUI's pruned 2D DOM subtree held in memory beside [`Gui::content`]: its `WeakDom` and root GUI
+/// referent, so an in-process `rur` can assemble its atlas directly from the DOM without decoding
+/// [`Gui::content`]'s `.rbxm` bytes back. Transparent to `PartialEq` and `Debug` because [`Gui::content`]
+/// already identifies the exact same subtree bytes.
+#[derive(Clone)]
+pub struct GuiDom {
+	pub dom: Arc<WeakDom>,
+	pub root: Ref,
+}
+
+impl PartialEq for GuiDom {
+	fn eq(&self, _other: &Self) -> bool {
+		true
+	}
+}
+
+impl std::fmt::Debug for GuiDom {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("GuiDom(..)")
+	}
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gui {
 	pub path: String,
@@ -75,6 +97,9 @@ pub struct Gui {
 	/// The GUI instance and its descendants as a binary model (references outside it cleared): what
 	/// rur draws.
 	pub content: Arc<Vec<u8>>,
+	/// The pruned 2D GUI subtree (`subtree_gui_only`) kept in memory beside `content` so an
+	/// in-process `rur` can assemble its atlas directly from the DOM without decoding `.rbxm` bytes.
+	pub dom: Option<GuiDom>,
 	/// FNV-1a of `content` alone, before folding local-file stamps.
 	pub base_content_hash: u64,
 	/// FNV-1a of `content`, folded with the stamps of every local image or font file in `local_files`.
@@ -758,6 +783,7 @@ pub fn name_tag(document: &Document, referent: Ref, instance: &Instance, warning
 		path,
 		kind: GuiKind::NameTag(NameTag { head: centre, name_distance, health_distance, subject, viewer: None, health: share, model, canvases, contents, text: display.clone(), color, occluders: Arc::new(Vec::new()) }),
 		content,
+		dom: None,
 		base_content_hash,
 		content_hash: base_content_hash,
 		local_files: Vec::new(),
@@ -782,6 +808,7 @@ pub fn chrome(chrome: super::chrome::Chrome) -> Gui {
 		path: "CoreGui".into(),
 		kind: GuiKind::Chrome(chrome),
 		content: Arc::new(content),
+		dom: None,
 		base_content_hash: hash,
 		content_hash: hash,
 		local_files: Vec::new(),
@@ -1185,18 +1212,27 @@ fn analyze_gui_2d(dom: &WeakDom, root: Ref, allow_solid_fill: bool, allow_scale_
 	(None, scale_invariant)
 }
 
+struct GuiContent {
+	bytes: Vec<u8>,
+	dom: Option<GuiDom>,
+	local_files: Vec<PathBuf>,
+	solid: Option<[u8; 4]>,
+	scale_invariant: bool,
+}
+
 /// The GUI's subtree as a binary model of its own (references to instances outside it cleared) and
 /// the local files referenced inside it: what rur draws. A ViewportFrame's world is left out: rur
 /// draws a ViewportFrame's background alone (render::guis draws the world), and a world that moves
 /// would otherwise make a new image (a new rur call) every frame. Fails as rbx_binary does on a
 /// property holding a value of another type than its class gives it.
-fn content(document: &Document, referent: Ref, allow_solid_fill: bool, allow_scale_invariant: bool) -> Result<(Vec<u8>, Vec<PathBuf>, Option<[u8; 4]>, bool), rbx_binary::EncodeError> {
+fn content(document: &Document, referent: Ref, allow_solid_fill: bool, allow_scale_invariant: bool) -> Result<GuiContent, rbx_binary::EncodeError> {
 	let (dom, clone) = subtree_gui_only(document, referent);
 	let (solid, scale_invariant) = analyze_gui_2d(&dom, clone, allow_solid_fill, allow_scale_invariant);
 	let local_files = collect_local_files(&dom, clone);
 	let mut bytes = Vec::new();
 	rbx_binary::to_writer(&mut bytes, &dom, &[clone])?;
-	Ok((bytes, local_files, solid, scale_invariant))
+	let gui_dom = solid.is_none().then(|| GuiDom { dom: Arc::new(dom), root: clone });
+	Ok(GuiContent { bytes, dom: gui_dom, local_files, solid, scale_invariant })
 }
 
 /// Copies a GUI subtree directly without ViewportFrame worlds and with ViewportFrames rewritten to
@@ -1701,7 +1737,7 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &
 	// player's)
 	let viewports = viewports(document, referent, matches!(kind, GuiKind::Surface(_)), z_index_behavior == 0, warnings);
 	let allow_scale_invariant = viewports.is_empty() && clips && matches!(&kind, GuiKind::Billboard(bb) if bb.size[1] == 0.0 && bb.size[3] == 0.0);
-	let (content, local_files, solid, scale_invariant) = match content(document, referent, allow_solid_fill, allow_scale_invariant) {
+	let GuiContent { bytes: content, dom, local_files, solid, scale_invariant } = match content(document, referent, allow_solid_fill, allow_scale_invariant) {
 		Ok(result) => result,
 		Err(error) => {
 			warnings.push(format!("{path}: could not serialise the GUI (not drawn): {error}"));
@@ -1719,6 +1755,7 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &
 		content_hash,
 		local_files,
 		content: Arc::new(content),
+		dom,
 		light_influence: props::f32(instance, "LightInfluence", 0.0).clamp(0.0, 1.0),
 		brightness: props::f32(instance, "Brightness", 1.0).max(0.0),
 		always_on_top: props::bool(instance, "AlwaysOnTop", false),

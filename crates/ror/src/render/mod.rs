@@ -16,6 +16,13 @@ pub(crate) struct FrameAhead<'r> {
 	stats: RenderStats,
 }
 
+/// World GUIs planned and being resolved on the dedicated GUI-ahead thread ([`Renderer::kick_world_guis`]),
+/// so a live host can launch world-GUI rasterisation right after `Live::frame()` and hand the handle to
+/// [`Renderer::render_kept_with_guis`].
+pub struct PendingWorldGuis {
+	found: std::sync::mpsc::Receiver<AheadGuis>,
+}
+
 /// A frame's GUIs found on a thread of their own while its scene was prepared ([`Renderer::render_kept`]): each view's
 /// plan, as [`Renderer::finish_views`] would make it (a view placed without the scene's bounds), and what the call that
 /// resolves all of their draws gave there (its textures, warnings and failures; None: no draws). finish_views takes
@@ -3441,6 +3448,47 @@ impl Renderer {
 		// and the scene is drawn as it is)
 		let ahead = !Self::draws_apart(scene) && views.iter().all(|view| view.layers_alone() || matches!(view.camera, camera::CameraSpec::CFrame { .. } | camera::CameraSpec::LookAt { .. }));
 		let (pending, mut stats) = if ahead { self.submit_views_guis_ahead(scene, views, kept)? } else { self.submit_views(scene, views, None, None, None, None, Some((kept, true)))? };
+		let images = pending.into_iter().map(|view| view.finish(&mut stats)).collect::<Result<Vec<_>>>()?;
+		Ok((images, stats))
+	}
+
+	/// Starts planning and resolving `scene`'s GUIs for `views` on the dedicated GUI-ahead thread so they overlap
+	/// host work before [`Renderer::render_kept_with_guis`]. Returns `None` when the views require scene bounds or
+	/// the scene draws apart (in which case [`Renderer::render_kept_with_guis`] resolves them as [`Renderer::render_kept`] does).
+	pub fn kick_world_guis(self: &Arc<Self>, scene: &Scene, views: &[ViewRequest]) -> Option<PendingWorldGuis> {
+		let ahead = !Self::draws_apart(scene) && views.iter().all(|view| view.layers_alone() || matches!(view.camera, camera::CameraSpec::CFrame { .. } | camera::CameraSpec::LookAt { .. }));
+		if !ahead {
+			return None;
+		}
+		// Only `guis` and `play` are read by `guis_ahead` (never `parts`, `particles`, `beams`, etc.).
+		let gui_scene = Scene { guis: scene.guis.clone(), play: scene.play, ..Scene::default() };
+		let views = views.to_vec();
+		let renderer = Arc::clone(self);
+		let (send, found) = std::sync::mpsc::sync_channel(1);
+		let run = move || {
+			let _ = send.send(renderer.guis_ahead(&gui_scene, &views));
+		};
+		if let Some(pool) = guis_ahead_pool() {
+			pool.spawn(run);
+		} else {
+			std::thread::Builder::new().name("ror-guis-ahead".into()).spawn(run).ok()?;
+		}
+		Some(PendingWorldGuis { found })
+	}
+
+	/// [`Renderer::render_kept`], taking GUIs already started by [`Renderer::kick_world_guis`] when `Some`
+	/// (and falling back to [`Renderer::render_kept`] when `None`). Produces the same picture as
+	/// [`Renderer::render_kept`].
+	pub fn render_kept_with_guis(&self, scene: &Scene, views: &[ViewRequest], kept: &ClipKept, guis: Option<PendingWorldGuis>) -> Result<(Vec<ViewImage>, RenderStats)> {
+		let Some(PendingWorldGuis { found }) = guis else {
+			return self.render_kept(scene, views, kept);
+		};
+		let ahead = self.prepare_views(scene, views, None, None, Some(kept));
+		let waiting = Instant::now();
+		let Ok(guis) = found.recv() else {
+			anyhow::bail!("the GUIs ahead ended without their textures");
+		};
+		let (pending, mut stats) = self.finish_guis_ahead(ahead, scene, views, kept, Some(guis), waiting.elapsed())?;
 		let images = pending.into_iter().map(|view| view.finish(&mut stats)).collect::<Result<Vec<_>>>()?;
 		Ok((images, stats))
 	}

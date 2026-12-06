@@ -106,6 +106,21 @@ pub struct Live {
 	documents_differed: u64,
 	/// The frames whose kept resolution was made anew after the first (a take it could not be extended by)
 	remade: u64,
+	/// Whether any take since the last [`Live::frame`] changed instances, references, actions, motion, lighting, or aspect
+	dirty_since_draw: bool,
+	/// Latest timestamp of any action or motion key kept in `playback`, so advancing past a future event is never called still
+	max_event_at: f32,
+	/// Camera bit-signature and moment of the last [`Live::frame`]
+	last_drawn_camera: Option<([u32; 12], u32, Option<u32>)>,
+	last_drawn_time: f32,
+}
+
+/// Bit-exact signature of a [`CameraSpec::CFrame`] (what [`Live::camera`] always returns), for change detection.
+fn camera_bits(spec: &CameraSpec) -> Option<([u32; 12], u32, Option<u32>)> {
+	match spec {
+		CameraSpec::CFrame { components, fov, near } => Some((components.map(f32::to_bits), fov.to_bits(), near.map(f32::to_bits))),
+		_ => None,
+	}
 }
 
 /// Whether a recording's path is in its `PlayerGui` (the scene's root of the local player's ScreenGuis).
@@ -153,6 +168,10 @@ impl Live {
 			differed: 0,
 			documents_differed: 0,
 			remade: 0,
+			dirty_since_draw: true,
+			max_event_at: f32::NEG_INFINITY,
+			last_drawn_camera: None,
+			last_drawn_time: f32::NEG_INFINITY,
 		}
 	}
 
@@ -169,13 +188,15 @@ impl Live {
 	pub fn without_screen(mut self) -> Self {
 		self.screen = false;
 		self.kept = None;
+		self.dirty_since_draw = true;
 		self
 	}
 
 	/// The width over the height of the view the next frames are drawn at.
 	pub fn set_aspect(&mut self, aspect: f32) {
-		if aspect.is_finite() && aspect > 0.0 {
+		if aspect.is_finite() && aspect > 0.0 && aspect.to_bits() != self.aspect.to_bits() {
 			self.aspect = aspect;
+			self.dirty_since_draw = true;
 		}
 	}
 
@@ -202,6 +223,7 @@ impl Live {
 				self.document.graft(fragment, &parents)?;
 				self.grafted.extend(tops);
 				self.grafts += 1;
+				self.dirty_since_draw = true;
 			}
 		}
 		let screen = self.screen;
@@ -213,12 +235,21 @@ impl Live {
 				holder.properties.insert(property.as_str().into(), rbx_dom_weak::types::Variant::Ref(named));
 				self.file_refs.push((instance, rbx_dom_weak::ustr(property).as_str()));
 				self.grafts += 1;
+				self.dirty_since_draw = true;
 			}
 		}
 		let entries: Entries = if frame.playback.is_empty() { Entries::default() } else { serde_json::from_slice(frame.playback).context("a live frame's playback")? };
-		self.playback.actions.extend(entries.actions.into_iter().filter(|action| screen || !in_player_gui(&action.target)));
+		for action in entries.actions.into_iter().filter(|action| screen || !in_player_gui(&action.target)) {
+			self.dirty_since_draw = true;
+			self.max_event_at = self.max_event_at.max(action.at);
+			self.playback.actions.push(action);
+		}
 		// (a rig moving in a ScreenGui's ViewportFrame is left out with its ScreenGui)
 		for motion in entries.motion.into_iter().filter(|motion| screen || !in_player_gui(&motion.target)) {
+			self.dirty_since_draw = true;
+			for key in &motion.keys {
+				self.max_event_at = self.max_event_at.max(key.at);
+			}
 			match self.motion.get(&motion.target) {
 				Some(&index) => {
 					let kept = &mut self.playback.motion[index];
@@ -248,8 +279,46 @@ impl Live {
 			self.lit = true;
 			self.grafts += 1;
 			self.anew = true;
+			self.dirty_since_draw = true;
 		}
 		Ok(())
+	}
+
+	/// Whether drawing the latest frame would produce the exact same scene and camera as the last [`Live::frame`]:
+	/// no new instances, references, actions, motion, camera change, future event, star twinkle step, local GUI files,
+	/// or time-evolving effects (active emitters, live trails, scrolling beams). Used by live hosts (`rur` `play`) to
+	/// skip redundant 3D draws on idle frames.
+	pub fn is_still_since_draw(&self) -> bool {
+		if self.mode != Mode::Kept || self.screen || self.drawn == 0 || self.dirty_since_draw || self.anew || !self.grafted.is_empty() || !self.file_refs.is_empty() {
+			return false;
+		}
+		if !self.playback.tweens.is_empty() || self.playback.texture_streaming > 0.0 {
+			return false;
+		}
+		let Some((state, applied, walk)) = self.kept.as_ref() else {
+			return false;
+		};
+		let time = self.time();
+		if !time.is_finite() || time < self.last_drawn_time || self.max_event_at > self.last_drawn_time {
+			return false;
+		}
+		if camera_bits(&self.camera()) != self.last_drawn_camera {
+			return false;
+		}
+		let scene = walk.scene();
+		if scene.environment.twinkle_at(time) != scene.environment.twinkle_at(scene.time) {
+			return false;
+		}
+		if !state.effects_still(applied, scene, scene.time, time) {
+			return false;
+		}
+		if scene.guis.iter().any(|gui| {
+			!gui.local_files.is_empty()
+				|| gui.viewports.iter().any(|viewport| matches!(&viewport.kind, super::guis::ViewportKind::Framed(framed) if !framed.over_local_files.is_empty()))
+		}) {
+			return false;
+		}
+		true
 	}
 
 	/// The latest frame's moment, seconds after the recording's first.
@@ -280,6 +349,9 @@ impl Live {
 			}
 			Mode::Anew => {
 				let scene = self.scene_anew(None)?;
+				self.dirty_since_draw = false;
+				self.last_drawn_camera = camera_bits(&self.camera());
+				self.last_drawn_time = self.time();
 				self.resolved_anew = Some(scene);
 				return Ok(self.resolved_anew.as_ref().expect("resolved above"));
 			}
@@ -312,6 +384,9 @@ impl Live {
 				}
 			}
 		}
+		self.dirty_since_draw = false;
+		self.last_drawn_camera = camera_bits(&self.camera());
+		self.last_drawn_time = self.time();
 		Ok(self.kept.as_ref().expect("kept above").2.scene())
 	}
 
@@ -903,6 +978,45 @@ mod tests {
 		live.push(LiveFrame { scene: None, parents: &[], refs: &[], playback: &playback, camera: b"[]" }).unwrap();
 		live.scene().unwrap();
 		assert_eq!((live.differed(), live.documents_differed(), live.remade()), (0, 0, 1));
+	}
+
+	#[test]
+	fn live_is_still_since_draw_tracks_camera_actions_and_effects() {
+		let mut live = Live::new().without_screen();
+		assert!(!live.is_still_since_draw(), "not still before the first draw");
+		let cam = |x: f64, at: f64| serde_json::to_vec(&serde_json::json!([{"at": at, "cframe": [x, 5.0, 12.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], "fov": 70.0}])).unwrap();
+		let scene_bytes = model(vec![mover()]);
+		let pb0 = serde_json::to_vec(&serde_json::json!({"frames": [0.0]})).unwrap();
+		live.push(LiveFrame { scene: Some(&scene_bytes), parents: &[String::new()], refs: &[], playback: &pb0, camera: &cam(0.0, 0.0) }).unwrap();
+		assert!(!live.is_still_since_draw());
+		live.frame().unwrap();
+		assert!(live.is_still_since_draw(), "still right after drawing a static scene");
+
+		// Advancing frame with identical camera and no world deltas stays still.
+		let pb1 = serde_json::to_vec(&serde_json::json!({"frames": [at(1)]})).unwrap();
+		live.push(LiveFrame { scene: None, parents: &[], refs: &[], playback: &pb1, camera: &cam(0.0, at(1)) }).unwrap();
+		assert!(live.is_still_since_draw(), "identical camera key and empty delta stays still");
+
+		// PlayerGui-only actions are filtered out by `without_screen`, so the 3D world remains still.
+		let pb_gui = serde_json::to_vec(&serde_json::json!({"actions": [{"at": at(2), "set": {"Visible": false}, "target": "PlayerGui.Hud"}], "frames": [at(2)]})).unwrap();
+		live.push(LiveFrame { scene: None, parents: &[], refs: &[], playback: &pb_gui, camera: &cam(0.0, at(2)) }).unwrap();
+		assert!(live.is_still_since_draw(), "PlayerGui-only action does not dirty the 3D world");
+
+		// Moving the camera breaks stillness until redrawn.
+		let pb3 = serde_json::to_vec(&serde_json::json!({"frames": [at(3)]})).unwrap();
+		live.push(LiveFrame { scene: None, parents: &[], refs: &[], playback: &pb3, camera: &cam(1.0, at(3)) }).unwrap();
+		assert!(!live.is_still_since_draw(), "camera move breaks stillness");
+		live.frame().unwrap();
+		assert!(live.is_still_since_draw(), "still again after redrawing");
+
+		// Enabling a particle emitter via timeline action breaks stillness on subsequent frames even with empty takes.
+		let pb4 = serde_json::to_vec(&serde_json::json!({"actions": [{"at": at(4), "class": "ParticleEmitter", "enabled": true, "target": "Mover.Sparks"}], "frames": [at(4)]})).unwrap();
+		live.push(LiveFrame { scene: None, parents: &[], refs: &[], playback: &pb4, camera: &cam(1.0, at(4)) }).unwrap();
+		assert!(!live.is_still_since_draw());
+		live.frame().unwrap();
+		let pb5 = serde_json::to_vec(&serde_json::json!({"frames": [at(5)]})).unwrap();
+		live.push(LiveFrame { scene: None, parents: &[], refs: &[], playback: &pb5, camera: &cam(1.0, at(5)) }).unwrap();
+		assert!(!live.is_still_since_draw(), "active ParticleEmitter is never still when time advances");
 	}
 
 	#[test]

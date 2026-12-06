@@ -160,6 +160,19 @@ pub fn locate() -> Option<PathBuf> {
 	locate_diagnosed().ok().flatten()
 }
 
+/// How an in-process `rur` draws an atlas handed over directly as a [`WeakDom`] ([`InProcess::render_dom_texture`],
+/// [`InProcess::render_dom_into`]): its logical viewport in GUI pixels, device scale, optional glyph scale, empty
+/// project root, and offline mode.
+#[derive(Clone, Copy, Debug)]
+pub struct AtlasSpec<'a> {
+	pub width: f64,
+	pub height: f64,
+	pub scale: f32,
+	pub glyph_scale: Option<f32>,
+	pub roots: &'a Path,
+	pub offline: bool,
+}
+
 /// rur drawing in this process: a program that is rur itself and draws with ror (rur's `play`) has ror's GUIs drawn by its
 /// own engine and renderer instead of through a rur checkout. Set once, before the first GUI is drawn ([`draw_in_process`]).
 pub trait InProcess: Send + Sync {
@@ -186,6 +199,27 @@ pub trait InProcess: Send + Sync {
 	fn render_model_texture(&self, _model: &[u8], _args: &[String], _offline: bool) -> Option<Result<(serde_json::Value, wgpu::Texture)>> {
 		None
 	}
+	/// [`InProcess::render_model_texture`] of an atlas already built as a [`WeakDom`] whose top-level `ScreenGui`s are
+	/// `roots`: no `.rbxm` encoding or decoding. Returns `None` when not supported (falls back to
+	/// [`InProcess::render_model_texture`]).
+	fn render_dom_texture(&self, _dom: &WeakDom, _roots: &[rbx_dom_weak::types::Ref], _spec: &AtlasSpec<'_>) -> Option<Result<(serde_json::Value, wgpu::Texture)>> {
+		None
+	}
+	/// [`InProcess::render_dom_texture`], borrowing the renderer's own frame target texture inside `consume` while it is
+	/// held, so `ror` can read its cells straight into its GUI textures on the same queue without copying the atlas
+	/// texture first. Returns `None` when not supported (falls back to [`InProcess::render_dom_texture`] or
+	/// [`InProcess::render_model_texture`]).
+	fn render_dom_into(&self, _dom: &WeakDom, _roots: &[rbx_dom_weak::types::Ref], _spec: &AtlasSpec<'_>, _consume: &mut dyn FnMut(&wgpu::Texture) -> Result<()>) -> Option<Result<serde_json::Value>> {
+		None
+	}
+}
+
+/// Whether an in-process rur receives world-GUI atlases directly as a [`WeakDom`] and borrows its frame target
+/// ([`InProcess::render_dom_into`] / [`InProcess::render_dom_texture`]): unless `ROR_WORLD_GUI_DIRECT=0`, which falls
+/// back to encoding `.rbxm` bytes and calling [`InProcess::render_model_texture`].
+pub(crate) fn world_gui_direct() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ON.get_or_init(|| std::env::var("ROR_WORLD_GUI_DIRECT").map_or(true, |value| value != "0"))
 }
 
 /// Whether an in-process rur is given its atlases through files (`ROR_WORLD_GUI_DISK=1`: the model written into a work
@@ -256,6 +290,8 @@ fn node() -> PathBuf {
 /// A GUI to draw: its subtree (a binary model whose root holds the GUI instance) and canvas.
 pub struct Request {
 	pub content: Arc<Vec<u8>>,
+	/// The GUI's pruned 2D DOM subtree beside `content`, when available (avoids `.rbxm` decoding in [`atlas_dom`]).
+	pub dom: Option<crate::scene::guis::GuiDom>,
 	/// Canvas size in GUI pixels.
 	pub canvas: [f32; 2],
 	/// Device pixels kept around the canvas for content that overflows it (a GUI that does not clip).
@@ -422,6 +458,15 @@ impl Drop for Slot {
 	}
 }
 
+/// One rendered GUI from [`render_with`]: either already converted into a GPU texture `T` directly from an
+/// in-process `rur`'s borrowed frame target (zero atlas texture copy), or a regular [`Image`].
+pub(super) enum Rendered<T> {
+	Direct { texture: T, stable: bool },
+	Image(Image),
+}
+
+type DirectConsumer<'a, T> = &'a mut dyn FnMut(&wgpu::Texture, usize, &[(u32, u32)], &[(u32, u32)]) -> Result<Vec<T>>;
+
 /// Draws `requests` at `scale` device pixels per GUI pixel in one rur render (or, when they do not
 /// fit one atlas, in several one after another); one image per request. With a `glyph_scale`, rur lays
 /// the GUIs out and rasterises their text at that scale and draws the text magnified to `scale`, frames
@@ -429,12 +474,50 @@ impl Drop for Slot {
 /// as without it, and the report says so ([`OLD_RUR_GLYPHS`]). `base` holds the work directories
 /// (`<base>/work`).
 pub fn render(rur: &Path, requests: &[Request], scale: f32, glyph_scale: Option<f32>, base: &Path, offline: bool) -> Result<(Vec<Image>, Report)> {
+	let mut none: Option<DirectConsumer<'_, ()>> = None;
+	let (rendered, report) = render_with_offset(rur, requests, 0, scale, glyph_scale, base, offline, &mut none)?;
+	let images = rendered
+		.into_iter()
+		.map(|item| match item {
+			Rendered::Image(image) => image,
+			Rendered::Direct { .. } => unreachable!("direct GPU consumer was not provided"),
+		})
+		.collect();
+	Ok((images, report))
+}
+
+/// [`render`], letting `consume` read each atlas's cells straight from an in-process `rur`'s borrowed frame target
+/// when [`InProcess::render_dom_into`] is supported.
+pub(super) fn render_with<T>(
+	rur: &Path,
+	requests: &[Request],
+	scale: f32,
+	glyph_scale: Option<f32>,
+	base: &Path,
+	offline: bool,
+	mut consume: impl FnMut(&wgpu::Texture, usize, &[(u32, u32)], &[(u32, u32)]) -> Result<Vec<T>>,
+) -> Result<(Vec<Rendered<T>>, Report)> {
+	let mut consumer: Option<DirectConsumer<'_, T>> = Some(&mut consume);
+	render_with_offset(rur, requests, 0, scale, glyph_scale, base, offline, &mut consumer)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_with_offset<T>(
+	rur: &Path,
+	requests: &[Request],
+	offset: usize,
+	scale: f32,
+	glyph_scale: Option<f32>,
+	base: &Path,
+	offline: bool,
+	consume: &mut Option<DirectConsumer<'_, T>>,
+) -> Result<(Vec<Rendered<T>>, Report)> {
 	let sizes: Vec<(u32, u32)> = requests.iter().map(|request| image_size(request.canvas, scale, request.margin)).collect();
 	let (cells, width, height) = pack(&sizes, alignment(scale, glyph_scale));
 	if height > ATLAS_HEIGHT && requests.len() > 1 {
 		let (first, second) = requests.split_at(requests.len() / 2);
-		let (mut images, mut report) = render(rur, first, scale, glyph_scale, base, offline)?;
-		let (more, more_report) = render(rur, second, scale, glyph_scale, base, offline)?;
+		let (mut images, mut report) = render_with_offset(rur, first, offset, scale, glyph_scale, base, offline, consume)?;
+		let (more, more_report) = render_with_offset(rur, second, offset + first.len(), scale, glyph_scale, base, offline, consume)?;
 		images.extend(more);
 		for warning in more_report.warnings {
 			if !report.warnings.contains(&warning) {
@@ -445,7 +528,7 @@ pub fn render(rur: &Path, requests: &[Request], scale: f32, glyph_scale: Option<
 		return Ok((images, report));
 	}
 	let slot = Slot::take();
-	render_atlas(rur, requests, &sizes, &cells, (width, height), (scale, glyph_scale), &slot.directory(base), offline)
+	render_atlas_with(rur, requests, offset, &sizes, &cells, (width, height), (scale, glyph_scale), &slot.directory(base), offline, consume)
 }
 
 /// What a render's report says when the rur it found has no `--glyph-scale` (rur v0.14.0 and older):
@@ -686,18 +769,24 @@ pub fn inset_content(content: &[u8], layout: [f32; 4], canvas: [f32; 2]) -> Resu
 	Ok(model)
 }
 
-/// The atlas model: a ScreenGui per request at its cell, holding the GUI's children. rur draws an
-/// atlas's GUIs a little differently by where they fall in it (an edge pixel 2-9 levels off here and
-/// there: its sizes and places are fractions of the atlas, and its vertices are scaled into the
-/// atlas's viewport), so a GUI's image depends on what shared its atlas.
-fn atlas_model(requests: &[Request], cells: &[(u32, u32)], (width, height): (u32, u32), scale: f32, staged: &HashMap<PathBuf, String>) -> Result<Vec<u8>> {
+/// The atlas DOM: a ScreenGui per request at its cell, holding the GUI's children. When `use_dom` is true and a
+/// request carries its pruned [`crate::scene::guis::GuiDom`], its children are cloned straight from memory without
+/// decoding `request.content`.
+fn atlas_dom(requests: &[Request], cells: &[(u32, u32)], (width, height): (u32, u32), scale: f32, staged: &HashMap<PathBuf, String>, use_dom: bool) -> Result<(WeakDom, Vec<rbx_dom_weak::types::Ref>)> {
 	let (logical_width, logical_height) = (width as f64 / scale as f64, height as f64 / scale as f64);
 	let mut atlas = WeakDom::new(InstanceBuilder::new("DataModel"));
 	let root = atlas.root_ref();
-	let mut roots = Vec::new();
+	let mut roots = Vec::with_capacity(requests.len());
 	for (index, request) in requests.iter().enumerate() {
-		let content = rbx_binary::from_reader(request.content.as_slice()).map_err(|error| anyhow!("GUI content: {error}"))?;
-		let gui = content.root().children().first().copied().context("GUI content without the GUI")?;
+		let decoded;
+		let (content, gui): (&WeakDom, rbx_dom_weak::types::Ref) = match request.dom.as_ref().filter(|_| use_dom) {
+			Some(held) => (held.dom.as_ref(), held.root),
+			None => {
+				decoded = rbx_binary::from_reader(request.content.as_slice()).map_err(|error| anyhow!("GUI content: {error}"))?;
+				let gui = decoded.root().children().first().copied().context("GUI content without the GUI")?;
+				(&decoded, gui)
+			}
+		};
 		let mut builder = InstanceBuilder::new("ScreenGui")
 			.with_name(format!("RorGui{index}"))
 			.with_property("IgnoreGuiInset", true)
@@ -748,6 +837,15 @@ fn atlas_model(requests: &[Request], cells: &[(u32, u32)], (width, height): (u32
 		}
 		rewrite_staged_uris(&mut atlas, screen, staged);
 	}
+	Ok((atlas, roots))
+}
+
+/// The atlas model: a ScreenGui per request at its cell, holding the GUI's children. rur draws an
+/// atlas's GUIs a little differently by where they fall in it (an edge pixel 2-9 levels off here and
+/// there: its sizes and places are fractions of the atlas, and its vertices are scaled into the
+/// atlas's viewport), so a GUI's image depends on what shared its atlas.
+fn atlas_model(requests: &[Request], cells: &[(u32, u32)], (width, height): (u32, u32), scale: f32, staged: &HashMap<PathBuf, String>) -> Result<Vec<u8>> {
+	let (atlas, roots) = atlas_dom(requests, cells, (width, height), scale, staged, world_gui_direct())?;
 	let mut model = Vec::new();
 	rbx_binary::to_writer(&mut model, &atlas, &roots).map_err(|error| anyhow!("writing the GUI atlas: {error}"))?;
 	Ok(model)
@@ -766,24 +864,81 @@ fn empty_project() -> Result<PathBuf> {
 	Ok(empty)
 }
 
-/// [`render_atlas`]'s model handed to an in-process rur in memory ([`InProcess::render_model_texture`]): no work
-/// directory, no file written, read or removed. None when there is no such rur, when a request reads local files (they are
-/// staged into the work directory) or when the rur cannot (the file path then).
-fn render_atlas_in_memory(requests: &[Request], cells: &[(u32, u32)], (width, height): (u32, u32), (scale, glyph_scale): (f32, Option<f32>), offline: bool) -> Option<Result<(serde_json::Value, Arc<wgpu::Texture>, Duration)>> {
+enum InMemory<T> {
+	Direct { summary: serde_json::Value, textures: Vec<T>, built: Duration },
+	Atlas { summary: serde_json::Value, texture: Arc<wgpu::Texture>, built: Duration },
+}
+
+/// [`render_atlas_with`]'s atlas handed to an in-process rur in memory: prefers [`InProcess::render_dom_into`] (zero
+/// `.rbxm` encode/decode and zero atlas texture copy), then [`InProcess::render_dom_texture`], then
+/// [`InProcess::render_model_texture`] (and falls straight to `render_model_texture` when `ROR_WORLD_GUI_DIRECT=0`).
+/// None when there is no such rur, when a request reads local files (they are staged into the work directory) or when
+/// the rur cannot (the file path then).
+#[allow(clippy::too_many_arguments)]
+fn render_atlas_in_memory_with<T>(
+	requests: &[Request],
+	offset: usize,
+	sizes: &[(u32, u32)],
+	cells: &[(u32, u32)],
+	(width, height): (u32, u32),
+	(scale, glyph_scale): (f32, Option<f32>),
+	offline: bool,
+	consume: &mut Option<DirectConsumer<'_, T>>,
+) -> Option<Result<InMemory<T>>> {
 	if world_guis_through_disk() || !gui_textures_on_gpu() || requests.iter().any(|request| !request.local_snaps.is_empty()) {
 		return None;
 	}
 	let drawer = IN_PROCESS.get()?;
 	let started = Instant::now();
 	let (logical_width, logical_height) = (width as f64 / scale as f64, height as f64 / scale as f64);
-	let model = match atlas_model(requests, cells, (width, height), scale, &HashMap::new()) {
-		Ok(model) => model,
-		Err(error) => return Some(Err(error)),
-	};
 	let empty = match empty_project() {
 		Ok(empty) => empty,
 		Err(error) => return Some(Err(error)),
 	};
+	let direct = world_gui_direct();
+	let (dom, roots) = match atlas_dom(requests, cells, (width, height), scale, &HashMap::new(), direct) {
+		Ok(built) => built,
+		Err(error) => return Some(Err(error)),
+	};
+	if direct {
+		let built = started.elapsed();
+		let spec = AtlasSpec { width: logical_width, height: logical_height, scale, glyph_scale, roots: &empty, offline };
+		if let Some(consume) = consume.as_deref_mut() {
+			let mut direct_textures: Option<Vec<T>> = None;
+			let mut cb = |atlas_tex: &wgpu::Texture| -> Result<()> {
+				if (atlas_tex.width(), atlas_tex.height()) != (width, height) {
+					bail!("rur drew the GUI atlas at {}x{}, expected {width}x{height}", atlas_tex.width(), atlas_tex.height());
+				}
+				let made = consume(atlas_tex, offset, sizes, cells)?;
+				anyhow::ensure!(made.len() == requests.len(), "direct GPU consumer returned {} textures for {} requests", made.len(), requests.len());
+				direct_textures = Some(made);
+				Ok(())
+			};
+			if let Some(drawn) = drawer.render_dom_into(&dom, &roots, &spec, &mut cb) {
+				return Some(drawn.and_then(|result| {
+					let size = (result["width"].as_u64(), result["height"].as_u64());
+					let summary = direct::drawn_summary(&result, started.elapsed().as_secs_f64())
+						.filter(|_| size == (Some(u64::from(width)), Some(u64::from(height))))
+						.with_context(|| format!("{} drew no transparent image of the expected size", drawer.name()))?;
+					let textures = direct_textures.with_context(|| format!("{} returned without handing over its frame target", drawer.name()))?;
+					Ok(InMemory::Direct { summary, textures, built })
+				}));
+			}
+		}
+		if let Some(drawn) = drawer.render_dom_texture(&dom, &roots, &spec) {
+			return Some(drawn.and_then(|(result, texture)| {
+				let size = (result["width"].as_u64(), result["height"].as_u64());
+				let summary = direct::drawn_summary(&result, started.elapsed().as_secs_f64())
+					.filter(|_| size == (Some(u64::from(texture.width())), Some(u64::from(texture.height()))))
+					.with_context(|| format!("{} drew no transparent image of the expected size", drawer.name()))?;
+				Ok(InMemory::Atlas { summary, texture: Arc::new(texture), built })
+			}));
+		}
+	}
+	let mut model = Vec::new();
+	if let Err(error) = rbx_binary::to_writer(&mut model, &dom, &roots).map_err(|error| anyhow!("writing the GUI atlas: {error}")) {
+		return Some(Err(error));
+	}
 	// (the arguments the file's call has, but --repo and --model: the same view, time and background)
 	let atlas = Atlas { model: Path::new(""), viewport: format!("{logical_width}x{logical_height}"), scale: format!("{scale}"), glyph_scale: glyph_scale.map(|glyph_scale| format!("{glyph_scale}")), empty: &empty, out: Path::new(""), offline, play: None };
 	let mut args = vec!["--roots".to_string(), empty.to_string_lossy().into_owned()];
@@ -795,7 +950,7 @@ fn render_atlas_in_memory(requests: &[Request], cells: &[(u32, u32)], (width, he
 		let summary = direct::drawn_summary(&result, started.elapsed().as_secs_f64())
 			.filter(|_| size == (Some(u64::from(texture.width())), Some(u64::from(texture.height()))))
 			.with_context(|| format!("{} drew no transparent image of the expected size", drawer.name()))?;
-		Ok((summary, Arc::new(texture), built))
+		Ok(InMemory::Atlas { summary, texture: Arc::new(texture), built })
 	}))
 }
 
@@ -815,27 +970,51 @@ fn atlas_cells(texture: Arc<wgpu::Texture>, sizes: &[(u32, u32)], cells: &[(u32,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &[(u32, u32)], (width, height): (u32, u32), (scale, glyph_scale): (f32, Option<f32>), work: &Path, offline: bool) -> Result<(Vec<Image>, Report)> {
+fn render_atlas_with<T>(
+	rur: &Path,
+	requests: &[Request],
+	offset: usize,
+	sizes: &[(u32, u32)],
+	cells: &[(u32, u32)],
+	(width, height): (u32, u32),
+	(scale, glyph_scale): (f32, Option<f32>),
+	work: &Path,
+	offline: bool,
+	consume: &mut Option<DirectConsumer<'_, T>>,
+) -> Result<(Vec<Rendered<T>>, Report)> {
 	let started = Instant::now();
 	let profile = std::env::var_os("ROR_PROFILE").is_some();
-	// (an in-process rur takes the model in memory: nothing is written)
-	if let Some(drawn) = render_atlas_in_memory(requests, cells, (width, height), (scale, glyph_scale), offline) {
-		let (summary, texture, built) = drawn?;
+	// (an in-process rur takes the atlas in memory: nothing is written)
+	if let Some(drawn) = render_atlas_in_memory_with(requests, offset, sizes, cells, (width, height), (scale, glyph_scale), offline, consume) {
+		let drawn = drawn?;
+		let (summary, built, how) = match &drawn {
+			InMemory::Direct { summary, built, .. } => (summary, *built, "in process, direct, on the GPU"),
+			InMemory::Atlas { summary, built, .. } => (summary, *built, "in process, in memory, on the GPU"),
+		};
 		if profile {
 			// (the lines the call through a file prints, the model's build and the call apart)
 			eprintln!("profile: rur atlas {width}x{height} of {} GUIs built in {:.1} ms (in memory)", requests.len(), built.as_secs_f64() * 1000.0);
-			let line = format!("profile: rur call {:.1} ms (in process, in memory, on the GPU) seconds {} phases {} steps {}", started.elapsed().saturating_sub(built).as_secs_f64() * 1000.0, summary["seconds"], summary["phases"], summary["pngSteps"]);
+			let line = format!("profile: rur call {:.1} ms ({how}) seconds {} phases {} steps {}", started.elapsed().saturating_sub(built).as_secs_f64() * 1000.0, summary["seconds"], summary["phases"], summary["pngSteps"]);
 			eprintln!("{line}");
 		}
 		let mut report = Report::default();
 		if glyph_scale.is_some() && summary.get("glyphScale").is_none_or(|v| v.as_f64().is_none()) {
 			report.warnings.push(format!("rur at {} {OLD_RUR_GLYPHS}", rur.display()));
 		}
-		if requests.iter().any(|request| request.world.is_some()) && !drew_world_guis(&summary, || None) {
+		if requests.iter().any(|request| request.world.is_some()) && !drew_world_guis(summary, || None) {
 			report.warnings.push(format!("rur at {} {OLD_RUR_WORLD}", rur.display()));
 		}
-		report_problems(&summary, &mut report, "");
-		return atlas_cells(texture, sizes, cells, &vec![true; requests.len()], (width, height), report, started);
+		report_problems(summary, &mut report, "");
+		return match drawn {
+			InMemory::Direct { textures, .. } => {
+				report.milliseconds = started.elapsed().as_secs_f64() * 1000.0;
+				Ok((textures.into_iter().map(|texture| Rendered::Direct { texture, stable: true }).collect(), report))
+			}
+			InMemory::Atlas { texture, .. } => {
+				let (images, report) = atlas_cells(texture, sizes, cells, &vec![true; requests.len()], (width, height), report, started)?;
+				Ok((images.into_iter().map(Rendered::Image).collect(), report))
+			}
+		};
 	}
 	let (logical_width, logical_height) = (width as f64 / scale as f64, height as f64 / scale as f64);
 	std::fs::create_dir_all(work).with_context(|| format!("creating {}", work.display()))?;
@@ -888,7 +1067,8 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 	}
 	report_problems(&summary, &mut report, "");
 	if let Some(texture) = texture {
-		return atlas_cells(texture, sizes, cells, &stable, (width, height), report, started);
+		let (images, report) = atlas_cells(texture, sizes, cells, &stable, (width, height), report, started)?;
+		return Ok((images.into_iter().map(Rendered::Image).collect(), report));
 	}
 	// the service's pixels as they came (rur 261164e on), else its render.png
 	let (atlas_width, atlas_height, pixels) = match pixels {
@@ -920,7 +1100,7 @@ fn render_atlas(rur: &Path, requests: &[Request], sizes: &[(u32, u32)], cells: &
 	if profile {
 		eprintln!("profile: rur atlas done in {:.1} ms, {:.1} after its call", report.milliseconds, call.elapsed().as_secs_f64() * 1000.0);
 	}
-	Ok((images, report))
+	Ok((images.into_iter().map(Rendered::Image).collect(), report))
 }
 
 /// Roblox's own GUI over a recording of play, for rur to draw ([`render_chrome`]): the fixture that puts the
@@ -1949,11 +2129,25 @@ mod tests {
 			dom.insert(gui, InstanceBuilder::new("Frame").with_name("Back"));
 			let mut bytes = Vec::new();
 			rbx_binary::to_writer(&mut bytes, &dom, &[gui]).unwrap();
-			Arc::new(bytes)
+			(Arc::new(bytes), crate::scene::guis::GuiDom { dom: Arc::new(dom), root: gui })
 		};
-		let request = |class: &str, world: Option<&'static str>| Request { content: content(class), canvas: [40.0, 20.0], margin: [0, 0], z_index_behavior: 1, local_snaps: Arc::from(Vec::new()), world };
-		let requests = [request("BillboardGui", Some("BillboardGui")), request("SurfaceGui", Some("SurfaceGui")), request("ScreenGui", None)];
-		let model = atlas_model(&requests, &[(0, 0), (0, 30), (0, 60)], (64, 96), 1.0, &HashMap::new()).unwrap();
+		let request = |class: &str, world: Option<&'static str>, keep_dom: bool| {
+			let (bytes, gui_dom) = content(class);
+			Request { content: bytes, dom: keep_dom.then_some(gui_dom), canvas: [40.0, 20.0], margin: [0, 0], z_index_behavior: 1, local_snaps: Arc::from(Vec::new()), world }
+		};
+		let requests_from_bytes = [request("BillboardGui", Some("BillboardGui"), false), request("SurfaceGui", Some("SurfaceGui"), false), request("ScreenGui", None, false)];
+		let requests_from_dom = [request("BillboardGui", Some("BillboardGui"), true), request("SurfaceGui", Some("SurfaceGui"), true), request("ScreenGui", None, true)];
+		let cells = [(0, 0), (0, 30), (0, 60)];
+		let (dom_from_bytes, roots_from_bytes) = atlas_dom(&requests_from_bytes, &cells, (64, 96), 1.0, &HashMap::new(), false).unwrap();
+		let (dom_from_mem, roots_from_mem) = atlas_dom(&requests_from_dom, &cells, (64, 96), 1.0, &HashMap::new(), true).unwrap();
+		assert_eq!(roots_from_bytes.len(), 3);
+		assert_eq!(roots_from_mem.len(), 3);
+		let mut encoded_bytes = Vec::new();
+		rbx_binary::to_writer(&mut encoded_bytes, &dom_from_bytes, &roots_from_bytes).unwrap();
+		let mut encoded_mem = Vec::new();
+		rbx_binary::to_writer(&mut encoded_mem, &dom_from_mem, &roots_from_mem).unwrap();
+		assert_eq!(encoded_mem, encoded_bytes, "atlas_dom from GuiDom matches decoded rbxm bytes identically");
+		let model = atlas_model(&requests_from_bytes, &cells, (64, 96), 1.0, &HashMap::new()).unwrap();
 		let atlas = rbx_binary::from_reader(model.as_slice()).unwrap();
 		let kinds: Vec<Option<String>> = atlas
 			.root()

@@ -185,6 +185,61 @@ impl LiveState {
 		&self.resolved
 	}
 
+	/// Whether every time-evolving effect in `scene` (particles, ForceField onset, trails, scrolling beams)
+	/// produces the exact same result from `from` through `to` with no new actions or motion.
+	pub(crate) fn effects_still(&self, applied: &Document, scene: &crate::scene::Scene, from: f32, to: f32) -> bool {
+		if to == from {
+			return true;
+		}
+		let r = &self.resolved;
+		for emitter in &scene.particles {
+			if emitter.births.as_deref().is_some_and(|births| !births.is_empty()) || !emitter.bursts.is_empty() {
+				return false;
+			}
+			if let Some(referent) = emitter.referent {
+				if emitter.mount.is_some() && r.forcefield_onset(applied, referent, to) != r.forcefield_onset(applied, referent, from) {
+					return false;
+				}
+				if let Some(timeline) = r.timelines.get(&referent) {
+					if emitter.rate > 0.0
+						&& (timeline.enabled_at(from) || timeline.enabled_at(to) || timeline.next_enabled_after(from).is_some_and(|next| next <= to + 1e-6))
+					{
+						return false;
+					}
+					if timeline.emits.iter().any(|burst| burst.at > from - 1e-6 && burst.at <= to + 1e-6) {
+						return false;
+					}
+				} else if emitter.enabled && emitter.rate > 0.0 {
+					return false;
+				}
+			} else if emitter.enabled && emitter.rate > 0.0 {
+				return false;
+			}
+		}
+		for trail in &scene.trails {
+			if !trail.points.is_empty() {
+				return false;
+			}
+			let active = r.timelines.get(&trail.referent).map_or(trail.enabled, |timeline| {
+				timeline.enabled_at(from) || timeline.enabled_at(to) || timeline.next_enabled_after(from).is_some_and(|next| next <= to + 1e-6)
+			});
+			if active {
+				return false;
+			}
+		}
+		for beam in &scene.beams {
+			if beam.texture_speed != 0.0 {
+				let active = r.timelines.get(&beam.referent).is_none_or(|timeline| {
+					timeline.enabled_at(from) || timeline.enabled_at(to) || timeline.next_enabled_after(from).is_some_and(|next| next <= to + 1e-6)
+				});
+				if active {
+					return false;
+				}
+			}
+		}
+		true
+	}
+
 	/// What its history keeps for a resolution made anew ([`super::Scans`]).
 	pub(crate) fn into_scans(self) -> super::Scans {
 		self.resolved.into_scans()

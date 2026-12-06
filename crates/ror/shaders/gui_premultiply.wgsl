@@ -2,7 +2,13 @@
 // hold, bit for bit as the CPU makes them of rur's pixels read back (render::guis `gui_textures_on_gpu`): rur's readback
 // divides each value by its alpha, rounded and at most 255, keeping it where alpha is 0 (its gpu.rs
 // `unpremultiply_table`), and gui_files::gui_image multiplies it by its alpha again, rounded.
+struct Cell {
+	origin: vec2<i32>,
+	_pad: vec2<i32>,
+}
+
 @group(0) @binding(0) var atlas: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> cell: Cell;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -13,7 +19,7 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-	let texel = vec4<u32>(floor(textureLoad(atlas, vec2<i32>(pos.xy), 0) * 255.0 + 0.5));
+	let texel = vec4<u32>(floor(textureLoad(atlas, vec2<i32>(pos.xy) + cell.origin, 0) * 255.0 + 0.5));
 	let alpha = texel.a;
 	if alpha == 0u {
 		return vec4<f32>(0.0);
