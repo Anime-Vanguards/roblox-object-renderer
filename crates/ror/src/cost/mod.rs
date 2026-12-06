@@ -329,6 +329,7 @@ pub(crate) struct Occluder {
 	/// Its own box, to leave it out when the camera is inside (oc1: a camera inside a block
 	/// sees everything behind its far side).
 	cframe: glam::Affine3A,
+	inv_cframe: glam::Affine3A,
 	size: Vec3,
 	triangles: Vec<[Vec3; 3]>,
 	/// A mesh's distinct vertex positions (None: a part's own shape, which any size occludes).
@@ -765,7 +766,7 @@ impl Analysis {
 								Geometry::MeshPart { mesh, .. } => Some(short(mesh)),
 								_ => None,
 							};
-							occluders.push(Occluder { bounds, cframe: part.cframe, size: part.size, triangles, positions, path: part.path.clone(), mesh });
+							occluders.push(Occluder { bounds, cframe: part.cframe, inv_cframe: part.cframe.inverse(), size: part.size, triangles, positions, path: part.path.clone(), mesh });
 						}
 						Err(Some(reason)) => not_occluders.push(NotOccluder { bounds, cframe: part.cframe, size: part.size, reason, path: part.path.clone() }),
 						Err(None) => {}
@@ -1059,7 +1060,7 @@ pub(crate) fn part_occluder(part: &Part, meshes: &Meshes) -> Option<Occluder> {
 		return None;
 	}
 	let (triangles, positions) = occluder_shape(part, meshes).ok()?;
-	Some(Occluder { bounds: world_box(&part.cframe, part.size), cframe: part.cframe, size: part.size, triangles, positions, path: part.path.clone(), mesh: None })
+	Some(Occluder { bounds: world_box(&part.cframe, part.size), cframe: part.cframe, inv_cframe: part.cframe.inverse(), size: part.size, triangles, positions, path: part.path.clone(), mesh: None })
 }
 
 /// The occluders Roblox's culling rasterizes from `camera`, those covering most of the view first: in the
@@ -1069,7 +1070,7 @@ fn ranked_occluders<'a>(occluders: impl IntoIterator<Item = &'a Occluder>, culle
 	let mut ranked: Vec<(f32, &Occluder)> = occluders
 		.into_iter()
 		.filter(|occluder| {
-			let local = occluder.cframe.inverse().transform_point3(camera.eye).abs();
+			let local = occluder.inv_cframe.transform_point3(camera.eye).abs();
 			if local.cmple(occluder.size * 0.5).all() || !culler.in_frustum(occluder.bounds) {
 				return false;
 			}
@@ -1127,14 +1128,41 @@ pub(crate) fn occluding_for(occluders: &[&(Occluder, (Vec3, Vec3))], camera: &Ca
 	if tests.is_empty() {
 		return (culler, 0);
 	}
-	let shapes: HashMap<*const Occluder, (Vec3, Vec3)> = occluders.iter().map(|pair| (std::ptr::from_ref(&pair.0), pair.1)).collect();
-	let ranked: Vec<&Occluder> = ranked_occluders(occluders.iter().map(|pair| &pair.0), &culler, camera, |_, _, _| {}).into_iter().take(occluder_budget()).map(|(_, occluder)| occluder).collect();
-	// (in bands of the buffer's rows at once: Culler::occlude_all)
+	let envelope = Culler::tests_envelope(&tests);
+	let budget = occluder_budget();
+	let mut ranked: Vec<(f32, &Occluder, (Vec3, Vec3))> = Vec::new();
+	for &&(ref occluder, shape_bounds) in occluders {
+		let local = occluder.inv_cframe.transform_point3(camera.eye).abs();
+		if local.cmple(occluder.size * 0.5).all() || !culler.in_frustum(occluder.bounds) {
+			continue;
+		}
+		if budget == usize::MAX && !culler.may_hide_bounded(shape_bounds, &tests, envelope) {
+			continue;
+		}
+		let (pixels, side) = culler.screen_extent(occluder.bounds);
+		let keep = match occluder.positions {
+			Some(positions) if positions as f32 > OCCLUDER_POSITIONS_PER_PIXEL * pixels => false,
+			_ => side >= OCCLUDER_MIN_PIXELS,
+		};
+		if !keep {
+			continue;
+		}
+		let center = Vec3::from(occluder.cframe.translation);
+		let to = center - camera.eye;
+		let distance = to.length().max(1.0);
+		let direction = to / distance;
+		let half = occluder.size * 0.5;
+		let axes = [Vec3::from(occluder.cframe.matrix3.x_axis), Vec3::from(occluder.cframe.matrix3.y_axis), Vec3::from(occluder.cframe.matrix3.z_axis)];
+		let area = half.y * half.z * direction.dot(axes[0]).abs() + half.x * half.z * direction.dot(axes[1]).abs() + half.x * half.y * direction.dot(axes[2]).abs();
+		ranked.push((area / (distance * distance), occluder, shape_bounds));
+	}
+	ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
 	let rasterized: Vec<(&[[Vec3; 3]], u16)> = ranked
 		.into_iter()
+		.take(budget)
 		.enumerate()
-		.filter(|(_, occluder)| culler.may_hide(shapes[&std::ptr::from_ref(*occluder)], &tests))
-		.map(|(rank, occluder)| (&occluder.triangles[..], rank.min(u16::MAX as usize - 1) as u16))
+		.filter(|(_, (_, _, shape_bounds))| budget == usize::MAX || culler.may_hide_bounded(*shape_bounds, &tests, envelope))
+		.map(|(rank, (_, occluder, _))| (&occluder.triangles[..], rank.min(u16::MAX as usize - 1) as u16))
 		.collect();
 	let count = rasterized.len();
 	culler.occlude_all(rasterized);
@@ -2183,7 +2211,7 @@ mod tests {
 					(Affine3A::from_rotation_translation(rotation, place), Vec3::new(random() * 12.0 + 0.2, random() * 12.0 + 0.2, random() * 12.0 + 0.2))
 				})
 				.collect();
-			let occluder = |(cframe, size): &(Affine3A, Vec3)| Occluder { bounds: cull::world_box(cframe, *size), cframe: *cframe, size: *size, triangles: cull::block_triangles(cframe, *size).to_vec(), positions: None, path: String::new(), mesh: None };
+			let occluder = |(cframe, size): &(Affine3A, Vec3)| Occluder { bounds: cull::world_box(cframe, *size), cframe: *cframe, inv_cframe: cframe.inverse(), size: *size, triangles: cull::block_triangles(cframe, *size).to_vec(), positions: None, path: String::new(), mesh: None };
 			let all: Vec<Occluder> = blocks.iter().map(occluder).collect();
 			let paired: Vec<(Occluder, (Vec3, Vec3))> = blocks.iter().map(occluder).map(|occluder| {
 				let shape = triangles_box(&occluder);

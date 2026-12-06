@@ -67,6 +67,23 @@ fn fs_sun_moments(input: FullscreenOutput) -> @location(0) vec4<f32> {
 }
 
 @fragment
+fn fs_sun_moments_array(input: FullscreenOutput) -> @location(0) vec4<f32> {
+	let texel = vec2<i32>(floor(input.clip.xy)) + vec2<i32>(blur.region.zw);
+	let layer = i32(blur.place.z);
+	let last = i32(blur.region.x) - 1;
+	let taps = i32(blur.params.y);
+	var sum = vec4<f32>(0.0);
+	var weights = 0.0;
+	for (var offset = -taps; offset <= taps; offset++) {
+		let weight = sun_tap(offset, taps);
+		let depth = textureLoad(light_depth_array, vec2<i32>(clamp(texel.x + offset, 0, last), texel.y), layer, 0);
+		sum += weight * warped_moments(depth);
+		weights += weight;
+	}
+	return sum / weights;
+}
+
+@fragment
 fn fs_sun_blur(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	// drawn into the cascade's place in the atlas, from the rows the row target holds
 	let texel = vec2<i32>(floor(input.clip.xy)) + vec2<i32>(blur.place.xy);

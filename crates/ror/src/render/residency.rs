@@ -92,6 +92,15 @@ pub(super) struct ViewPlan<'a> {
 #[derive(Default)]
 pub(super) struct ClipResidency {
 	seen: Mutex<Option<Seen>>,
+	/// Cached `ViewGroups` for live views (`whole == true`) keyed by `PreparedPart::id`s, avoiding
+	/// per-frame `residency_plan` + 484-material HashMap rebuilds once all maps are at base 0.
+	whole: Mutex<Option<WholeCache>>,
+}
+
+struct WholeCache {
+	part_ids: Vec<u64>,
+	guards: HashMap<usize, std::sync::Weak<MaterialBinding>>,
+	groups: Arc<HashMap<usize, wgpu::BindGroup>>,
 }
 
 struct Seen {
@@ -159,14 +168,15 @@ impl ClipResidency {
 }
 
 /// The material bind groups of a render's draws, with the levels their maps hold now.
+#[derive(Clone)]
 pub(super) struct ViewGroups {
-	groups: HashMap<usize, wgpu::BindGroup>,
+	groups: Arc<HashMap<usize, wgpu::BindGroup>>,
 }
 
 impl ViewGroups {
 	/// None: for views that bind no material (their layers alone, `ViewRequest::layers_only`).
 	pub fn none() -> Self {
-		Self { groups: HashMap::new() }
+		Self { groups: Arc::new(HashMap::new()) }
 	}
 
 	/// The bind group of a material the views draw.
@@ -400,7 +410,106 @@ impl Renderer {
 		}
 		let groups = materials.into_iter().map(|material| (std::ptr::from_ref(material) as usize, self.material_group(material))).collect();
 		report.ms += start.elapsed().as_secs_f64() * 1000.0;
-		Ok(ViewGroups { groups })
+		Ok(ViewGroups { groups: Arc::new(groups) })
+	}
+
+	/// Fast path for live views (`whole == true`) keeping a `ClipResidency`: checks only parts whose
+	/// `PreparedPart::id` changed, loads any unloaded maps to base 0, and reuses the cached `ViewGroups`
+	/// with zero per-frame frustum cull or HashMap rebuild when steady-state materials are unchanged.
+	pub(super) fn view_groups_whole(&self, prepared: &Prepared, clip: &ClipResidency, report: &mut Report) -> Result<ViewGroups> {
+		let start = Instant::now();
+		let mut cache = clip.whole.lock();
+		if let Some(whole) = cache.as_mut()
+			&& whole.part_ids.len() == prepared.parts.len()
+		{
+			let mut changed_materials: Vec<&Arc<MaterialBinding>> = Vec::new();
+			let mut seen = std::collections::HashSet::new();
+			for (i, part) in prepared.parts.iter().enumerate() {
+				if whole.part_ids[i] != part.id {
+					whole.part_ids[i] = part.id;
+					for draw in &part.draws {
+						let ptr = Arc::as_ptr(&draw.material) as usize;
+						if seen.insert(ptr) {
+							let cached_ok = whole.guards.get(&ptr).is_some_and(|w| w.strong_count() > 0)
+								&& draw.material.maps.iter().flatten().all(|m| m.id == 0 || m.held().is_some_and(|h| h.base == 0));
+							if !cached_ok {
+								changed_materials.push(&draw.material);
+							}
+						}
+					}
+				}
+			}
+			if changed_materials.is_empty() {
+				report.ms += start.elapsed().as_secs_f64() * 1000.0;
+				return Ok(ViewGroups { groups: whole.groups.clone() });
+			}
+			let mut maps: Vec<(&Arc<GpuTexture>, u32)> = Vec::new();
+			let mut ids = std::collections::HashSet::new();
+			for mat in &changed_materials {
+				for map in mat.maps.iter().flatten() {
+					if map.id != 0 && map.held().is_none_or(|h| h.base > 0) && ids.insert(map.id) {
+						maps.push((map, 0));
+					}
+				}
+			}
+			if !maps.is_empty() {
+				let room = |bytes: u64| self.gpu_room(bytes);
+				let before: u64 = maps.iter().map(|(m, _)| m.bytes()).sum();
+				self.staging.read(&self.gpu, &maps, &room)?;
+				report.read += maps.len();
+				report.read_bytes += maps.iter().map(|(m, _)| m.bytes()).sum::<u64>().saturating_sub(before);
+			}
+			let mut next_groups = (*whole.groups).clone();
+			for mat in changed_materials {
+				let ptr = Arc::as_ptr(mat) as usize;
+				whole.guards.insert(ptr, Arc::downgrade(mat));
+				next_groups.insert(ptr, self.material_group(mat));
+			}
+			let arc = Arc::new(next_groups);
+			whole.groups = arc.clone();
+			report.ms += start.elapsed().as_secs_f64() * 1000.0;
+			return Ok(ViewGroups { groups: arc });
+		}
+
+		// Initial build (or part count changed): ensure every draw's maps are at base 0.
+		let mut materials: Vec<&Arc<MaterialBinding>> = Vec::new();
+		let mut seen = std::collections::HashSet::new();
+		for draw in prepared.draws.iter().chain(prepared.casters().draws.iter()) {
+			if seen.insert(Arc::as_ptr(&draw.material) as usize) {
+				materials.push(&draw.material);
+			}
+		}
+		let mut maps: Vec<(&Arc<GpuTexture>, u32)> = Vec::new();
+		let mut ids = std::collections::HashSet::new();
+		for mat in &materials {
+			for map in mat.maps.iter().flatten() {
+				if map.id != 0 && map.held().is_none_or(|h| h.base > 0) && ids.insert(map.id) {
+					maps.push((map, 0));
+				}
+			}
+		}
+		if !maps.is_empty() {
+			let room = |bytes: u64| self.gpu_room(bytes);
+			let before: u64 = maps.iter().map(|(m, _)| m.bytes()).sum();
+			self.staging.read(&self.gpu, &maps, &room)?;
+			report.read += maps.len();
+			report.read_bytes += maps.iter().map(|(m, _)| m.bytes()).sum::<u64>().saturating_sub(before);
+		}
+		let mut guards = HashMap::with_capacity(materials.len());
+		let mut groups = HashMap::with_capacity(materials.len());
+		for mat in materials {
+			let ptr = Arc::as_ptr(mat) as usize;
+			guards.insert(ptr, Arc::downgrade(mat));
+			groups.insert(ptr, self.material_group(mat));
+		}
+		let arc = Arc::new(groups);
+		*cache = Some(WholeCache {
+			part_ids: prepared.parts.iter().map(|p| p.id).collect(),
+			guards,
+			groups: arc.clone(),
+		});
+		report.ms += start.elapsed().as_secs_f64() * 1000.0;
+		Ok(ViewGroups { groups: arc })
 	}
 
 	/// Draws every view's rasters through the residency feedback and reads back each slot's code

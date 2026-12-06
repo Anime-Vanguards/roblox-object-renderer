@@ -58,23 +58,8 @@ const SOFT_OCCLUSION_POWER: f32 = 0.569;
 // exposed radiance per unit of a client scene target's light (√(light / 4) in its 10 bits; mesh.wgsl EXPOSED_CAP / 4)
 const SCENE_LIGHT: f32 = 1.9375;
 
-@group(1) @binding(0) var color_map: texture_2d<f32>;
-@group(1) @binding(1) var normal_map: texture_2d<f32>;
-@group(1) @binding(2) var metalness_map: texture_2d<f32>;
-@group(1) @binding(3) var roughness_map: texture_2d<f32>;
-@group(1) @binding(4) var material_sampler: sampler;
-@group(1) @binding(7) var own_sampler: sampler;
-@group(1) @binding(5) var emissive_map: texture_2d<f32>;
-// The material maps' full sizes (texels): the mips are chosen by these, whatever levels of a map the
-// GPU holds (render::texture_files: a map whose finest levels no view samples is held without them)
-struct MaterialInfo {
-	// xy colour, zw normal; xy metalness, zw roughness; xy emissive
-	sizes: array<vec4<f32>, 3>,
-	// their slots in the residency feedback (fs_residency): colour, normal, metalness, roughness;
-	// emissive
-	ids: array<vec4<u32>, 2>,
-}
-@group(1) @binding(6) var<uniform> material_info: MaterialInfo;
+// @group(1) material bindings and `mat_*` helpers are prepended by `render::pipelines`
+// (`mesh_bound.wgsl` for per-draw materials, `mesh_bindless.wgsl` for bindless GPU-driven draws).
 
 struct VertexInput {
 	@location(0) position: vec3<f32>,
@@ -326,13 +311,13 @@ struct OrganicLayers {
 // `uv` already carries the part's texture offset (instance.tiling.xy); the noise reads the face's own
 // tiles, shifted by the part's noise offset (instance.tiling.zw; both random per part on built-in
 // materials, none on MaterialVariants).
-fn organic_layers(uv: vec2<f32>, tiles: vec2<f32>, instance: Instance) -> OrganicLayers {
+fn organic_layers(uv: vec2<f32>, tiles: vec2<f32>, instance: Instance, inst: u32) -> OrganicLayers {
 	var layers: OrganicLayers;
 	layers.dx = dpdx(uv);
 	layers.dy = dpdy(uv);
 	layers.on = (instance.flags.y & TEX_ORGANIC) != 0u;
 	if (layers.on) {
-		let k = textureSampleLevel(organic_noise, material_sampler, tiles * instance.material.w + instance.tiling.zw, 0.0).r;
+		let k = mat_sample_organic(inst, tiles * instance.material.w + instance.tiling.zw);
 		let level = k * ORGANIC_LEVELS;
 		let i = floor(level);
 		layers.fade = level - i;
@@ -384,55 +369,56 @@ fn sampled_lod(size: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, isotropic: bool) -
 // 0.06, all of it from 0.5 on), which the colour maps' former -0.5 bias half made up for; so each
 // level is read at its whole LOD (gradients scaled to it, anisotropic filtering kept) and mixed by
 // hand.
-fn studio_mips(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
-	return mixed_mips(map, size, uv, dx, dy, false);
+fn studio_mips(inst: u32, slot: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+	return mixed_mips(inst, slot, uv, dx, dy, false);
 }
 
 // The two levels round the LOD, the upper weighted by its fraction where `linear` (Plastic's normal map, as a client
 // reads it: render::materials::BuiltInTextures::normal_linear), else as `studio_mips` weights it.
-fn mixed_mips(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, linear: bool) -> vec4<f32> {
+fn mixed_mips(inst: u32, slot: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, linear: bool) -> vec4<f32> {
+	let size = mat_size(inst, slot);
 	let lod = sampled_lod(size, dx, dy, false);
 	if (lod <= 0.0) {
-		return textureSampleGrad(map, material_sampler, uv, dx, dy);
+		return mat_sample_grad(inst, slot, uv, dx, dy);
 	}
 	let level = floor(lod);
 	let scale = exp2(level - lod);
-	let lower = textureSampleGrad(map, material_sampler, uv, dx * scale, dy * scale);
+	let lower = mat_sample_grad(inst, slot, uv, dx * scale, dy * scale);
 	let weight = select(saturate((lod - level - 0.25) * 2.0), lod - level, linear);
 	// the upper level weighs nothing in the first quarter of a level: not read
 	if (weight == 0.0) {
 		return lower;
 	}
-	let upper = textureSampleGrad(map, material_sampler, uv, dx * scale * 2.0, dy * scale * 2.0);
+	let upper = mat_sample_grad(inst, slot, uv, dx * scale * 2.0, dy * scale * 2.0);
 	return mix(lower, upper, weight);
 }
 
 // A MeshPart's or SpecialMesh's own texture (TEX_ISOTROPIC) at `uv`: the sampler's own trilinear read, without
 // anisotropy (fixtures/oblique-textures.luau as SpecialMeshes: 91.6 % of a client's pixels within 2 of 255 so,
 // 69 % with `studio_mips`' levels and weights). Its colour map alone, so the other maps' reads carry none of it.
-fn own_texture(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
-	return textureSampleGrad(color_map, own_sampler, uv, dx, dy);
+fn own_texture(inst: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+	return mat_sample_own(inst, uv, dx, dy);
 }
 
 // A material map at `uv` (through the Wang atlas on Wang-tiled materials), or its two Organic layers
 // cross-faded, filtered with the gradients of the unshifted coordinate: the Organic shifts and the
 // Wang cells jump.
-fn material_texel(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, layers: OrganicLayers, wang: bool) -> vec4<f32> {
-	return mixed_texel(map, size, uv, layers, wang, false);
+fn material_texel(inst: u32, slot: u32, uv: vec2<f32>, layers: OrganicLayers, wang: bool) -> vec4<f32> {
+	return mixed_texel(inst, slot, uv, layers, wang, false);
 }
 
 // `material_texel`, its levels mixed linearly where `linear` (`mixed_mips`).
-fn mixed_texel(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, layers: OrganicLayers, wang: bool, linear: bool) -> vec4<f32> {
+fn mixed_texel(inst: u32, slot: u32, uv: vec2<f32>, layers: OrganicLayers, wang: bool, linear: bool) -> vec4<f32> {
 	if (!layers.on) {
 		// the Wang index is read only for a Wang-tiled material
 		var at = uv;
 		if (wang) {
 			at = wang_uv(uv);
 		}
-		return mixed_mips(map, size, at, layers.dx, layers.dy, linear);
+		return mixed_mips(inst, slot, at, layers.dx, layers.dy, linear);
 	}
-	let a = mixed_mips(map, size, layers.a, layers.dx, layers.dy, linear);
-	let b = mixed_mips(map, size, layers.b, layers.dx, layers.dy, linear);
+	let a = mixed_mips(inst, slot, layers.a, layers.dx, layers.dy, linear);
+	let b = mixed_mips(inst, slot, layers.b, layers.dx, layers.dy, linear);
 	return mix(a, b, layers.fade);
 }
 
@@ -444,7 +430,7 @@ fn mixed_texel(map: texture_2d<f32>, size: vec2<f32>, uv: vec2<f32>, layers: Org
 // MeshPart's own texture (`own_texture`); the packs' with it, as material maps: a slab 45 degrees off at 8 studs,
 // client / ror in the finest band, Plastic 0.82-0.84 with anisotropy and 0.97-0.99 without, Slate 1.01 and 1.16,
 // Concrete 1.03 and 1.18 (two sessions).
-fn detail_slopes(uv: vec2<f32>, layer: i32, dx: vec2<f32>, dy: vec2<f32>) -> vec2<f32> {
+fn detail_slopes(inst: u32, uv: vec2<f32>, layer: i32, dx: vec2<f32>, dy: vec2<f32>) -> vec2<f32> {
 	let size = vec2<f32>(textureDimensions(detail_maps).xy);
 	let isotropic = layer == 0;
 	let lod = max(sampled_lod(size, dx, dy, isotropic), 0.0);
@@ -452,12 +438,12 @@ fn detail_slopes(uv: vec2<f32>, layer: i32, dx: vec2<f32>, dy: vec2<f32>) -> vec
 	var lower: vec2<f32>;
 	var upper: vec2<f32>;
 	if (isotropic) {
-		lower = textureSampleLevel(detail_maps, own_sampler, uv, layer, level).rg;
-		upper = textureSampleLevel(detail_maps, own_sampler, uv, layer, level + 1.0).rg;
+		lower = mat_sample_detail_iso(inst, uv, layer, level);
+		upper = mat_sample_detail_iso(inst, uv, layer, level + 1.0);
 	} else {
 		let scale = select(exp2(level - lod), 1.0, lod <= 0.0);
-		lower = textureSampleGrad(detail_maps, material_sampler, uv, layer, dx * scale, dy * scale).rg;
-		upper = textureSampleGrad(detail_maps, material_sampler, uv, layer, dx * scale * 2.0, dy * scale * 2.0).rg;
+		lower = mat_sample_detail_aniso(inst, uv, layer, dx * scale, dy * scale);
+		upper = mat_sample_detail_aniso(inst, uv, layer, dx * scale * 2.0, dy * scale * 2.0);
 	}
 	return mix(lower, upper, lod - level) * 2.0 - 1.0;
 }
@@ -684,7 +670,7 @@ fn material_coordinates(input: VertexOutput, instance: Instance, is_decal: bool)
 		image_uv = decal_uv * instance.tiling.xy + instance.tiling.zw;
 	}
 	uv = select(uv, image_uv, is_decal);
-	let organic = organic_layers(uv, tiles, instance);
+	let organic = organic_layers(uv, tiles, instance, input.instance);
 	let wang = (flags & TEX_WANG) != 0u;
 	var coordinates: MaterialCoordinates;
 	coordinates.material = material;
@@ -809,9 +795,9 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	}
 	var raw_texel = vec4<f32>(1.0);
 	if ((flags & TEX_ISOTROPIC) != 0u) {
-		raw_texel = own_texture(uv, organic.dx, organic.dy);
+		raw_texel = own_texture(input.instance, uv, organic.dx, organic.dy);
 	} else if ((flags & TEX_COLOR) != 0u) {
-		raw_texel = material_texel(color_map, material_info.sizes[0].xy, uv, organic, wang);
+		raw_texel = material_texel(input.instance, MAT_COLOR, uv, organic, wang);
 	}
 	// far tiling (pre-2022 Slate, Concrete, Granite, CorrodedMetal, Salt; 2022 Granite, Fabric, Salt,
 	// Cobblestone): the colour map blends into larger tiles linearly with view depth (material-far: the
@@ -821,7 +807,7 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	let far = select(0.0, instance.texture.x, (flags & TEX_MATERIAL) != 0u);
 	let view_depth = (frame.view_proj * vec4<f32>(input.world_position, 1.0)).w;
 	if (far > 0.0 && (flags & TEX_COLOR) != 0u) {
-		let far_texel = studio_mips(color_map, material_info.sizes[0].xy, uv * far, organic.dx * far, organic.dy * far);
+		let far_texel = studio_mips(input.instance, MAT_COLOR, uv * far, organic.dx * far, organic.dy * far);
 		raw_texel = vec4<f32>(mix(raw_texel.rgb, far_texel.rgb, saturate(view_depth * instance.texture.y)), raw_texel.a);
 	}
 	// colour textures are stored raw; Roblox decodes them with a square (gamma 2.0), material colour
@@ -837,11 +823,11 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	let texel = vec4<f32>(decoded * TEXTURE_ALBEDO_SCALE, raw_texel.a);
 	var normal_sample = vec4<f32>(0.5, 0.5, 1.0, 1.0);
 	if ((flags & TEX_NORMAL) != 0u) {
-		normal_sample = mixed_texel(normal_map, material_info.sizes[0].zw, uv, organic, wang, instance.specular.z > 0.5);
+		normal_sample = mixed_texel(input.instance, MAT_NORMAL, uv, organic, wang, instance.specular.z > 0.5);
 		// Foil's normal map blends into its far tiling (a negative instance.texture.x) linearly with view depth, as the
 		// colour maps above (render::materials FOIL_FAR: crumples 4 x as large past a few hundred studs)
 		if (far < 0.0) {
-			let far_normal = studio_mips(normal_map, material_info.sizes[0].zw, uv * -far, organic.dx * -far, organic.dy * -far);
+			let far_normal = studio_mips(input.instance, MAT_NORMAL, uv * -far, organic.dx * -far, organic.dy * -far);
 			normal_sample = mix(normal_sample, far_normal, saturate(view_depth * instance.texture.y));
 		}
 	}
@@ -869,21 +855,21 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	var surface_albedo_texel = 1.0;
 	var surface_normal_texel = vec4<f32>(0.5);
 	if (surface_group != 0u) {
-		surface_albedo_texel = textureSampleGrad(surface_albedo, material_sampler, surface_uv, surface_dx, surface_dy).r;
-		surface_normal_texel = textureSampleGrad(surface_normal, material_sampler, surface_uv, surface_dx, surface_dy);
+		surface_albedo_texel = mat_sample_surface_albedo(input.instance, surface_uv, surface_dx, surface_dy);
+		surface_normal_texel = mat_sample_surface_normal(input.instance, surface_uv, surface_dx, surface_dy);
 	}
 	var metalness_texel = 0.0;
 	if ((flags & TEX_METALNESS) != 0u) {
-		metalness_texel = material_texel(metalness_map, material_info.sizes[1].xy, uv, organic, wang).r;
+		metalness_texel = material_texel(input.instance, MAT_METALNESS, uv, organic, wang).r;
 	}
 	var roughness_sample = vec4<f32>(1.0);
 	if ((flags & TEX_ROUGHNESS) != 0u) {
-		roughness_sample = material_texel(roughness_map, material_info.sizes[1].zw, uv, organic, wang);
+		roughness_sample = material_texel(input.instance, MAT_ROUGHNESS, uv, organic, wang);
 	}
 	let roughness_texel = select(roughness_sample.r, roughness_sample.g, (flags & TEX_ROUGHNESS_GREEN) != 0u);
 	var emissive_sample = vec4<f32>(0.0);
 	if ((flags & TEX_EMISSIVE) != 0u) {
-		emissive_sample = material_texel(emissive_map, material_info.sizes[2].xy, uv, organic, wang);
+		emissive_sample = material_texel(input.instance, MAT_EMISSIVE, uv, organic, wang);
 	}
 	var emissive_texel = select(emissive_sample.rgb, emissive_sample.bbb, (flags & TEX_EMISSIVE_BLUE) != 0u);
 	if ((flags & TEX_EMISSIVE_RED) != 0u) {
@@ -1030,7 +1016,7 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 		if (detail) {
 			// its slopes, times instance.lobe.w, over the material's relief (whiteout blend), texture detail as the rest
 			let per_tile = instance.size.w / instance.lobe.z;
-			var slopes = detail_slopes(material.studs / instance.lobe.z + instance.tiling.xy, i32(instance.specular.y), organic.dx * per_tile, organic.dy * per_tile) * instance.lobe.w;
+			var slopes = detail_slopes(input.instance, material.studs / instance.lobe.z + instance.tiling.xy, i32(instance.specular.y), organic.dx * per_tile, organic.dy * per_tile) * instance.lobe.w;
 			if (shading_term(2u) && high < 1.0) {
 				slopes *= high;
 			}
@@ -1271,9 +1257,9 @@ fn surface_alpha(input: VertexOutput) -> f32 {
 	let coordinates = material_coordinates(input, instance, false);
 	if ((flags & TEX_COLOR) != 0u && (flags & (TEX_ALPHA_OVERLAY | TEX_ALPHA_TINTMASK | TEX_MATERIAL | TEX_ALPHA_IGNORED)) == 0u) {
 		if ((flags & TEX_ISOTROPIC) != 0u) {
-			alpha *= own_texture(coordinates.uv, coordinates.organic.dx, coordinates.organic.dy).a;
+			alpha *= own_texture(input.instance, coordinates.uv, coordinates.organic.dx, coordinates.organic.dy).a;
 		} else {
-			alpha *= material_texel(color_map, material_info.sizes[0].xy, coordinates.uv, coordinates.organic, coordinates.wang).a;
+			alpha *= material_texel(input.instance, MAT_COLOR, coordinates.uv, coordinates.organic, coordinates.wang).a;
 		}
 	}
 	if (instance.flags.x == SHADING_FORCEFIELD) {
@@ -1662,28 +1648,28 @@ fn record_surface(input: VertexOutput, is_decal: bool) {
 	let dy = coordinates.organic.dy;
 	let isotropic = (flags & TEX_ISOTROPIC) != 0u;
 	if ((flags & TEX_COLOR) != 0u) {
-		record_level(material_info.ids[0].x, material_info.sizes[0].xy, dx, dy, isotropic);
+		record_level(mat_id(input.instance, MAT_COLOR), mat_size(input.instance, MAT_COLOR), dx, dy, isotropic);
 		let far = select(0.0, instance.texture.x, (flags & TEX_MATERIAL) != 0u);
 		if (far > 0.0) {
-			record_level(material_info.ids[0].x, material_info.sizes[0].xy, dx * far, dy * far, isotropic);
+			record_level(mat_id(input.instance, MAT_COLOR), mat_size(input.instance, MAT_COLOR), dx * far, dy * far, isotropic);
 		}
 	}
 	if ((flags & TEX_NORMAL) != 0u) {
-		record_level(material_info.ids[0].y, material_info.sizes[0].zw, dx, dy, isotropic);
+		record_level(mat_id(input.instance, MAT_NORMAL), mat_size(input.instance, MAT_NORMAL), dx, dy, isotropic);
 		// Foil's far tiling (a negative instance.texture.x)
 		let far = select(0.0, instance.texture.x, (flags & TEX_MATERIAL) != 0u);
 		if (far < 0.0) {
-			record_level(material_info.ids[0].y, material_info.sizes[0].zw, dx * -far, dy * -far, isotropic);
+			record_level(mat_id(input.instance, MAT_NORMAL), mat_size(input.instance, MAT_NORMAL), dx * -far, dy * -far, isotropic);
 		}
 	}
 	if ((flags & TEX_METALNESS) != 0u) {
-		record_level(material_info.ids[0].z, material_info.sizes[1].xy, dx, dy, isotropic);
+		record_level(mat_id(input.instance, MAT_METALNESS), mat_size(input.instance, MAT_METALNESS), dx, dy, isotropic);
 	}
 	if ((flags & TEX_ROUGHNESS) != 0u) {
-		record_level(material_info.ids[0].w, material_info.sizes[1].zw, dx, dy, isotropic);
+		record_level(mat_id(input.instance, MAT_ROUGHNESS), mat_size(input.instance, MAT_ROUGHNESS), dx, dy, isotropic);
 	}
 	if ((flags & TEX_EMISSIVE) != 0u) {
-		record_level(material_info.ids[1].x, material_info.sizes[2].xy, dx, dy, isotropic);
+		record_level(mat_id(input.instance, MAT_EMISSIVE), mat_size(input.instance, MAT_EMISSIVE), dx, dy, isotropic);
 	}
 }
 
@@ -1779,7 +1765,7 @@ fn shadow_cut(input: ShadowCutoutOutput) -> bool {
 	let dx = dpdx(input.uv) * SHADOW_CUT_SHARPEN;
 	let dy = dpdy(input.uv) * SHADOW_CUT_SHARPEN;
 	let flags = instances[input.instance].flags.y;
-	let map = select(studio_mips(color_map, material_info.sizes[0].xy, input.uv, dx, dy).a, 1.0, (flags & TEX_MATERIAL) != 0u);
+	let map = select(studio_mips(input.instance, MAT_COLOR, input.uv, dx, dy).a, 1.0, (flags & TEX_MATERIAL) != 0u);
 	let alpha = map * select(1.0, input.vertex_alpha, (flags & (TEX_VERTEX_ALPHA | TEX_ALPHA_TRANSPARENCY)) != 0u);
 	return alpha * instances[input.instance].texture.z <= SHADOW_CUT_OPACITY;
 }

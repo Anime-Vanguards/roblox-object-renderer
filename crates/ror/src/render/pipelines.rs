@@ -24,6 +24,8 @@ pub const POINT_MOMENTS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32F
 pub const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 pub(super) const COMMON: &str = include_str!("../../shaders/common.wgsl");
+const MESH_BOUND: &str = include_str!("../../shaders/mesh_bound.wgsl");
+const MESH_BINDLESS: &str = include_str!("../../shaders/mesh_bindless.wgsl");
 const MESH: &str = include_str!("../../shaders/mesh.wgsl");
 /// The lights' voxels read from the view's field (render::voxel_field), for particles, beams and trails,
 /// and surfaces under LightingStyle Soft
@@ -82,6 +84,7 @@ pub enum Key {
 	SunDepth,
 	SunDepthFront,
 	SunMoments,
+	SunMomentsArray,
 	SunBlur,
 	/// Pre-filtered separable box moments for SurfaceLight shadow faces (`fs_surface_shadow_rows`, `fs_surface_shadow_cols`)
 	SurfaceShadowRows,
@@ -144,7 +147,7 @@ pub enum Key {
 
 impl Key {
 	/// How many there are ([`Key::index`]).
-	const COUNT: usize = 76;
+	const COUNT: usize = 77;
 
 	/// With a sample count the pipelines are made for: one [`SAMPLE_COUNTS`] lacks draws with the
 	/// first's.
@@ -210,6 +213,7 @@ impl Key {
 			Key::BloomEighthRows => 60,
 			Key::BloomEighthColumns => 61,
 			Key::AoFirstSample => 75,
+			Key::SunMomentsArray => 76,
 		}
 	}
 
@@ -222,6 +226,7 @@ impl Key {
 			Key::SunDepth,
 			Key::SunDepthFront,
 			Key::SunMoments,
+			Key::SunMomentsArray,
 			Key::SunBlur,
 			Key::SurfaceShadowRows,
 			Key::SurfaceShadowCols,
@@ -254,6 +259,7 @@ impl Key {
 #[derive(Clone, Copy)]
 enum Module {
 	Mesh,
+	MeshBindless,
 	Sky,
 	Resolve,
 	Bloom,
@@ -374,6 +380,9 @@ pub struct Pipelines {
 	shadow_pipeline_layout: wgpu::PipelineLayout,
 	/// The frame's and a material's bind groups
 	mesh_pipeline_layout: wgpu::PipelineLayout,
+	/// Bindless material layout & pipeline layout for GPU-driven indirect draws (`None` when unsupported).
+	bindless_material_layout: Option<wgpu::BindGroupLayout>,
+	bindless_mesh_pipeline_layout: Option<wgpu::PipelineLayout>,
 	/// The sky's layout, Terrain Clouds' passes' too (`clouds`)
 	sky_pipeline_layout: wgpu::PipelineLayout,
 	residency_pipeline_layout: wgpu::PipelineLayout,
@@ -382,8 +391,17 @@ pub struct Pipelines {
 	bloom_pair_pipeline_layout: wgpu::PipelineLayout,
 	ao_resolve_pipeline_layout: wgpu::PipelineLayout,
 	ao_pipeline_layout: wgpu::PipelineLayout,
-	modules: [OnceLock<wgpu::ShaderModule>; 7],
+	modules: [OnceLock<wgpu::ShaderModule>; 8],
 	pipelines: [OnceLock<wgpu::RenderPipeline>; Key::COUNT],
+	/// Lazy bindless mesh pipelines (indexed by `sample_index * 2 + double_sided`).
+	opaque_bindless: [OnceLock<wgpu::RenderPipeline>; SAMPLE_COUNTS.len() * 2],
+	coverage_bindless: [OnceLock<wgpu::RenderPipeline>; SAMPLE_COUNTS.len() * 2],
+	/// `[single_1x, double_1x, single_msaa, double_msaa]`
+	ao_prepass_coverage_bindless: [OnceLock<wgpu::RenderPipeline>; 4],
+	/// `[cutout_single, cutout_double, coverage_single, coverage_double]`
+	scene_depth_cutout_bindless: [OnceLock<wgpu::RenderPipeline>; 4],
+	/// Sun shadow cutout bindless `[single, double]`.
+	shadow_cutout_bindless: [OnceLock<wgpu::RenderPipeline>; 2],
 	/// A clip's occlusion kept between frames (render::ao::AoHistory), made the first time one is kept
 	ao_history: OnceLock<AoHistoryPipelines>,
 	/// `Key::LightShadow` and `Key::Shadow` for a SurfaceLight's six faces, leaving out what is behind
@@ -441,8 +459,9 @@ fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLay
 
 impl Pipelines {
 	/// The layouts the passes bind by: no pipeline yet and no shader module ([`Pipelines::get`]). `made`
-	/// counts the pipelines made on the device.
-	pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>, made: Arc<AtomicU64>) -> Self {
+	/// counts the pipelines made on the device. `bindless_capacity` is the bindless sampled-texture
+	/// array size (`0` when bindless GPU-driven rendering is unavailable on this adapter).
+	pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>, made: Arc<AtomicU64>, bindless_capacity: u32) -> Self {
 		let float = wgpu::TextureSampleType::Float { filterable: true };
 		let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("frame"),
@@ -599,6 +618,43 @@ impl Pipelines {
 			bind_group_layouts: &[&frame_layout, &material_layout],
 			push_constant_ranges: &[],
 		});
+		let (bindless_material_layout, bindless_mesh_pipeline_layout) = if let Some(count) = std::num::NonZeroU32::new(bindless_capacity) {
+			let b_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+				label: Some("bindless material"),
+				entries: &[
+					wgpu::BindGroupLayoutEntry {
+						binding: 0,
+						visibility: wgpu::ShaderStages::FRAGMENT,
+						ty: wgpu::BindingType::Texture { sample_type: float, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+						count: Some(count),
+					},
+					wgpu::BindGroupLayoutEntry {
+						binding: 1,
+						visibility: wgpu::ShaderStages::FRAGMENT,
+						ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+						count: None,
+					},
+					wgpu::BindGroupLayoutEntry {
+						binding: 2,
+						visibility: wgpu::ShaderStages::FRAGMENT,
+						ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+						count: None,
+					},
+					sampler_entry(3, wgpu::SamplerBindingType::Filtering),
+					sampler_entry(4, wgpu::SamplerBindingType::Filtering),
+					sampler_entry(5, wgpu::SamplerBindingType::Filtering),
+					sampler_entry(6, wgpu::SamplerBindingType::Filtering),
+				],
+			});
+			let b_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+				label: Some("mesh bindless"),
+				bind_group_layouts: &[&frame_layout, &b_layout],
+				push_constant_ranges: &[],
+			});
+			(Some(b_layout), Some(b_pl))
+		} else {
+			(None, None)
+		};
 		let residency_material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("residency material"),
 			entries: &[sampler_entry(4, wgpu::SamplerBindingType::Filtering), buffer_entry(6, wgpu::BufferBindingType::Uniform)],
@@ -677,6 +733,8 @@ impl Pipelines {
 			opaque_share_layouts,
 			shadow_pipeline_layout: shadow_layout,
 			mesh_pipeline_layout: mesh_layout,
+			bindless_material_layout,
+			bindless_mesh_pipeline_layout,
 			sky_pipeline_layout,
 			residency_pipeline_layout,
 			resolve_pipeline_layout,
@@ -686,6 +744,11 @@ impl Pipelines {
 			ao_pipeline_layout,
 			modules: Default::default(),
 			pipelines: std::array::from_fn(|_| OnceLock::new()),
+			opaque_bindless: std::array::from_fn(|_| OnceLock::new()),
+			coverage_bindless: std::array::from_fn(|_| OnceLock::new()),
+			ao_prepass_coverage_bindless: std::array::from_fn(|_| OnceLock::new()),
+			scene_depth_cutout_bindless: std::array::from_fn(|_| OnceLock::new()),
+			shadow_cutout_bindless: std::array::from_fn(|_| OnceLock::new()),
 			ao_history: OnceLock::new(),
 			light_shadow_clip: OnceLock::new(),
 			point_shadow: OnceLock::new(),
@@ -704,7 +767,30 @@ impl Pipelines {
 			let common = || shader_source("common.wgsl", COMMON);
 			let fullscreen = || shader_source("fullscreen.wgsl", FULLSCREEN);
 			let (label, source) = match module {
-				Module::Mesh => ("mesh", format!("{}\n{}\n{}\n{}\n{}", common(), shader_source("shadow.wgsl", SHADOW), shader_source("lights.wgsl", LIGHTS), shader_source("mesh.wgsl", MESH), shader_source("voxel_read.wgsl", VOXEL_READ))),
+				Module::Mesh => (
+					"mesh",
+					format!(
+						"{}\n{}\n{}\n{}\n{}\n{}",
+						common(),
+						shader_source("shadow.wgsl", SHADOW),
+						shader_source("lights.wgsl", LIGHTS),
+						shader_source("mesh_bound.wgsl", MESH_BOUND),
+						shader_source("mesh.wgsl", MESH),
+						shader_source("voxel_read.wgsl", VOXEL_READ)
+					),
+				),
+				Module::MeshBindless => (
+					"mesh bindless",
+					format!(
+						"{}\n{}\n{}\n{}\n{}\n{}",
+						common(),
+						shader_source("shadow.wgsl", SHADOW),
+						shader_source("lights.wgsl", LIGHTS),
+						shader_source("mesh_bindless.wgsl", MESH_BINDLESS),
+						shader_source("mesh.wgsl", MESH),
+						shader_source("voxel_read.wgsl", VOXEL_READ)
+					),
+				),
 				Module::Sky => ("sky", format!("{}\n{}\n{}\n{}", common(), fullscreen(), shader_source("clouds.wgsl", CLOUDS), shader_source("sky.wgsl", SKY))),
 				Module::Resolve => ("resolve", format!("{}\n{}\n{}", common(), fullscreen(), shader_source("resolve.wgsl", RESOLVE))),
 				Module::Bloom => ("bloom", format!("{}\n{}\n{}", common(), fullscreen(), shader_source("bloom.wgsl", BLOOM))),
@@ -790,6 +876,7 @@ impl Pipelines {
 			Key::SunDepth => self.sun_depth_pipeline(None),
 			Key::SunDepthFront => self.sun_depth_pipeline(back),
 			Key::SunMoments => self.blur_pass("sun moments", &self.sun_moments_layout, "fs_sun_moments", SUN_ATLAS_FORMAT),
+			Key::SunMomentsArray => self.blur_pass("sun moments array", &self.surface_shadow_rows_layout, "fs_sun_moments_array", SUN_ATLAS_FORMAT),
 			Key::SunBlur => self.blur_pass("sun blur", &self.sun_blur_layout, "fs_sun_blur", SUN_ATLAS_FORMAT),
 			Key::SurfaceShadowRows => self.sun_pass("surface shadow rows", &self.surface_shadow_rows_layout, "fs_surface_shadow_rows"),
 			Key::SurfaceShadowCols => self.sun_pass("surface shadow cols", &self.sun_blur_layout, "fs_surface_shadow_cols"),
@@ -1387,6 +1474,170 @@ impl Pipelines {
 
 	pub fn sky(&self, samples: u32) -> &wgpu::RenderPipeline {
 		self.get(Key::Sky(samples))
+	}
+
+	pub fn bindless_material_layout(&self) -> Option<&wgpu::BindGroupLayout> {
+		self.bindless_material_layout.as_ref()
+	}
+
+	pub fn opaque_bindless(&self, samples: u32, double_sided: bool) -> &wgpu::RenderPipeline {
+		let s_idx = SAMPLE_COUNTS.iter().position(|&c| c == samples).unwrap_or(0);
+		let idx = s_idx * 2 + double_sided as usize;
+		self.opaque_bindless[idx].get_or_init(|| {
+			let label = ("opaque bindless", SAMPLE_COUNTS[s_idx], double_sided);
+			let _making = making(&self.made, &label);
+			let module = self.module(Module::MeshBindless);
+			let layout = self.bindless_mesh_pipeline_layout.as_ref().expect("bindless layout");
+			self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+				label: Some("fs_opaque bindless"),
+				layout: Some(layout),
+				vertex: wgpu::VertexState { module, entry_point: Some("vs_main"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
+				primitive: wgpu::PrimitiveState { cull_mode: (!double_sided).then_some(wgpu::Face::Back), ..Default::default() },
+				depth_stencil: Some(wgpu::DepthStencilState {
+					format: DEPTH_FORMAT,
+					depth_write_enabled: true,
+					depth_compare: wgpu::CompareFunction::GreaterEqual,
+					stencil: Default::default(),
+					bias: Default::default(),
+				}),
+				multisample: wgpu::MultisampleState { count: SAMPLE_COUNTS[s_idx], mask: !0, alpha_to_coverage_enabled: false },
+				fragment: Some(wgpu::FragmentState {
+					module,
+					entry_point: Some("fs_opaque"),
+					targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+					compilation_options: Default::default(),
+				}),
+				multiview: None,
+				cache: self.cache.as_ref(),
+			})
+		})
+	}
+
+	pub fn coverage_bindless(&self, samples: u32, double_sided: bool) -> &wgpu::RenderPipeline {
+		let s_idx = SAMPLE_COUNTS.iter().position(|&c| c == samples).unwrap_or(0);
+		let idx = s_idx * 2 + double_sided as usize;
+		self.coverage_bindless[idx].get_or_init(|| {
+			let label = ("coverage bindless", SAMPLE_COUNTS[s_idx], double_sided);
+			let _making = making(&self.made, &label);
+			let module = self.module(Module::MeshBindless);
+			let layout = self.bindless_mesh_pipeline_layout.as_ref().expect("bindless layout");
+			self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+				label: Some("fs_coverage bindless"),
+				layout: Some(layout),
+				vertex: wgpu::VertexState { module, entry_point: Some("vs_main"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
+				primitive: wgpu::PrimitiveState { cull_mode: (!double_sided).then_some(wgpu::Face::Back), ..Default::default() },
+				depth_stencil: Some(wgpu::DepthStencilState {
+					format: DEPTH_FORMAT,
+					depth_write_enabled: true,
+					depth_compare: wgpu::CompareFunction::GreaterEqual,
+					stencil: Default::default(),
+					bias: Default::default(),
+				}),
+				multisample: wgpu::MultisampleState { count: SAMPLE_COUNTS[s_idx], mask: !0, alpha_to_coverage_enabled: false },
+				fragment: Some(wgpu::FragmentState {
+					module,
+					entry_point: Some("fs_coverage"),
+					targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+					compilation_options: Default::default(),
+				}),
+				multiview: None,
+				cache: self.cache.as_ref(),
+			})
+		})
+	}
+
+	pub fn ao_prepass_coverage_bindless(&self, multisampled: bool, double_sided: bool) -> &wgpu::RenderPipeline {
+		let idx = (multisampled as usize) * 2 + double_sided as usize;
+		self.ao_prepass_coverage_bindless[idx].get_or_init(|| {
+			let label = ("ao prepass coverage bindless", multisampled, double_sided);
+			let _making = making(&self.made, &label);
+			let module = self.module(Module::MeshBindless);
+			let layout = self.bindless_mesh_pipeline_layout.as_ref().expect("bindless layout");
+			let samples = if multisampled { AO_SAMPLES } else { 1 };
+			let entry = if multisampled { "fs_ao_prepass_coverage_samples" } else { "fs_ao_prepass_coverage" };
+			let both = [
+				Some(wgpu::ColorTargetState { format: AO_SURFACE_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+				Some(wgpu::ColorTargetState { format: AO_NORMAL_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+			];
+			let normal = [Some(wgpu::ColorTargetState { format: AO_NORMAL_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })];
+			self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+				label: Some(entry),
+				layout: Some(layout),
+				vertex: wgpu::VertexState { module, entry_point: Some("vs_main"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
+				primitive: wgpu::PrimitiveState { cull_mode: (!double_sided).then_some(wgpu::Face::Back), ..Default::default() },
+				depth_stencil: Some(wgpu::DepthStencilState {
+					format: DEPTH_FORMAT,
+					depth_write_enabled: true,
+					depth_compare: wgpu::CompareFunction::GreaterEqual,
+					stencil: Default::default(),
+					bias: Default::default(),
+				}),
+				multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+				fragment: Some(wgpu::FragmentState {
+					module,
+					entry_point: Some(entry),
+					targets: if samples > 1 { &normal[..] } else { &both[..] },
+					compilation_options: Default::default(),
+				}),
+				multiview: None,
+				cache: self.cache.as_ref(),
+			})
+		})
+	}
+
+	pub fn scene_depth_cutout_bindless(&self, coverage: bool, double_sided: bool) -> &wgpu::RenderPipeline {
+		let idx = (coverage as usize) * 2 + double_sided as usize;
+		self.scene_depth_cutout_bindless[idx].get_or_init(|| {
+			let label = ("scene depth cutout bindless", coverage, double_sided);
+			let _making = making(&self.made, &label);
+			let module = self.module(Module::MeshBindless);
+			let layout = self.bindless_mesh_pipeline_layout.as_ref().expect("bindless layout");
+			let entry = if coverage { "fs_coverage_prepass" } else { "fs_cutout_prepass" };
+			self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+				label: Some(entry),
+				layout: Some(layout),
+				vertex: wgpu::VertexState { module, entry_point: Some("vs_main"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
+				primitive: wgpu::PrimitiveState { cull_mode: (!double_sided).then_some(wgpu::Face::Back), ..Default::default() },
+				depth_stencil: Some(wgpu::DepthStencilState {
+					format: DEPTH_FORMAT,
+					depth_write_enabled: true,
+					depth_compare: wgpu::CompareFunction::GreaterEqual,
+					stencil: Default::default(),
+					bias: Default::default(),
+				}),
+				multisample: Default::default(),
+				fragment: Some(wgpu::FragmentState { module, entry_point: Some(entry), targets: &[], compilation_options: Default::default() }),
+				multiview: None,
+				cache: self.cache.as_ref(),
+			})
+		})
+	}
+
+	pub fn shadow_cutout_bindless(&self, double_sided: bool) -> &wgpu::RenderPipeline {
+		let idx = double_sided as usize;
+		self.shadow_cutout_bindless[idx].get_or_init(|| {
+			let label = ("shadow cutout bindless", double_sided);
+			let _making = making(&self.made, &label);
+			let module = self.module(Module::MeshBindless);
+			let layout = self.bindless_mesh_pipeline_layout.as_ref().expect("bindless layout");
+			self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+				label: Some("sun shadow cutout bindless"),
+				layout: Some(layout),
+				vertex: wgpu::VertexState { module, entry_point: Some("vs_shadow_cutout"), buffers: &[Vertex::layout()], compilation_options: Default::default() },
+				primitive: wgpu::PrimitiveState { cull_mode: (!double_sided).then_some(wgpu::Face::Back), ..Default::default() },
+				depth_stencil: Some(wgpu::DepthStencilState {
+					format: SHADOW_FORMAT,
+					depth_write_enabled: true,
+					depth_compare: wgpu::CompareFunction::LessEqual,
+					stencil: Default::default(),
+					bias: Default::default(),
+				}),
+				multisample: Default::default(),
+				fragment: Some(wgpu::FragmentState { module, entry_point: Some("fs_shadow_cutout"), targets: &[], compilation_options: Default::default() }),
+				multiview: None,
+				cache: self.cache.as_ref(),
+			})
+		})
 	}
 
 	/// Terrain Clouds' passes (render::clouds::buffer_size): the march into their reduced buffer and its blur,

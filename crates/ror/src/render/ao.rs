@@ -456,7 +456,157 @@ impl<'a> AoTargets<'a> {
 				}
 			}
 		}
-		if let Some(bind_group) = &resolve_group {
+		self.encode_after_prepass(device, encoder, pipelines, &buffer, uniform, resolve_group.as_ref(), profile);
+	}
+
+	/// GPU-driven indirect variant of [`AoTargets::encode`]: issues 2-4 `multi_draw_indexed_indirect_count`
+	/// calls from the shared megabuffer (plus any rare fallback draws not in the megabuffer) and runs the
+	/// exact same AO resolve/history/blur passes.
+	#[allow(clippy::too_many_arguments)]
+	pub fn encode_indirect<'d>(
+		&self,
+		lease: &Lease,
+		encoder: &mut wgpu::CommandEncoder,
+		pipelines: &Pipelines,
+		frame_group: &wgpu::BindGroup,
+		bindless_group: &wgpu::BindGroup,
+		camera: &Camera,
+		mega_vb: &wgpu::Buffer,
+		mega_ib: &wgpu::Buffer,
+		synced: &super::indirect::SyncedIndirect,
+		fallback_opaque: impl Iterator<Item = (&'d wgpu::Buffer, &'d wgpu::Buffer, std::ops::Range<u32>, u32, bool)> + Clone,
+		fallback_coverage: impl Iterator<Item = (&'d wgpu::Buffer, &'d wgpu::Buffer, std::ops::Range<u32>, u32, bool, &'d wgpu::BindGroup)> + Clone,
+		first_samples: Option<&wgpu::TextureView>,
+		profile: &super::profile::Profile,
+	) {
+		let device = lease.device();
+		let tune = tune();
+		let matrix = camera.world.matrix3;
+		let tan = (camera.fov.to_radians() * 0.5).tan();
+		let axis = |axis: glam::Vec3A, w: f32| [axis.x, axis.y, axis.z, w];
+		let uniform = AoUniform {
+			forward: axis(-matrix.z_axis, camera.near),
+			right: axis(matrix.x_axis * (tan * self.aspect), self.step),
+			up: axis(matrix.y_axis * tan, tune.strength),
+			params: [tune.bias, tune.sine, tune.range, 0.0],
+			extra: [tune.reach, tune.mismatch, OWN, 0.0],
+		};
+		let buffer = lease.buffer("ao params", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&uniform));
+		let resolve_group = self.samples.as_ref().map(|(normals, depth)| {
+			device.create_bind_group(&wgpu::BindGroupDescriptor {
+				label: Some("ao resolve"),
+				layout: &pipelines.ao_resolve_layout,
+				entries: &[
+					wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
+					wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(depth) },
+					wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(normals) },
+				],
+			})
+		});
+		{
+			let multisampled = self.samples.is_some();
+			let stride_bytes = synced.bucket_stride as u64 * super::indirect::INDIRECT_INDEXED_STRIDE;
+			let draw_coverage = |pass: &mut wgpu::RenderPass<'_>| {
+				if synced.side.has_coverage {
+					pass.set_bind_group(1, bindless_group, &[]);
+					pass.set_vertex_buffer(0, mega_vb.slice(..));
+					pass.set_index_buffer(mega_ib.slice(..), wgpu::IndexFormat::Uint32);
+					for (double_sided, bucket) in [(false, super::indirect::BUCKET_COVERAGE_SINGLE), (true, super::indirect::BUCKET_COVERAGE_DOUBLE)] {
+						if !synced.side.has_coverage_sided[double_sided as usize] {
+							continue;
+						}
+						pass.set_pipeline(pipelines.ao_prepass_coverage_bindless(multisampled, double_sided));
+						pass.multi_draw_indexed_indirect_count(
+							&synced.indirect_args_buf,
+							bucket as u64 * stride_bytes,
+							&synced.draw_counts_buf,
+							bucket as u64 * 4,
+							synced.draw_count,
+						);
+					}
+					for double_sided in [false, true] {
+						let mut sided = fallback_coverage.clone().filter(|draw| draw.4 == double_sided).peekable();
+						if sided.peek().is_none() {
+							continue;
+						}
+						pass.set_pipeline(pipelines.get(prepass_coverage_key(multisampled, double_sided)));
+						let mut runs = super::runs::Runs::new(1);
+						for (vertices, indices, range, instance, _, material) in sided {
+							runs.draw(pass, vertices, indices, range, instance, Some(material));
+						}
+						runs.finish(pass);
+					}
+				}
+			};
+			let first_samples = first_samples.zip(resolve_group.as_ref());
+			let mut pass = self.begin_prepass(encoder, frame_group, profile, false);
+			pass.set_vertex_buffer(0, mega_vb.slice(..));
+			pass.set_index_buffer(mega_ib.slice(..), wgpu::IndexFormat::Uint32);
+			for (double_sided, bucket) in [(false, super::indirect::BUCKET_AO_SINGLE), (true, super::indirect::BUCKET_AO_DOUBLE)] {
+				if !synced.side.has_ao[double_sided as usize] {
+					continue;
+				}
+				pass.set_pipeline(pipelines.get(prepass_key(multisampled, double_sided)));
+				pass.multi_draw_indexed_indirect_count(
+					&synced.indirect_args_buf,
+					bucket as u64 * stride_bytes,
+					&synced.draw_counts_buf,
+					bucket as u64 * 4,
+					synced.draw_count,
+				);
+			}
+			for double_sided in [false, true] {
+				let mut sided = fallback_opaque.clone().filter(|draw| draw.4 == double_sided).peekable();
+				if sided.peek().is_none() {
+					continue;
+				}
+				pass.set_pipeline(pipelines.get(prepass_key(multisampled, double_sided)));
+				let mut runs = super::runs::Runs::new(1);
+				for (vertices, indices, range, instance, _) in sided {
+					runs.draw(&mut pass, vertices, indices, range, instance, None);
+				}
+				runs.finish(&mut pass);
+			}
+			if first_samples.is_none() {
+				draw_coverage(&mut pass);
+			}
+			drop(pass);
+			if let Some((target, group)) = first_samples {
+				let mut copy = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+					label: Some("scene depth"),
+					color_attachments: &[],
+					depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+						view: target,
+						depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+						stencil_ops: None,
+					}),
+					timestamp_writes: profile.pass("scene depth"),
+					occlusion_query_set: None,
+				});
+				copy.set_pipeline(pipelines.get(Key::AoFirstSample));
+				copy.set_bind_group(0, group, &[]);
+				copy.draw(0..3, 0..1);
+				drop(copy);
+				if synced.side.has_coverage {
+					draw_coverage(&mut self.begin_prepass(encoder, frame_group, profile, true));
+				}
+			}
+		}
+		self.encode_after_prepass(device, encoder, pipelines, &buffer, uniform, resolve_group.as_ref(), profile);
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn encode_after_prepass(
+		&self,
+		device: &wgpu::Device,
+		encoder: &mut wgpu::CommandEncoder,
+		pipelines: &Pipelines,
+		buffer: &wgpu::Buffer,
+		uniform: AoUniform,
+		resolve_group: Option<&wgpu::BindGroup>,
+		profile: &super::profile::Profile,
+	) {
+		if let Some(bind_group) = resolve_group {
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 				label: Some("ao resolve"),
 				color_attachments: &[Some(color(&self.surfaces)), Some(color(&self.normals))],
@@ -473,7 +623,7 @@ impl<'a> AoTargets<'a> {
 			let kept = kept.as_mut().expect("a kept occlusion (AoHistory::occlusion)");
 			let bytes: [u8; std::mem::size_of::<AoUniform>()] = bytemuck::cast(uniform);
 			if kept.uniform == Some(bytes) && kept.inputs.is_some() {
-				self.encode_changed(device, encoder, pipelines, &buffer, kept, use_.keep, profile);
+				self.encode_changed(device, encoder, pipelines, buffer, kept, use_.keep, profile);
 				kept.uniform = use_.keep.then_some(bytes);
 				return;
 			}
@@ -481,12 +631,12 @@ impl<'a> AoTargets<'a> {
 			if use_.keep {
 				kept.uniform = Some(bytes);
 				// after the whole frame's passes, which the inputs' copies do not change
-				self.encode_whole(device, encoder, pipelines, &buffer, profile);
+				self.encode_whole(device, encoder, pipelines, buffer, profile);
 				self.keep_inputs(device, encoder, pipelines, kept, true, profile);
 				return;
 			}
 		}
-		self.encode_whole(device, encoder, pipelines, &buffer, profile);
+		self.encode_whole(device, encoder, pipelines, buffer, profile);
 	}
 
 	/// What [`AoTargets::encode`] draws with, the opaque parts and those drawn by coverage being of these

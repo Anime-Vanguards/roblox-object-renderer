@@ -134,28 +134,32 @@ pub(super) fn visibility(fillers: &LocalFillers, lights: impl Iterator<Item = Op
 		let kept = KEPT_SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 		queries.iter().map(|query| query.as_ref().and_then(|q| kept.iter().find(|(at, _)| *at == q.key).map(|(_, seen)| seen.clone()))).collect()
 	};
-	let seen: Vec<Option<std::sync::Arc<Seen>>> = queries
-		.par_iter()
-		.zip(kept)
-		.map(|(query, kept)| {
-			let q = query.as_ref()?;
-			kept.or_else(|| {
-				let dims = [q.size.x as usize, q.size.y as usize, q.size.z as usize];
-				// (a voxel past the injection's reach takes no light, and the voxels nearer the light take nothing from it)
-				let bytes = if q.candidates.is_empty() {
-					vec![255u8; dims[0] * dims[1] * dims[2]]
+	let misses = queries.iter().zip(&kept).filter(|(query, kept)| query.is_some() && kept.is_none()).count();
+	let compute = |(query, kept): (&Option<LightQuery>, Option<std::sync::Arc<Seen>>)| {
+		let q = query.as_ref()?;
+		kept.or_else(|| {
+			let dims = [q.size.x as usize, q.size.y as usize, q.size.z as usize];
+			// (a voxel past the injection's reach takes no light, and the voxels nearer the light take nothing from it)
+			let bytes = if q.candidates.is_empty() {
+				vec![255u8; dims[0] * dims[1] * dims[2]]
+			} else {
+				let (through, any_blocked) = fillers.transmission_candidates(&q.candidates, q.first.as_vec3() * 4.0, dims, q.position, 1.007 * q.range.max(0.0) + 2.0 * 3f32.sqrt());
+				if any_blocked {
+					propagate(&through, q.first, dims, (q.position * 0.25).floor().as_ivec3())
 				} else {
-					let (through, any_blocked) = fillers.transmission_candidates(&q.candidates, q.first.as_vec3() * 4.0, dims, q.position, 1.007 * q.range.max(0.0) + 2.0 * 3f32.sqrt());
-					if any_blocked {
-						propagate(&through, q.first, dims, (q.position * 0.25).floor().as_ivec3())
-					} else {
-						vec![255u8; dims[0] * dims[1] * dims[2]]
-					}
-				};
-				Some(std::sync::Arc::new(Seen { first: q.first, size: q.size, bytes }))
-			})
+					vec![255u8; dims[0] * dims[1] * dims[2]]
+				}
+			};
+			Some(std::sync::Arc::new(Seen { first: q.first, size: q.size, bytes }))
 		})
-		.collect();
+	};
+	let seen: Vec<Option<std::sync::Arc<Seen>>> = if misses == 0 {
+		kept
+	} else if misses <= 1 {
+		queries.iter().zip(kept).map(compute).collect()
+	} else {
+		queries.par_iter().zip(kept).map(compute).collect()
+	};
 	{
 		let mut kept = KEPT_SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 		for (query, seen) in queries.iter().zip(&seen) {

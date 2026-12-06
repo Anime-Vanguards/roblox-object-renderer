@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Quat, Vec3};
+use wgpu::util::DeviceExt;
 
 use super::camera::Camera;
 use super::pipelines::{DEPTH_FORMAT, HDR_FORMAT, Maker, SAMPLE_COUNTS};
@@ -53,6 +54,7 @@ pub struct BeamPipelines {
 	module: wgpu::ShaderModule,
 	pipeline_layout: wgpu::PipelineLayout,
 	pipelines: [std::sync::OnceLock<wgpu::RenderPipeline>; SAMPLE_COUNTS.len()],
+	strip_ib: std::sync::OnceLock<wgpu::Buffer>,
 }
 
 impl BeamPipelines {
@@ -85,7 +87,24 @@ impl BeamPipelines {
 		let source = format!("{}\n{}\n{}", super::pipelines::shader_source("common.wgsl", COMMON), super::pipelines::shader_source("beam.wgsl", BEAM), super::pipelines::shader_source("voxel_read.wgsl", super::pipelines::VOXEL_READ));
 		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("beam"), source: wgpu::ShaderSource::Wgsl(source.into()) });
 		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("beam"), bind_group_layouts: &[frame_layout, &layout], push_constant_ranges: &[] });
-		Self { layout, sampler, module, pipeline_layout, pipelines: Default::default(), maker }
+		Self { layout, sampler, module, pipeline_layout, pipelines: Default::default(), strip_ib: std::sync::OnceLock::new(), maker }
+	}
+
+	/// Shared static quad-strip `u32` index buffer covering up to 1024 beam segments (`6,144` indices = 24 KB).
+	/// Exact triangle vertex order per segment `s`: `(2s, 2s+1, 2s+3)` and `(2s, 2s+3, 2s+2)` matching `[a, b, d, a, d, c]`.
+	pub fn strip_ib(&self) -> &wgpu::Buffer {
+		self.strip_ib.get_or_init(|| {
+			let mut indices = Vec::with_capacity(1024 * 6);
+			for s in 0..1024u32 {
+				let base = s * 2;
+				indices.extend_from_slice(&[base, base + 1, base + 3, base, base + 3, base + 2]);
+			}
+			self.maker.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+				label: Some("beam strip ib"),
+				contents: bytemuck::cast_slice(&indices),
+				usage: wgpu::BufferUsages::INDEX,
+			})
+		})
 	}
 
 	pub fn pipeline(&self, samples: u32) -> &wgpu::RenderPipeline {
@@ -136,7 +155,7 @@ pub(super) fn lit_bounds(vertices: &[BeamVertex]) -> Option<(Vec3, Vec3)> {
 
 /// A view's beam geometry: one vertex buffer, each beam's vertex range and the point it sorts by.
 pub struct ViewBeams {
-	buffer: Option<wgpu::Buffer>,
+	pub(super) buffer: Option<wgpu::Buffer>,
 	pub draws: Vec<BeamDraw>,
 	/// The box where its beams with LightInfluence read the lights' voxels (render::voxel_field).
 	pub lit: Option<(Vec3, Vec3)>,
@@ -145,12 +164,20 @@ pub struct ViewBeams {
 pub struct BeamDraw {
 	pub beam: usize,
 	pub vertices: Range<u32>,
+	/// When `indexed`, draw `0..index_count` from `BeamPipelines::strip_ib()` with `base_vertex`.
+	pub indexed: bool,
+	pub base_vertex: i32,
+	pub index_count: u32,
 	pub center: Vec3,
 	/// As `ParticleDraw`'s: whether it adds light (LightEmission above 0), whether it blends over what is there
 	/// (below 1), and the box it covers in clip space, for the scene target's cap
 	pub adds: bool,
 	pub over: bool,
 	pub screen: [f32; 4],
+	/// Indirect draw slot in `GatedEffectsGpu::draw_indirect` when GPU occlusion gates this `z_offset > 0` draw.
+	pub indirect_slot: Option<u32>,
+	/// Indirect cap-quad slot in `GatedEffectsGpu::cap_indirect` when GPU occlusion gates this `adds && z_offset > 0` draw.
+	pub cap_slot: Option<u32>,
 }
 
 impl super::Renderer {
@@ -216,14 +243,192 @@ impl super::Renderer {
 			let center = triangles(beam, camera.eye, back, &mut vertices);
 			if vertices.len() as u32 > start {
 				let screen = super::particles::clip_box(vertices[start as usize..].iter().map(|vertex| Vec3::from(vertex.position)), &view_proj);
-				draws.push(BeamDraw { beam: index, vertices: start..vertices.len() as u32, center, adds: beam.light_emission > 0.0, over: beam.light_emission < 1.0, screen });
+				draws.push(BeamDraw {
+					beam: index,
+					vertices: start..vertices.len() as u32,
+					indexed: false,
+					base_vertex: 0,
+					index_count: 0,
+					center,
+					adds: beam.light_emission > 0.0,
+					over: beam.light_emission < 1.0,
+					screen,
+					indirect_slot: None,
+					cap_slot: None,
+				});
 			}
 		}
 		let buffer = (!vertices.is_empty()).then(|| lease.buffer("beams", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&vertices)));
 		ViewBeams { buffer, draws, lit: lit_bounds(&vertices) }
 	}
 
+	/// Fast bit-exact indexed CPU beam builder: locks `IndirectScene` ONCE per frame, reuses cached
+	/// camera-independent curve rows + pre-built static strip vertices + static screen-rect cache,
+	/// emitting indexed ribbon vertices (`2*(segs+1)` instead of `6*segs`, 3x smaller upload) into a
+	/// persistent GPU vertex buffer with literal 0-ULP parity vs `beam_geometry`.
+	pub(super) fn beam_geometry_fast(&self, scene: &Scene, indirect_scene: &super::indirect::IndirectScene, camera: &Camera, aspect: f32) -> ViewBeams {
+		if scene.beams.is_empty() {
+			return ViewBeams { buffer: None, draws: Vec::new(), lit: None };
+		}
+		let view_proj = camera.view_projection(aspect);
+		let vp_bits: [u32; 16] = bytemuck::cast(view_proj.to_cols_array());
+		let back = Vec3::from(camera.world.z_axis).normalize_or(Vec3::Z);
+		let planes: [(Vec3, Vec3, f32); 6] = super::indirect::frustum_planes(view_proj).map(|p| {
+			let n = Vec3::new(p[0], p[1], p[2]);
+			(n, n.abs(), p[3])
+		});
+		let mut draws: Vec<BeamDraw> = Vec::with_capacity(scene.beams.len());
+		let mut lit_min = Vec3::splat(f32::INFINITY);
+		let mut lit_max = Vec3::splat(f32::NEG_INFINITY);
+		let mut any_lit = false;
+
+		let (_, buffer) = indirect_scene.build_beams(&self.gpu, |curves, vertices| {
+			for (index, beam) in scene.beams.iter().enumerate() {
+				let (low, high) = extent(beam);
+				let center = (low + high) * 0.5;
+				let half = (high - low) * 0.5;
+				let margin = 1e-4 + (center.abs().max_element() + half.max_element()) * 2e-6;
+				let ext = half + Vec3::splat(margin);
+				if planes.iter().any(|&(n, abs_n, w)| n.dot(center) + w + abs_n.dot(ext) < 0.0) {
+					continue;
+				}
+				let start_pt = Vec3::from(beam.attachment0.translation);
+				let end_pt = Vec3::from(beam.attachment1.translation);
+				let segs = lod_segments(beam.segments, start_pt, end_pt, camera.eye);
+				let key = beam_curve_hash(beam, segs as u32);
+				let curve = curves.entry(key).or_insert_with(|| build_cached_beam_curve(beam, segs));
+				if curve.empty {
+					continue;
+				}
+				let v_start = vertices.len() as u32;
+				let z_shift = back * beam.z_offset;
+				let z_zero = beam.z_offset == 0.0;
+				let tex_off = beam.texture_offset;
+				let params = curve.params;
+				let has_lit = params[1] > 0.0;
+				let seg_count = (curve.rows.len() - 1) as u32;
+
+				let (screen, screen_behind) = if !beam.face_camera {
+					// Pre-built static ribbon: copy `base_verts` and patch only `position` (if z_offset != 0) & `uvq[0]` (if tex_off != 0).
+					let base_len = curve.base_verts.len();
+					vertices.extend_from_slice(&curve.base_verts);
+					let dst = &mut vertices[v_start as usize..v_start as usize + base_len];
+					if !z_zero {
+						for v in dst.iter_mut() {
+							v.position[0] += z_shift.x;
+							v.position[1] += z_shift.y;
+							v.position[2] += z_shift.z;
+						}
+					}
+					if tex_off != 0.0 {
+						for (ri, row) in curve.rows.iter().enumerate() {
+							let uq = (row.u_base - tex_off) * row.q;
+							dst[ri * 2].uvq[0] = uq;
+							dst[ri * 2 + 1].uvq[0] = uq;
+						}
+					}
+					if has_lit && let Some((lmin, lmax)) = curve.lit_bounds {
+						if z_zero {
+							lit_min = lit_min.min(lmin);
+							lit_max = lit_max.max(lmax);
+						} else {
+							for v in dst.iter() {
+								let p = Vec3::from(v.position);
+								lit_min = lit_min.min(p);
+								lit_max = lit_max.max(p);
+							}
+						}
+						any_lit = true;
+					}
+					let z_bits = beam.z_offset.to_bits();
+					if let Some((c_vp, c_z, c_scr, c_beh)) = curve.screen_cache
+						&& c_vp == vp_bits
+						&& c_z == z_bits
+					{
+						(c_scr, c_beh)
+					} else {
+						let mut scr = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+						let mut beh = false;
+						for v in dst.iter() {
+							let clip = view_proj * Vec3::from(v.position).extend(1.0);
+							if clip.w <= 1e-4 {
+								beh = true;
+								break;
+							}
+							let inv_w = 1.0 / clip.w;
+							let nx = clip.x * inv_w;
+							let ny = clip.y * inv_w;
+							scr[0] = scr[0].min(nx);
+							scr[1] = scr[1].min(ny);
+							scr[2] = scr[2].max(nx);
+							scr[3] = scr[3].max(ny);
+						}
+						curve.screen_cache = Some((vp_bits, z_bits, scr, beh));
+						(scr, beh)
+					}
+				} else {
+					// FaceCamera ribbon: emit 2*(segs+1) indexed vertices directly (zero `dyn FnMut`, 3x fewer verts).
+					let mut scr = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+					let mut beh = false;
+					let y0 = curve.y0;
+					for row in &curve.rows {
+						let side = (camera.eye - row.point).cross(row.tangent).normalize_or(y0);
+						let normal = row.tangent.cross(side).normalize_or(Vec3::Y);
+						let half = side * row.half_width;
+						let pos_a = (row.point + half) + z_shift;
+						let pos_b = (row.point - half) + z_shift;
+						if has_lit {
+							lit_min = lit_min.min(pos_a).min(pos_b);
+							lit_max = lit_max.max(pos_a).max(pos_b);
+							any_lit = true;
+						}
+						if !beh {
+							let ca = view_proj * pos_a.extend(1.0);
+							let cb = view_proj * pos_b.extend(1.0);
+							if ca.w <= 1e-4 || cb.w <= 1e-4 {
+								beh = true;
+							} else {
+								let ax = ca.x / ca.w;
+								let ay = ca.y / ca.w;
+								let bx = cb.x / cb.w;
+								let by = cb.y / cb.w;
+								scr[0] = scr[0].min(ax).min(bx);
+								scr[1] = scr[1].min(ay).min(by);
+								scr[2] = scr[2].max(ax).max(bx);
+								scr[3] = scr[3].max(ay).max(by);
+							}
+						}
+						let uq = (row.u_base - tex_off) * row.q;
+						let q = row.q;
+						let n: [f32; 3] = normal.into();
+						vertices.push(BeamVertex { position: pos_a.into(), uvq: [uq, 0.0, q], color: row.color, normal: n, params });
+						vertices.push(BeamVertex { position: pos_b.into(), uvq: [uq, q, q], color: row.color, normal: n, params });
+					}
+					(scr, beh)
+				};
+
+				let center = (start_pt + end_pt) * 0.5 + z_shift;
+				draws.push(BeamDraw {
+					beam: index,
+					vertices: v_start..vertices.len() as u32,
+					indexed: true,
+					base_vertex: v_start as i32,
+					index_count: seg_count * 6,
+					center,
+					adds: beam.light_emission > 0.0,
+					over: beam.light_emission < 1.0,
+					screen: if screen_behind { [-1.0, -1.0, 1.0, 1.0] } else { screen },
+					indirect_slot: None,
+					cap_slot: None,
+				});
+			}
+		});
+		let lit = any_lit.then_some((lit_min, lit_max));
+		ViewBeams { buffer, draws, lit }
+	}
+
 	/// Draws one beam of `view` into the main pass (the frame bind group is set).
+	#[allow(dead_code)]
 	pub(super) fn draw_beam(&self, pass: &mut wgpu::RenderPass<'_>, view: &ViewBeams, draw: &BeamDraw, groups: &[Option<Arc<wgpu::BindGroup>>], samples: u32) {
 		let (Some(buffer), Some(group)) = (&view.buffer, &groups[draw.beam]) else {
 			return;
@@ -233,6 +438,125 @@ impl super::Renderer {
 		pass.set_bind_group(1, group.as_ref(), &[]);
 		pass.draw(draw.vertices.clone(), 0..1);
 	}
+}
+
+fn beam_curve_hash(beam: &Beam, segs: u32) -> u64 {
+	#[inline]
+	fn mix(h: &mut u64, v: u32) {
+		*h ^= v as u64;
+		*h = h.wrapping_mul(0x0100_0000_01b3);
+	}
+	let mut h = 0xcbf2_9ce4_8422_2325u64;
+	for cf in [&beam.attachment0, &beam.attachment1] {
+		for f in cf.to_cols_array() {
+			mix(&mut h, f.to_bits());
+		}
+	}
+	mix(&mut h, segs);
+	mix(&mut h, beam.texture_mode);
+	mix(&mut h, u32::from(beam.face_camera));
+	mix(&mut h, beam.curve_size0.to_bits());
+	mix(&mut h, beam.curve_size1.to_bits());
+	mix(&mut h, beam.width0.to_bits());
+	mix(&mut h, beam.width1.to_bits());
+	mix(&mut h, beam.texture_length.to_bits());
+	mix(&mut h, beam.brightness.to_bits());
+	mix(&mut h, beam.light_influence.to_bits());
+	mix(&mut h, beam.light_emission.to_bits());
+	mix(&mut h, beam.color.len() as u32);
+	for &(t, c) in &beam.color {
+		mix(&mut h, t.to_bits());
+		mix(&mut h, c.x.to_bits());
+		mix(&mut h, c.y.to_bits());
+		mix(&mut h, c.z.to_bits());
+	}
+	mix(&mut h, beam.transparency.len() as u32);
+	for &(t, v, e) in &beam.transparency {
+		mix(&mut h, t.to_bits());
+		mix(&mut h, v.to_bits());
+		mix(&mut h, e.to_bits());
+	}
+	h
+}
+
+fn build_cached_beam_curve(beam: &Beam, segments: usize) -> super::indirect::CachedBeamCurve {
+	let (a0, a1) = (&beam.attachment0, &beam.attachment1);
+	let ctrl = control(beam);
+	let (rotation0, rotation1) = (rotation(a0), rotation(a1));
+	let y0 = rotation0 * Vec3::Y;
+	let points: Vec<Vec3> = (0..=segments).map(|index| bezier(ctrl, index as f32 / segments as f32)).collect();
+	let mut along = Vec::with_capacity(points.len());
+	let mut length = 0.0f32;
+	for (index, point) in points.iter().enumerate() {
+		if index > 0 {
+			length += point.distance(points[index - 1]);
+		}
+		along.push(length);
+	}
+	let emission = beam.brightness.max(0.0) * BEAM_RADIANCE;
+	let params = [emission, beam.light_influence.clamp(0.0, 1.0), beam.light_emission, 0.0];
+	if length < 1e-5 {
+		return super::indirect::CachedBeamCurve {
+			empty: true,
+			y0,
+			params,
+			rows: Vec::new(),
+			base_verts: Vec::new(),
+			lit_bounds: None,
+			screen_cache: None,
+		};
+	}
+	let texture_length = if beam.texture_length.abs() > 1e-6 { beam.texture_length } else { 1e-6 };
+	let max_width = beam.width0.max(beam.width1);
+	let colors: [Vec3; SEQUENCE_SAMPLES] = std::array::from_fn(|k| beam.color_at(k as f32 / (SEQUENCE_SAMPLES - 1) as f32));
+	let transparencies: [f32; SEQUENCE_SAMPLES] = std::array::from_fn(|k| beam.transparency_at(k as f32 / (SEQUENCE_SAMPLES - 1) as f32));
+	let mut rows = Vec::with_capacity(points.len());
+	let mut base_verts = if beam.face_camera { Vec::new() } else { Vec::with_capacity(points.len() * 2) };
+	let mut lit_min = Vec3::splat(f32::INFINITY);
+	let mut lit_max = Vec3::splat(f32::NEG_INFINITY);
+	for (index, &point) in points.iter().enumerate() {
+		let t = index as f32 / segments as f32;
+		let f = if length > 1e-6 { along[index] / length } else { t };
+		let mut tangent = bezier_tangent(ctrl, t);
+		if tangent.length_squared() < 1e-10 {
+			tangent = if index + 1 < points.len() { points[index + 1] - point } else { point - points[index - 1] };
+		}
+		let tangent = tangent.normalize_or(Vec3::X);
+		let half_width = (beam.width0 + (beam.width1 - beam.width0) * f).max(0.0) * 0.5;
+		let (pos_a_base, pos_b_base, normal) = if beam.face_camera {
+			(Vec3::ZERO, Vec3::ZERO, Vec3::Y)
+		} else {
+			let side = twist(rotation0, rotation1, f);
+			let normal = tangent.cross(side).normalize_or(Vec3::Y);
+			(point + side * half_width, point - side * half_width, normal)
+		};
+		let u_base = match beam.texture_mode {
+			0 => f * beam.texture_length,
+			_ => along[index] / texture_length,
+		};
+		let color = resampled(&colors, f, |a, b, w| a.lerp(b, w));
+		let opacity = 1.0 - resampled(&transparencies, f, |a, b, w| a + (b - a) * w).clamp(0.0, 1.0);
+		let q = (half_width * 2.0).max(max_width * 1e-3).max(1e-6);
+		let col = [color.x, color.y, color.z, opacity];
+		if !beam.face_camera {
+			let uq = u_base * q;
+			let n: [f32; 3] = normal.into();
+			base_verts.push(BeamVertex { position: pos_a_base.into(), uvq: [uq, 0.0, q], color: col, normal: n, params });
+			base_verts.push(BeamVertex { position: pos_b_base.into(), uvq: [uq, q, q], color: col, normal: n, params });
+			lit_min = lit_min.min(pos_a_base).min(pos_b_base);
+			lit_max = lit_max.max(pos_a_base).max(pos_b_base);
+		}
+		rows.push(super::indirect::CachedBeamRow {
+			point,
+			tangent,
+			half_width,
+			u_base,
+			color: col,
+			q,
+		});
+	}
+	let lit_bounds = (!beam.face_camera && !rows.is_empty()).then_some((lit_min, lit_max));
+	super::indirect::CachedBeamCurve { empty: false, y0, params, rows, base_verts, lit_bounds, screen_cache: None }
 }
 
 /// A beam's box for the occlusion culling, where it stands before its ZOffset: its ends, widened by half its width

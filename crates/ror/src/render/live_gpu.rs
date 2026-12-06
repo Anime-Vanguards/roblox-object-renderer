@@ -1589,12 +1589,14 @@ impl Renderer {
 				missing: arc.missing.clone(),
 				families: std::sync::OnceLock::new(),
 				local_fillers: arc.local_fillers.clone(),
+				frame_views: arc.frame_views.clone(),
 			},
 		};
 		let mut draws = prev_geom.draws;
 		let mut parts = prev_geom.parts;
 		let mut part_draws = prev_geom.part_draws;
 		let mut draw_parts = prev_geom.draw_parts;
+		let prev_had_organic = prev_geom.organic_noise.is_some();
 		let mut organic_noise = prev_geom.organic_noise;
 		let surface_maps = prev_geom.surface_maps;
 		let mut detail_maps = prev_geom.detail_maps;
@@ -1602,6 +1604,7 @@ impl Renderer {
 		let mut light_grid_texture = prev_geom.light_grid_texture;
 		let prev_families = prev_geom.families;
 		let prev_local_fillers = prev_geom.local_fillers;
+		let prev_frame_views = prev_geom.frame_views;
 		let mut dirty_inst_indices: Vec<usize> = Vec::with_capacity(fast_patches.len() * 2 + full_reprepare.len() * 2);
 
 		// When part count changed (spawn/despawn), match unchanged parts by Arc pointer in O(N) so
@@ -2262,6 +2265,7 @@ impl Renderer {
 
 		let instance_count = cache.instances.len().max(1);
 		let no_lights = cache.no_lights.clone();
+		let organic_changed = organic_noise.is_some() != prev_had_organic;
 		let prepared_geom = Arc::new(prepared::PreparedGeometry {
 			draws,
 			instances: instance_buffer,
@@ -2281,6 +2285,7 @@ impl Renderer {
 			missing: Vec::new(),
 			families: if full_reprepare.is_empty() && !layout_changed { prev_families } else { std::sync::OnceLock::new() },
 			local_fillers: if local_filler_touched { Arc::new(std::sync::OnceLock::new()) } else { prev_local_fillers },
+			frame_views: if organic_changed { Arc::new(std::sync::OnceLock::new()) } else { prev_frame_views },
 		});
 		cache.geometry = prepared_geom.clone();
 		*clip.live_cache.lock() = Some(cache);

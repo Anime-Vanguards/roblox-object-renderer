@@ -45,6 +45,8 @@ pub struct Gpu {
 	adapter_memory: std::sync::OnceLock<Option<AdapterMemory>>,
 	/// The pipelines renderers on this device draw with, while one holds them ([`super::Renderer::new`])
 	pub(super) pipelines: Mutex<super::DevicePipelines>,
+	/// Capacity of the bindless sampled-texture descriptor array (`0` when unsupported).
+	bindless_texture_capacity: u32,
 }
 
 /// The adapter's own memory in use by every program, as Windows counts it (the "GPU Adapter Memory"
@@ -363,9 +365,12 @@ const MAX_PIPELINE_CACHE: usize = 64 << 20;
 /// processes it starts (rur) get the environment they had.
 static LAYERS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Maximum texture views held in the bindless material descriptor array (`render::megabuffer`).
+pub const BINDLESS_MAX_TEXTURES: u32 = 8192;
+
 /// The instance ror's devices come from: wgpu's defaults without indirect-call validation, which a
-/// release build turns on and which builds its validation pipelines with every device; ror issues no
-/// indirect draws or dispatches.
+/// release build turns on and which builds its validation pipelines with every device; every indirect
+/// draw ror issues is bounds-checked by its shader and allocator.
 fn instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
 	wgpu::InstanceDescriptor { backends, flags: wgpu::InstanceFlags::default() - wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL, ..Default::default() }
 }
@@ -598,7 +603,15 @@ impl Gpu {
 	}
 
 	async fn create(instance: wgpu::Instance, adapter: wgpu::Adapter, memory_hints: wgpu::MemoryHints) -> Result<Self> {
-		let mut wanted = wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | wgpu::Features::PIPELINE_CACHE;
+		let mut wanted = wgpu::Features::TEXTURE_COMPRESSION_BC
+			| wgpu::Features::TIMESTAMP_QUERY
+			| wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+			| wgpu::Features::PIPELINE_CACHE
+			| wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+			| wgpu::Features::INDIRECT_FIRST_INSTANCE
+			| wgpu::Features::TEXTURE_BINDING_ARRAY
+			| wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+			| wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY;
 		if std::env::var("ROR_GPU_PROFILE").is_ok_and(|value| value == "1") {
 			wanted |= wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
 		}
@@ -614,7 +627,21 @@ impl Gpu {
 		// local lights' shadow arrays take six layers a light, up to MAX_SHADOW_LIGHTS (wgpu's default
 		// 256 held 42: a map's gameplay views reach more and the render panicked)
 		limits.max_texture_array_layers = supported.max_texture_array_layers.min(2048);
-		limits.max_sampled_textures_per_shader_stage = supported.max_sampled_textures_per_shader_stage.min(32).max(limits.max_sampled_textures_per_shader_stage);
+		let bindless_texture_capacity = if features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY) {
+			supported
+				.max_sampled_textures_per_shader_stage
+				.saturating_sub(64)
+				.min(supported.max_binding_array_elements_per_shader_stage)
+				.min(BINDLESS_MAX_TEXTURES)
+		} else {
+			0
+		};
+		if bindless_texture_capacity >= 256 {
+			limits.max_sampled_textures_per_shader_stage = (bindless_texture_capacity + 64).min(supported.max_sampled_textures_per_shader_stage).max(limits.max_sampled_textures_per_shader_stage);
+			limits.max_binding_array_elements_per_shader_stage = bindless_texture_capacity;
+		} else {
+			limits.max_sampled_textures_per_shader_stage = supported.max_sampled_textures_per_shader_stage.min(32).max(limits.max_sampled_textures_per_shader_stage);
+		}
 		let descriptor = wgpu::DeviceDescriptor { label: Some("ror device"), required_features: features, required_limits: limits, memory_hints, ..Default::default() };
 		let t_dev = Instant::now();
 		let (device, queue) = match low_priority_device(&adapter, &descriptor) {
@@ -695,6 +722,7 @@ impl Gpu {
 			poller: Mutex::new(None),
 			adapter_memory: std::sync::OnceLock::new(),
 			pipelines: Mutex::default(),
+			bindless_texture_capacity: if bindless_texture_capacity >= 256 { bindless_texture_capacity } else { 0 },
 		})
 	}
 
@@ -858,6 +886,28 @@ impl Gpu {
 
 	pub fn supports_bc(&self) -> bool {
 		self.features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+	}
+
+	/// Whether this device supports GPU-driven indirect multi-draw and bindless texture arrays.
+	pub(super) fn supports_gpu_driven(&self) -> bool {
+		self.adapter_info.device_type != wgpu::DeviceType::Cpu
+			&& self.features.contains(
+				wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+					| wgpu::Features::INDIRECT_FIRST_INSTANCE
+					| wgpu::Features::TEXTURE_BINDING_ARRAY
+					| wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+			)
+			&& self.bindless_texture_capacity >= 256
+	}
+
+	/// Capacity of the bindless sampled-texture array (`0` when unsupported).
+	pub(super) fn bindless_texture_capacity(&self) -> u32 {
+		self.bindless_texture_capacity
+	}
+
+	/// Whether `PARTIALLY_BOUND_BINDING_ARRAY` is enabled on this device.
+	pub(super) fn partially_bound_binding_array(&self) -> bool {
+		self.features.contains(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY)
 	}
 
 	/// Whether `POINT_MOMENTS_FORMAT` (`Rg32Float`) can be bound as a write-only storage texture for

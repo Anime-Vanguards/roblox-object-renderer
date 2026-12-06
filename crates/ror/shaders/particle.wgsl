@@ -224,6 +224,11 @@ fn vs_target_cap(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f
 	return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
+@vertex
+fn vs_target_cap_quad(@location(0) ndc: vec2<f32>) -> @builtin(position) vec4<f32> {
+	return vec4<f32>(ndc, 0.0, 1.0);
+}
+
 @fragment
 fn fs_target_cap() -> @location(0) vec4<f32> {
 	return vec4<f32>(vec3<f32>(sqrt(TARGET_CAP / frame.environment.z)), 1.0);

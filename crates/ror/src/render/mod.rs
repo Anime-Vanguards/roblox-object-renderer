@@ -73,6 +73,8 @@ pub struct ClipKept {
 	last_camera: Mutex<Option<[u32; 14]>>,
 	/// What a client's occlusion culling rasterizes of its parts, kept while they are (hidden_effects)
 	occluders: KeptOccluders,
+	/// Persistent GPU-driven draw metadata, indirect scratch buffers, and occluder cache (`render::indirect`)
+	indirect: indirect::IndirectScene,
 }
 
 /// Each part's occluder ([`crate::cost::part_occluder`], with the box its triangles lie in; None: it occludes nothing)
@@ -103,6 +105,7 @@ impl ClipKept {
 			kept_shadows: false,
 			last_camera: Mutex::new(None),
 			occluders: Default::default(),
+			indirect: indirect::IndirectScene::new(),
 		}
 	}
 
@@ -138,6 +141,8 @@ pub(crate) mod chrome;
 pub mod clouds;
 pub mod composite;
 mod culling;
+mod indirect;
+mod megabuffer;
 mod detail;
 #[cfg(test)]
 mod cutout_depth_tests;
@@ -1944,6 +1949,15 @@ pub struct RendererInner {
 	effect_bindings: Mutex<Vec<Arc<EffectBindings>>>,
 	/// Scene keys frames made ahead still hold ([`Renderer::prepare_environment`]), shared by equal ones
 	recent_keys: Mutex<Vec<std::sync::Weak<prepared::SceneKey>>>,
+	/// Shared geometry megabuffer for GPU-driven indirect drawing (`render::megabuffer`)
+	megabuffer: megabuffer::GeometryMegabuffer,
+	/// Bindless sampled-texture descriptor array and material table (`None` when adapter lacks bindless)
+	bindless: Option<megabuffer::BindlessTable>,
+	/// Separate minimal bindless table for alpha-cutout & coverage depth/shadow passes only
+	/// (keeps shadow/AO/depth `encoder.finish()` from scanning the full opaque texture array)
+	cutout_bindless: Option<megabuffer::BindlessTable>,
+	/// Lazily compiled compute & render pipelines for GPU culling, effect occlusion, and particle/beam expansion
+	indirect_pipelines: Arc<indirect::IndirectPipelines>,
 }
 
 impl std::ops::Deref for Renderer {
@@ -1951,6 +1965,21 @@ impl std::ops::Deref for Renderer {
 	fn deref(&self) -> &Self::Target {
 		&self.inner
 	}
+}
+
+/// Distinct vertex position count in LOD0, matching `crate::cost::meshes::stats_of` (`OCCLUDER_POSITIONS` early-out).
+fn lod0_distinct_positions(cpu: &geometry::CpuMesh) -> u32 {
+	let range = cpu.lods.first().cloned().unwrap_or(0..cpu.indices.len() as u32);
+	let slice = &cpu.indices[range.start as usize..range.end.min(cpu.indices.len() as u32) as usize];
+	let mut seen: std::collections::HashSet<[u32; 3], foldhash::fast::RandomState> = std::collections::HashSet::default();
+	for &idx in slice {
+		let p = cpu.vertices.get(idx as usize).map_or([0.0; 3], |v| v.position);
+		seen.insert([p[0].to_bits(), p[1].to_bits(), p[2].to_bits()]);
+		if seen.len() > crate::cost::meshes::OCCLUDER_POSITIONS as usize {
+			return u32::MAX;
+		}
+	}
+	seen.len() as u32
 }
 
 /// The share of the GPU's memory budget a process's renders may fill (`ROR_GPU_ROOM_PERCENT`, default 90).
@@ -2319,6 +2348,17 @@ struct PendingShadows {
 	/// What the cache keeps of them: a local light's depth faces (unless only point and spot lights cast,
 	/// which read their moments alone) and moments, or the sun's atlas
 	textures: Vec<wgpu::Texture>,
+}
+
+/// Pre-planned GPU-driven sun shadow cascades passed from `plan_sun_shadows_indirect` to `render_sun_shadows_indirect`.
+struct SunIndirectPlan {
+	key: Vec<u8>,
+	whole: bool,
+	keep: bool,
+	places: Vec<SunPlace>,
+	atlas_size: (u32, u32),
+	using: Option<kept_shadows::SunUse>,
+	cascade_mask: u32,
 }
 
 /// A view's local light shadow maps ([`Renderer::render_light_shadow_maps`]): the depth faces, SurfaceLights'
@@ -2793,19 +2833,34 @@ pub(crate) struct DevicePipelines {
 	beams: std::sync::Weak<Lazy<beams::BeamPipelines>>,
 	particles: std::sync::Weak<Lazy<particles::ParticlePipelines>>,
 	guis: std::sync::Weak<Lazy<guis::GuiPipelines>>,
+	indirect: std::sync::Weak<indirect::IndirectPipelines>,
 }
 
 /// [`DevicePipelines`] held
-type SharedPipelines = (Arc<Pipelines>, Arc<Lazy<post::PostPipelines>>, Arc<Lazy<beams::BeamPipelines>>, Arc<Lazy<particles::ParticlePipelines>>, Arc<Lazy<guis::GuiPipelines>>);
+type SharedPipelines = (
+	Arc<Pipelines>,
+	Arc<Lazy<post::PostPipelines>>,
+	Arc<Lazy<beams::BeamPipelines>>,
+	Arc<Lazy<particles::ParticlePipelines>>,
+	Arc<Lazy<guis::GuiPipelines>>,
+	Arc<indirect::IndirectPipelines>,
+);
 
 impl DevicePipelines {
 	/// The pipelines of the renderers on `gpu`: their layouts, made when no renderer holds them
 	fn take(gpu: &Gpu) -> SharedPipelines {
 		let mut kept = gpu.pipelines.lock();
-		if let (Some(pipelines), Some(post), Some(beams), Some(particles), Some(guis)) = (kept.pipelines.upgrade(), kept.post.upgrade(), kept.beams.upgrade(), kept.particles.upgrade(), kept.guis.upgrade()) {
-			return (pipelines, post, beams, particles, guis);
+		if let (Some(pipelines), Some(post), Some(beams), Some(particles), Some(guis), Some(indirect)) = (
+			kept.pipelines.upgrade(),
+			kept.post.upgrade(),
+			kept.beams.upgrade(),
+			kept.particles.upgrade(),
+			kept.guis.upgrade(),
+			kept.indirect.upgrade(),
+		) {
+			return (pipelines, post, beams, particles, guis, indirect);
 		}
-		let pipelines = Pipelines::new(&gpu.device, gpu.pipeline_cache.as_ref(), gpu.pipelines_made.clone());
+		let pipelines = Pipelines::new(&gpu.device, gpu.pipeline_cache.as_ref(), gpu.pipelines_made.clone(), gpu.bindless_texture_capacity());
 		// each kind of effect's, the first time a view draws one, over the frame's layout
 		let maker = pipelines::Maker::new(&gpu.device, gpu.pipeline_cache.as_ref(), &gpu.pipelines_made);
 		let frame_layout = pipelines.frame_layout.clone();
@@ -2822,9 +2877,20 @@ impl DevicePipelines {
 			let (maker, frame_layout) = (maker.clone(), frame_layout.clone());
 			Lazy::new(move || particles::ParticlePipelines::new(maker.clone(), &frame_layout))
 		};
-		let guis = Lazy::new(move || guis::GuiPipelines::new(maker.clone(), &frame_layout));
-		let shared = (Arc::new(pipelines), Arc::new(post), Arc::new(beams), Arc::new(particles), Arc::new(guis));
-		*kept = Self { pipelines: Arc::downgrade(&shared.0), post: Arc::downgrade(&shared.1), beams: Arc::downgrade(&shared.2), particles: Arc::downgrade(&shared.3), guis: Arc::downgrade(&shared.4) };
+		let guis = {
+			let maker = maker.clone();
+			Lazy::new(move || guis::GuiPipelines::new(maker.clone(), &frame_layout))
+		};
+		let indirect = indirect::IndirectPipelines::new(maker);
+		let shared = (Arc::new(pipelines), Arc::new(post), Arc::new(beams), Arc::new(particles), Arc::new(guis), Arc::new(indirect));
+		*kept = Self {
+			pipelines: Arc::downgrade(&shared.0),
+			post: Arc::downgrade(&shared.1),
+			beams: Arc::downgrade(&shared.2),
+			particles: Arc::downgrade(&shared.3),
+			guis: Arc::downgrade(&shared.4),
+			indirect: Arc::downgrade(&shared.5),
+		};
 		shared
 	}
 }
@@ -2849,7 +2915,7 @@ pub(crate) fn test_gpu() -> Arc<Gpu> {
 impl Renderer {
 	pub fn new(gpu: Arc<Gpu>, assets: ror_assets::Assets) -> Result<Self> {
 		let device = &gpu.device;
-		let (pipelines, post, beams, particles, guis) = DevicePipelines::take(&gpu);
+		let (pipelines, post, beams, particles, guis, indirect_pipelines) = DevicePipelines::take(&gpu);
 		let white = GpuTexture::solid(&gpu, "white", [255, 255, 255, 255], TextureUse::Color);
 		let normal = GpuTexture::solid(&gpu, "flat normal", [128, 128, 255, 255], TextureUse::Data);
 		let black = GpuTexture::solid(&gpu, "black", [0, 0, 0, 255], TextureUse::Data);
@@ -3064,6 +3130,27 @@ impl Renderer {
 			wang: wang_index.is_some(),
 			wang_index: wang_index.unwrap_or_else(|| GpuTexture::solid(&gpu, "no wang index", [0, 0, 0, 0], TextureUse::Data)).into(),
 		};
+		let megabuffer = megabuffer::GeometryMegabuffer::new();
+		let bindless = gpu.supports_gpu_driven().then(|| {
+			megabuffer::BindlessTable::new(
+				gpu.bindless_texture_capacity(),
+				gpu.partially_bound_binding_array(),
+				false,
+				defaults.white.view.clone(),
+				defaults.normal.view.clone(),
+				defaults.black.view.clone(),
+			)
+		});
+		let cutout_bindless = gpu.supports_gpu_driven().then(|| {
+			megabuffer::BindlessTable::new(
+				gpu.bindless_texture_capacity(),
+				gpu.partially_bound_binding_array(),
+				true,
+				defaults.white.view.clone(),
+				defaults.normal.view.clone(),
+				defaults.black.view.clone(),
+			)
+		});
 		let mut primitives = HashMap::new();
 		for (kind, mesh) in [
 			(Primitive::Block, geometry::block()),
@@ -3073,7 +3160,11 @@ impl Renderer {
 			(Primitive::Cylinder, geometry::cylinder(6)),
 			(Primitive::Joint, geometry::joint_cylinder()),
 		] {
-			primitives.insert(kind, Arc::new(GpuMesh::upload(&gpu, &format!("{kind:?}"), &mesh)));
+			let uploaded = Arc::new(GpuMesh::upload(&gpu, &format!("{kind:?}"), &mesh));
+			if gpu.supports_gpu_driven() {
+				megabuffer.register(&gpu, &uploaded, &mesh, 0);
+			}
+			primitives.insert(kind, uploaded);
 		}
 		let reuse = reuse::Reuse::for_adapter(gpu.adapter_info.device_type);
 		let ao_keeps = ao::keeps(gpu.adapter_info.device_type).into();
@@ -3129,6 +3220,10 @@ impl Renderer {
 				staging: texture_files::Staging::new(),
 				recent_keys: Mutex::default(),
 				residency_from: std::sync::atomic::AtomicU64::new(residency::FEEDBACK_FROM),
+				megabuffer,
+				bindless,
+				cutout_bindless,
+				indirect_pipelines,
 			}),
 		})
 	}
@@ -3165,6 +3260,7 @@ impl Renderer {
 		self.textures.fit();
 		self.meshes.fit();
 		self.cost_meshes.fit();
+		self.megabuffer.prune();
 	}
 
 	/// Lets go of what only the renders just before drew with, for a service gone quiet: the targets
@@ -3184,6 +3280,7 @@ impl Renderer {
 		// the textures and meshes the dropped draws held past the caches' budgets
 		self.textures.fit();
 		self.meshes.fit();
+		self.megabuffer.prune();
 		let _ = self.gpu.poll(wgpu::PollType::Poll);
 		Released { kept, guis, skins, assets }
 	}
@@ -3194,6 +3291,7 @@ impl Renderer {
 	pub fn release_assets(&self) -> u64 {
 		let freed = self.textures.shrink_to(0) + self.meshes.shrink_to(0) + self.cost_meshes.shrink_to(0) + self.packs.shrink_to(0) + self.environments.shrink_to(0) + self.skies.shrink_to(0);
 		self.materials.lock().retain(|_, material| material.strong_count() > 0);
+		self.megabuffer.prune();
 		let _ = self.gpu.poll(wgpu::PollType::Poll);
 		freed
 	}
@@ -3827,12 +3925,18 @@ impl Renderer {
 		let groups = if layers_alone {
 			residency::ViewGroups::none()
 		} else {
-			let plans: Vec<residency::ViewPlan> = views.iter().map(|view| self.residency_plan(scene, &prepared, view)).collect();
 			let mut report = residency::Report::default();
 			// views under levels of detail draw other triangles than the feedback would: their maps whole; a live
 			// view's too (ClipKept::live)
 			let whole = views.iter().any(|view| view.lod.is_some() || view.quality.is_some()) || kept.is_some_and(|(kept, _)| kept.whole_maps);
-			let groups = self.view_groups(&prepared, &plans, &mut report, residency, whole)?;
+			let groups = if whole
+				&& let Some((clip_residency, _)) = residency
+			{
+				self.view_groups_whole(&prepared, clip_residency, &mut report)?
+			} else {
+				let plans: Vec<residency::ViewPlan> = views.iter().map(|view| self.residency_plan(scene, &prepared, view)).collect();
+				self.view_groups(&prepared, &plans, &mut report, residency, whole)?
+			};
 			(stats.residency_total_ms, stats.residency_ms, stats.residency_reads, stats.residency_read_bytes) = (report.ms, report.feedback_ms, report.read, report.read_bytes);
 			groups
 		};
@@ -4018,7 +4122,8 @@ impl Renderer {
 			Some((_, snap)) => snap.stamp.stamp_uri(uri),
 			None => content_key(uri),
 		};
-		self.meshes.get_or_load_checked(&format!("mesh:{stamped}"), self.assets.is_offline_view(), || {
+		let mut fresh_cpu: Option<(geometry::CpuMesh, u32)> = None;
+		let loaded = self.meshes.get_or_load_checked(&format!("mesh:{stamped}"), self.assets.is_offline_view(), || {
 			use resources::{LoadError, LoadOutcome, StampProof};
 			let (fetched, proof, keep) = match &local_snap {
 				Some((path, snap)) => {
@@ -4052,8 +4157,16 @@ impl Renderer {
 			}
 			let mut uploaded = GpuMesh::upload(&self.gpu, uri, &cpu);
 			uploaded.proof = proof;
+			if self.gpu.supports_gpu_driven() {
+				let lod0_pos = lod0_distinct_positions(&cpu);
+				fresh_cpu = Some((cpu, lod0_pos));
+			}
 			Ok(LoadOutcome { value: uploaded, keep, offline_fallback: false })
-		})
+		})?;
+		if let Some((cpu, lod0_pos)) = fresh_cpu {
+			self.megabuffer.register(&self.gpu, &loaded, &cpu, lod0_pos);
+		}
+		Ok(loaded)
 	}
 
 	fn load_union(&self, asset: Option<&str>, data: Option<&Arc<Vec<u8>>>) -> Result<Arc<GpuMesh>> {
@@ -4071,7 +4184,8 @@ impl Renderer {
 			(None, Some(stamped)) => format!("union:{stamped}"),
 			(None, None) => return Err(anyhow!("union without mesh data or AssetId")),
 		};
-		self.meshes.get_or_load_checked(&key, self.assets.is_offline_view(), || {
+		let mut fresh_cpu: Option<geometry::CpuMesh> = None;
+		let loaded = self.meshes.get_or_load_checked(&key, self.assets.is_offline_view(), || {
 			use resources::{LoadError, LoadOutcome, StampProof};
 			let (bytes, proof, keep) = match (data, asset, &local_snap) {
 				(Some(data), _, _) => (data.as_ref().clone(), StampProof::Remote, true),
@@ -4106,8 +4220,15 @@ impl Renderer {
 			}
 			let mut uploaded = GpuMesh::upload(&self.gpu, "union", &cpu);
 			uploaded.proof = proof;
+			if self.gpu.supports_gpu_driven() {
+				fresh_cpu = Some(cpu);
+			}
 			Ok(LoadOutcome { value: uploaded, keep, offline_fallback: false })
-		})
+		})?;
+		if let Some(cpu) = fresh_cpu {
+			self.megabuffer.register(&self.gpu, &loaded, &cpu, 0);
+		}
+		Ok(loaded)
 	}
 
 	/// A texture by its URI (a local file's by its contents' stamp too, [`content_key`]): what it is and
@@ -4797,6 +4918,7 @@ impl Renderer {
 			}
 			// collision data is centred on the part, in the mesh's unscaled space (scene::collision)
 			Geometry::Collision { mesh, key, initial_size } => {
+				let mut fresh_cpu: Option<geometry::CpuMesh> = None;
 				let gpu_mesh = self.meshes.get_or_load(&format!("collision:{key:016x}"), || {
 					let triangles = ror_mesh::Mesh {
 						positions: mesh.positions.clone(),
@@ -4806,8 +4928,16 @@ impl Renderer {
 						lods: std::iter::once(0..mesh.indices.len() as u32).collect(),
 						..Default::default()
 					};
-					Ok(GpuMesh::upload(&self.gpu, "collision", &geometry::from_mesh(&triangles)))
+					let cpu = geometry::from_mesh(&triangles);
+					let uploaded = GpuMesh::upload(&self.gpu, "collision", &cpu);
+					if self.gpu.supports_gpu_driven() {
+						fresh_cpu = Some(cpu);
+					}
+					Ok(uploaded)
 				})?;
+				if let Some(cpu) = fresh_cpu {
+					self.megabuffer.register(&self.gpu, &gpu_mesh, &cpu, 0);
+				}
 				let reference = Vec3::select(initial_size.cmpgt(Vec3::splat(1e-6)), *initial_size, Vec3::ONE);
 				(gpu_mesh, Affine3A::from_scale(size / reference), true)
 			}
@@ -5621,6 +5751,7 @@ impl Renderer {
 			missing: if moving { Vec::new() } else { stats.missing[missing_before..].to_vec() },
 			families: std::sync::OnceLock::new(),
 			local_fillers: Arc::new(std::sync::OnceLock::new()),
+			frame_views: Arc::new(std::sync::OnceLock::new()),
 		};
 		if none {
 			instances.clear();
@@ -7079,6 +7210,396 @@ impl Renderer {
 		(atlas, places)
 	}
 
+	/// Pre-plans GPU-driven sun shadow cascades so `cull_indirect.wgsl` culls only dirty cascades in
+	/// the same compute pass as view frustum culling.
+	#[allow(clippy::too_many_arguments)]
+	fn plan_sun_shadows_indirect(
+		&self,
+		prepared: &Prepared,
+		cascades: &[SunCascade],
+		lease: &reuse::Lease,
+		kept: Option<&kept_shadows::Frame<'_>>,
+		synced: &indirect::SyncedIndirect,
+	) -> Result<(wgpu::TextureView, Vec<SunPlace>), Box<SunIndirectPlan>> {
+		let whole = sun_atlas_whole();
+		let mut key = shadow_reuse::sun_key(cascades, prepared.sun_direction);
+		key.push(whole as u8);
+		if prepared.immutable && kept.is_none() && let Some(maps) = self.shadows.get(prepared.casters(), &key, &self.reuse) {
+			let found = (maps.view.clone(), maps.places.clone());
+			lease.hold(maps);
+			return Ok(found);
+		}
+		let keep = prepared.immutable && kept.is_none() && self.shadows.repeated(prepared.casters(), &key);
+		let taps = |cascade: &SunCascade| cascade.taps as f32;
+		let mut places: Vec<SunPlace> = Vec::with_capacity(cascades.len());
+		let mut column = 0;
+		for cascade in cascades {
+			let place = if whole {
+				SunPlace::whole(cascade.texels)
+			} else {
+				let covered = match synced.side.caster_bounds {
+					indirect::CasterBounds::Empty => None,
+					indirect::CasterBounds::Unbounded => Some(([0; 2], [cascade.texels - 1; 2])),
+					indirect::CasterBounds::Box(low, high) => {
+						let bounds = culling::Bounds::new((low, high), Affine3A::IDENTITY);
+						let (least, most) = bounds.span(cascade.view_proj);
+						let side = cascade.texels as f32;
+						let last = cascade.texels - 1;
+						let (lo, hi) = (
+							glam::Vec2::new((least.x * 0.5 + 0.5) * side, (0.5 - most.y * 0.5) * side),
+							glam::Vec2::new((most.x * 0.5 + 0.5) * side, (0.5 - least.y * 0.5) * side),
+						);
+						if !lo.is_finite() || !hi.is_finite() {
+							Some(([0; 2], [last; 2]))
+						} else {
+							let texel = |at: f32, by: f32| (at.floor() + by).clamp(0.0, last as f32) as u32;
+							Some(([texel(lo.x, -1.0), texel(lo.y, -1.0)], [texel(hi.x, 1.0), texel(hi.y, 1.0)]))
+						}
+					}
+				};
+				SunPlace::of(covered, taps(cascade) as u32, cascade.texels)
+			};
+			places.push(SunPlace { column, ..place });
+			column += place.size()[0];
+		}
+		let step = |texels: u32| texels.max(1).next_multiple_of(SUN_TARGET_STEP);
+		let (width, height) = (step(column), step(places.iter().map(|place| place.size()[1]).max().unwrap_or(1)));
+		let sun = prepared.sun_direction;
+		let using = kept.map(|frame| frame.sun(&self.gpu.device, prepared.casters(), cascades, &places, (width, height), sun, whole, SUN_ATLAS_FORMAT));
+		let mut cascade_mask = 0u32;
+		for index in 0..cascades.len().min(4) {
+			if using.as_ref().is_none_or(|u| u.dirty[index]) {
+				cascade_mask |= 1u32 << index;
+			}
+		}
+		Err(Box::new(SunIndirectPlan { key, whole, keep, places, atlas_size: (width, height), using, cascade_mask }))
+	}
+
+	/// Renders dirty sun shadow cascades using GPU-culled indirect draws from `cull_indirect.wgsl`
+	/// (buckets `8..24`), plus any rare fallback casters not in the megabuffer.
+	#[allow(clippy::too_many_arguments)]
+	fn render_sun_shadows_indirect(
+		&self,
+		prepared: &Prepared,
+		cascades: &[SunCascade],
+		groups: &residency::ViewGroups,
+		lease: &reuse::Lease,
+		profile: &profile::Profile,
+		encoder: &mut wgpu::CommandEncoder,
+		publish: &mut Vec<PendingShadows>,
+		kept: Option<&kept_shadows::Frame<'_>>,
+		mut plan: SunIndirectPlan,
+		synced: &indirect::SyncedIndirect,
+		indirect_scene: &indirect::IndirectScene,
+		mega_vb: &wgpu::Buffer,
+		mega_ib: &wgpu::Buffer,
+		bindless_bg: &wgpu::BindGroup,
+	) -> (wgpu::TextureView, Vec<SunPlace>) {
+		let device = &self.gpu.device;
+		let (width, height) = plan.atlas_size;
+		let atlas_desc = wgpu::TextureDescriptor {
+			label: Some("sun moments"),
+			size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+			mip_level_count: 1,
+			sample_count: 1,
+			dimension: wgpu::TextureDimension::D2,
+			format: SUN_ATLAS_FORMAT,
+			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+			view_formats: &[],
+		};
+		let atlas_texture = match &plan.using {
+			Some(using) => using.atlas.clone(),
+			None if plan.keep => lease.kept(&atlas_desc),
+			None => lease.scratch(&atlas_desc),
+		};
+		let atlas = atlas_texture.create_view(&Default::default());
+		let sun = prepared.sun_direction;
+		let taps = |cascade: &SunCascade| cascade.taps as f32;
+		let stride_bytes = synced.bucket_stride as u64 * indirect::INDIRECT_INDEXED_STRIDE;
+		let caster_draws = &prepared.casters().draws;
+
+		// Render dirty cascades into layers of a shared D32Float Texture2DArray at origin (0, 0)
+		// (bit-exact depth rasterization vs standalone 2D targets), then batch all cascades'
+		// horizontal moment rows into 1 pass (`SunMomentsArray`) and vertical blur into 1 pass (`SunBlur`).
+		struct DirtyCascade {
+			index: usize,
+			rx: u32,
+			place_width: u32,
+			place_height: u32,
+			first_row: u32,
+			row_height: u32,
+			column: u32,
+			low0: u32,
+			low1: u32,
+		}
+		let mut dirty_list: Vec<DirtyCascade> = Vec::with_capacity(cascades.len());
+		let mut max_side = 0u32;
+		let (mut cur_rx, mut rows_h) = (0u32, 0u32);
+
+		for (index, (cascade, place)) in cascades.iter().zip(&plan.places).enumerate() {
+			if let Some(using) = plan.using.as_mut() {
+				if !using.dirty[index] {
+					continue;
+				}
+				kept_shadows::Frame::drew_cascade(using, index, cascade, sun, plan.whole, prepared.casters(), &synced.side.all_sun_caster_draws);
+			}
+			let s = cascade.texels;
+			max_side = max_side.max(s);
+			let [place_width, place_height] = place.size();
+			let (first_row, last_row) = place.rows(taps(cascade) as u32, s);
+			let row_height = last_row - first_row + 1;
+			let rx = cur_rx;
+			cur_rx += place_width;
+			rows_h = rows_h.max(row_height);
+
+			dirty_list.push(DirtyCascade {
+				index,
+				rx,
+				place_width,
+				place_height,
+				first_row,
+				row_height,
+				column: place.column,
+				low0: place.low[0],
+				low1: place.low[1],
+			});
+		}
+
+		if !dirty_list.is_empty() {
+			let mut wanted = pipelines::Wanted { keys: vec![Key::SunMomentsArray, Key::SunBlur] };
+			if synced.side.has_sun_depth[0] {
+				wanted.keys.push(Key::SunDepthFront);
+			}
+			if synced.side.has_sun_depth[1] {
+				wanted.keys.push(Key::SunDepth);
+			}
+			wanted.keys.retain(|key| !self.pipelines.is_made(*key));
+			if !wanted.keys.is_empty() {
+				self.pipelines.ensure(&wanted);
+			}
+
+			let depth_array = lease.scratch(&wgpu::TextureDescriptor {
+				label: Some("sun depth array"),
+				size: wgpu::Extent3d { width: max_side.max(1), height: max_side.max(1), depth_or_array_layers: dirty_list.len() as u32 },
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: wgpu::TextureDimension::D2,
+				format: SHADOW_FORMAT,
+				usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+				view_formats: &[],
+			});
+			let depth_array_view = depth_array.create_view(&wgpu::TextureViewDescriptor {
+				label: Some("sun depth array view"),
+				dimension: Some(wgpu::TextureViewDimension::D2Array),
+				..Default::default()
+			});
+			let rows = lease.scratch_view(&wgpu::TextureDescriptor {
+				label: Some("sun moment rows atlas"),
+				size: wgpu::Extent3d { width: cur_rx.max(1), height: rows_h.max(1), depth_or_array_layers: 1 },
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: wgpu::TextureDimension::D2,
+				format: SUN_ATLAS_FORMAT,
+				usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+				view_formats: &[],
+			});
+			let no_lights = self.no_light_bindings(prepared);
+
+			let mut frame_groups: Vec<wgpu::BindGroup> = Vec::with_capacity(dirty_list.len());
+			let mut moments_groups: Vec<wgpu::BindGroup> = Vec::with_capacity(dirty_list.len());
+			let mut blur_groups: Vec<wgpu::BindGroup> = Vec::with_capacity(dirty_list.len());
+			for (k, dc) in dirty_list.iter().enumerate() {
+				let cascade = &cascades[dc.index];
+				let mut frame = self.frame_uniform(None, 1, 1, 1);
+				frame.shadow_view_proj = cascade.view_proj.to_cols_array_2d();
+				let frame_buffer = indirect_scene.write_sun_frame_uniform(&self.gpu, dc.index, bytemuck::bytes_of(&frame));
+				frame_groups.push(self.frame_bind_group(prepared, &frame_buffer, &no_lights, self.plain_frame_views()));
+				let blur = SunBlurUniform {
+					params: [cascade.sigma, taps(cascade), SUN_WARP, 0.0],
+					depth: [cascade.far, cascade.reach, cascade.radius + SUN_DEPTH_MARGIN, 0.0],
+					region: [cascade.texels as f32, 0.0, (dc.low0 as i32 - dc.rx as i32) as f32, dc.first_row as f32],
+					place: [(dc.low0 as i32 - dc.column as i32) as f32, dc.low1 as f32, k as f32, 0.0],
+				};
+				let blur_buffer = indirect_scene.write_sun_blur_uniform(&self.gpu, dc.index, bytemuck::bytes_of(&blur));
+				moments_groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+					label: Some("sun moments array"),
+					layout: &self.pipelines.surface_shadow_rows_layout,
+					entries: &[
+						wgpu::BindGroupEntry { binding: 0, resource: blur_buffer.as_entire_binding() },
+						wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&depth_array_view) },
+					],
+				}));
+				blur_groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+					label: Some("sun blur"),
+					layout: &self.pipelines.sun_blur_layout,
+					entries: &[
+						wgpu::BindGroupEntry { binding: 0, resource: blur_buffer.as_entire_binding() },
+						wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&rows) },
+					],
+				}));
+			}
+
+			// Depth passes: 1 per dirty cascade into its own layer at origin (0, 0) for bit-exact snapping.
+			let has_cutout = synced.side.has_sun_cutout_sided[0] || synced.side.has_sun_cutout_sided[1];
+			for (k, dc) in dirty_list.iter().enumerate() {
+				let cascade = &cascades[dc.index];
+				let side = cascade.texels as f32;
+				let layer_view = depth_array.create_view(&wgpu::TextureViewDescriptor {
+					label: Some("sun depth layer"),
+					dimension: Some(wgpu::TextureViewDimension::D2),
+					base_array_layer: k as u32,
+					array_layer_count: Some(1),
+					..Default::default()
+				});
+				let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+					label: Some("sun depth"),
+					color_attachments: &[],
+					depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+						view: &layer_view,
+						depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+						stencil_ops: None,
+					}),
+					timestamp_writes: profile.pass("sun depth"),
+					occlusion_query_set: None,
+				});
+				if cascade.texels < max_side {
+					pass.set_viewport(0.0, 0.0, side, side, 0.0, 1.0);
+					pass.set_scissor_rect(0, 0, cascade.texels, cascade.texels);
+				}
+				pass.set_bind_group(0, &frame_groups[k], &[]);
+				pass.set_vertex_buffer(0, mega_vb.slice(..));
+				pass.set_index_buffer(mega_ib.slice(..), wgpu::IndexFormat::Uint32);
+				for (double_sided, pipeline) in [(false, Key::SunDepthFront), (true, Key::SunDepth)] {
+					if !synced.side.has_sun_depth[double_sided as usize] {
+						continue;
+					}
+					let bucket = indirect::bucket_sun_depth(dc.index, double_sided);
+					pass.set_pipeline(self.pipelines.get(pipeline));
+					pass.multi_draw_indexed_indirect_count(
+						&synced.indirect_args_buf,
+						bucket as u64 * stride_bytes,
+						&synced.draw_counts_buf,
+						bucket as u64 * 4,
+						synced.draw_count,
+					);
+				}
+				if has_cutout {
+					pass.set_bind_group(1, bindless_bg, &[]);
+					for double_sided in [false, true] {
+						if !synced.side.has_sun_cutout_sided[double_sided as usize] {
+							continue;
+						}
+						let bucket = indirect::bucket_sun_cutout(dc.index, double_sided);
+						pass.set_pipeline(self.pipelines.shadow_cutout_bindless(double_sided));
+						pass.multi_draw_indexed_indirect_count(
+							&synced.indirect_args_buf,
+							bucket as u64 * stride_bytes,
+							&synced.draw_counts_buf,
+							bucket as u64 * 4,
+							synced.draw_count,
+						);
+					}
+				}
+				if !synced.side.fallback_sun_casters.is_empty() {
+					let frustum = culling::Frustum::new(cascade.view_proj);
+					let in_cascade: Vec<&DrawItem> = synced
+						.side
+						.fallback_sun_casters
+						.iter()
+						.map(|&i| &caster_draws[i as usize])
+						.filter(|draw| cascade.reaches(draw, sun) && draw.in_frustum(&frustum))
+						.collect();
+					for (double_sided, pipeline) in [(false, Key::SunDepthFront), (true, Key::SunDepth)] {
+						let mut sided = in_cascade.iter().copied().filter(|draw| !draw.shadow_cutout && draw.double_sided == double_sided).peekable();
+						if sided.peek().is_none() {
+							continue;
+						}
+						pass.set_pipeline(self.pipelines.get(pipeline));
+						let mut runs = runs::Runs::new(1);
+						for draw in sided {
+							runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, None);
+						}
+						runs.finish(&mut pass);
+					}
+					let cutouts = self.shadow_cutouts(groups, in_cascade.iter().copied());
+					if !cutouts.is_empty() {
+						let pipelines = self.pipelines.shadow_cutout(device);
+						for (double_sided, pipeline) in [(false, &pipelines[0]), (true, &pipelines[1])] {
+							pass.set_pipeline(pipeline);
+							let mut runs = runs::Runs::new(1);
+							for (draw, group) in cutouts.iter().filter(|(draw, _)| draw.double_sided == double_sided) {
+								runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(group));
+							}
+							runs.finish(&mut pass);
+						}
+					}
+				}
+			}
+
+			// Batched horizontal moment rows across all dirty cascades in 1 RenderPass.
+			{
+				let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+					label: Some("sun moment rows"),
+					color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+						view: &rows,
+						resolve_target: None,
+						depth_slice: None,
+						ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+					})],
+					depth_stencil_attachment: None,
+					timestamp_writes: profile.pass("sun moment rows"),
+					occlusion_query_set: None,
+				});
+				pass.set_pipeline(self.pipelines.get(Key::SunMomentsArray));
+				for (k, dc) in dirty_list.iter().enumerate() {
+					pass.set_scissor_rect(dc.rx, 0, dc.place_width, dc.row_height);
+					pass.set_bind_group(0, &moments_groups[k], &[]);
+					pass.draw(0..3, 0..1);
+				}
+			}
+
+			// Batched vertical moment blur into atlas across all dirty cascades in 1 RenderPass.
+			{
+				let load = if plan.using.as_ref().is_none_or(|using| using.all) { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
+				let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+					label: Some("sun moment columns"),
+					color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+						view: &atlas,
+						resolve_target: None,
+						depth_slice: None,
+						ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+					})],
+					depth_stencil_attachment: None,
+					timestamp_writes: profile.pass("sun moment columns"),
+					occlusion_query_set: None,
+				});
+				pass.set_pipeline(self.pipelines.get(Key::SunBlur));
+				for (k, dc) in dirty_list.iter().enumerate() {
+					pass.set_scissor_rect(dc.column, 0, dc.place_width, dc.place_height);
+					pass.set_bind_group(0, &blur_groups[k], &[]);
+					pass.draw(0..3, 0..1);
+				}
+			}
+		}
+		if plan.keep {
+			publish.push(PendingShadows {
+				key: plan.key,
+				maps: shadow_reuse::Maps {
+					view: atlas.clone(),
+					moments: None,
+					point_moments: None,
+					places: plan.places.clone(),
+					bytes: width as u64 * height as u64 * SUN_ATLAS_FORMAT.block_copy_size(None).unwrap() as u64,
+				},
+				textures: vec![atlas_texture],
+			});
+		}
+		if let (Some(frame), Some(using)) = (kept, plan.using) {
+			frame.sun_done(using);
+		}
+		(atlas, plan.places)
+	}
+
 	fn frame_uniform(&self, camera: Option<&Camera>, width: u32, height: u32, light_count: u32) -> FrameUniform {
 		FrameUniform::zeroed().with(|frame| {
 			if let Some(camera) = camera {
@@ -7109,6 +7630,13 @@ impl Renderer {
 
 	fn frame_bind_group(&self, prepared: &Prepared, frame_buffer: &wgpu::Buffer, lights: &LightBindings, views: FrameViews<'_>) -> wgpu::BindGroup {
 		let FrameViews { shadow, scene_depth, occlusion, scene_color } = views;
+		let [organic_view, surface_albedo_view, surface_normal_view] = prepared.frame_views.get_or_init(|| {
+			[
+				prepared.organic_noise.as_ref().map_or_else(|| self.defaults.black.view.clone(), |noise| noise.view()),
+				prepared.surface_maps.as_ref().map_or_else(|| self.defaults.black.view.clone(), |(albedo, _)| albedo.view()),
+				prepared.surface_maps.as_ref().map_or_else(|| self.defaults.black.view.clone(), |(_, normal)| normal.view()),
+			]
+		});
 		self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
 			label: Some("frame"),
 			layout: &self.pipelines.frame_layout,
@@ -7123,18 +7651,9 @@ impl Renderer {
 				wgpu::BindGroupEntry { binding: 7, resource: lights.lights.as_entire_binding() },
 				wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(scene_depth) },
 				// black: level 0 everywhere, the plain tiling (shifted by a part's texture offset)
-				wgpu::BindGroupEntry {
-					binding: 9,
-					resource: wgpu::BindingResource::TextureView(&prepared.organic_noise.as_ref().map_or_else(|| self.defaults.black.view.clone(), |noise| noise.view())),
-				},
-				wgpu::BindGroupEntry {
-					binding: 10,
-					resource: wgpu::BindingResource::TextureView(&prepared.surface_maps.as_ref().map_or_else(|| self.defaults.black.view.clone(), |(albedo, _)| albedo.view())),
-				},
-				wgpu::BindGroupEntry {
-					binding: 11,
-					resource: wgpu::BindingResource::TextureView(&prepared.surface_maps.as_ref().map_or_else(|| self.defaults.black.view.clone(), |(_, normal)| normal.view())),
-				},
+				wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(organic_view) },
+				wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(surface_albedo_view) },
+				wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(surface_normal_view) },
 				wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.defaults.wang_index.view) },
 				wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(lights.shadow_maps) },
 				wgpu::BindGroupEntry { binding: 14, resource: lights.shadow_matrices.as_entire_binding() },
@@ -7235,11 +7754,38 @@ impl Renderer {
 			let image = ViewImage { width, height, rgba: Vec::new(), texture: None, opaque_share: None, camera, ids: None, layers: None, lod: None };
 			return Ok(PendingView::new(self, image, submission, None, None, None, None).with_layers(Some(layers)));
 		}
-		// the shadow maps, the frame's first commands, in a command buffer of their own: it is finished beside the rest of
-		// the frame's (wgpu checks and records each pass's commands at its finish) and submitted with them, before them
-		let mut shadow_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view shadows") });
-		let frustum = culling::Frustum::new(camera.view_projection(width as f32 / height as f32));
-		let visible_draws: Vec<&DrawItem> = prepared.draws.iter().filter(|draw| draw.in_frustum(&frustum)).collect();
+		let coverage = samples > 1;
+		let temp_indirect;
+		let indirect_scene = match clip {
+			Some(clip) => &clip.indirect,
+			None => {
+				temp_indirect = indirect::IndirectScene::new();
+				&temp_indirect
+			}
+		};
+		let gpu_driven = (self.gpu.supports_gpu_driven() && indirect::gpu_driven_enabled())
+			.then(|| {
+				let bindless = self.bindless.as_ref()?;
+				let cutout_bindless = self.cutout_bindless.as_ref()?;
+				let layout = self.pipelines.bindless_material_layout()?;
+				let synced = indirect_scene.sync(&self.gpu, prepared, &self.megabuffer, bindless, cutout_bindless, coverage, stats.residency_reads > 0)?;
+				let (mega_vb, mega_ib, cube_slice) = self.megabuffer.buffers(&self.gpu);
+				let samplers = [&self.defaults.material_sampler, &self.defaults.clamped_sampler, &self.defaults.own_samplers[0], &self.defaults.own_samplers[1]];
+				let (bindless_bg, _) = bindless.bind_group(&self.gpu, layout, &synced.instance_materials_buf, samplers);
+				let (cutout_bindless_bg, _) = cutout_bindless.bind_group(&self.gpu, layout, &synced.cutout_instance_materials_buf, samplers);
+				Some((synced, mega_vb, mega_ib, cube_slice, bindless_bg, cutout_bindless_bg))
+			})
+			.flatten();
+		// the shadow maps, the frame's first commands: on the legacy path in a command buffer of their own
+		// finished beside the frame's; on the GPU-driven path everything records into one encoder with zero Rayon
+		let mut shadow_encoder = gpu_driven.is_none().then(|| device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view shadows") }));
+		let view_proj = camera.view_projection(width as f32 / height as f32);
+		let frustum = culling::Frustum::new(view_proj);
+		let visible_draws: Vec<&DrawItem> = if gpu_driven.is_some() {
+			Vec::new()
+		} else {
+			prepared.draws.iter().filter(|draw| draw.in_frustum(&frustum)).collect()
+		};
 		// a live view's frame keeps its shadow maps where their casters held (kept_shadows; other renders of a scene kept
 		// whole keep its maps whole: shadow_reuse)
 		let kept_frame = clip.filter(|clip| clip.kept_shadows).map(|clip| clip.shadows.frame(prepared.casters()));
@@ -7287,7 +7833,10 @@ impl Renderer {
 		let lights_buffer = (!lights.is_empty()).then(|| lease.buffer("lights", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&lights)));
 		spans.mark("lights");
 		let shadow_start = Instant::now();
-		let shadow_maps = (!shadow_lights.is_empty()).then(|| self.render_light_shadow_maps(prepared, &shadow_lights, shadow_size, groups, lease, &profile, &mut shadow_encoder, &mut publish, kept_frame.as_ref()));
+		let shadow_maps = (!shadow_lights.is_empty()).then(|| {
+			let shadow_enc = shadow_encoder.as_mut().unwrap_or(&mut encoder);
+			self.render_light_shadow_maps(prepared, &shadow_lights, shadow_size, groups, lease, &profile, shadow_enc, &mut publish, kept_frame.as_ref())
+		});
 		stats.light_shadow_ms += shadow_start.elapsed().as_secs_f64() * 1000.0;
 		spans.mark("light shadows");
 		let shadow_matrices_buffer = (!shadow_matrices.is_empty()).then(|| {
@@ -7335,12 +7884,54 @@ impl Renderer {
 		// "Graphics quality levels")
 		let sun_cascades = view_sun_cascades(&camera, width as f32 / height as f32, prepared, environment, &quality);
 		let shadow_start = Instant::now();
-		let sun_atlas = (!sun_cascades.is_empty()).then(|| self.render_sun_shadows(prepared, &sun_cascades, groups, lease, &profile, &mut shadow_encoder, &mut publish, kept_frame.as_ref()));
+		let sun_atlas = if let Some((synced, mega_vb, mega_ib, _, _, cutout_bindless_bg)) = &gpu_driven {
+			let (cached_sun, sun_plan) = if !sun_cascades.is_empty() && sun_cascades.len() <= 4 {
+				match self.plan_sun_shadows_indirect(prepared, &sun_cascades, lease, kept_frame.as_ref(), synced) {
+					Ok(cached) => (Some(cached), None),
+					Err(plan) => (None, Some(plan)),
+				}
+			} else {
+				(None, None)
+			};
+			let cascade_mask = sun_plan.as_ref().map_or(0u32, |p| p.cascade_mask);
+			let mut sun_planes = [[0.0f32; 4]; 24];
+			let mut sun_spheres = [[0.0f32; 4]; 4];
+			for (i, cascade) in sun_cascades.iter().take(4).enumerate() {
+				if (cascade_mask & (1u32 << i)) != 0 {
+					let p = indirect::frustum_planes(cascade.view_proj);
+					sun_planes[i * 6..(i + 1) * 6].copy_from_slice(&p);
+					sun_spheres[i] = [cascade.center.x, cascade.center.y, cascade.center.z, cascade.radius];
+				}
+			}
+			let cull_uniforms = indirect::CullUniforms {
+				view_planes: indirect::frustum_planes(view_proj),
+				sun_planes,
+				sun_spheres,
+				sun_dir_mask: [sun.x, sun.y, sun.z, f32::from_bits(cascade_mask)],
+				counts: [synced.draw_count, synced.draw_count.div_ceil(256), synced.bucket_stride, cascade_mask],
+			};
+			indirect_scene.encode_cull_cached(&self.gpu, &mut encoder, self.indirect_pipelines.cull(), synced, &cull_uniforms, &profile);
+			if let Some(cached) = cached_sun {
+				Some(cached)
+			} else if let Some(plan) = sun_plan {
+				Some(self.render_sun_shadows_indirect(prepared, &sun_cascades, groups, lease, &profile, &mut encoder, &mut publish, kept_frame.as_ref(), *plan, synced, indirect_scene, mega_vb, mega_ib, cutout_bindless_bg))
+			} else if !sun_cascades.is_empty() {
+				Some(self.render_sun_shadows(prepared, &sun_cascades, groups, lease, &profile, &mut encoder, &mut publish, kept_frame.as_ref()))
+			} else {
+				None
+			}
+		} else {
+			(!sun_cascades.is_empty()).then(|| self.render_sun_shadows(prepared, &sun_cascades, groups, lease, &profile, shadow_encoder.as_mut().expect("shadow encoder"), &mut publish, kept_frame.as_ref()))
+		};
 		stats.sun_shadow_ms += shadow_start.elapsed().as_secs_f64() * 1000.0;
 		let shadowed = shadow_maps.is_some() || sun_atlas.is_some();
 		spans.mark("sun shadows");
 		spans.note(|| {
-			let mut note = format!("{} of {} draws, {} triangles in view, {} lights, {} shadowed at {} texels, {} cascades", visible_draws.len(), prepared.draws.len(), visible_draws.iter().map(|draw| (draw.indices.len() / 3) as u64).sum::<u64>(), lights.len(), shadow_lights.len(), shadow_size, sun_cascades.len());
+			let mut note = if gpu_driven.is_some() {
+				format!("{} draws (gpu-driven), {} lights, {} shadowed at {} texels, {} cascades", prepared.draws.len(), lights.len(), shadow_lights.len(), shadow_size, sun_cascades.len())
+			} else {
+				format!("{} of {} draws, {} triangles in view, {} lights, {} shadowed at {} texels, {} cascades", visible_draws.len(), prepared.draws.len(), visible_draws.iter().map(|draw| (draw.indices.len() / 3) as u64).sum::<u64>(), lights.len(), shadow_lights.len(), shadow_size, sun_cascades.len())
+			};
 			if let Some(clip) = clip {
 				let mut bits = [0; 14];
 				for (bit, value) in bits.iter_mut().zip(camera.world.to_cols_array().into_iter().chain([camera.fov, camera.near])) {
@@ -7443,40 +8034,146 @@ impl Renderer {
 		// the effects this view shows (the particles' notes kept for where they were made before)
 		spans.mark("uniforms");
 		let mut particle_missing = Vec::new();
-		let particle_view = self.particle_geometry(scene, &prepared.particles, &camera, width as f32 / height as f32, quality.particle_rate, &mut particle_missing, lease);
-		spans.mark("particles");
-		let beam_view = self.beam_geometry(scene, &camera, width as f32 / height as f32, lease);
-		spans.mark("beams");
-		let trail_view = self.trail_geometry(scene, &camera, width as f32 / height as f32, lease);
-		// emitters and beams that ZOffset brings in front of what hides them where they stand are dropped by
-		// a Roblox client's occlusion culling, which tests where they stand (`fixtures/draw-order.luau`
-		// "cull", "cull2": a beam and a square 36 studs out with ZOffset 10 behind a 10 x 10 block at 30, head-on
-		// and from 6 studs aside, show nothing; reaching past the block's edge, over 1-stud blocks, or flying
-		// out in front of it, they show; notes/occlusion.md)
+		let aspect = width as f32 / height as f32;
+		let (mut particle_view, mut beam_view) = if indirect::gpu_particles_enabled() {
+			let pv = self.particle_geometry_fast(scene, &prepared.particles, indirect_scene, &camera, aspect, quality.particle_rate, &mut particle_missing);
+			spans.mark("particles");
+			let bv = self.beam_geometry_fast(scene, indirect_scene, &camera, aspect);
+			spans.mark("beams");
+			(pv, bv)
+		} else {
+			let pv = self.particle_geometry(scene, &prepared.particles, &camera, aspect, quality.particle_rate, &mut particle_missing, lease);
+			spans.mark("particles");
+			let bv = self.beam_geometry(scene, &camera, aspect, lease);
+			spans.mark("beams");
+			(pv, bv)
+		};
+		let trail_view = self.trail_geometry(scene, &camera, aspect, lease);
 		spans.mark("trails");
-		let (hidden_emitters, hidden_beams) = {
-			let aspect = width as f32 / height as f32;
+
+		let (gated_effects, hidden_emitters, hidden_beams) = {
 			let mut combined: Vec<(usize, (Vec3, Vec3))> = Vec::new();
+			let mut em_draw_indices: Vec<usize> = Vec::new();
 			let emitter_count = {
-				for draw in &particle_view.draws {
+				for (di, draw) in particle_view.draws.iter().enumerate() {
 					if scene.particles[draw.emitter].z_offset > 0.0
-						&& let Some(bounds) = particles_box(prepared.particles.of(draw.emitter))
+						&& let Some(bounds) = prepared.particles.summary(draw.emitter).and_then(|s| s.occlusion_box).or_else(|| particles_box(prepared.particles.of(draw.emitter)))
 					{
 						combined.push((draw.emitter, bounds));
+						em_draw_indices.push(di);
 					}
 				}
 				combined.len()
 			};
-			for draw in &beam_view.draws {
+			let mut bm_draw_indices: Vec<usize> = Vec::new();
+			for (di, draw) in beam_view.draws.iter().enumerate() {
 				if scene.beams[draw.beam].z_offset > 0.0 {
 					combined.push((draw.beam, beams::bounds(&scene.beams[draw.beam])));
+					bm_draw_indices.push(di);
 				}
 			}
 			if combined.is_empty() {
-				(Vec::new(), Vec::new())
+				(None, Vec::new(), Vec::new())
+			} else if let (Some((_, mega_vb, mega_ib, cube_slice, _, _)), true) = (&gpu_driven, indirect::gpu_occlude_enabled()) {
+				let occ_height = ((crate::cost::cull::BUFFER_WIDTH as f32 / aspect.max(0.01)).round() as usize).clamp(16, 4096);
+				if let Some(synced_occs) = indirect_scene.sync_occluders(&self.gpu, scene, prepared, &self.megabuffer, *cube_slice, crate::cost::cull::BUFFER_WIDTH as usize * occ_height) {
+					let effect_boxes: Vec<indirect::EffectBox> = combined
+						.iter()
+						.map(|&(_, (mn, mx))| indirect::EffectBox { box_min: [mn.x, mn.y, mn.z, 0.0], box_max: [mx.x, mx.y, mx.z, 0.0] })
+						.collect();
+					let farthest = combined
+						.iter()
+						.map(|&(_, (mn, mx))| {
+							let mut best = 0.0f32;
+							for c in 0..8 {
+								let p = Vec3::new(if c & 1 == 0 { mn.x } else { mx.x }, if c & 2 == 0 { mn.y } else { mx.y }, if c & 4 == 0 { mn.z } else { mx.z });
+								best = best.max((p - camera.eye).dot(forward));
+							}
+							best
+						})
+						.fold(0.0f32, f32::max);
+
+					// Build indirect draw gates + pixel-snapped NDC cap quads (exact scissor match) for z_offset > 0 effects.
+					let (rw, rh) = (render_width as f32, render_height as f32);
+					let mut gates: Vec<indirect::EffectGateIn> = Vec::with_capacity(combined.len());
+					let mut cap_verts: Vec<[f32; 2]> = Vec::new();
+					let mut cap_count = 0u32;
+					let mut push_cap = |area: [f32; 4]| -> Option<u32> {
+						let x0 = ((area[0] * 0.5 + 0.5) * rw).floor().clamp(0.0, rw);
+						let x1 = ((area[2] * 0.5 + 0.5) * rw).ceil().clamp(0.0, rw);
+						let y0 = ((0.5 - area[3] * 0.5) * rh).floor().clamp(0.0, rh);
+						let y1 = ((0.5 - area[1] * 0.5) * rh).ceil().clamp(0.0, rh);
+						if x1 <= x0 || y1 <= y0 {
+							return None;
+						}
+						let slot = cap_count;
+						cap_count += 1;
+						let nx0 = (x0 / rw) * 2.0 - 1.0;
+						let nx1 = (x1 / rw) * 2.0 - 1.0;
+						let ny1 = 1.0 - (y0 / rh) * 2.0;
+						let ny0 = 1.0 - (y1 / rh) * 2.0;
+						cap_verts.extend_from_slice(&[[nx0, ny0], [nx1, ny0], [nx1, ny1], [nx0, ny0], [nx1, ny1], [nx0, ny1]]);
+						Some(slot)
+					};
+					for (occ_pos, &di) in em_draw_indices.iter().enumerate() {
+						let draw = &mut particle_view.draws[di];
+						let gate_slot = gates.len() as u32;
+						let cap_slot = if draw.adds && !scene.particles[draw.emitter].linear { push_cap(draw.screen) } else { None };
+						let (first_or_base, count, occ_slot_flags) = if draw.indexed {
+							(draw.base_vertex as u32, draw.index_count, (occ_pos as u32) | indirect::GATE_INDEXED_FLAG)
+						} else {
+							(draw.vertices.start, draw.vertices.end - draw.vertices.start, occ_pos as u32)
+						};
+						gates.push(indirect::EffectGateIn {
+							first_or_base,
+							count,
+							occ_slot_flags,
+							cap_slot: cap_slot.unwrap_or(u32::MAX),
+						});
+						draw.indirect_slot = Some(gate_slot);
+						draw.cap_slot = cap_slot;
+					}
+					for (idx, &di) in bm_draw_indices.iter().enumerate() {
+						let occ_pos = emitter_count + idx;
+						let draw = &mut beam_view.draws[di];
+						let gate_slot = gates.len() as u32;
+						let cap_slot = if draw.adds { push_cap(draw.screen) } else { None };
+						let (first_or_base, count, occ_slot_flags) = if draw.indexed {
+							(draw.base_vertex as u32, draw.index_count, (occ_pos as u32) | indirect::GATE_INDEXED_FLAG)
+						} else {
+							(draw.vertices.start, draw.vertices.end - draw.vertices.start, occ_pos as u32)
+						};
+						gates.push(indirect::EffectGateIn {
+							first_or_base,
+							count,
+							occ_slot_flags,
+							cap_slot: cap_slot.unwrap_or(u32::MAX),
+						});
+						draw.indirect_slot = Some(gate_slot);
+						draw.cap_slot = cap_slot;
+					}
+
+					let (_, gated) = indirect_scene.encode_effect_occlusion_and_gate_cached(
+						&self.gpu,
+						&mut encoder,
+						self.indirect_pipelines.occlude(),
+						mega_vb,
+						mega_ib,
+						&synced_occs,
+						&camera,
+						aspect,
+						&effect_boxes,
+						farthest,
+						&gates,
+						&cap_verts,
+						cap_count,
+						&profile,
+					);
+					(gated, Vec::new(), Vec::new())
+				} else {
+					(None, Vec::new(), Vec::new())
+				}
 			} else {
-				// Tag each entry by position so emitters and beams share ONE part scan, ONE mesh-stat
-				// lookup and ONE CPU occlusion rasterisation instead of running twice per frame.
 				let tagged: Vec<(usize, (Vec3, Vec3))> = combined.iter().enumerate().map(|(pos, &(_, bounds))| (pos, bounds)).collect();
 				let hidden = hidden_effects(scene, &tagged, &camera, aspect, |parts| self.load_cost_meshes(parts), clip.map(|clip| &clip.occluders), &spans);
 				let mut hidden_emitters = Vec::new();
@@ -7488,12 +8185,12 @@ impl Renderer {
 						hidden_beams.push(combined[pos].0);
 					}
 				}
-				(hidden_emitters, hidden_beams)
+				(None, hidden_emitters, hidden_beams)
 			}
 		};
+		spans.mark("hidden");
 		// the lights' voxels where those with LightInfluence read them, baked once (voxel_field), as far
 		// from the camera as they take any (VOXEL_LIGHT_REACH)
-		spans.mark("hidden");
 		let lit = voxel_field::union(voxel_field::union(particle_view.lit, beam_view.lit), trail_view.lit).map(|(low, high)| {
 			let reach = Vec3::splat(voxel_field::LIGHT_REACH + voxel_field::PARTICLE_READ);
 			(low.max(camera.eye - reach), high.min(camera.eye + reach))
@@ -7501,7 +8198,13 @@ impl Renderer {
 		// and where surfaces read them when every surface takes them (6 studs out along their normal,
 		// short of the far surfaces' distance: mesh.wgsl `local_lights`), as far out as one field holds
 		// them (voxel_field::view_extent)
-		let surfaces_lit = soft.then(|| voxel_field::surfaces(visible_draws.iter().map(|draw| draw.bound), camera.eye)).flatten();
+		let surfaces_lit = soft.then(|| {
+			if gpu_driven.is_some() {
+				voxel_field::surfaces(prepared.draws.iter().filter(|draw| draw.in_frustum(&frustum)).map(|draw| draw.bound), camera.eye)
+			} else {
+				voxel_field::surfaces(visible_draws.iter().map(|draw| draw.bound), camera.eye)
+			}
+		}).flatten();
 		let reaches = || lights.iter().map(|light| (Vec3::new(light.position[0], light.position[1], light.position[2]), light.voxel_color[3] + light.right[3] + light.up[3]));
 		let aspect = width as f32 / height as f32;
 		let extent = lights_buffer.as_ref().and_then(|_| voxel_field::view_extent(lit, surfaces_lit, |depth| {
@@ -7539,7 +8242,7 @@ impl Renderer {
 			clusters: clusters_buffer.as_ref().unwrap_or(&self.defaults.no_light_clusters),
 		};
 
-		let frame_buffer = lease.buffer("frame", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&frame));
+		let frame_buffer = indirect_scene.write_frame_uniform(&self.gpu, bytemuck::bytes_of(&frame));
 		let shadow_view = sun_atlas.as_ref().map(|(atlas, _)| atlas).unwrap_or(&self.defaults.empty_moments);
 		// post effects: DepthOfField and Blur on the scene's radiance (the bloom reads it between the two),
 		// SunRays added to the radiance (over the sky only: not on flat or transparent backgrounds); a
@@ -7554,11 +8257,21 @@ impl Renderer {
 		// ForceField's contact glow, soft particles, Glass's refraction, the depth of field and the sun
 		// rays read the opaque parts' depth, drawn first (single-sampled): not for particles all off
 		// the view
-		let scene_depth_on = visible_draws.iter().copied().any(|draw| draw.forcefield || draw.glass) || !particle_view.draws.is_empty() || depth_of_field.is_some() || sun_rays.is_some();
+		let (has_forcefield_or_glass, has_ao_surface, has_glass) = if let Some((synced, ..)) = &gpu_driven {
+			let glass = synced.side.glass_draws.iter().any(|&i| prepared.draws[i as usize].in_frustum(&frustum));
+			let ff = glass || synced.side.forcefield_draws.iter().any(|&i| prepared.draws[i as usize].in_frustum(&frustum));
+			(ff, synced.side.has_opaque_or_coverage, glass)
+		} else {
+			let glass = visible_draws.iter().copied().any(|draw| draw.glass);
+			let ff = glass || visible_draws.iter().copied().any(|draw| draw.forcefield);
+			let ao = visible_draws.iter().copied().any(|draw| (!draw.transparent || (samples > 1 && draw.write_depth)) && !draw.decal);
+			(ff, ao, glass)
+		};
+		let scene_depth_on = has_forcefield_or_glass || !particle_view.draws.is_empty() || depth_of_field.is_some() || sun_rays.is_some();
 		// the ambient occlusion, when the flat ambient or the sky's diffuse light shows (not in a
 		// ViewportFrame; from graphics quality level 20)
 		let ambient_lit = (environment.ambient.max_element() > 0.0 || environment.outdoor_ambient.max_element() > 0.0 || environment.environment_diffuse_scale > 0.0) && ambient_occlusion_enabled() && quality.ambient_occlusion && environment.viewport.is_none();
-		let ao_on = ambient_lit && visible_draws.iter().copied().any(|draw| (!draw.transparent || (samples > 1 && draw.write_depth)) && !draw.decal);
+		let ao_on = ambient_lit && has_ao_surface;
 		let scene_depth = scene_depth_on.then(|| {
 			lease.scratch_view(&wgpu::TextureDescriptor {
 				label: Some("scene depth"),
@@ -7583,7 +8296,7 @@ impl Renderer {
 		let occlusion = ao_targets.as_ref().map(|targets| &targets.occlusion).unwrap_or(&self.defaults.white.view);
 		// Glass shows the opaque scene through it, bent (mesh.wgsl `fs_glass`): a copy of it, taken before
 		// the transparent parts
-		let glass_copy = visible_draws.iter().copied().any(|draw| draw.glass).then(|| {
+		let glass_copy = has_glass.then(|| {
 			lease.scratch(&wgpu::TextureDescriptor {
 				label: Some("opaque scene"),
 				size: wgpu::Extent3d { width: render_width, height: render_height, depth_or_array_layers: 1 },
@@ -7750,7 +8463,6 @@ impl Renderer {
 		// frame's memory going round instead of doubling (a 1080p view's AO took 4-sample colour and depth
 		// as big as the main pass's, 95 MB beside them)
 		spans.mark("sky");
-		let coverage = samples > 1;
 		let bloom = bloom::bloom_parameters(environment, &quality, (width, height));
 		let bloom_count = bloom.level_count();
 		let bloom_on = request.bloom && request.linear_scale.is_none() && bloom_count > 0 && environment.viewport.is_none();
@@ -7786,16 +8498,26 @@ impl Renderer {
 			// with its preparation: a scene's later views, a warm service's every view), this view's own parts are
 			// not gone through for theirs: what is in view draws with some of those
 			if !self.pipelines.all_made(&wanted_for(prepared.families(coverage))) {
-				self.pipelines.ensure(&wanted_for(&DrawFamilies::of(visible_draws.iter().copied(), coverage)));
+				if gpu_driven.is_some() {
+					self.pipelines.ensure(&wanted_for(prepared.families(coverage)));
+				} else {
+					self.pipelines.ensure(&wanted_for(&DrawFamilies::of(visible_draws.iter().copied(), coverage)));
+				}
 			}
 		}
 		if let Some(targets) = &ao_targets {
-			let opaque = visible_draws.iter().copied().filter(|draw| !draw.transparent && !draw.decal && draw.occludes).map(|draw| (&draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, draw.double_sided));
-			// and the parts drawn by coverage where they cover every sample (particle-sa-coverage: Studio's
-			// panel darkens beside the dome map's opaque texels 3 studs in front of it, not beside the cone
-			// map's texels on 3 samples or fewer)
-			let by_coverage = visible_draws.iter().copied().filter(|draw| coverage && draw.write_depth && !draw.highlight_only).map(|draw| (&draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, draw.double_sided, groups.of(&draw.material)));
-			targets.encode(lease, &mut encoder, &self.pipelines, &frame_group, &camera, opaque, by_coverage, scene_depth_first, &profile);
+			if let Some((synced, mega_vb, mega_ib, _, _, cutout_bindless_bg)) = &gpu_driven {
+				let fb_opaque = synced.side.fallback_opaque.iter().map(|&i| &prepared.draws[i as usize]).filter(|draw| draw.occludes && draw.in_frustum(&frustum)).map(|draw| (&draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, draw.double_sided));
+				let fb_cov = synced.side.fallback_coverage.iter().map(|&i| &prepared.draws[i as usize]).filter(|draw| draw.in_frustum(&frustum)).map(|draw| (&draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, draw.double_sided, groups.of(&draw.material)));
+				targets.encode_indirect(lease, &mut encoder, &self.pipelines, &frame_group, cutout_bindless_bg, &camera, mega_vb, mega_ib, synced, fb_opaque, fb_cov, scene_depth_first, &profile);
+			} else {
+				let opaque = visible_draws.iter().copied().filter(|draw| !draw.transparent && !draw.decal && draw.occludes).map(|draw| (&draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, draw.double_sided));
+				// and the parts drawn by coverage where they cover every sample (particle-sa-coverage: Studio's
+				// panel darkens beside the dome map's opaque texels 3 studs in front of it, not beside the cone
+				// map's texels on 3 samples or fewer)
+				let by_coverage = visible_draws.iter().copied().filter(|draw| coverage && draw.write_depth && !draw.highlight_only).map(|draw| (&draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, draw.double_sided, groups.of(&draw.material)));
+				targets.encode(lease, &mut encoder, &self.pipelines, &frame_group, &camera, opaque, by_coverage, scene_depth_first, &profile);
+			}
 			targets.release(lease);
 		}
 		let target = |label: &str, format: wgpu::TextureFormat, sample_count: u32, usage: wgpu::TextureUsages| {
@@ -7837,12 +8559,26 @@ impl Renderer {
 		// with multisampling, parts at Transparency 0 whose SurfaceAppearance is in AlphaMode Transparency
 		// are drawn by alpha to coverage with the opaque parts, not blended in this order
 		spans.mark("targets");
-		let mut transparent: Vec<(f32, Blended)> = visible_draws.iter().copied().filter(|draw| draw.transparent && !draw.decal && (!draw.highlight_only || draw.glass) && !(coverage && draw.write_depth)).map(|draw| (camera.depth(draw.center) + PART_SORT_BACK, Blended::Part(draw))).collect();
-		// a see-through part's decals (an invisible one's too) sort with it, drawn after it in ZIndex
-		// order: Studio draws a particle 1.5 studs behind an invisible plate's decal under the decal and
-		// one in front over it, and a half-transparent plate under its own decal (particle-decal-order;
-		// an effect's clash: its smoke behind the comet's decals)
-		let mut see_through_decals: Vec<&DrawItem> = visible_draws.iter().copied().filter(|draw| draw.decal && draw.transparent).collect();
+		let (mut transparent, mut see_through_decals): (Vec<(f32, Blended)>, Vec<&DrawItem>) = if let Some((synced, ..)) = &gpu_driven {
+			let mut trans = Vec::new();
+			let mut st_decals = Vec::new();
+			for &i in &synced.side.transparent_draws {
+				let draw = &prepared.draws[i as usize];
+				if !draw.in_frustum(&frustum) {
+					continue;
+				}
+				if draw.decal {
+					st_decals.push(draw);
+				} else {
+					trans.push((camera.depth(draw.center) + PART_SORT_BACK, Blended::Part(draw)));
+				}
+			}
+			(trans, st_decals)
+		} else {
+			let trans = visible_draws.iter().copied().filter(|draw| draw.transparent && !draw.decal && (!draw.highlight_only || draw.glass) && !(coverage && draw.write_depth)).map(|draw| (camera.depth(draw.center) + PART_SORT_BACK, Blended::Part(draw))).collect();
+			let st_decals = visible_draws.iter().copied().filter(|draw| draw.decal && draw.transparent).collect();
+			(trans, st_decals)
+		};
 		see_through_decals.sort_by_key(|draw| draw.decal_order);
 		transparent.extend(see_through_decals.into_iter().map(|draw| (camera.depth(draw.center) + PART_SORT_BACK, Blended::Decal(draw))));
 		transparent.extend(beam_view.draws.iter().filter(|draw| prepared.beam_textures[draw.beam].is_some() && !hidden_beams.contains(&draw.beam)).map(|draw| (camera.depth(draw.center), Blended::Beam(draw))));
@@ -7888,16 +8624,11 @@ impl Renderer {
 		// centre, 7.42 to 4.67 studs across in no order in the file, each ring drawn where no smaller
 		// sphere covers it). Beams tied in distance keep their order in the file: Studio's order there
 		// follows no rule (beam-ties: the same pairs swap between a head-on and an oblique view)
-		// each drawn emitter's largest Size, found once (not twice a comparison)
-		let mut largest = vec![0.0; scene.particles.len()];
-		for draw in &particle_view.draws {
-			largest[draw.emitter] = scene.particles[draw.emitter].largest_size();
-		}
 		let tie = |blended: &Blended| match blended {
 			Blended::Part(draw) => (0, 0.0, -draw.bound.1),
 			Blended::Decal(_) => (0, 0.0, f32::MAX),
 			Blended::Beam(_) | Blended::Trail(_) => (0, 0.0, 0.0),
-			Blended::Particles(draw) => (1, draw.moved, -largest[draw.emitter]),
+			Blended::Particles(draw) => (1, draw.moved, -prepared.particles.summary(draw.emitter).map_or(0.0, |s| s.largest_size)),
 			// a legacy effect's systems at one place keep their own order (a Fire's wisps over its flame:
 			// legacy-fire-cover)
 			Blended::Legacy(_) => (1, 0.0, 0.0),
@@ -8145,14 +8876,23 @@ impl Renderer {
 			],
 		});
 
-		let mut decals: Vec<&DrawItem> = visible_draws.iter().copied().filter(|draw| draw.decal && !draw.transparent).collect();
+		let mut decals: Vec<&DrawItem> = if let Some((synced, ..)) = &gpu_driven {
+			synced.side.opaque_decal_draws.iter().map(|&i| &prepared.draws[i as usize]).filter(|draw| draw.in_frustum(&frustum)).collect()
+		} else {
+			visible_draws.iter().copied().filter(|draw| draw.decal && !draw.transparent).collect()
+		};
 		decals.sort_by_key(|draw| draw.decal_order);
 
 		spans.mark("resolve group");
 		// the opaque parts the occlusion's prepass did not draw into it, when it took their depth from there
 		// (`scene_depth_first`): those that occlude nothing (constraints' adornments, joint surfaces' pins)
 		let depth_drawn_by = |draw: &DrawItem| !draw.transparent && !draw.decal && (scene_depth_first.is_none() || !draw.occludes);
-		let depth_draws = scene_depth.is_some() && (scene_depth_first.is_none() || visible_draws.iter().copied().any(|draw| depth_drawn_by(draw) || draw.write_depth));
+		let depth_draws = scene_depth.is_some()
+			&& (scene_depth_first.is_none()
+				|| match &gpu_driven {
+					Some((synced, ..)) => synced.side.has_depth_cutout || synced.side.non_occluding_opaque.iter().any(|&i| prepared.draws[i as usize].in_frustum(&frustum)),
+					None => visible_draws.iter().copied().any(|draw| depth_drawn_by(draw) || draw.write_depth),
+				});
 		if let (Some(view), Some(group), true) = (&scene_depth, &depth_group, depth_draws) {
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 				label: Some("scene depth"),
@@ -8171,34 +8911,114 @@ impl Renderer {
 			let (x, y) = first_sample(samples);
 			pass.set_viewport(-x, -y, render_width as f32, render_height as f32, 0.0, 1.0);
 			pass.set_bind_group(0, group, &[]);
-			for double_sided in [false, true] {
-				// (a pipeline no part in view draws with is not made: Pipelines::get)
-				let mut sided = visible_draws.iter().copied().filter(|draw| depth_drawn_by(draw) && draw.double_sided == double_sided).peekable();
-				if sided.peek().is_none() {
-					continue;
+			if let Some((synced, mega_vb, mega_ib, _, _, cutout_bindless_bg)) = &gpu_driven {
+				let stride_bytes = synced.bucket_stride as u64 * indirect::INDIRECT_INDEXED_STRIDE;
+				if scene_depth_first.is_none() {
+					pass.set_vertex_buffer(0, mega_vb.slice(..));
+					pass.set_index_buffer(mega_ib.slice(..), wgpu::IndexFormat::Uint32);
+					for (double_sided, bucket) in [(false, indirect::BUCKET_OPAQUE_SINGLE), (true, indirect::BUCKET_OPAQUE_DOUBLE)] {
+						if !synced.side.has_opaque[double_sided as usize] {
+							continue;
+						}
+						pass.set_pipeline(self.pipelines.get(Key::SceneDepth(double_sided)));
+						pass.multi_draw_indexed_indirect_count(
+							&synced.indirect_args_buf,
+							bucket as u64 * stride_bytes,
+							&synced.draw_counts_buf,
+							bucket as u64 * 4,
+							synced.draw_count,
+						);
+					}
+					if !synced.side.fallback_opaque.is_empty() {
+						for double_sided in [false, true] {
+							let mut sided = synced.side.fallback_opaque.iter().map(|&i| &prepared.draws[i as usize]).filter(|draw| draw.double_sided == double_sided && draw.in_frustum(&frustum)).peekable();
+							if sided.peek().is_none() {
+								continue;
+							}
+							pass.set_pipeline(self.pipelines.get(Key::SceneDepth(double_sided)));
+							let mut runs = runs::Runs::new(1);
+							for draw in sided {
+								runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, None);
+							}
+							runs.finish(&mut pass);
+						}
+					}
+				} else if !synced.side.non_occluding_opaque.is_empty() {
+					for double_sided in [false, true] {
+						let mut sided = synced.side.non_occluding_opaque.iter().map(|&i| &prepared.draws[i as usize]).filter(|draw| draw.double_sided == double_sided && draw.in_frustum(&frustum)).peekable();
+						if sided.peek().is_none() {
+							continue;
+						}
+						pass.set_pipeline(self.pipelines.get(Key::SceneDepth(double_sided)));
+						let mut runs = runs::Runs::new(1);
+						for draw in sided {
+							runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, None);
+						}
+						runs.finish(&mut pass);
+					}
 				}
-				pass.set_pipeline(self.pipelines.get(Key::SceneDepth(double_sided)));
-				let mut runs = runs::Runs::new(1);
-				for draw in sided {
-					runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, None);
+				if synced.side.has_depth_cutout {
+					pass.set_bind_group(1, cutout_bindless_bg, &[]);
+					pass.set_vertex_buffer(0, mega_vb.slice(..));
+					pass.set_index_buffer(mega_ib.slice(..), wgpu::IndexFormat::Uint32);
+					for (double_sided, bucket) in [(false, indirect::BUCKET_DEPTH_CUTOUT_SINGLE), (true, indirect::BUCKET_DEPTH_CUTOUT_DOUBLE)] {
+						if !synced.side.has_depth_cutout_sided[double_sided as usize] {
+							continue;
+						}
+						pass.set_pipeline(self.pipelines.scene_depth_cutout_bindless(samples > 1, double_sided));
+						pass.multi_draw_indexed_indirect_count(
+							&synced.indirect_args_buf,
+							bucket as u64 * stride_bytes,
+							&synced.draw_counts_buf,
+							bucket as u64 * 4,
+							synced.draw_count,
+						);
+					}
+					if !synced.side.fallback_depth_cutout.is_empty() {
+						for double_sided in [false, true] {
+							let mut sided = synced.side.fallback_depth_cutout.iter().map(|&i| &prepared.draws[i as usize]).filter(|draw| draw.double_sided == double_sided && draw.in_frustum(&frustum)).peekable();
+							if sided.peek().is_none() {
+								continue;
+							}
+							pass.set_pipeline(self.pipelines.get(if samples > 1 { Key::SceneDepthCoverage(double_sided) } else { Key::SceneDepthCutout(double_sided) }));
+							let mut runs = runs::Runs::new(1);
+							for draw in sided {
+								runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
+							}
+							runs.finish(&mut pass);
+						}
+					}
 				}
-				runs.finish(&mut pass);
-			}
-			// and the transparent parts that write depth where they are opaque (particle-sort
-			// clothes-front: a particle half a Size in front of such a head shows at half opacity), drawn
-			// by coverage where they cover 2 or more of the 4 samples (particle-sa-coverage)
-			for double_sided in [false, true] {
-				// (as above)
-				let mut sided = visible_draws.iter().copied().filter(|draw| draw.write_depth && draw.double_sided == double_sided).peekable();
-				if sided.peek().is_none() {
-					continue;
+			} else {
+				for double_sided in [false, true] {
+					// (a pipeline no part in view draws with is not made: Pipelines::get)
+					let mut sided = visible_draws.iter().copied().filter(|draw| depth_drawn_by(draw) && draw.double_sided == double_sided).peekable();
+					if sided.peek().is_none() {
+						continue;
+					}
+					pass.set_pipeline(self.pipelines.get(Key::SceneDepth(double_sided)));
+					let mut runs = runs::Runs::new(1);
+					for draw in sided {
+						runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, None);
+					}
+					runs.finish(&mut pass);
 				}
-				pass.set_pipeline(self.pipelines.get(if samples > 1 { Key::SceneDepthCoverage(double_sided) } else { Key::SceneDepthCutout(double_sided) }));
-				let mut runs = runs::Runs::new(1);
-				for draw in sided {
-					runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
+				// and the transparent parts that write depth where they are opaque (particle-sort
+				// clothes-front: a particle half a Size in front of such a head shows at half opacity), drawn
+				// by coverage where they cover 2 or more of the 4 samples (particle-sa-coverage)
+				for double_sided in [false, true] {
+					// (as above)
+					let mut sided = visible_draws.iter().copied().filter(|draw| draw.write_depth && draw.double_sided == double_sided).peekable();
+					if sided.peek().is_none() {
+						continue;
+					}
+					pass.set_pipeline(self.pipelines.get(if samples > 1 { Key::SceneDepthCoverage(double_sided) } else { Key::SceneDepthCutout(double_sided) }));
+					let mut runs = runs::Runs::new(1);
+					for draw in sided {
+						runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
+					}
+					runs.finish(&mut pass);
 				}
-				runs.finish(&mut pass);
 			}
 		}
 		spans.mark("depth pass");
@@ -8229,6 +9049,17 @@ impl Renderer {
 			// it before anything blends over them, and at the end (stacked solid beams of LightEmission 1
 			// under a black square of Transparency 0.5 read 224 in a Roblox client, 0.748, quality 21)
 			let mut added: Option<[f32; 4]> = None;
+			let mut pending_gpu_caps: Vec<u32> = Vec::new();
+			#[derive(Clone, Copy, PartialEq, Eq)]
+			enum TransState {
+				None,
+				Beam(bool),
+				Particle(bool, bool),
+				CapQuad,
+			}
+			let mut trans_state = TransState::None;
+			let mut cur_bg1: usize = 0;
+
 			let cap = |pass: &mut wgpu::RenderPass, area: [f32; 4]| {
 				let (width, height) = (render_width as f32, render_height as f32);
 				let x0 = ((area[0] * 0.5 + 0.5) * width).floor().clamp(0.0, width) as u32;
@@ -8242,30 +9073,62 @@ impl Renderer {
 					pass.set_scissor_rect(0, 0, render_width, render_height);
 				}
 			};
+			let flush_gpu_caps = |pass: &mut wgpu::RenderPass, pending: &mut Vec<u32>, state: &mut TransState, bg1: &mut usize| {
+				if pending.is_empty() {
+					return;
+				}
+				if let Some(g) = &gated_effects
+					&& let (Some(vb), Some(ind)) = (&g.cap_vb, &g.cap_indirect)
+				{
+					pass.set_pipeline(self.particles.target_cap_quad(samples));
+					pass.set_vertex_buffer(0, vb.slice(..));
+					for &slot in pending.iter() {
+						pass.draw_indirect(ind, slot as u64 * indirect::INDIRECT_NON_INDEXED_STRIDE);
+					}
+					*state = TransState::CapQuad;
+					*bg1 = 0;
+				}
+				pending.clear();
+			};
 			for (_, item) in indices.take_while(|_| rest).map(|index| &transparent[index]) {
-				let (adds, over, area) = match item {
-					Blended::Particles(draw) => (draw.adds, draw.over, draw.screen),
-					Blended::Beam(draw) => (draw.adds, draw.over, draw.screen),
-					Blended::Trail(draw) => (draw.adds, draw.over, draw.screen),
-					Blended::Legacy(_) => (false, false, [0.0; 4]),
-					_ => (false, true, [-1.0, -1.0, 1.0, 1.0]),
+				let (adds, over, area, gpu_cap) = match item {
+					Blended::Particles(draw) => (draw.adds, draw.over, draw.screen, draw.cap_slot),
+					Blended::Beam(draw) => (draw.adds, draw.over, draw.screen, draw.cap_slot),
+					Blended::Trail(draw) => (draw.adds, draw.over, draw.screen, None),
+					Blended::Legacy(_) => (false, false, [0.0; 4], None),
+					_ => (false, true, [-1.0, -1.0, 1.0, 1.0], None),
 				};
-				if over && let Some(was) = added && area[0] <= was[2] && area[2] >= was[0] && area[1] <= was[3] && area[3] >= was[1] {
-					cap(pass, was);
-					added = None;
+				if over {
+					if let Some(was) = added
+						&& area[0] <= was[2]
+						&& area[2] >= was[0]
+						&& area[1] <= was[3]
+						&& area[3] >= was[1]
+					{
+						cap(pass, was);
+						added = None;
+						trans_state = TransState::None;
+						cur_bg1 = 0;
+					}
+					if !pending_gpu_caps.is_empty() {
+						flush_gpu_caps(pass, &mut pending_gpu_caps, &mut trans_state, &mut cur_bg1);
+					}
 				}
 				if adds {
-					added = Some(added.map_or(area, |was| [was[0].min(area[0]), was[1].min(area[1]), was[2].max(area[2]), was[3].max(area[3])]));
+					if let Some(gcap) = gpu_cap {
+						pending_gpu_caps.push(gcap);
+					} else {
+						added = Some(added.map_or(area, |was| [was[0].min(area[0]), was[1].min(area[1]), was[2].max(area[2]), was[3].max(area[3])]));
+					}
 				}
 				match item {
 					Blended::Part(draw) if draw.glass => {}
 					Blended::Part(draw) => {
+						trans_state = TransState::None;
+						cur_bg1 = 0;
 						pass.set_bind_group(1, groups.of(&draw.material), &[]);
 						pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
 						pass.set_index_buffer(draw.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-						// its opaque texels' depth first, so the mesh's own faces behind them do not blend
-						// over them (the Valkyrie Helm's insides showed through its front, its triangles drawn
-						// in mesh order)
 						if draw.write_depth {
 							pass.set_pipeline(self.pipelines.cutout_depth(samples, draw.double_sided));
 							pass.draw_indexed(draw.indices.clone(), 0, draw.instance..draw.instance + 1);
@@ -8274,19 +9137,95 @@ impl Renderer {
 						pass.draw_indexed(draw.indices.clone(), 0, draw.instance..draw.instance + 1);
 					}
 					Blended::Decal(draw) => {
+						trans_state = TransState::None;
+						cur_bg1 = 0;
 						pass.set_pipeline(self.pipelines.decal(samples, draw.mesh.bind.is_some()));
 						self.draw_decal(pass, groups, draw);
 					}
-					Blended::Beam(draw) => self.draw_beam(pass, &beam_view, draw, &prepared.beam_textures, samples),
-					Blended::Trail(draw) => self.draw_trail(pass, &trail_view, draw, &prepared.trail_textures, samples),
-					Blended::Particles(draw) => self.draw_particles(pass, &particle_view, draw, &prepared.particles, samples, false),
+					Blended::Beam(draw) => {
+						if let (Some(buffer), Some(group)) = (&beam_view.buffer, &prepared.beam_textures[draw.beam]) {
+							let wanted = TransState::Beam(draw.indexed);
+							if trans_state != wanted {
+								pass.set_pipeline(self.beams.pipeline(samples));
+								if !matches!(trans_state, TransState::Beam(_)) {
+									pass.set_vertex_buffer(0, buffer.slice(..));
+								}
+								if draw.indexed && !matches!(trans_state, TransState::Beam(true)) {
+									pass.set_index_buffer(self.beams.strip_ib().slice(..), wgpu::IndexFormat::Uint32);
+								}
+								trans_state = wanted;
+								cur_bg1 = 0;
+							}
+							let ptr = Arc::as_ptr(group) as usize;
+							if cur_bg1 != ptr {
+								pass.set_bind_group(1, group.as_ref(), &[]);
+								cur_bg1 = ptr;
+							}
+							if draw.indexed {
+								if let (Some(g), Some(slot)) = (&gated_effects, draw.indirect_slot) {
+									pass.draw_indexed_indirect(&g.draw_indirect, slot as u64 * indirect::GATE_STRIDE);
+								} else {
+									pass.draw_indexed(0..draw.index_count, draw.base_vertex, 0..1);
+								}
+							} else if let (Some(g), Some(slot)) = (&gated_effects, draw.indirect_slot) {
+								pass.draw_indirect(&g.draw_indirect, slot as u64 * indirect::GATE_STRIDE);
+							} else {
+								pass.draw(draw.vertices.clone(), 0..1);
+							}
+						}
+					}
+					Blended::Trail(draw) => {
+						trans_state = TransState::None;
+						cur_bg1 = 0;
+						self.draw_trail(pass, &trail_view, draw, &prepared.trail_textures, samples);
+					}
+					Blended::Particles(draw) => {
+						if let Some(buffer) = &particle_view.buffer {
+							let wanted = TransState::Particle(draw.cross_fades, draw.indexed);
+							if trans_state != wanted {
+								pass.set_pipeline(self.particles.pipeline(samples, draw.cross_fades));
+								if !matches!(trans_state, TransState::Particle(_, _)) {
+									pass.set_vertex_buffer(0, buffer.slice(..));
+								}
+								if draw.indexed && !matches!(trans_state, TransState::Particle(_, true)) {
+									pass.set_index_buffer(self.particles.quad_ib().slice(..), wgpu::IndexFormat::Uint32);
+								}
+								trans_state = wanted;
+								cur_bg1 = 0;
+							}
+							let group = prepared.particles.group(draw.emitter);
+							let ptr = group as *const wgpu::BindGroup as usize;
+							if cur_bg1 != ptr {
+								pass.set_bind_group(1, group, &[]);
+								cur_bg1 = ptr;
+							}
+							if draw.indexed {
+								if let (Some(g), Some(slot)) = (&gated_effects, draw.indirect_slot) {
+									pass.draw_indexed_indirect(&g.draw_indirect, slot as u64 * indirect::GATE_STRIDE);
+								} else {
+									pass.draw_indexed(0..draw.index_count, draw.base_vertex, 0..1);
+								}
+							} else if let (Some(g), Some(slot)) = (&gated_effects, draw.indirect_slot) {
+								pass.draw_indirect(&g.draw_indirect, slot as u64 * indirect::GATE_STRIDE);
+							} else {
+								pass.draw(draw.vertices.clone(), 0..1);
+							}
+						}
+					}
 					// in their own layer (`runs`)
 					Blended::Legacy(_) => {}
-					Blended::Gui(draw) => self.draw_gui(pass, view_guis, draw, samples),
+					Blended::Gui(draw) => {
+						trans_state = TransState::None;
+						cur_bg1 = 0;
+						self.draw_gui(pass, view_guis, draw, samples);
+					}
 				}
 			}
 			if let Some(area) = added {
 				cap(pass, area);
+			}
+			if !pending_gpu_caps.is_empty() {
+				flush_gpu_caps(pass, &mut pending_gpu_caps, &mut trans_state, &mut cur_bg1);
 			}
 		};
 		{
@@ -8319,36 +9258,106 @@ impl Renderer {
 			});
 			let mesh_time = profile.start(&mut pass, "main meshes");
 			pass.set_bind_group(0, opaque_group.as_ref().unwrap_or(&frame_group), &[]);
-			for double_sided in [false, true] {
-				// (a pipeline no part in view draws with is not made: Pipelines::get)
-				let mut sided = visible_draws.iter().copied().filter(|draw| !draw.transparent && !draw.decal && draw.double_sided == double_sided).peekable();
-				if sided.peek().is_none() {
-					continue;
+			if let Some((synced, mega_vb, mega_ib, _, bindless_bg, _)) = &gpu_driven {
+				let stride_bytes = synced.bucket_stride as u64 * indirect::INDIRECT_INDEXED_STRIDE;
+				pass.set_bind_group(1, bindless_bg, &[]);
+				pass.set_vertex_buffer(0, mega_vb.slice(..));
+				pass.set_index_buffer(mega_ib.slice(..), wgpu::IndexFormat::Uint32);
+				for (double_sided, bucket) in [(false, indirect::BUCKET_OPAQUE_SINGLE), (true, indirect::BUCKET_OPAQUE_DOUBLE)] {
+					if !synced.side.has_opaque[double_sided as usize] {
+						continue;
+					}
+					pass.set_pipeline(self.pipelines.opaque_bindless(samples, double_sided));
+					pass.multi_draw_indexed_indirect_count(
+						&synced.indirect_args_buf,
+						bucket as u64 * stride_bytes,
+						&synced.draw_counts_buf,
+						bucket as u64 * 4,
+						synced.draw_count,
+					);
 				}
-				pass.set_pipeline(self.pipelines.opaque(samples, double_sided));
-				let mut runs = runs::Runs::new(1);
-				for draw in sided {
-					runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
+				let mut rebound_fallback = false;
+				if !synced.side.fallback_opaque.is_empty() {
+					for double_sided in [false, true] {
+						let mut sided = synced.side.fallback_opaque.iter().map(|&i| &prepared.draws[i as usize]).filter(|draw| draw.double_sided == double_sided && draw.in_frustum(&frustum)).peekable();
+						if sided.peek().is_none() {
+							continue;
+						}
+						rebound_fallback = true;
+						pass.set_pipeline(self.pipelines.opaque(samples, double_sided));
+						let mut runs = runs::Runs::new(1);
+						for draw in sided {
+							runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
+						}
+						runs.finish(&mut pass);
+					}
 				}
-				runs.finish(&mut pass);
-			}
-			// a SurfaceAppearance in AlphaMode Transparency on a part at Transparency 0 covers its texels'
-			// alpha's share of the samples, opaque, with its depth: the sky, the parts, particles and
-			// beams behind show in the rest, whatever their order (particle-sa-coverage: Studio's light
-			// through such a quad falls in steps with its alpha; an effect's sky dome)
-			if coverage {
+				if coverage && synced.side.has_coverage {
+					if rebound_fallback {
+						pass.set_bind_group(1, bindless_bg, &[]);
+						pass.set_vertex_buffer(0, mega_vb.slice(..));
+						pass.set_index_buffer(mega_ib.slice(..), wgpu::IndexFormat::Uint32);
+					}
+					for (double_sided, bucket) in [(false, indirect::BUCKET_COVERAGE_SINGLE), (true, indirect::BUCKET_COVERAGE_DOUBLE)] {
+						if !synced.side.has_coverage_sided[double_sided as usize] {
+							continue;
+						}
+						pass.set_pipeline(self.pipelines.coverage_bindless(samples, double_sided));
+						pass.multi_draw_indexed_indirect_count(
+							&synced.indirect_args_buf,
+							bucket as u64 * stride_bytes,
+							&synced.draw_counts_buf,
+							bucket as u64 * 4,
+							synced.draw_count,
+						);
+					}
+					if !synced.side.fallback_coverage.is_empty() {
+						for double_sided in [false, true] {
+							let mut sided = synced.side.fallback_coverage.iter().map(|&i| &prepared.draws[i as usize]).filter(|draw| draw.double_sided == double_sided && draw.in_frustum(&frustum)).peekable();
+							if sided.peek().is_none() {
+								continue;
+							}
+							pass.set_pipeline(self.pipelines.coverage(samples, double_sided));
+							let mut runs = runs::Runs::new(1);
+							for draw in sided {
+								runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
+							}
+							runs.finish(&mut pass);
+						}
+					}
+				}
+			} else {
 				for double_sided in [false, true] {
-					// (as above)
-					let mut sided = visible_draws.iter().copied().filter(|draw| draw.write_depth && !draw.highlight_only && draw.double_sided == double_sided).peekable();
+					// (a pipeline no part in view draws with is not made: Pipelines::get)
+					let mut sided = visible_draws.iter().copied().filter(|draw| !draw.transparent && !draw.decal && draw.double_sided == double_sided).peekable();
 					if sided.peek().is_none() {
 						continue;
 					}
-					pass.set_pipeline(self.pipelines.coverage(samples, double_sided));
+					pass.set_pipeline(self.pipelines.opaque(samples, double_sided));
 					let mut runs = runs::Runs::new(1);
 					for draw in sided {
 						runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
 					}
 					runs.finish(&mut pass);
+				}
+				// a SurfaceAppearance in AlphaMode Transparency on a part at Transparency 0 covers its texels'
+				// alpha's share of the samples, opaque, with its depth: the sky, the parts, particles and
+				// beams behind show in the rest, whatever their order (particle-sa-coverage: Studio's light
+				// through such a quad falls in steps with its alpha; an effect's sky dome)
+				if coverage {
+					for double_sided in [false, true] {
+						// (as above)
+						let mut sided = visible_draws.iter().copied().filter(|draw| draw.write_depth && !draw.highlight_only && draw.double_sided == double_sided).peekable();
+						if sided.peek().is_none() {
+							continue;
+						}
+						pass.set_pipeline(self.pipelines.coverage(samples, double_sided));
+						let mut runs = runs::Runs::new(1);
+						for draw in sided {
+							runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
+						}
+						runs.finish(&mut pass);
+					}
 				}
 			}
 			profile.end(&mut pass, mesh_time);
@@ -8506,7 +9515,7 @@ impl Renderer {
 						BlendRun::Legacy(range) => {
 							for (_, item) in &transparent[range.clone()] {
 								if let Blended::Legacy(draw) = item {
-									self.draw_particles(&mut pass, &particle_view, draw, &prepared.particles, samples, true);
+									self.draw_particles(&mut pass, &particle_view, draw, &prepared.particles, samples, true, gated_effects.as_ref());
 								}
 							}
 						}
@@ -8553,7 +9562,7 @@ impl Renderer {
 				});
 				pass.set_bind_group(0, &frame_group, &[]);
 				for (_, draw) in &legacy_draws {
-					self.draw_particles(&mut pass, &particle_view, draw, &prepared.particles, samples, true);
+					self.draw_particles(&mut pass, &particle_view, draw, &prepared.particles, samples, true, gated_effects.as_ref());
 				}
 			}
 			let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -8669,37 +9678,43 @@ impl Renderer {
 		});
 		spans.mark("output");
 		let profile_readback = profile.resolve(device, &mut encoder);
-		// the shadows' command buffer finished beside the frame's on another thread, unless a live view's kept maps drew
-		// few casters again (kept_shadows::SplitLight): then finishing it here takes less than handing it over
-		let shadows_apart = shadowed && kept_frame.as_ref().is_none_or(|frame| !frame.split() || frame.shadow_draws() >= SHADOWS_FINISHED_APART);
-		let (shadow_commands, commands) = if shadows_apart && !self.shadow_finish_join && rayon::current_thread_index().is_none() {
-			// (handed to the pool alone: a rayon::join from outside it hands both over and waits on its latch for
-			// both, this thread idle while the frame's buffer finishes on another)
-			let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-			rayon::spawn(move || {
-				let started = Instant::now();
-				let finished = shadow_encoder.finish();
-				let _ = sender.send((finished, started.elapsed()));
-			});
-			let commands = encoder.finish();
-			let (shadow_commands, shadows_took) = receiver.recv().expect("the shadows' command buffer finishes");
-			spans.note_more(|| format!(", shadows finished in {:.2} ms beside", shadows_took.as_secs_f64() * 1000.0));
-			(shadow_commands, commands)
-		} else if shadows_apart {
-			let ((shadow_commands, shadows_took), commands) = rayon::join(
-				|| {
+		let submission = if let Some(shadow_encoder) = shadow_encoder {
+			// the shadows' command buffer finished beside the frame's on another thread, unless a live view's kept maps drew
+			// few casters again (kept_shadows::SplitLight): then finishing it here takes less than handing it over
+			let shadows_apart = shadowed && kept_frame.as_ref().is_none_or(|frame| !frame.split() || frame.shadow_draws() >= SHADOWS_FINISHED_APART);
+			let (shadow_commands, commands) = if shadows_apart && !self.shadow_finish_join && rayon::current_thread_index().is_none() {
+				// (handed to the pool alone: a rayon::join from outside it hands both over and waits on its latch for
+				// both, this thread idle while the frame's buffer finishes on another)
+				let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+				rayon::spawn(move || {
 					let started = Instant::now();
-					(shadow_encoder.finish(), started.elapsed())
-				},
-				|| encoder.finish(),
-			);
-			spans.note_more(|| format!(", shadows finished in {:.2} ms beside", shadows_took.as_secs_f64() * 1000.0));
-			(shadow_commands, commands)
+					let finished = shadow_encoder.finish();
+					let _ = sender.send((finished, started.elapsed()));
+				});
+				let commands = encoder.finish();
+				let (shadow_commands, shadows_took) = receiver.recv().expect("the shadows' command buffer finishes");
+				spans.note_more(|| format!(", shadows finished in {:.2} ms beside", shadows_took.as_secs_f64() * 1000.0));
+				(shadow_commands, commands)
+			} else if shadows_apart {
+				let ((shadow_commands, shadows_took), commands) = rayon::join(
+					|| {
+						let started = Instant::now();
+						(shadow_encoder.finish(), started.elapsed())
+					},
+					|| encoder.finish(),
+				);
+				spans.note_more(|| format!(", shadows finished in {:.2} ms beside", shadows_took.as_secs_f64() * 1000.0));
+				(shadow_commands, commands)
+			} else {
+				(shadow_encoder.finish(), encoder.finish())
+			};
+			spans.mark("finish");
+			self.gpu.submit([shadow_commands, commands])
 		} else {
-			(shadow_encoder.finish(), encoder.finish())
+			let commands = encoder.finish();
+			spans.mark("finish");
+			self.gpu.submit([commands])
 		};
-		spans.mark("finish");
-		let submission = self.gpu.submit([shadow_commands, commands]);
 		if let Some(frame) = kept_frame {
 			frame.commit();
 		}

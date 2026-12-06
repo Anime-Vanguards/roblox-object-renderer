@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
+use wgpu::util::DeviceExt;
 
 use super::camera::Camera;
 use super::pipelines::{DEPTH_FORMAT, HDR_FORMAT, Maker, SAMPLE_COUNTS};
@@ -882,6 +883,10 @@ pub struct ParticlePipelines {
 	/// `fs_target_cap` (the frame's group alone) for each sample count
 	cap_layout: wgpu::PipelineLayout,
 	caps: [std::sync::OnceLock<wgpu::RenderPipeline>; SAMPLE_COUNTS.len()],
+	/// `vs_target_cap_quad` + `fs_target_cap` for GPU-driven indirect cap quads
+	cap_quads: [std::sync::OnceLock<wgpu::RenderPipeline>; SAMPLE_COUNTS.len()],
+	/// Shared static `u32` quad index buffer covering `MAX_PARTICLES` quads (`[0,2,3, 0,3,1, ...]`).
+	quad_ib: std::sync::OnceLock<wgpu::Buffer>,
 }
 
 impl ParticlePipelines {
@@ -922,7 +927,56 @@ impl ParticlePipelines {
 		let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("legacy composite"), source: wgpu::ShaderSource::Wgsl(composite_source.into()) });
 		let composite_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("legacy composite"), bind_group_layouts: &[&composite_layout], push_constant_ranges: &[] });
 		let cap_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("target cap"), bind_group_layouts: &[frame_layout], push_constant_ranges: &[] });
-		Self { layout, sampler, module, pipeline_layout, pipelines: Default::default(), composite_layout, composite_module, composite_pipeline_layout, composites: Default::default(), cap_layout, caps: Default::default(), maker }
+		Self { layout, sampler, module, pipeline_layout, pipelines: Default::default(), composite_layout, composite_module, composite_pipeline_layout, composites: Default::default(), cap_layout, caps: Default::default(), cap_quads: Default::default(), quad_ib: std::sync::OnceLock::new(), maker }
+	}
+
+	/// Shared static quad `u32` index buffer covering up to `MAX_PARTICLES` quads per emitter (`24,576` indices = 96 KB).
+	/// Exact triangle vertex order for `[tl, tr, bl, br]`: `(0, 2, 3)` and `(0, 3, 1)` matching `[tl, bl, br, tl, br, tr]`.
+	pub fn quad_ib(&self) -> &wgpu::Buffer {
+		self.quad_ib.get_or_init(|| {
+			let mut indices = Vec::with_capacity(MAX_PARTICLES * 6);
+			for q in 0..MAX_PARTICLES as u32 {
+				let b = q * 4;
+				indices.extend_from_slice(&[b, b + 2, b + 3, b, b + 3, b + 1]);
+			}
+			self.maker.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+				label: Some("particle quad ib"),
+				contents: bytemuck::cast_slice(&indices),
+				usage: wgpu::BufferUsages::INDEX,
+			})
+		})
+	}
+
+	/// The scene target's cap drawn as an indirect GPU-computed pixel-snapped NDC quad
+	/// (`vs_target_cap_quad` + `fs_target_cap`): identical pixel coverage to `target_cap` + scissor,
+	/// with 0 vertices drawn when an effect is GPU-occluded or off-view.
+	pub fn target_cap_quad(&self, samples: u32) -> &wgpu::RenderPipeline {
+		let index = SAMPLE_COUNTS.iter().position(|&count| count == samples).unwrap_or(0);
+		self.maker.once(&self.cap_quads[index], &"fs_target_cap_quad", || {
+			const ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x2];
+			let min = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Min };
+			self.maker.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+				label: Some("fs_target_cap_quad"),
+				layout: Some(&self.cap_layout),
+				vertex: wgpu::VertexState {
+					module: &self.module,
+					entry_point: Some("vs_target_cap_quad"),
+					buffers: &[wgpu::VertexBufferLayout { array_stride: 8, step_mode: wgpu::VertexStepMode::Vertex, attributes: &ATTRS }],
+					compilation_options: Default::default(),
+				},
+				primitive: Default::default(),
+				depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::Always, stencil: Default::default(), bias: Default::default() }),
+				multisample: wgpu::MultisampleState { count: SAMPLE_COUNTS[index], mask: !0, alpha_to_coverage_enabled: false },
+				fragment: Some(wgpu::FragmentState {
+					module: &self.module,
+					entry_point: Some("fs_target_cap"),
+					targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: Some(wgpu::BlendState { color: min, alpha: min }), write_mask: wgpu::ColorWrites::COLOR })],
+					compilation_options: Default::default(),
+				}),
+				multiview: None,
+				cache: self.maker.cache.as_ref(),
+			})
+		})
 	}
 
 	/// The scene target's cap (particle.wgsl `fs_target_cap`): the target's colour down to it, the Min of the
@@ -1027,16 +1081,59 @@ impl ParticlePipelines {
 	}
 }
 
+/// Precomputed camera-independent per-emitter summaries so `encode` never scans all particles.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EmitterSummary {
+	/// Exact `particles_box` (`position +/- size.max(0)`) for effect occlusion testing.
+	pub occlusion_box: Option<(Vec3, Vec3)>,
+	/// Tight AABB of particle center positions alone (before `follow_offset`).
+	pub pos_bounds: Option<(Vec3, Vec3)>,
+	/// Maximum corner reach `size * (1 + |squash|) * sqrt(2)` across particles.
+	pub corner_reach: f32,
+	/// Average `particle.moved` across particles (`moved_along_view = avg_moved.dot(forward)`).
+	pub avg_moved: Vec3,
+	/// Maximum particle `size` across particles.
+	pub max_size: f32,
+	/// Cached `emitter.largest_size()` for O(1) transparent tie-break sorting.
+	pub largest_size: f32,
+	/// Whether any particle is a burst (`!particle.rate`).
+	pub has_non_rate: bool,
+}
+
+/// Precomputed camera-independent CPU IEEE-754 trig/fade/velocity data per particle so
+/// `encode: particles` does zero trig/pow/sqrt while remaining bit-identical to the reference path.
+#[derive(Clone, Copy)]
+struct PrecomputedParticle {
+	vel_norm: Vec3,
+	sin_r: f32,
+	cos_r: f32,
+	huge_fade: f32,
+	stretch: f32,
+	vel_ok: bool,
+}
+
 /// Every emitter's particles (camera-independent) and texture bind group.
 pub struct PreparedParticles {
 	particles: Vec<Vec<Particle>>,
+	pre: Vec<Vec<PrecomputedParticle>>,
 	groups: Vec<Arc<wgpu::BindGroup>>,
+	summaries: Vec<EmitterSummary>,
 }
 
 impl PreparedParticles {
 	/// One emitter's particles.
 	pub(super) fn of(&self, emitter: usize) -> &[Particle] {
 		self.particles.get(emitter).map_or(&[], Vec::as_slice)
+	}
+
+	/// Precomputed summary for one emitter.
+	pub(super) fn summary(&self, emitter: usize) -> Option<&EmitterSummary> {
+		self.summaries.get(emitter)
+	}
+
+	/// Texture bind group for one emitter.
+	pub(super) fn group(&self, emitter: usize) -> &wgpu::BindGroup {
+		self.groups[emitter].as_ref()
 	}
 
 	/// How many particles draw (any opacity).
@@ -1056,7 +1153,7 @@ impl PreparedParticles {
 
 /// A view's particle quads: one vertex buffer, each emitter's vertex range and the point it sorts by.
 pub struct ViewParticles {
-	buffer: Option<wgpu::Buffer>,
+	pub(super) buffer: Option<wgpu::Buffer>,
 	pub draws: Vec<ParticleDraw>,
 	/// The box where its particles with LightInfluence read the lights' voxels (render::voxel_field).
 	pub lit: Option<(Vec3, Vec3)>,
@@ -1065,6 +1162,10 @@ pub struct ViewParticles {
 pub struct ParticleDraw {
 	pub emitter: usize,
 	pub vertices: Range<u32>,
+	/// When `indexed`, draw `0..index_count` from `ParticlePipelines::quad_ib()` with `base_vertex`.
+	pub indexed: bool,
+	pub base_vertex: i32,
+	pub index_count: u32,
 	/// Whether any of its particles shows two flipbook frames cross-faded (the others read one)
 	pub cross_fades: bool,
 	pub center: Vec3,
@@ -1079,6 +1180,10 @@ pub struct ParticleDraw {
 	pub adds: bool,
 	pub over: bool,
 	pub screen: [f32; 4],
+	/// Indirect draw slot in `GatedEffectsGpu::draw_indirect` when GPU occlusion gates this `z_offset > 0` draw.
+	pub indirect_slot: Option<u32>,
+	/// Indirect cap-quad slot in `GatedEffectsGpu::cap_indirect` when GPU occlusion gates this `adds && z_offset > 0` draw.
+	pub cap_slot: Option<u32>,
 }
 
 /// The box `positions` cover in clip space (x and y from, x and y to), the whole view where one is behind
@@ -1148,7 +1253,7 @@ impl super::Renderer {
 	/// else here) with their bind groups (`particle_groups`): none for an emitter whose texture did not
 	/// load.
 	pub(super) fn prepare_particles(&self, scene: &Scene, groups: &[(Arc<wgpu::BindGroup>, bool)], ahead: Option<Vec<Vec<Particle>>>) -> PreparedParticles {
-		let particles = match ahead {
+		let particles: Vec<Vec<Particle>> = match ahead {
 			Some(ahead) if ahead.len() == groups.len() => ahead.into_iter().zip(groups).map(|(particles, (_, loaded))| if *loaded { particles } else { Vec::new() }).collect(),
 			_ => {
 				let simulated = |(emitter, (_, loaded)): (&ParticleEmitter, &(Arc<wgpu::BindGroup>, bool))| if *loaded { simulate(emitter) } else { Vec::new() };
@@ -1160,7 +1265,69 @@ impl super::Renderer {
 				}
 			}
 		};
-		PreparedParticles { particles, groups: groups.iter().map(|(group, _)| group.clone()).collect() }
+		let mut pre: Vec<Vec<PrecomputedParticle>> = Vec::with_capacity(particles.len());
+		let summaries = scene
+			.particles
+			.iter()
+			.zip(&particles)
+			.map(|(emitter, list): (&ParticleEmitter, &Vec<Particle>)| {
+				if list.is_empty() {
+					pre.push(Vec::new());
+					return EmitterSummary {
+						occlusion_box: None,
+						pos_bounds: None,
+						corner_reach: 0.0,
+						avg_moved: Vec3::ZERO,
+						max_size: 0.0,
+						largest_size: emitter.largest_size(),
+						has_non_rate: false,
+					};
+				}
+				let mut occ_min = Vec3::splat(f32::INFINITY);
+				let mut occ_max = Vec3::splat(f32::NEG_INFINITY);
+				let mut pos_min = Vec3::splat(f32::INFINITY);
+				let mut pos_max = Vec3::splat(f32::NEG_INFINITY);
+				let mut moved_sum = Vec3::ZERO;
+				let mut max_size = 0.0f32;
+				let mut corner_reach = 0.0f32;
+				let mut has_non_rate = false;
+				let mut emitter_pre = Vec::with_capacity(list.len());
+				let slow_sq = SLOWEST_ORIENTED * SLOWEST_ORIENTED;
+				for p in list {
+					let sz = p.size.max(0.0);
+					let half = Vec3::splat(sz);
+					occ_min = occ_min.min(p.position - half);
+					occ_max = occ_max.max(p.position + half);
+					pos_min = pos_min.min(p.position);
+					pos_max = pos_max.max(p.position);
+					moved_sum += p.moved;
+					max_size = max_size.max(sz);
+					let stretch: f32 = if p.squash >= 0.0 { 1.0 + p.squash } else { 1.0 / (1.0 - p.squash) };
+					corner_reach = corner_reach.max(sz * stretch.max(1.0 / stretch) * std::f32::consts::SQRT_2);
+					has_non_rate |= !p.rate;
+					let (sin_r, cos_r) = p.rotation.to_radians().sin_cos();
+					emitter_pre.push(PrecomputedParticle {
+						vel_norm: p.velocity.normalize_or_zero(),
+						sin_r,
+						cos_r,
+						huge_fade: huge_fade(p.size),
+						stretch,
+						vel_ok: p.velocity.length_squared() > slow_sq,
+					});
+				}
+				pre.push(emitter_pre);
+				EmitterSummary {
+					occlusion_box: Some((occ_min, occ_max)),
+					pos_bounds: Some((pos_min, pos_max)),
+					corner_reach,
+					avg_moved: moved_sum / list.len() as f32,
+					max_size,
+					largest_size: emitter.largest_size(),
+					has_non_rate,
+				}
+			})
+			.collect();
+		PreparedParticles { particles, pre, groups: groups.iter().map(|(group, _)| group.clone()).collect(), summaries }
 	}
 
 	/// The particles' quads seen from `camera` (a view of `aspect` width / height), the emitters making `rate`
@@ -1195,12 +1362,17 @@ impl super::Renderer {
 				draws.push(ParticleDraw {
 					emitter: index,
 					vertices: start..vertices.len() as u32,
+					indexed: false,
+					base_vertex: 0,
+					index_count: 0,
 					cross_fades,
 					center: Vec3::from(emitter.cframe.translation),
 					moved,
 					adds: light_emission > 0.0,
 					over: light_emission < 1.0,
 					screen,
+					indirect_slot: None,
+					cap_slot: None,
 				});
 			}
 		}
@@ -1210,16 +1382,379 @@ impl super::Renderer {
 		ViewParticles { buffer, draws, lit }
 	}
 
+	/// Fast bit-exact CPU particle quad builder: O(emitters) conservative overdraw fast-path,
+	/// O(emitters) 4-side-plane frustum cull, precomputed IEEE-754 trig/fade/stretch/velocity from
+	/// `prepare_particles`, and single-pass `off_view` + `clip_box` + `lit` (0 ULP diff vs `particle_geometry`).
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn particle_geometry_fast(&self, scene: &Scene, prepared: &PreparedParticles, indirect_scene: &super::indirect::IndirectScene, camera: &Camera, aspect: f32, rate: f32, missing: &mut Vec<String>) -> ViewParticles {
+		if scene.particles.is_empty() {
+			return ViewParticles { buffer: None, draws: Vec::new(), lit: None };
+		}
+		let m = camera.world.matrix3;
+		let (camera_right, camera_up, camera_back) = (Vec3::from(m.x_axis), Vec3::from(m.y_axis), Vec3::from(m.z_axis));
+		let forward = -camera_back;
+		let tan = (camera.fov.to_radians() * 0.5).tan();
+		let aspect_safe = aspect.max(1e-3);
+		let view_proj = camera.view_projection(aspect);
+		let side_planes = super::indirect::frustum_planes(view_proj);
+
+		// O(emitters) mathematically conservative upper bound on total viewport coverage + frustum cull.
+		let mut upper_cov = 0.0f32;
+		let mut visible: Vec<(usize, Vec3, f32)> = Vec::with_capacity(scene.particles.len().min(64));
+		let mut est_particles = 0usize;
+		for (index, emitter) in scene.particles.iter().enumerate() {
+			let list = &prepared.particles[index];
+			if list.is_empty() {
+				continue;
+			}
+			let summary = &prepared.summaries[index];
+			let Some((pmin, pmax)) = summary.pos_bounds else { continue };
+			let follow_off = emitter.follow.filter(|_| emitter.births.is_none()).map_or(Vec3::ZERO, |f| f.offset(camera.eye, forward));
+			let (pmin, pmax) = (pmin + follow_off, pmax + follow_off);
+			let em_center = Vec3::from(emitter.cframe.translation) + follow_off;
+			let rate_share = super::distance_lod(camera.eye.distance(em_center)) * rate;
+			if rate_share <= 0.0 && !summary.has_non_rate {
+				continue;
+			}
+			let near_c = Vec3::new(
+				if forward.x >= 0.0 { pmin.x } else { pmax.x },
+				if forward.y >= 0.0 { pmin.y } else { pmax.y },
+				if forward.z >= 0.0 { pmin.z } else { pmax.z },
+			);
+			let far_c = Vec3::new(
+				if forward.x >= 0.0 { pmax.x } else { pmin.x },
+				if forward.y >= 0.0 { pmax.y } else { pmin.y },
+				if forward.z >= 0.0 { pmax.z } else { pmin.z },
+			);
+			let min_depth = (near_c - camera.eye).dot(forward);
+			let max_depth = (far_c - camera.eye).dot(forward);
+
+			if summary.max_size > 0.0 && max_depth > -2.0 * summary.max_size && (emitter.orientation != 0 || max_depth >= camera.near) {
+				let near = min_depth.max(camera.near);
+				let ratio = summary.max_size / (near * tan).max(1e-6);
+				let per_p = (ratio * ratio / aspect_safe).min(1.0);
+				upper_cov += list.len() as f32 * per_p;
+			}
+
+			if max_depth <= 0.0 {
+				continue;
+			}
+			let reach = Vec3::splat(summary.corner_reach);
+			let (bmin, bmax) = (pmin - reach, pmax + reach);
+			let mut outside = false;
+			for p in &side_planes[0..4] {
+				let corner = Vec3::new(if p[0] >= 0.0 { bmax.x } else { bmin.x }, if p[1] >= 0.0 { bmax.y } else { bmin.y }, if p[2] >= 0.0 { bmax.z } else { bmin.z });
+				if p[0] * corner.x + p[1] * corner.y + p[2] * corner.z + p[3] < -1e-3 {
+					outside = true;
+					break;
+				}
+			}
+			if !outside {
+				est_particles += list.len();
+				visible.push((index, follow_off, rate_share));
+			}
+		}
+
+		let keep = if upper_cov > MAX_OVERDRAW {
+			let covered: f32 = scene
+				.particles
+				.iter()
+				.zip(&prepared.particles)
+				.map(|(emitter, list)| {
+					if let Some((em, moved)) = followed(emitter, list, camera) {
+						coverage(&em, &moved, camera, aspect, rate)
+					} else {
+						coverage(emitter, list, camera, aspect, rate)
+					}
+				})
+				.sum();
+			if covered > MAX_OVERDRAW {
+				let k = MAX_OVERDRAW / covered;
+				missing.push(format!("particles: they would cover the view {covered:.0} times over; drawing {:.1} % of each emitter's", k * 100.0));
+				k
+			} else {
+				1.0
+			}
+		} else {
+			1.0
+		};
+
+		if visible.is_empty() {
+			return ViewParticles { buffer: None, draws: Vec::new(), lit: None };
+		}
+
+		let mut draws: Vec<ParticleDraw> = Vec::with_capacity(visible.len());
+		let mut lit_min = Vec3::splat(f32::INFINITY);
+		let mut lit_max = Vec3::splat(f32::NEG_INFINITY);
+		let mut any_lit = false;
+		let need_keep_rng = keep < 1.0;
+
+		let (_, buffer) = indirect_scene.build_particles(&self.gpu, |vertices| {
+			vertices.reserve(est_particles * 4);
+			for (index, follow_off, rate_share) in visible {
+				let emitter = &scene.particles[index];
+				let list = &prepared.particles[index];
+				let summary = &prepared.summaries[index];
+				let em_center = Vec3::from(emitter.cframe.translation) + follow_off;
+				let light_influence = emitter.light_influence.clamp(0.0, 1.0);
+				let light_emission = emitter.light_emission;
+				let start = vertices.len() as u32;
+
+				// Legacy mounted effects sort per-particle back to front; use exact `quads_at` (non-indexed).
+				if emitter.mount.is_some() && list.len() > 1 {
+					if let Some((em, moved_list)) = followed(emitter, list, camera) {
+						quads_at(&em, &moved_list, camera, rate, keep, Some(&view_proj), vertices);
+					} else {
+						quads_at(emitter, list, camera, rate, keep, Some(&view_proj), vertices);
+					}
+					if vertices.len() as u32 > start {
+						let slice = &vertices[start as usize..];
+						let cross_fades = slice.iter().any(|v| v.params[3] != 0.0);
+						let screen = clip_box(slice.iter().map(|v| Vec3::from(v.position)), &view_proj);
+						if light_influence > 0.0 {
+							for v in slice {
+								let p = Vec3::from(v.position);
+								lit_min = lit_min.min(p);
+								lit_max = lit_max.max(p);
+							}
+							any_lit = true;
+						}
+						draws.push(ParticleDraw {
+							emitter: index,
+							vertices: start..vertices.len() as u32,
+							indexed: false,
+							base_vertex: 0,
+							index_count: 0,
+							cross_fades,
+							center: em_center,
+							moved: summary.avg_moved.dot(forward),
+							adds: light_emission > 0.0,
+							over: light_emission < 1.0,
+							screen,
+							indirect_slot: None,
+							cap_slot: None,
+						});
+					}
+					continue;
+				}
+
+				let pre_list = &prepared.pre[index];
+				let grid = emitter.flipbook_grid();
+				let params3 = [emitter.brightness.max(0.0) * PARTICLE_RADIANCE, light_influence, light_emission];
+				let extra = [emitter.cap, emitter.white_share, emitter.alpha_ramp.1, emitter.alpha_ramp.0];
+				let z_offset = emitter.z_offset;
+				let orient = emitter.orientation;
+				let spin_texture = emitter.spin_texture;
+				let is_flat = matches!(orient, 2 | 3);
+				let need_rate_rng = rate_share < 1.0;
+				let use_indexed = list.len() <= MAX_PARTICLES;
+				let mut cross_fades = false;
+				let mut screen = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+				let mut screen_behind = false;
+				let mut quad_count = 0u32;
+
+				let em_m = emitter.cframe.matrix3;
+				let (em_x, em_z, em_dir) = if orient == 3 {
+					(
+						Vec3::from(em_m.x_axis).normalize_or(Vec3::X),
+						Vec3::from(em_m.z_axis).normalize_or(Vec3::Z),
+						glam::Mat3::from(em_m) * NORMALS[emitter.emission_direction.min(5) as usize],
+					)
+				} else {
+					(Vec3::X, Vec3::Z, Vec3::ZERO)
+				};
+
+				for (particle, pre) in list.iter().zip(pre_list) {
+					let rate_val = if particle.rate && need_rate_rng { thinned(rate_share, draw(emitter, RATE_SEED, particle)) } else { 1.0 };
+					let keep_val = if need_keep_rng { thinned(keep, draw(emitter, OVERDRAW_SEED, particle)) } else { 1.0 };
+					let fade = pre.huge_fade * rate_val * keep_val;
+					if particle.size <= 0.0 || particle.opacity <= 0.0 || fade <= 0.0 {
+						continue;
+					}
+					let center = particle.position + follow_off;
+					let size = particle.size;
+					let depth = (center - camera.eye).dot(forward);
+					if depth <= 0.0 {
+						continue;
+					}
+					if is_flat && !pre.vel_ok {
+						continue;
+					}
+					let velocity = pre.vel_norm;
+					let (right, up) = match orient {
+						1 => (Vec3::Y.cross(camera.eye - center).normalize_or(camera_right), Vec3::Y),
+						2 => {
+							let up = velocity.cross(camera_back);
+							(velocity, if up.length_squared() > 1e-8 { up.normalize() } else { camera_right })
+						}
+						3 => {
+							let residue = Vec3::Y - velocity * velocity.y;
+							let residue = residue - velocity * velocity.dot(residue);
+							let up = if residue.length_squared() > VERTICAL * VERTICAL {
+								residue.normalize()
+							} else {
+								let emitted = em_dir.normalize_or(velocity);
+								let across = |axis: Vec3| axis - velocity * velocity.dot(axis);
+								let tilt = if across(em_z).length_squared() > 1e-6 {
+									across(em_z)
+								} else if emitted.dot(em_z) > 0.0 {
+									across(-em_x)
+								} else {
+									continue;
+								};
+								(tilt * -emitted.y.signum()).normalize()
+							};
+							(velocity.cross(up), up)
+						}
+						_ => (camera_right, camera_up),
+					};
+					let (sin, cos) = (pre.sin_r, pre.cos_r);
+					let (right, up) = if spin_texture { (right, up) } else { (right * cos + up * sin, up * cos - right * sin) };
+					let stretch = pre.stretch;
+					let (width, height) = (2.0 * size / stretch, 2.0 * size * stretch);
+					let (half_right, half_up) = (right * (width * 0.5), up * (height * 0.5));
+					let corners = [center - half_right + half_up, center + half_right + half_up, center - half_right - half_up, center + half_right - half_up];
+
+					// Single projection shared by off_view cull and clip_box!
+					let clips = [
+						view_proj * corners[0].extend(1.0),
+						view_proj * corners[1].extend(1.0),
+						view_proj * corners[2].extend(1.0),
+						view_proj * corners[3].extend(1.0),
+					];
+					let mut all_px = true;
+					let mut all_nx = true;
+					let mut all_py = true;
+					let mut all_ny = true;
+					for clip in &clips {
+						let eps = 1e-4 * (clip.x.abs() + clip.y.abs() + clip.w.abs()) + 1e-6;
+						all_px &= clip.x - clip.w > eps;
+						all_nx &= -clip.x - clip.w > eps;
+						all_py &= clip.y - clip.w > eps;
+						all_ny &= -clip.y - clip.w > eps;
+					}
+					if all_px || all_nx || all_py || all_ny {
+						continue;
+					}
+					let d0 = (corners[0] - camera.eye).dot(forward);
+					let d1 = (corners[1] - camera.eye).dot(forward);
+					let d2 = (corners[2] - camera.eye).dot(forward);
+					let d3 = (corners[3] - camera.eye).dot(forward);
+					if (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0 && d3 <= 0.0) || (d0 - z_offset <= 0.0 && d1 - z_offset <= 0.0 && d2 - z_offset <= 0.0 && d3 - z_offset <= 0.0) {
+						continue;
+					}
+
+					if !screen_behind {
+						for clip in &clips {
+							if clip.w <= 1e-4 {
+								screen_behind = true;
+								break;
+							}
+							let nx = clip.x / clip.w;
+							let ny = clip.y / clip.w;
+							screen[0] = screen[0].min(nx);
+							screen[1] = screen[1].min(ny);
+							screen[2] = screen[2].max(nx);
+							screen[3] = screen[3].max(ny);
+						}
+					}
+					if light_influence > 0.0 {
+						for c in &corners {
+							lit_min = lit_min.min(*c);
+							lit_max = lit_max.max(*c);
+						}
+						any_lit = true;
+					}
+
+					let normal = (camera.eye - center).normalize_or(camera_back);
+					let norm4 = [normal.x, normal.y, normal.z, if is_flat { FLAT_SOFT_DEPTH } else { size * SOFT_DEPTH }];
+					let (frame, next, blend) = particle.frames;
+					cross_fades |= blend != 0.0;
+					let (a, b) = (cell(frame, grid), cell(next, grid));
+					let color = [particle.color.x, particle.color.y, particle.color.z, particle.opacity * fade];
+					let params = [params3[0], params3[1], params3[2], blend];
+					let mk = |position: Vec3, u: f32, v: f32| {
+						let (u, v) = if spin_texture { (0.5 + (u - 0.5) * cos - (v - 0.5) * sin, 0.5 + (u - 0.5) * sin + (v - 0.5) * cos) } else { (u, v) };
+						ParticleVertex {
+							position: position.into(),
+							uv: [a[0] + (a[2] - a[0]) * u, a[1] + (a[3] - a[1]) * v, b[0] + (b[2] - b[0]) * u, b[1] + (b[3] - b[1]) * v],
+							color,
+							normal: norm4,
+							params,
+							extra,
+							z_offset,
+						}
+					};
+					let tl = mk(corners[0], 0.0, 0.0);
+					let tr = mk(corners[1], 1.0, 0.0);
+					let bl = mk(corners[2], 0.0, 1.0);
+					let br = mk(corners[3], 1.0, 1.0);
+					if use_indexed {
+						vertices.extend_from_slice(&[tl, tr, bl, br]);
+					} else {
+						vertices.extend_from_slice(&[tl, bl, br, tl, br, tr]);
+					}
+					quad_count += 1;
+				}
+
+				if quad_count > 0 {
+					draws.push(ParticleDraw {
+						emitter: index,
+						vertices: start..vertices.len() as u32,
+						indexed: use_indexed,
+						base_vertex: start as i32,
+						index_count: quad_count * 6,
+						cross_fades,
+						center: em_center,
+						moved: summary.avg_moved.dot(forward),
+						adds: light_emission > 0.0,
+						over: light_emission < 1.0,
+						screen: if screen_behind { [-1.0, -1.0, 1.0, 1.0] } else { screen },
+						indirect_slot: None,
+						cap_slot: None,
+					});
+				}
+			}
+		});
+
+		let lit = any_lit.then(|| {
+			let margin = Vec3::splat(super::voxel_field::PARTICLE_READ);
+			(lit_min - margin, lit_max + margin)
+		});
+		ViewParticles { buffer, draws, lit }
+	}
+
 	/// Draws one emitter of `view` into the main pass, or a legacy effect's into its linear-light layer
 	/// (the frame bind group is set).
-	pub(super) fn draw_particles(&self, pass: &mut wgpu::RenderPass<'_>, view: &ViewParticles, draw: &ParticleDraw, prepared: &PreparedParticles, samples: u32, linear: bool) {
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn draw_particles(
+		&self,
+		pass: &mut wgpu::RenderPass<'_>,
+		view: &ViewParticles,
+		draw: &ParticleDraw,
+		prepared: &PreparedParticles,
+		samples: u32,
+		linear: bool,
+		gated: Option<&super::indirect::GatedEffectsGpu>,
+	) {
 		let Some(buffer) = &view.buffer else {
 			return;
 		};
 		pass.set_pipeline(if linear { self.particles.linear(samples, draw.cross_fades) } else { self.particles.pipeline(samples, draw.cross_fades) });
 		pass.set_vertex_buffer(0, buffer.slice(..));
 		pass.set_bind_group(1, prepared.groups[draw.emitter].as_ref(), &[]);
-		pass.draw(draw.vertices.clone(), 0..1);
+		if draw.indexed {
+			pass.set_index_buffer(self.particles.quad_ib().slice(..), wgpu::IndexFormat::Uint32);
+			if let (Some(g), Some(slot)) = (gated, draw.indirect_slot) {
+				pass.draw_indexed_indirect(&g.draw_indirect, slot as u64 * super::indirect::GATE_STRIDE);
+			} else {
+				pass.draw_indexed(0..draw.index_count, draw.base_vertex, 0..1);
+			}
+		} else if let (Some(g), Some(slot)) = (gated, draw.indirect_slot) {
+			pass.draw_indirect(&g.draw_indirect, slot as u64 * super::indirect::GATE_STRIDE);
+		} else {
+			pass.draw(draw.vertices.clone(), 0..1);
+		}
 	}
 }
 
