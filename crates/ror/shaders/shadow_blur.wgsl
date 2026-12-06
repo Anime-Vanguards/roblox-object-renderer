@@ -197,3 +197,25 @@ fn fs_point_shadow_cols(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	}
 	return vec4<f32>(sum / width, 0.0, 0.0);
 }
+
+// A live view's kept local-light shadows (render::kept_shadows): a face's depth put back under a scissor from
+// its static casters' depth (`light_depth_array`, the draw's instance its layer), or cleared there (depth 1)
+struct KeptDepth {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) @interpolate(flat) layer: u32,
+}
+
+@vertex
+fn vs_kept_depth(@builtin(vertex_index) index: u32, @builtin(instance_index) layer: u32) -> KeptDepth {
+	let x = f32(i32(index & 1u) * 4 - 1);
+	let y = f32(i32(index & 2u) * 2 - 1);
+	var output: KeptDepth;
+	output.clip = vec4<f32>(x, y, 1.0, 1.0);
+	output.layer = layer;
+	return output;
+}
+
+@fragment
+fn fs_kept_depth(input: KeptDepth) -> @builtin(frag_depth) f32 {
+	return textureLoad(light_depth_array, vec2<i32>(floor(input.clip.xy)), i32(input.layer), 0);
+}

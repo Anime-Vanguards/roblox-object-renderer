@@ -309,6 +309,14 @@ fn fs_ao_resolve(input: FullscreenOutput) -> Resolved {
 	return resolved;
 }
 
+// The view's single-sampled depth of its opaque parts (render::Renderer::render_view's "scene depth"), from
+// the prepass's draws of them: each pixel's first sample, where that pass would draw its middle
+// (render::first_sample)
+@fragment
+fn fs_ao_first_sample(input: FullscreenOutput) -> @builtin(frag_depth) f32 {
+	return textureLoad(depth_samples, vec2<i32>(input.clip.xy), 0);
+}
+
 // A clip's occlusion kept from frame to frame while its camera holds still (render::ao::AoHistory). A
 // pixel's occlusion is a function of the AO's parameters, the surface depths within the disk's reach
 // and its own normal, then of the occlusion and view depths within the blur's: where none of those

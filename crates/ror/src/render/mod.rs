@@ -91,11 +91,18 @@ impl ClipKept {
 	/// frame waits for the GPU to say which of their levels its fragments pick (render::residency: a clip's still
 	/// camera skips that wait, a player's moving one would not; the lobby of a game's maps read whole holds about
 	/// 1.5 times what it samples, the same picture), and its shadow maps kept where their casters held, the lights and
-	/// sun cascades a changed part reached drawn again (kept_shadows). `ROR_LIVE_RESIDENCY=1` reads the maps' levels
-	/// as a clip's frames do, `ROR_LIVE_SHADOWS=0` draws every shadow map every frame.
+	/// sun cascades a changed part reached drawn again (kept_shadows), a light's faces only where it reached
+	/// (kept_shadows::SplitLight). `ROR_LIVE_RESIDENCY=1` reads the maps' levels as a clip's frames do,
+	/// `ROR_LIVE_SHADOWS=0` draws every shadow map every frame, `ROR_STATIC_SHADOW_SPLIT=0` draws a light's faces whole
+	/// when a part it reaches changed.
 	pub fn live() -> Self {
 		let switch = |name: &str, value: &str| std::env::var(name).is_ok_and(|set| set == value);
-		Self { whole_maps: !switch("ROR_LIVE_RESIDENCY", "1"), kept_shadows: !switch("ROR_LIVE_SHADOWS", "0"), ..Self::new() }
+		Self {
+			whole_maps: !switch("ROR_LIVE_RESIDENCY", "1"),
+			kept_shadows: !switch("ROR_LIVE_SHADOWS", "0"),
+			shadows: kept_shadows::KeptShadows::new(!switch("ROR_STATIC_SHADOW_SPLIT", "0")),
+			..Self::new()
+		}
 	}
 }
 
@@ -1877,6 +1884,16 @@ pub struct RendererInner {
 	/// Whether clips keep their ambient occlusion between frames: on an adapter that draws on a GPU
 	/// ([`ao::keeps`]; a test sets it to draw either way)
 	pub(crate) ao_keeps: std::sync::atomic::AtomicBool,
+	/// Whether a view draws its opaque parts' single-sampled depth in a pass of its own even where the
+	/// occlusion's multisampled prepass has drawn them, as it does unless `ROR_SCENE_DEPTH_COPY=1` (a test
+	/// sets it to draw either way). Else that depth is the prepass's first samples ([`ao::AoTargets::encode`])
+	/// and the pass draws only the parts the prepass does not: the same places, but not always the same
+	/// bits (a 1080p lobby frame: one pixel a level apart), so not by default
+	pub(crate) scene_depth_pass: std::sync::atomic::AtomicBool,
+	/// Whether a view outside the thread pool finishes its shadows' command buffer and its own in a rayon::join
+	/// (`ROR_SHADOW_FINISH_JOIN=1`), which waits on its latch for both, rather than handing the shadows' alone to the
+	/// pool and finishing its own itself
+	shadow_finish_join: bool,
 	/// Whether the device draws 2 samples a pixel into the colour and depth targets (graphics quality level 17's
 	/// anti-aliasing, [`view_samples`]): an adapter's own, as 8 is; WebGPU promises 1 and 4
 	two_samples: bool,
@@ -2572,6 +2589,38 @@ impl ShadowLight {
 	}
 }
 
+/// The shadow casters a live view's frame draws from which its shadows' command buffer is finished on another thread,
+/// beside the frame's (render_view)
+const SHADOWS_FINISHED_APART: usize = 128;
+
+/// A light's shadow faces' directions, in their layers' order ([`light_shadow_matrices_at`]).
+const LIGHT_FACE_AXES: [Vec3; 6] = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
+
+/// A light shadow face sees the directions within 59.3 degrees of its axis (the corners of its 100-degree square): that
+/// angle's cosine and sine ([`light_face_holds`]).
+fn light_face_cone() -> (f32, f32) {
+	let face_cos = ((LIGHT_SHADOW_FOV * 0.5).to_radians().tan() * std::f32::consts::SQRT_2).atan().cos();
+	(face_cos, (1.0 - face_cos * face_cos).max(0.0).sqrt())
+}
+
+/// Whether a caster may reach the face of the light at `origin` along `axis` (`cone`: [`light_face_cone`]): its
+/// bounding sphere taken twice as wide (a posed skinned mesh keeps its bind pose's), the angle to its centre less its
+/// half angle inside the face's. An aimed light's one face takes every caster.
+fn light_face_holds(origin: Vec3, aimed: bool, axis: Vec3, (face_cos, face_sin): (f32, f32), draw: &DrawItem) -> bool {
+	let offset = draw.bound.0 - origin;
+	let distance = offset.length();
+	let radius = draw.bound.1 * 2.0;
+	if distance <= radius || aimed {
+		return true;
+	}
+	let inv_distance = 1.0 / distance;
+	let cos_center = offset.dot(axis) * inv_distance;
+	let sin_half = radius * inv_distance;
+	let cos_half = (1.0 - sin_half * sin_half).max(0.0).sqrt();
+	// cos(face_angle + half) = face_cos * cos_half - face_sin * sin_half; face_angle + half < pi
+	cos_center >= face_cos * cos_half - face_sin * sin_half - 1e-5
+}
+
 /// The view-projections of a light's six shadow faces (+X, -X, +Y, -Y, +Z, -Z, the order the mesh
 /// shader picks them in by the major axis), or of its one aimed face (in each layer; the shader reads
 /// the first).
@@ -2999,6 +3048,8 @@ impl Renderer {
 		}
 		let reuse = reuse::Reuse::for_adapter(gpu.adapter_info.device_type);
 		let ao_keeps = ao::keeps(gpu.adapter_info.device_type).into();
+		let scene_depth_pass = (!std::env::var("ROR_SCENE_DEPTH_COPY").is_ok_and(|value| value == "1")).into();
+		let shadow_finish_join = std::env::var("ROR_SHADOW_FINISH_JOIN").is_ok_and(|value| value == "1");
 		let two_samples = gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
 			&& [HDR_FORMAT, DEPTH_FORMAT].iter().all(|format| gpu.adapter.get_texture_format_features(*format).flags.sample_count_supported(2));
 		Ok(Self {
@@ -3033,6 +3084,8 @@ impl Renderer {
 				effect_bindings: Default::default(),
 				reuse,
 				ao_keeps,
+				scene_depth_pass,
+				shadow_finish_join,
 				two_samples,
 				preparations: prepared::Preparations::new(cache_budget("PREPARED", 256)),
 				// a view's sun atlas is 84 MB (4096 x 1280 moments of four floats): under 128 MB a still
@@ -6094,6 +6147,10 @@ impl Renderer {
 			lease.hold(maps);
 			return found;
 		}
+		// a live view's lights with their static casters kept apart (kept_shadows::SplitLight)
+		if let Some(frame) = kept.filter(|frame| frame.split()) {
+			return self.render_split_light_shadows(prepared, lights, size, groups, lease, profile, encoder, frame);
+		}
 		let keep = prepared.immutable && kept.is_none() && self.shadows.repeated(prepared.casters(), &key);
 		let matrices: Vec<Mat4> = lights.iter().flat_map(light_shadow_matrices_at).collect();
 		// room for a power of two of lights: a clip whose lights come and go draws into a few arrays
@@ -6126,11 +6183,7 @@ impl Renderer {
 			None => lease.scratch(&desc),
 		};
 		let no_lights = self.no_light_bindings(prepared);
-		// a face sees the directions within 59.3 degrees of its axis (the corners of its 100-degree
-		// square); casters by twice their bounding sphere (a posed skinned mesh keeps its bind pose's)
-		let face_axes = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
-		let face_cos = ((LIGHT_SHADOW_FOV * 0.5).to_radians().tan() * std::f32::consts::SQRT_2).atan().cos();
-		let face_sin = (1.0 - face_cos * face_cos).max(0.0).sqrt();
+		let (face_cos, face_sin) = light_face_cone();
 		// into the frame's encoder (render_view): a submission per light took 0.5 ms of CPU each
 		// (which faces draw a caster: a point light's empty face takes the empty moments, point_light_moments)
 		let mut drawn = vec![false; lights.len() * 6];
@@ -6159,27 +6212,13 @@ impl Renderer {
 			}
 			let mut cut_single: Vec<(&DrawItem, &wgpu::BindGroup)> = Vec::new();
 			let mut cut_double: Vec<(&DrawItem, &wgpu::BindGroup)> = Vec::new();
-			for (face, axis) in face_axes.into_iter().enumerate() {
+			for (face, axis) in LIGHT_FACE_AXES.into_iter().enumerate() {
 				// an aimed light's one face (the shader reads no other)
 				if aimed && face > 0 {
 					continue;
 				}
 				let frustum = culling::Frustum::new(face_matrices[face]);
-				// in the face's cone: the angle to the centre less the sphere's half angle inside the face's
-				let in_face = |draw: &DrawItem| {
-					let offset = draw.bound.0 - origin;
-					let distance = offset.length();
-					let radius = draw.bound.1 * 2.0;
-					if distance <= radius || aimed {
-						return true;
-					}
-					let inv_distance = 1.0 / distance;
-					let cos_center = offset.dot(axis) * inv_distance;
-					let sin_half = radius * inv_distance;
-					let cos_half = (1.0 - sin_half * sin_half).max(0.0).sqrt();
-					// cos(face_angle + half) = face_cos * cos_half - face_sin * sin_half; face_angle + half < pi
-					cos_center >= face_cos * cos_half - face_sin * sin_half - 1e-5
-				};
+				let in_face = |draw: &DrawItem| light_face_holds(origin, aimed, axis, (face_cos, face_sin), draw);
 				single.clear();
 				double.clear();
 				for &draw in &casters {
@@ -6400,8 +6439,8 @@ impl Renderer {
 			(None, None, 0)
 		};
 		let (point_view, point_texture, point_bytes) = match using.as_mut() {
-			Some(using) => self.point_light_moments(lights, &drawn, &view, size, keep, lease, profile, encoder, Some((&using.dirty, &mut using.points))),
-			None => self.point_light_moments(lights, &drawn, &view, size, keep, lease, profile, encoder, None),
+			Some(using) => self.point_light_moments(lights, &drawn, &view, size, keep, lease, profile, encoder, Some((&using.dirty, &mut using.points)), None),
+			None => self.point_light_moments(lights, &drawn, &view, size, keep, lease, profile, encoder, None, None),
 		};
 		if let (Some(frame), Some(using)) = (kept, using) {
 			frame.lights_done(using, &drawn);
@@ -6427,12 +6466,17 @@ impl Renderer {
 	/// `kept`: a live frame's lights drawn again and its kept moments (made here when there are none), the others'
 	/// moments as the frame before left them (kept_shadows).
 	#[allow(clippy::type_complexity)]
-	fn point_light_moments(&self, lights: &[ShadowLight], drawn: &[bool], maps: &wgpu::TextureView, size: u32, keep: bool, lease: &reuse::Lease, profile: &profile::Profile, encoder: &mut wgpu::CommandEncoder, mut kept: Option<(&[bool], &mut Option<wgpu::Texture>)>) -> (Option<wgpu::TextureView>, Option<wgpu::Texture>, u64) {
+	///
+	/// `faces`: with the static casters kept apart, what each light's face (by layer) takes again
+	/// (kept_shadows::FaceMoments); it then decides alone.
+	#[allow(clippy::too_many_arguments)]
+	fn point_light_moments(&self, lights: &[ShadowLight], drawn: &[bool], maps: &wgpu::TextureView, size: u32, keep: bool, lease: &reuse::Lease, profile: &profile::Profile, encoder: &mut wgpu::CommandEncoder, mut kept: Option<(&[bool], &mut Option<wgpu::Texture>)>, faces: Option<&[kept_shadows::FaceMoments]>) -> (Option<wgpu::TextureView>, Option<wgpu::Texture>, u64) {
 		#[repr(C)]
 		#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 		struct PointShadowFace {
 			params: [f32; 4],
 			layers: [u32; 4],
+			tile: [u32; 4],
 		}
 		let count = lights.iter().filter(|light| light.face <= 0.0).count() as u32;
 		if count == 0 {
@@ -6466,11 +6510,21 @@ impl Renderer {
 		};
 		let dirty_lights = kept.as_ref().map(|(dirty, _)| *dirty);
 		let dirty = |light_index: usize| dirty_lights.is_none_or(|dirty| dirty[light_index]);
+		// what a face takes again: None kept as it is, Some(None) whole, Some(Some(tiles)) those tiles alone (x, y)
+		let taken = |light_index: usize, face: usize| -> Option<Option<Vec<(u32, u32)>>> {
+			match faces.map(|faces| faces[light_index * 6 + face]) {
+				None => dirty(light_index).then_some(None),
+				Some(kept_shadows::FaceMoments::Kept) => None,
+				Some(kept_shadows::FaceMoments::Whole) => Some(None),
+				Some(kept_shadows::FaceMoments::Texels(rect)) => Some(Some(kept_shadows::moment_tiles(rect, size, moment_size, width, (32, 64)))),
+			}
+		};
 		let device = &self.gpu.device;
 		let view = moments.create_view(&wgpu::TextureViewDescriptor { label: Some("point shadow moments"), dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
 		if use_compute {
 			let mut drawn_faces = Vec::with_capacity((count * 6) as usize);
 			let mut empty_faces = Vec::new();
+			let mut tile_faces = Vec::new();
 			let mut layer = 0u32;
 			for (light_index, light) in lights.iter().enumerate().filter(|(_, light)| light.face <= 0.0) {
 				let far = light.reach.max(light.near + 0.1);
@@ -6478,13 +6532,14 @@ impl Renderer {
 					let entry = PointShadowFace {
 						params: [light.near, far, light.range, span],
 						layers: [size, moment_size, (light_index * 6) as u32 + face, layer],
+						tile: [0; 4],
 					};
-					if !dirty(light_index) {
+					match taken(light_index, face as usize) {
 						// (kept)
-					} else if drawn[light_index * 6 + face as usize] {
-						drawn_faces.push(entry);
-					} else {
-						empty_faces.push(entry);
+						None => {}
+						Some(_) if !drawn[light_index * 6 + face as usize] => empty_faces.push(entry),
+						Some(None) => drawn_faces.push(entry),
+						Some(Some(tiles)) => tile_faces.extend(tiles.into_iter().map(|(x, y)| PointShadowFace { tile: [x, y, 0, 0], ..entry })),
 					}
 					layer += 1;
 				}
@@ -6504,6 +6559,11 @@ impl Renderer {
 			};
 			let drawn_group = (!drawn_faces.is_empty()).then(|| bind(&drawn_faces, "point shadow moments"));
 			let empty_group = (!empty_faces.is_empty()).then(|| bind(&empty_faces, "point shadow empty"));
+			let tile_group = (!tile_faces.is_empty()).then(|| bind(&tile_faces, "point shadow tiles"));
+			if faces.is_some() && drawn_group.is_none() && empty_group.is_none() && tile_group.is_none() {
+				let bytes = moment_size as u64 * moment_size as u64 * layers as u64 * pipelines::POINT_MOMENTS_FORMAT.block_copy_size(None).unwrap() as u64;
+				return (Some(view), Some(moments), bytes);
+			}
 			let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
 				label: Some("point shadow moments"),
 				timestamp_writes: profile.compute_pass("point shadow moments"),
@@ -6512,6 +6572,11 @@ impl Renderer {
 				pass.set_pipeline(&compute.moments);
 				pass.set_bind_group(0, group, &[]);
 				pass.dispatch_workgroups(moment_size.div_ceil(32), moment_size.div_ceil(64), drawn_faces.len() as u32);
+			}
+			if let Some(group) = &tile_group {
+				pass.set_pipeline(&compute.moments);
+				pass.set_bind_group(0, group, &[]);
+				pass.dispatch_workgroups(1, 1, tile_faces.len() as u32);
 			}
 			if let Some(group) = &empty_group {
 				pass.set_pipeline(&compute.empty);
@@ -6525,7 +6590,8 @@ impl Renderer {
 			let mut layer = 0u32;
 			for (light_index, light) in lights.iter().enumerate().filter(|(_, light)| light.face <= 0.0) {
 				for face in 0..6u32 {
-					if !dirty(light_index) {
+					// (the tiles taken as the whole face: these passes draw faces whole)
+					if taken(light_index, face as usize).is_none() {
 						layer += 1;
 						continue;
 					}
@@ -6626,13 +6692,20 @@ impl Renderer {
 		let keep = prepared.immutable && kept.is_none() && self.shadows.repeated(prepared.casters(), &key);
 		// the passes' pipelines made side by side where these cascades are the first the device draws
 		// (Pipelines::ensure): the moments' two, and the depth's for each side a caster of one of them has
+		// each cascade's casters (by draw, in their order), found once: those whose sphere reaches its square
+		// (SunCascade::reaches) within its depth pass's clip volume
+		let draws = &prepared.casters().draws;
+		let casters: Vec<Vec<u32>> = cascades
+			.iter()
+			.map(|cascade| {
+				let frustum = culling::Frustum::new(cascade.view_proj);
+				draws.iter().enumerate().filter(|(_, draw)| draw.casts_shadow && !draw.decal && cascade.reaches(draw, prepared.sun_direction) && draw.in_frustum(&frustum)).map(|(index, _)| index as u32).collect()
+			})
+			.collect();
 		let mut wanted = pipelines::Wanted { keys: vec![Key::SunMoments, Key::SunBlur] };
 		for (double_sided, pipeline) in [(false, Key::SunDepthFront), (true, Key::SunDepth)] {
-			let draws = |cascade: &SunCascade| {
-				let frustum = culling::Frustum::new(cascade.view_proj);
-				prepared.casters().draws.iter().any(|draw| draw.casts_shadow && !draw.shadow_cutout && !draw.decal && draw.double_sided == double_sided && cascade.reaches(draw, prepared.sun_direction) && draw.in_frustum(&frustum))
-			};
-			if !self.pipelines.is_made(pipeline) && cascades.iter().any(draws) {
+			let drawn = |list: &Vec<u32>| list.iter().any(|&index| !draws[index as usize].shadow_cutout && draws[index as usize].double_sided == double_sided);
+			if !self.pipelines.is_made(pipeline) && casters.iter().any(drawn) {
 				wanted.keys.push(pipeline);
 			}
 		}
@@ -6655,13 +6728,11 @@ impl Renderer {
 		let taps = |cascade: &SunCascade| cascade.taps as f32;
 		let mut places: Vec<SunPlace> = Vec::with_capacity(cascades.len());
 		let mut column = 0;
-		for cascade in cascades {
+		for (cascade, list) in cascades.iter().zip(&casters) {
 			let place = if whole {
 				SunPlace::whole(cascade.texels)
 			} else {
-				let frustum = culling::Frustum::new(cascade.view_proj);
-				let drawn = prepared.casters().draws.iter().filter(|draw| draw.casts_shadow && !draw.decal && cascade.reaches(draw, prepared.sun_direction) && draw.in_frustum(&frustum));
-				SunPlace::of(sun_caster_texels(cascade, drawn), taps(cascade) as u32, cascade.texels)
+				SunPlace::of(sun_caster_texels(cascade, list.iter().map(|&index| &draws[index as usize])), taps(cascade) as u32, cascade.texels)
 			};
 			places.push(SunPlace { column, ..place });
 			column += place.size()[0];
@@ -6702,10 +6773,7 @@ impl Renderer {
 				if !using.dirty[index] {
 					continue;
 				}
-				let frustum = culling::Frustum::new(cascade.view_proj);
-				let frustum = &frustum;
-				let casters = prepared.casters().draws.iter().filter(move |draw| draw.casts_shadow && !draw.decal && cascade.reaches(draw, sun) && draw.in_frustum(frustum));
-				kept_shadows::Frame::drew_cascade(using, index, cascade, sun, whole, prepared.casters(), casters);
+				kept_shadows::Frame::drew_cascade(using, index, cascade, sun, whole, prepared.casters(), &casters[index]);
 			}
 			let side = cascade.texels as f32;
 			let [place_width, place_height] = place.size();
@@ -6739,7 +6807,10 @@ impl Renderer {
 					wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&rows) },
 				],
 			});
-			let frustum = culling::Frustum::new(cascade.view_proj);
+			let list = &casters[index];
+			if let Some(frame) = kept {
+				frame.drew_shadows(list.len());
+			}
 			{
 				let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 					label: Some("sun depth"),
@@ -6754,11 +6825,11 @@ impl Renderer {
 				});
 				pass.set_viewport(0.0, 0.0, side, side, 0.0, 1.0);
 				pass.set_bind_group(0, &frame_group, &[]);
-				// casters whose sphere reaches the cascade's square (SunCascade::reaches)
-				let reaches = |draw: &&DrawItem| cascade.reaches(draw, prepared.sun_direction);
+				// its casters (`casters`)
+				let in_cascade = || list.iter().map(|&index| &draws[index as usize]);
 				for (double_sided, pipeline) in [(false, Key::SunDepthFront), (true, Key::SunDepth)] {
 					// (a pipeline no caster of the cascade draws with is not made: Pipelines::get)
-					let mut sided = prepared.casters().draws.iter().filter(|draw| draw.casts_shadow && !draw.shadow_cutout && !draw.decal && draw.double_sided == double_sided).filter(reaches).filter(|draw| draw.in_frustum(&frustum)).peekable();
+					let mut sided = in_cascade().filter(|draw| !draw.shadow_cutout && draw.double_sided == double_sided).peekable();
 					if sided.peek().is_none() {
 						continue;
 					}
@@ -6770,7 +6841,7 @@ impl Renderer {
 					runs.finish(&mut pass);
 				}
 				// those whose colour map's alpha cuts their shadow, through it (`fs_shadow_cutout`)
-				let cutouts = self.shadow_cutouts(groups, prepared.casters().draws.iter().filter(|draw| draw.casts_shadow && !draw.decal).filter(reaches).filter(|draw| draw.in_frustum(&frustum)));
+				let cutouts = self.shadow_cutouts(groups, in_cascade());
 				if !cutouts.is_empty() {
 					let pipelines = self.pipelines.shadow_cutout(&self.gpu.device);
 					for (double_sided, pipeline) in [(false, &pipelines[0]), (true, &pipelines[1])] {
@@ -7315,6 +7386,14 @@ impl Renderer {
 			})
 		});
 		let ao_targets = ao_on.then(|| ao::AoTargets::new(lease, render_width, render_height, ao_history, self.ao_keeps.load(std::sync::atomic::Ordering::Relaxed)));
+		// the opaque parts' depth taken from the occlusion's prepass where it draws them 4 samples a pixel at
+		// the view's size as the view's own multisampling places them: each pixel's first sample, which the
+		// depth pass's moved picture draws at the pixel's middle (`first_sample`; ao::AoTargets::encode), the
+		// depth pass left to draw the parts the prepass does not (a lobby's 1080p frame: 1 draw instead of 2,100);
+		// with ROR_SCENE_DEPTH_COPY=1 only (`scene_depth_pass`)
+		let scene_depth_first = scene_depth.as_ref().filter(|_| {
+			samples == pipelines::AO_SAMPLES && !self.scene_depth_pass.load(std::sync::atomic::Ordering::Relaxed) && ao_targets.as_ref().is_some_and(|targets| targets.samples_at((render_width, render_height)))
+		});
 		let occlusion = ao_targets.as_ref().map(|targets| &targets.occlusion).unwrap_or(&self.defaults.white.view);
 		// Glass shows the opaque scene through it, bent (mesh.wgsl `fs_glass`): a copy of it, taken before
 		// the transparent parts
@@ -7512,6 +7591,9 @@ impl Renderer {
 				if let Some(targets) = &ao_targets {
 					targets.wanted(&mut wanted, families.occluding, families.covered);
 				}
+				if scene_depth_first.is_some() {
+					wanted.keys.push(Key::AoFirstSample);
+				}
 				wanted
 			};
 			// once the device has made every pipeline the scene's parts can draw with (all its parts' kinds, kept
@@ -7527,7 +7609,7 @@ impl Renderer {
 			// panel darkens beside the dome map's opaque texels 3 studs in front of it, not beside the cone
 			// map's texels on 3 samples or fewer)
 			let by_coverage = visible_draws.iter().copied().filter(|draw| coverage && draw.write_depth && !draw.highlight_only).map(|draw| (&draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, draw.double_sided, groups.of(&draw.material)));
-			targets.encode(lease, &mut encoder, &self.pipelines, &frame_group, &camera, opaque, by_coverage, &profile);
+			targets.encode(lease, &mut encoder, &self.pipelines, &frame_group, &camera, opaque, by_coverage, scene_depth_first, &profile);
 			targets.release(lease);
 		}
 		let target = |label: &str, format: wgpu::TextureFormat, sample_count: u32, usage: wgpu::TextureUsages| {
@@ -7881,13 +7963,17 @@ impl Renderer {
 		decals.sort_by_key(|draw| draw.decal_order);
 
 		spans.mark("resolve group");
-		if let (Some(view), Some(group)) = (&scene_depth, &depth_group) {
+		// the opaque parts the occlusion's prepass did not draw into it, when it took their depth from there
+		// (`scene_depth_first`): those that occlude nothing (constraints' adornments, joint surfaces' pins)
+		let depth_drawn_by = |draw: &DrawItem| !draw.transparent && !draw.decal && (scene_depth_first.is_none() || !draw.occludes);
+		let depth_draws = scene_depth.is_some() && (scene_depth_first.is_none() || visible_draws.iter().copied().any(|draw| depth_drawn_by(draw) || draw.write_depth));
+		if let (Some(view), Some(group), true) = (&scene_depth, &depth_group, depth_draws) {
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 				label: Some("scene depth"),
 				color_attachments: &[],
 				depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
 					view,
-					depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+					depth_ops: Some(wgpu::Operations { load: if scene_depth_first.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(0.0) }, store: wgpu::StoreOp::Store }),
 					stencil_ops: None,
 				}),
 				timestamp_writes: profile.pass("scene depth"),
@@ -7901,7 +7987,7 @@ impl Renderer {
 			pass.set_bind_group(0, group, &[]);
 			for double_sided in [false, true] {
 				// (a pipeline no part in view draws with is not made: Pipelines::get)
-				let mut sided = visible_draws.iter().copied().filter(|draw| !draw.transparent && !draw.decal && draw.double_sided == double_sided).peekable();
+				let mut sided = visible_draws.iter().copied().filter(|draw| depth_drawn_by(draw) && draw.double_sided == double_sided).peekable();
 				if sided.peek().is_none() {
 					continue;
 				}
@@ -8397,7 +8483,23 @@ impl Renderer {
 		});
 		spans.mark("output");
 		let profile_readback = profile.resolve(device, &mut encoder);
-		let (shadow_commands, commands) = if shadowed {
+		// the shadows' command buffer finished beside the frame's on another thread, unless a live view's kept maps drew
+		// few casters again (kept_shadows::SplitLight): then finishing it here takes less than handing it over
+		let shadows_apart = shadowed && kept_frame.as_ref().is_none_or(|frame| !frame.split() || frame.shadow_draws() >= SHADOWS_FINISHED_APART);
+		let (shadow_commands, commands) = if shadows_apart && !self.shadow_finish_join && rayon::current_thread_index().is_none() {
+			// (handed to the pool alone: a rayon::join from outside it hands both over and waits on its latch for
+			// both, this thread idle while the frame's buffer finishes on another)
+			let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+			rayon::spawn(move || {
+				let started = Instant::now();
+				let finished = shadow_encoder.finish();
+				let _ = sender.send((finished, started.elapsed()));
+			});
+			let commands = encoder.finish();
+			let (shadow_commands, shadows_took) = receiver.recv().expect("the shadows' command buffer finishes");
+			spans.note_more(|| format!(", shadows finished in {:.2} ms beside", shadows_took.as_secs_f64() * 1000.0));
+			(shadow_commands, commands)
+		} else if shadows_apart {
 			let ((shadow_commands, shadows_took), commands) = rayon::join(
 				|| {
 					let started = Instant::now();

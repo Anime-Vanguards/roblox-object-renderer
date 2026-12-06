@@ -50,6 +50,14 @@ impl Bounds {
 		(self.center, self.extent.length())
 	}
 
+	/// The box's eight corners.
+	pub fn corners(&self) -> [Vec3; 8] {
+		std::array::from_fn(|index| {
+			let sign = Vec3::new(if index & 1 == 0 { -1.0 } else { 1.0 }, if index & 2 == 0 { -1.0 } else { 1.0 }, if index & 4 == 0 { -1.0 } else { 1.0 });
+			self.center + sign * self.extent
+		})
+	}
+
 	/// The clip-space x and y every point of the box lands within under `projection`, which keeps
 	/// lines parallel (an orthographic one, a sun cascade's): the lowest and the highest.
 	pub fn span(&self, projection: Mat4) -> (Vec2, Vec2) {

@@ -119,6 +119,9 @@ pub enum Key {
 	/// `AoResolve`
 	AoPrepassSamples(bool),
 	AoPrepassCoverageSamples(bool),
+	/// The opaque parts' single-sampled depth (`SceneDepth`'s) taken from the multisampled prepass: each
+	/// pixel's first sample (`fs_ao_first_sample`)
+	AoFirstSample,
 	/// A window's world (ViewRequest::opaque_share): the share of each pixel's samples an opaque
 	/// surface covers, from its depth (a multisampled depth's?)
 	OpaqueShare(bool),
@@ -141,7 +144,7 @@ pub enum Key {
 
 impl Key {
 	/// How many there are ([`Key::index`]).
-	const COUNT: usize = 75;
+	const COUNT: usize = 76;
 
 	/// With a sample count the pipelines are made for: one [`SAMPLE_COUNTS`] lacks draws with the
 	/// first's.
@@ -206,6 +209,7 @@ impl Key {
 			Key::BloomEighth => 59,
 			Key::BloomEighthRows => 60,
 			Key::BloomEighthColumns => 61,
+			Key::AoFirstSample => 75,
 		}
 	}
 
@@ -222,6 +226,7 @@ impl Key {
 			Key::SurfaceShadowRows,
 			Key::SurfaceShadowCols,
 			Key::AoResolve,
+			Key::AoFirstSample,
 			Key::AoHalf,
 			Key::Ao,
 			Key::AoBlur,
@@ -393,6 +398,9 @@ pub struct Pipelines {
 	/// Fused compute passes for point and spot lights' shadow moments (`cs_point_shadow_moments`,
 	/// `cs_point_shadow_empty`), made the first time one casts on an adapter supporting `Rg32Float` storage
 	point_shadow_moments: OnceLock<PointMomentsPipelines>,
+	/// A live view's kept local-light faces: their depth put back from the static casters' and cleared
+	/// under a scissor (render::kept_shadows)
+	kept_light_depth: OnceLock<[wgpu::RenderPipeline; 2]>,
 	/// The same four for parts whose colour map's alpha cuts their shadow (`fs_shadow_cutout`), made the
 	/// first time one casts: the sun's single- and double-sided, local lights' single- and double-sided
 	shadow_cutout: OnceLock<[wgpu::RenderPipeline; 4]>,
@@ -683,6 +691,7 @@ impl Pipelines {
 			point_shadow: OnceLock::new(),
 			point_shadow_blur: OnceLock::new(),
 			point_shadow_moments: OnceLock::new(),
+			kept_light_depth: OnceLock::new(),
 			shadow_cutout: OnceLock::new(),
 			clouds: OnceLock::new(),
 			residency: Default::default(),
@@ -785,6 +794,7 @@ impl Pipelines {
 			Key::SurfaceShadowRows => self.sun_pass("surface shadow rows", &self.surface_shadow_rows_layout, "fs_surface_shadow_rows"),
 			Key::SurfaceShadowCols => self.sun_pass("surface shadow cols", &self.sun_blur_layout, "fs_surface_shadow_cols"),
 			Key::AoResolve => self.ao_resolve_pipeline(),
+			Key::AoFirstSample => self.ao_first_sample_pipeline(),
 			Key::AoHalf => self.ao_pipeline("fs_ao_half", &[ao_target(AO_HALF_FORMAT), ao_target(AO_NORMAL_FORMAT)]),
 			Key::Ao => self.ao_pipeline("fs_ao", &[ao_target(AO_HALF_FORMAT)]),
 			Key::AoBlur => self.ao_pipeline("fs_ao_blur", &[ao_target(AO_HALF_FORMAT)]),
@@ -1101,6 +1111,28 @@ impl Pipelines {
 		})
 	}
 
+	/// Depth alone, every pixel written whatever it held (`fs_ao_first_sample` over the resolve's bindings)
+	fn ao_first_sample_pipeline(&self) -> wgpu::RenderPipeline {
+		let module = self.module(Module::Ao);
+		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some("fs_ao_first_sample"),
+			layout: Some(&self.ao_resolve_pipeline_layout),
+			vertex: wgpu::VertexState { module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
+			primitive: Default::default(),
+			depth_stencil: Some(wgpu::DepthStencilState {
+				format: DEPTH_FORMAT,
+				depth_write_enabled: true,
+				depth_compare: wgpu::CompareFunction::Always,
+				stencil: Default::default(),
+				bias: Default::default(),
+			}),
+			multisample: Default::default(),
+			fragment: Some(wgpu::FragmentState { module, entry_point: Some("fs_ao_first_sample"), targets: &[], compilation_options: Default::default() }),
+			multiview: None,
+			cache: self.cache.as_ref(),
+		})
+	}
+
 	fn ao_pipeline(&self, entry: &str, targets: &[Option<wgpu::ColorTargetState>]) -> wgpu::RenderPipeline {
 		let module = self.module(Module::Ao);
 		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1249,6 +1281,9 @@ impl Pipelines {
 	pub fn point_shadow(&self, device: &wgpu::Device) -> &[wgpu::RenderPipeline; 4] {
 		self.point_shadow.get_or_init(|| {
 			let _making = making(&self.made, &"point light shadow");
+			// `ROR_POINT_SHADOW_FRAG_DEPTH=0`: the opaque casters keep the depth the rasteriser interpolates, no fragment
+			// stage (a measurement only: it is not bit for bit the depth mesh.wgsl `point_shadow_depth` gives)
+			let frag_depth = !std::env::var("ROR_POINT_SHADOW_FRAG_DEPTH").is_ok_and(|value| value == "0");
 			let pipeline = |cull: Option<wgpu::Face>, cutout: bool| {
 				device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 					label: Some("point light shadow"),
@@ -1257,7 +1292,7 @@ impl Pipelines {
 					primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
 					depth_stencil: Some(wgpu::DepthStencilState { format: SHADOW_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::LessEqual, stencil: Default::default(), bias: Default::default() }),
 					multisample: Default::default(),
-					fragment: Some(wgpu::FragmentState { module: self.module(Module::Mesh), entry_point: Some(if cutout { "fs_point_shadow_cutout" } else { "fs_point_shadow" }), targets: &[], compilation_options: Default::default() }),
+					fragment: (cutout || frag_depth).then(|| wgpu::FragmentState { module: self.module(Module::Mesh), entry_point: Some(if cutout { "fs_point_shadow_cutout" } else { "fs_point_shadow" }), targets: &[], compilation_options: Default::default() }),
 					multiview: None,
 					cache: self.cache.as_ref(),
 				})
@@ -1281,6 +1316,33 @@ impl Pipelines {
 				self.blur_pass("point shadow cols", &self.sun_blur_layout, "fs_point_shadow_cols", POINT_MOMENTS_FORMAT),
 				self.blur_pass("point shadow empty", &self.sun_blur_layout, "fs_point_shadow_empty", POINT_MOMENTS_FORMAT),
 			]
+		})
+	}
+
+	/// A live view's kept local-light faces (render::kept_shadows): [a face's depth put back from its static
+	/// casters' (`fs_kept_depth`, the bind group of `surface_shadow_rows_layout` binding those as its depth
+	/// array), the face cleared to depth 1 (binding nothing)], each over whatever the face held, under the pass's scissor.
+	pub(super) fn kept_light_depth(&self, device: &wgpu::Device) -> &[wgpu::RenderPipeline; 2] {
+		self.kept_light_depth.get_or_init(|| {
+			let _making = making(&self.made, &"kept light depth");
+			let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("kept light depth"), bind_group_layouts: &[&self.surface_shadow_rows_layout], push_constant_ranges: &[] });
+			// (the clear binds nothing: its pass draws into a layer of the array the other reads)
+			let bare = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("kept light depth clear"), bind_group_layouts: &[], push_constant_ranges: &[] });
+			let module = self.module(Module::SunBlur);
+			let pipeline = |fragment: Option<&str>| {
+				device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+					label: Some("kept light depth"),
+					layout: Some(if fragment.is_some() { &layout } else { &bare }),
+					vertex: wgpu::VertexState { module, entry_point: Some("vs_kept_depth"), buffers: &[], compilation_options: Default::default() },
+					primitive: wgpu::PrimitiveState::default(),
+					depth_stencil: Some(wgpu::DepthStencilState { format: SHADOW_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::Always, stencil: Default::default(), bias: Default::default() }),
+					multisample: Default::default(),
+					fragment: fragment.map(|entry| wgpu::FragmentState { module, entry_point: Some(entry), targets: &[], compilation_options: Default::default() }),
+					multiview: None,
+					cache: self.cache.as_ref(),
+				})
+			};
+			[pipeline(Some("fs_kept_depth")), pipeline(None)]
 		})
 	}
 

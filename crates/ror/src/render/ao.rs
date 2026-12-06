@@ -317,9 +317,51 @@ impl<'a> AoTargets<'a> {
 		}
 	}
 
+	/// Whether the multisampled prepass is drawn at `size`, the view's: its first samples then lie where
+	/// the view's single-sampled depth pass draws its pixels' middles ([`AoTargets::encode`]'s `first_samples`).
+	pub fn samples_at(&self, size: (u32, u32)) -> bool {
+		self.samples.is_some() && Self::size(size.0, size.1).0 == size
+	}
+
+	/// The prepass, its depth cleared (`load` false) or going on from the pass before it.
+	fn begin_prepass<'e>(&self, encoder: &'e mut wgpu::CommandEncoder, frame_group: &wgpu::BindGroup, profile: &super::profile::Profile, load: bool) -> wgpu::RenderPass<'e> {
+		// one sample per pixel: depths and normals; several: normals and depth, resolved after
+		let (mut colors, depth) = match &self.samples {
+			Some((normals, depth)) => (vec![Some(color(normals))], depth),
+			None => (vec![Some(color(&self.surfaces)), Some(color(&self.normals))], self.depth.as_ref().expect("the single-sampled prepass's depth")),
+		};
+		if load {
+			for attachment in colors.iter_mut().flatten() {
+				attachment.ops.load = wgpu::LoadOp::Load;
+			}
+		}
+		let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+			label: Some("ao prepass"),
+			color_attachments: &colors,
+			depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+				view: depth,
+				depth_ops: Some(wgpu::Operations {
+					load: if load { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(0.0) },
+					store: if self.samples.is_some() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+				}),
+				stencil_ops: None,
+			}),
+			timestamp_writes: profile.pass("ao prepass"),
+			occlusion_query_set: None,
+		});
+		pass.set_bind_group(0, frame_group, &[]);
+		pass
+	}
+
 	/// The prepass of the opaque draws `(vertex buffer, index buffer, indices, instance, double-sided)`
 	/// and of the draws by coverage (the same and their material) through `frame_group`, then the
-	/// occlusion of the view from `camera`.
+	/// occlusion of the view from `camera`. With `first_samples` (on a view the multisampled prepass is
+	/// drawn at, [`AoTargets::samples_at`]) each pixel's first sample of the opaque draws' depth goes
+	/// into that single-sampled target before the draws by coverage join them: the depth the view's own
+	/// pass of the same draws makes, its picture moved so that a pixel's middle lies where its first
+	/// sample does (`render::first_sample`), the same vertex shader rasterized at the same places, though
+	/// the moved picture's rounding can set a rare pixel's depth a bit apart. That pass then draws only the
+	/// parts this one does not (render::Renderer::render_view, "scene depth"; with ROR_SCENE_DEPTH_COPY=1).
 	#[allow(clippy::too_many_arguments)]
 	pub fn encode<'d>(
 		&self,
@@ -330,6 +372,7 @@ impl<'a> AoTargets<'a> {
 		camera: &Camera,
 		draws: impl Iterator<Item = (&'d wgpu::Buffer, &'d wgpu::Buffer, std::ops::Range<u32>, u32, bool)> + Clone,
 		coverage: impl Iterator<Item = (&'d wgpu::Buffer, &'d wgpu::Buffer, std::ops::Range<u32>, u32, bool, &'d wgpu::BindGroup)> + Clone,
+		first_samples: Option<&wgpu::TextureView>,
 		profile: &super::profile::Profile,
 	) {
 		let device = lease.device();
@@ -345,25 +388,35 @@ impl<'a> AoTargets<'a> {
 			extra: [tune.reach, tune.mismatch, OWN, 0.0],
 		};
 		let buffer = lease.buffer("ao params", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&uniform));
+		let resolve_group = self.samples.as_ref().map(|(normals, depth)| {
+			device.create_bind_group(&wgpu::BindGroupDescriptor {
+				label: Some("ao resolve"),
+				layout: &pipelines.ao_resolve_layout,
+				entries: &[
+					wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
+					wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(depth) },
+					wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(normals) },
+				],
+			})
+		});
 		{
-			// one sample per pixel: depths and normals; several: normals and depth, resolved below
 			let multisampled = self.samples.is_some();
-			let (colors, depth) = match &self.samples {
-				Some((normals, depth)) => (vec![Some(color(normals))], depth),
-				None => (vec![Some(color(&self.surfaces)), Some(color(&self.normals))], self.depth.as_ref().expect("the single-sampled prepass's depth")),
+			let draw_coverage = |pass: &mut wgpu::RenderPass<'_>| {
+				for double_sided in [false, true] {
+					let mut sided = coverage.clone().filter(|draw| draw.4 == double_sided).peekable();
+					if sided.peek().is_none() {
+						continue;
+					}
+					pass.set_pipeline(pipelines.get(prepass_coverage_key(multisampled, double_sided)));
+					let mut runs = super::runs::Runs::new(1);
+					for (vertices, indices, range, instance, _, material) in sided {
+						runs.draw(pass, vertices, indices, range, instance, Some(material));
+					}
+					runs.finish(pass);
+				}
 			};
-			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-				label: Some("ao prepass"),
-				color_attachments: &colors,
-				depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-					view: depth,
-					depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: if self.samples.is_some() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }),
-					stencil_ops: None,
-				}),
-				timestamp_writes: profile.pass("ao prepass"),
-				occlusion_query_set: None,
-			});
-			pass.set_bind_group(0, frame_group, &[]);
+			let first_samples = first_samples.zip(resolve_group.as_ref());
+			let mut pass = self.begin_prepass(encoder, frame_group, profile, false);
 			for double_sided in [false, true] {
 				// (a pipeline none of them draws with is not made: Pipelines::get)
 				let mut sided = draws.clone().filter(|draw| draw.4 == double_sided).peekable();
@@ -377,29 +430,33 @@ impl<'a> AoTargets<'a> {
 				}
 				runs.finish(&mut pass);
 			}
-			for double_sided in [false, true] {
-				let mut sided = coverage.clone().filter(|draw| draw.4 == double_sided).peekable();
-				if sided.peek().is_none() {
-					continue;
+			if first_samples.is_none() {
+				draw_coverage(&mut pass);
+			}
+			drop(pass);
+			if let Some((target, group)) = first_samples {
+				let mut copy = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+					label: Some("scene depth"),
+					color_attachments: &[],
+					depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+						view: target,
+						depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+						stencil_ops: None,
+					}),
+					timestamp_writes: profile.pass("scene depth"),
+					occlusion_query_set: None,
+				});
+				copy.set_pipeline(pipelines.get(Key::AoFirstSample));
+				copy.set_bind_group(0, group, &[]);
+				copy.draw(0..3, 0..1);
+				drop(copy);
+				// the draws by coverage, when there are any, in a pass going on from the first
+				if coverage.clone().next().is_some() {
+					draw_coverage(&mut self.begin_prepass(encoder, frame_group, profile, true));
 				}
-				pass.set_pipeline(pipelines.get(prepass_coverage_key(multisampled, double_sided)));
-				let mut runs = super::runs::Runs::new(1);
-				for (vertices, indices, range, instance, _, material) in sided {
-					runs.draw(&mut pass, vertices, indices, range, instance, Some(material));
-				}
-				runs.finish(&mut pass);
 			}
 		}
-		if let Some((normals, depth)) = &self.samples {
-			let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-				label: Some("ao resolve"),
-				layout: &pipelines.ao_resolve_layout,
-				entries: &[
-					wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
-					wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(depth) },
-					wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(normals) },
-				],
-			});
+		if let Some(bind_group) = &resolve_group {
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 				label: Some("ao resolve"),
 				color_attachments: &[Some(color(&self.surfaces)), Some(color(&self.normals))],
@@ -408,7 +465,7 @@ impl<'a> AoTargets<'a> {
 				occlusion_query_set: None,
 			});
 			pass.set_pipeline(pipelines.get(Key::AoResolve));
-			pass.set_bind_group(0, &bind_group, &[]);
+			pass.set_bind_group(0, bind_group, &[]);
 			pass.draw(0..3, 0..1);
 		}
 		if let Some(use_) = self.history {
@@ -765,6 +822,49 @@ mod tests {
 		let unkept = crate::render::ClipKept::new();
 		assert!(Some(frame(4.0, Some(&unkept))) == last, "a clip's frame without keeping is the kept one's");
 		assert!(unkept.ao.kept.lock().is_none(), "an occlusion was kept");
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// The opaque parts' single-sampled depth the effects read (render::Renderer::render_view's "scene depth") taken from the
+	/// occlusion's 4-sample prepass, each pixel's first sample (ROR_SCENE_DEPTH_COPY=1), gives the picture its own pass
+	/// does: views at 4 samples a pixel with the occlusion on, of parts at slants and curves (a turned slab, a ball, a
+	/// cylinder) with ForceField (its contact glow reads that depth), Glass (bent through it) and a half-transparent part
+	/// among them, each drawn both ways. (Not every view everywhere: a 1080p lobby frame has a pixel a level apart.)
+	#[test]
+	fn the_scene_depth_from_the_prepass_draws_as_its_own_pass() {
+		let state = std::env::temp_dir().join(format!("ror-scene-depth-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let mut model = crate::scene::build::ModelBuilder::new("SceneDepth");
+		let part = |name: &str, cframe: Affine3A, size: Vec3, material: u32, transparency: f32, shape: Option<u32>| crate::scene::build::PartSpec { name: name.into(), cframe, size, color: [200, 180, 160], material, transparency, shape, ..Default::default() };
+		let turned = |angle: f32, at: Vec3| Affine3A::from_rotation_translation(glam::Quat::from_euler(glam::EulerRot::YXZ, angle, angle * 0.7, angle * 0.3), at);
+		model.part(&part("Floor", Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)), Vec3::new(60.0, 1.0, 60.0), 272, 0.0, None));
+		model.part(&part("Slab", turned(0.6, Vec3::new(-4.0, 2.0, 0.0)), Vec3::new(8.0, 1.0, 5.0), 272, 0.0, None));
+		model.part(&part("Ball", Affine3A::from_translation(Vec3::new(3.0, 2.5, -2.0)), Vec3::splat(5.0), 272, 0.0, Some(0)));
+		model.part(&part("Rod", turned(1.1, Vec3::new(5.0, 3.0, 4.0)), Vec3::new(1.0, 9.0, 1.0), 272, 0.0, Some(2)));
+		model.part(&part("Field", turned(0.3, Vec3::new(-1.0, 2.0, 1.0)), Vec3::new(5.0, 4.0, 4.0), 1584, 0.0, None));
+		model.part(&part("Pane", turned(-0.4, Vec3::new(1.0, 3.0, 6.0)), Vec3::new(7.0, 5.0, 0.4), 1568, 0.3, None));
+		model.part(&part("Veil", turned(0.9, Vec3::new(-6.0, 3.0, -5.0)), Vec3::new(4.0, 4.0, 0.5), 272, 0.5, None));
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		let environment = &mut scene.environment;
+		(environment.ambient, environment.outdoor_ambient) = (Vec3::splat(0.4), Vec3::splat(0.3));
+		let views: Vec<ViewRequest> = [([14.0, 10.0, 12.0], [0.0, 2.0, 0.0], 50.0), ([-9.0, 4.0, 11.0], [1.0, 2.5, 0.0], 70.0), ([0.0, 25.0, 0.5], [0.0, 0.0, 0.0], 40.0), ([3.0, 2.0, -12.0], [0.0, 3.0, 2.0], 60.0)]
+			.into_iter()
+			.map(|(eye, target, fov)| ViewRequest { width: 320, height: 200, camera: CameraSpec::LookAt { eye, target, fov }, bloom: false, ..Default::default() })
+			.collect();
+		let draw = |own_pass: bool| {
+			renderer.scene_depth_pass.store(own_pass, std::sync::atomic::Ordering::Relaxed);
+			renderer.render(&scene, &views).unwrap().0
+		};
+		let (copied, drawn) = (draw(false), draw(true));
+		renderer.scene_depth_pass.store(true, std::sync::atomic::Ordering::Relaxed);
+		for (index, (copied, drawn)) in copied.iter().zip(&drawn).enumerate() {
+			let differing = copied.rgba.chunks(4).zip(drawn.rgba.chunks(4)).filter(|(a, b)| a != b).count();
+			assert_eq!(differing, 0, "view {index}: {differing} pixels differ between the prepass's first samples and the depth pass");
+		}
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}

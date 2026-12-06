@@ -18,6 +18,10 @@ struct PointShadowFace {
 	params: vec4<f32>,
 	// map_size, moment_size, depth_layer, out_layer
 	layers: vec4<u32>,
+	// xy the tile (TILE_W x TILE_H moment texels) the dispatch's first workgroup takes: a live view's kept face
+	// computes again only the tiles its changed depth reaches (render::kept_shadows), each texel as the whole
+	// face's dispatch computes it
+	tile: vec4<u32>,
 }
 
 @group(0) @binding(0) var<storage, read> faces: array<PointShadowFace>;
@@ -44,8 +48,8 @@ fn cs_point_shadow_moments(
 	let width = POINT_SHADOW_BOX * map_size / face.params.w;
 	let half_w = 0.5 * width;
 
-	let mx0 = i32(wg_id.x * TILE_W);
-	let my0 = i32(wg_id.y * TILE_H);
+	let mx0 = i32((wg_id.x + face.tile.x) * TILE_W);
+	let my0 = i32((wg_id.y + face.tile.y) * TILE_H);
 	let mx_last = min(mx0 + i32(TILE_W) - 1, moment_size_i - 1);
 	let my_end = min(my0 + i32(TILE_H), moment_size_i);
 	let my_last = my_end - 1;
