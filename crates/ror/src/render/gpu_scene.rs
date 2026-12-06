@@ -489,7 +489,7 @@ pub struct GpuScene {
 }
 
 /// Maximum clean gap (in slots) coalesced into one `queue.write_buffer` call.
-const COALESCE_GAP_SLOTS: usize = 64;
+const COALESCE_GAP_SLOTS: usize = 192;
 
 impl GpuScene {
 	pub fn new() -> Self {

@@ -976,7 +976,12 @@ fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
 /// returns that file's path.
 pub(crate) fn local_file_from_uri(uri: &str) -> Option<PathBuf> {
 	let base = uri.trim().split('#').next().unwrap_or("").trim();
-	if base.is_empty() {
+	if base.is_empty()
+		|| base.starts_with("rbxassetid://")
+		|| base.starts_with("rbxasset://")
+		|| base.starts_with("http://")
+		|| base.starts_with("https://")
+	{
 		return None;
 	}
 	match ror_assets::ContentId::parse(base) {
@@ -1212,17 +1217,19 @@ fn analyze_gui_2d(dom: &WeakDom, root: Ref, allow_solid_fill: bool, allow_scale_
 	(None, scale_invariant)
 }
 
-/// Fast canonical 64-bit FNV-1a hash of a pruned GUI [`WeakDom`] subtree rooted at `root`.
+/// Fast canonical 64-bit FNV-1a hash of a pruned GUI [`WeakDom`] subtree rooted at `root`,
+/// simultaneously collecting all referenced local file paths (avoiding a separate DOM traversal).
 /// Independent of arbitrary `Ref` IDs (internal `Ref` targets are hashed by DFS ordinal),
 /// matching identical GUI trees deterministically without running `rbx_binary::to_writer` LZ4
 /// compression.
-fn hash_gui_dom(dom: &WeakDom, root: Ref) -> u64 {
+fn hash_gui_dom_and_local_files(dom: &WeakDom, root: Ref) -> (u64, Vec<PathBuf>) {
 	use std::fmt::Write as _;
 
 	// First assign stable DFS ordinals so internal Ref properties hash identically across clones.
-	let mut order: Vec<Ref> = Vec::new();
-	let mut ordinals: std::collections::HashMap<Ref, u32, foldhash::fast::RandomState> = Default::default();
-	let mut stack = vec![root];
+	let mut order: Vec<Ref> = Vec::with_capacity(64);
+	let mut ordinals: std::collections::HashMap<Ref, u32, foldhash::fast::RandomState> = std::collections::HashMap::with_capacity_and_hasher(64, Default::default());
+	let mut stack = Vec::with_capacity(64);
+	stack.push(root);
 	while let Some(id) = stack.pop() {
 		let Some(inst) = dom.get_by_ref(id) else {
 			continue;
@@ -1237,8 +1244,9 @@ fn hash_gui_dom(dom: &WeakDom, root: Ref) -> u64 {
 
 	// Domain tag so direct-DOM hashes never collide with `.rbxm` byte hashes.
 	let mut h = fnv1a_extend(0xcbf29ce484222325u64, b"ROR_GUI_DOM_V1\0");
-	let mut keys: Vec<&rbx_dom_weak::Ustr> = Vec::new();
+	let mut props_buf: Vec<(&str, &Variant)> = Vec::with_capacity(32);
 	let mut fmt_buf = String::new();
+	let mut local_files: Vec<PathBuf> = Vec::new();
 	let hash_f32 = |h: u64, v: f32| -> u64 {
 		let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
 		fnv1a_extend(h, &bits.to_le_bytes())
@@ -1259,15 +1267,12 @@ fn hash_gui_dom(dom: &WeakDom, root: Ref) -> u64 {
 		h = hash_str(h, inst.class.as_str());
 		h = hash_str(h, inst.name.as_str());
 		h = fnv1a_extend(h, &(inst.children().len() as u32).to_le_bytes());
-		keys.clear();
-		keys.extend(inst.properties.keys());
-		keys.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-		h = fnv1a_extend(h, &(keys.len() as u32).to_le_bytes());
-		for &k in &keys {
-			h = hash_str(h, k.as_str());
-			let Some(val) = inst.properties.get(k) else {
-				continue;
-			};
+		props_buf.clear();
+		props_buf.extend(inst.properties.iter().map(|(k, v)| (k.as_str(), v)));
+		props_buf.sort_unstable_by(|a, b| a.0.cmp(b.0));
+		h = fnv1a_extend(h, &(props_buf.len() as u32).to_le_bytes());
+		for &(k, val) in &props_buf {
+			h = hash_str(h, k);
 			match val {
 				Variant::Bool(b) => {
 					h = fnv1a_extend(h, &[1, u8::from(*b)]);
@@ -1295,6 +1300,9 @@ fn hash_gui_dom(dom: &WeakDom, root: Ref) -> u64 {
 				Variant::ContentId(c) => {
 					h = fnv1a_extend(h, &[7]);
 					h = hash_str(h, c.as_str());
+					if let Some(path) = local_file_from_uri(c.as_str()) {
+						local_files.push(path);
+					}
 				}
 				Variant::Content(c) => {
 					h = fnv1a_extend(h, &[8]);
@@ -1303,6 +1311,9 @@ fn hash_gui_dom(dom: &WeakDom, root: Ref) -> u64 {
 						ContentType::Uri(u) => {
 							h = fnv1a_extend(h, &[1]);
 							h = hash_str(h, u);
+							if let Some(path) = local_file_from_uri(u) {
+								local_files.push(path);
+							}
 						}
 						ContentType::Object(r) => {
 							h = fnv1a_extend(h, &[2]);
@@ -1371,6 +1382,12 @@ fn hash_gui_dom(dom: &WeakDom, root: Ref) -> u64 {
 					} else {
 						h = fnv1a_extend(h, &[0]);
 					}
+					for uri in std::iter::once(f.family.as_str()).chain(f.cached_face_id.as_deref()) {
+						if let Some(path) = local_file_from_uri(uri) {
+							collect_font_json_files(&path, &mut local_files);
+							local_files.push(path);
+						}
+					}
 				}
 				Variant::ColorSequence(seq) => {
 					h = fnv1a_extend(h, &[18]);
@@ -1420,7 +1437,11 @@ fn hash_gui_dom(dom: &WeakDom, root: Ref) -> u64 {
 			}
 		}
 	}
-	h
+	if local_files.len() > 1 {
+		local_files.sort();
+		local_files.dedup();
+	}
+	(h, local_files)
 }
 
 struct GuiContent {
@@ -1440,15 +1461,15 @@ struct GuiContent {
 fn content(document: &Document, referent: Ref, allow_solid_fill: bool, allow_scale_invariant: bool, direct_dom_only: bool) -> Result<GuiContent, rbx_binary::EncodeError> {
 	let (dom, clone) = subtree_gui_only(document, referent);
 	let (solid, scale_invariant) = analyze_gui_2d(&dom, clone, allow_solid_fill, allow_scale_invariant);
-	let local_files = collect_local_files(&dom, clone);
-	let (bytes, base_hash) = if direct_dom_only {
-		let hash = hash_gui_dom(&dom, clone);
-		(Vec::new(), hash)
+	let (bytes, base_hash, local_files) = if direct_dom_only {
+		let (hash, local_files) = hash_gui_dom_and_local_files(&dom, clone);
+		(Vec::new(), hash, local_files)
 	} else {
+		let local_files = collect_local_files(&dom, clone);
 		let mut bytes = Vec::new();
 		rbx_binary::to_writer(&mut bytes, &dom, &[clone])?;
 		let hash = fnv1a(&bytes);
-		(bytes, hash)
+		(bytes, hash, local_files)
 	};
 	let gui_dom = solid.is_none().then(|| GuiDom { dom: Arc::new(dom), root: clone });
 	Ok(GuiContent { bytes, base_hash, dom: gui_dom, local_files, solid, scale_invariant })
@@ -1459,7 +1480,7 @@ fn content(document: &Document, referent: Ref, allow_solid_fill: bool, allow_sca
 /// cloning and immediately destroying potentially large 3D worlds on every frame.
 fn subtree_gui_only(document: &Document, referent: Ref) -> (WeakDom, Ref) {
 	let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
-	let mut map: std::collections::HashMap<Ref, Ref, foldhash::fast::RandomState> = Default::default();
+	let mut map: std::collections::HashMap<Ref, Ref, foldhash::fast::RandomState> = std::collections::HashMap::with_capacity_and_hasher(64, Default::default());
 	fn copy(
 		src: &WeakDom,
 		dst: &mut WeakDom,

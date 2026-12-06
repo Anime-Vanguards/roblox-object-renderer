@@ -156,7 +156,7 @@ pub fn main() -> anyhow::Result<()> {
 			let mut lines = Vec::new();
 			for bone in &skinning.bones {
 				let bind = bind_cframe(bone);
-				let Some(world) = skeleton.as_ref().and_then(|skeleton| skeleton.bones.get(&bone.name)) else {
+				let Some(world) = skeleton.as_ref().and_then(|skeleton| skeleton.bones.get(bone.name.as_str())) else {
 					lines.push(format!("    {}: no Bone", bone.name));
 					continue;
 				};

@@ -97,7 +97,19 @@ struct SkinBone {
 	name: String,
 	/// Its bind CFrame (mesh space).
 	bind: Affine3A,
+	/// Precomputed inverse of `bind.matrix3` (bit-identical to `Affine3A::inverse().matrix3`).
+	bind_rot_inv: Mat3A,
 	parent: Option<usize>,
+}
+
+/// Result of skinning a live cached skinned part directly into a scratch vertex slice.
+pub(super) enum SkinLiveOutcome {
+	/// Pose is at bind pose (or mesh has no bones / non-diagonal local transform): draw bind mesh.
+	BindPose,
+	/// Pose hash matches the already-uploaded GPU buffer: skip vertex copy and GPU upload.
+	Unchanged,
+	/// Vertices written into `out`; caller uploads to GPU vertex buffer.
+	Updated { pose: u64, drawn: Option<(Vec3, Vec3)>, skin_ns: u64 },
 }
 
 /// A skinned mesh's bind-pose vertices (as `geometry::from_mesh` uploads them) and skinning data.
@@ -116,6 +128,12 @@ pub struct SkinSource {
 	facs: Option<facs::Facs>,
 	bytes: u64,
 	pub(super) proof: StampProof,
+}
+
+impl SkinSource {
+	pub(super) fn vertex_count(&self) -> usize {
+		self.vertices.len()
+	}
 }
 
 impl Weighed for SkinSource {
@@ -243,35 +261,125 @@ impl MeshScale {
 /// (relative to the part) times the inverse of its bind CFrame in the part. A bone without a Bone
 /// moves with its nearest ancestor that has one; a root without one keeps its bind pose (skin-pose
 /// "missing-hand").
-fn bone_matrices(bones: &[SkinBone], skeleton: &Skeleton, part: &Affine3A, mesh_scale: MeshScale) -> Vec<Affine3A> {
+/// Fills `out` with each mesh bone's skinning matrix in the part's space, reusing caller-provided
+/// scratch buffers (`found`, `out`) to avoid per-part heap allocations.
+fn fill_bone_matrices(bones: &[SkinBone], skeleton: &Skeleton, part: &Affine3A, mesh_scale: MeshScale, found: &mut Vec<Option<Affine3A>>, out: &mut Vec<Affine3A>) {
 	let to_part = part.inverse();
-	let found: Vec<Option<Affine3A>> = bones
-		.iter()
-		.map(|bone| {
-			skeleton.bones.get(&bone.name).map(|world| {
-				// the bind CFrame in the part: scaled position, bind rotation
-				let position = mesh_scale.scale * (bone.bind.translation - mesh_scale.centre);
-				let bind = Affine3A::from_mat3_translation(bone.bind.matrix3.into(), position.into());
-				to_part * *world * bind.inverse()
-			})
-		})
-		.collect();
-	(0..bones.len())
-		.map(|index| {
-			let mut current = Some(index);
-			// bounded: a malformed parent cycle ends in the bind pose
-			for _ in 0..=bones.len() {
-				let Some(bone) = current else {
-					break;
-				};
-				if let Some(matrix) = found[bone] {
-					return matrix;
-				}
-				current = bones[bone].parent;
+	found.clear();
+	found.reserve(bones.len());
+	for bone in bones {
+		let m = skeleton.bones.get(bone.name.as_str()).map(|world| {
+			// the bind CFrame in the part: scaled position, bind rotation; inverse via precomputed R^-1
+			let position = mesh_scale.scale * (bone.bind.translation - mesh_scale.centre);
+			let bind_inv = Affine3A { matrix3: bone.bind_rot_inv, translation: -(bone.bind_rot_inv * position) };
+			to_part * *world * bind_inv
+		});
+		found.push(m);
+	}
+	out.clear();
+	out.reserve(bones.len());
+	for index in 0..bones.len() {
+		let mut current = Some(index);
+		let mut resolved = Affine3A::IDENTITY;
+		// bounded: a malformed parent cycle ends in the bind pose
+		for _ in 0..=bones.len() {
+			let Some(bone) = current else {
+				break;
+			};
+			if let Some(matrix) = found[bone] {
+				resolved = matrix;
+				break;
 			}
-			Affine3A::IDENTITY
-		})
-		.collect()
+			current = bones[bone].parent;
+		}
+		out.push(resolved);
+	}
+}
+
+fn bone_matrices(bones: &[SkinBone], skeleton: &Skeleton, part: &Affine3A, mesh_scale: MeshScale) -> Vec<Affine3A> {
+	let mut found = Vec::with_capacity(bones.len());
+	let mut out = Vec::with_capacity(bones.len());
+	fill_bone_matrices(bones, skeleton, part, mesh_scale, &mut found, &mut out);
+	out
+}
+
+/// Computes pose hash and (when changed) skins `source` directly into a thread-local scratch buffer
+/// (zero heap allocations, zero cross-core cache sharing, L1-hot on each worker) and invokes
+/// `on_updated` with the posed vertices slice before returning.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn skin_live_pose_tls(
+	source: &SkinSource,
+	skeleton: &Skeleton,
+	part_cframe: &Affine3A,
+	local: &Affine3A,
+	prev_pose: Option<u64>,
+	allow_par_verts: bool,
+	on_updated: impl FnOnce(&[Vertex]),
+) -> SkinLiveOutcome {
+	thread_local! {
+		static VERTS: std::cell::RefCell<Vec<Vertex>> = const { std::cell::RefCell::new(Vec::new()) };
+	}
+	VERTS.with(|cell| {
+		let mut verts = cell.borrow_mut();
+		let n = source.vertices.len();
+		if verts.len() < n {
+			verts.resize(n, bytemuck::Zeroable::zeroed());
+		}
+		let slice = &mut verts[..n];
+		let outcome = skin_live_pose_into(source, skeleton, part_cframe, local, prev_pose, allow_par_verts, slice);
+		if matches!(outcome, SkinLiveOutcome::Updated { .. }) {
+			on_updated(slice);
+		}
+		outcome
+	})
+}
+
+/// Computes pose hash and (when changed) skins `source` directly into `out`, reusing thread-local
+/// bone-matrix scratch buffers with zero per-call heap allocations or locks.
+pub(super) fn skin_live_pose_into(
+	source: &SkinSource,
+	skeleton: &Skeleton,
+	part_cframe: &Affine3A,
+	local: &Affine3A,
+	prev_pose: Option<u64>,
+	allow_par_verts: bool,
+	out: &mut [Vertex],
+) -> SkinLiveOutcome {
+	type BoneScratch = (Vec<Option<Affine3A>>, Vec<Affine3A>, Vec<Affine3A>);
+	thread_local! {
+		static SCRATCH: std::cell::RefCell<BoneScratch> =
+			const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+	}
+	let Some(mesh_scale) = MeshScale::of(local).filter(|_| !source.bones.is_empty()) else {
+		return SkinLiveOutcome::BindPose;
+	};
+	SCRATCH.with(|cell| {
+		let (found, matrices, folded) = &mut *cell.borrow_mut();
+		fill_bone_matrices(&source.bones, skeleton, part_cframe, mesh_scale, found, matrices);
+		if let (Some(facs), Some(face)) = (&source.facs, &skeleton.face) {
+			face_matrices(matrices, facs, face, &source.bones, mesh_scale);
+		}
+		if matrices.iter().all(is_identity) && !source.unweighted {
+			return SkinLiveOutcome::BindPose;
+		}
+		let origin = part_cframe.inverse().translation;
+		let mut hash = 0xcbf29ce484222325u64;
+		hash_values(&mut hash, mesh_scale.scale.to_array().into_iter().chain(mesh_scale.centre.to_array()));
+		if source.unweighted {
+			hash_values(&mut hash, origin.to_array());
+		}
+		for matrix in matrices.iter() {
+			hash_values(&mut hash, matrix.to_cols_array());
+		}
+		if prev_pose == Some(hash) {
+			return SkinLiveOutcome::Unchanged;
+		}
+		let start = std::time::Instant::now();
+		out.copy_from_slice(&source.vertices);
+		let drawn = skin_slice_with_bounds(source, matrices, mesh_scale, origin, allow_par_verts, folded, out);
+		let skin_ns = start.elapsed().as_nanos() as u64;
+		SkinLiveOutcome::Updated { pose: hash, drawn, skin_ns }
+	})
 }
 
 /// Folds the face a FaceControls asks for into the bones' `matrices` ([`bone_matrices`]): the mesh's
@@ -304,6 +412,20 @@ impl Renderer {
 	/// skinned mesh, else `drawn` unchanged. `live`: the part's index in a live scene (`Scene::live`).
 	pub(super) fn skinned(&self, part: &Part, drawn: (Arc<GpuMesh>, Affine3A, bool), live: Option<usize>) -> (Arc<GpuMesh>, Affine3A, bool) {
 		self.skinned_checked(part, drawn, live).0
+	}
+
+	/// Loads (or returns cached) [`SkinSource`] for a remote URI (caller verified `!names_local_file`).
+	pub(super) fn skin_source_remote(&self, uri: &str) -> Result<Arc<SkinSource>> {
+		let key = super::content_key(uri);
+		self.skins.sources.get_or_load_checked(&key, self.assets.is_offline_view(), || self.skin_source(uri, None, &key))
+	}
+
+	pub(super) fn record_live_skin_stats(&self, skin_ns: u64, upload_ns: u64, bytes: u64) {
+		let totals = &self.skins.totals;
+		totals[0].fetch_add(1, Ordering::Relaxed);
+		totals[1].fetch_add(skin_ns, Ordering::Relaxed);
+		totals[2].fetch_add(upload_ns, Ordering::Relaxed);
+		totals[3].fetch_add(bytes, Ordering::Relaxed);
 	}
 
 	/// Like [`Renderer::skinned`], also returning `false` when a local skin source moved while
@@ -543,8 +665,14 @@ impl Renderer {
 			bits
 		};
 		let count = skinning.bones.len();
-		let bones: Vec<SkinBone> =
-			skinning.bones.iter().map(|bone| SkinBone { name: bone.name.clone(), bind: bind_cframe(bone), parent: bone.parent.map(usize::from).filter(|&parent| parent < count) }).collect();
+		let bones: Vec<SkinBone> = skinning
+			.bones
+			.iter()
+			.map(|bone| {
+				let bind = bind_cframe(bone);
+				SkinBone { name: bone.name.clone(), bind, bind_rot_inv: bind.matrix3.inverse(), parent: bone.parent.map(usize::from).filter(|&parent| parent < count) }
+			})
+			.collect();
 		let facs = mesh.facs.as_deref().and_then(|blob| facs::Facs::parse(blob, bones.iter().map(|bone| bone.name.as_str())));
 		let bytes = (std::mem::size_of_val(cpu.vertices.as_slice()) + skinning.joints.len() * 24 + used.len() * 4 + used_bits.len() * 8) as u64 + facs.as_ref().map_or(0, facs::Facs::bytes);
 		let unweighted = used.iter().any(|&index| skinning.weights.get(index as usize).is_some_and(|weights| weights.iter().sum::<f32>() <= 0.0));
@@ -585,10 +713,22 @@ fn apply_skin(vertex: &mut Vertex, linear: Mat3A, translation: Vec3A, centre: Ve
 #[allow(clippy::too_many_arguments)]
 fn skin_vertex(vertex: &mut Vertex, weights: [f32; 4], joints: [u16; 4], folded: &[Affine3A], centre: Vec3A, unweighted_pos: [f32; 3], uniform_scale: bool, scale2: Vec3A, inv_scale2: Vec3A) {
 	let w0 = weights[0];
+	let w1 = weights[1];
+	let w2 = weights[2];
+	let w3 = weights[3];
 	// Fast path for rigid single-bone vertices (very common on armor/claws/scales): skip scaling & summing.
-	if w0 == 1.0 && weights[1] == 0.0 && weights[2] == 0.0 && weights[3] == 0.0 {
+	if w0 == 1.0 && w1 == 0.0 && w2 == 0.0 && w3 == 0.0 {
 		let m = &folded[joints[0] as usize];
 		apply_skin(vertex, m.matrix3, m.translation, centre, uniform_scale, scale2, inv_scale2);
+		return;
+	}
+	// Fast path for 2-bone blend vertices (very common on swaying foliage and limbs).
+	if w2 == 0.0 && w3 == 0.0 && w0 > 0.0 && w1 > 0.0 {
+		let m0 = &folded[joints[0] as usize];
+		let m1 = &folded[joints[1] as usize];
+		let linear = m0.matrix3 * w0 + m1.matrix3 * w1;
+		let translation = m0.translation * w0 + m1.translation * w1;
+		apply_skin(vertex, linear, translation, centre, uniform_scale, scale2, inv_scale2);
 		return;
 	}
 	let mut linear = Mat3A::ZERO;
@@ -611,10 +751,16 @@ fn skin_vertex(vertex: &mut Vertex, weights: [f32; 4], joints: [u16; 4], folded:
 	apply_skin(vertex, linear, translation, centre, uniform_scale, scale2, inv_scale2);
 }
 
-/// Linear blend skinning in the part's space of the vertices LOD0 draws (the rest keep their bind
-/// pose), stored back in mesh space, computing the posed LOD0 bounds in the same pass (avoiding a
-/// second scan over the vertex buffer).
-fn skin_with_bounds(source: &SkinSource, matrices: &[Affine3A], mesh_scale: MeshScale, origin: Vec3A) -> (Vec<Vertex>, Option<(Vec3, Vec3)>) {
+/// Linear blend skinning in place on `vertices`, returning the posed LOD0 bounds.
+fn skin_slice_with_bounds(
+	source: &SkinSource,
+	matrices: &[Affine3A],
+	mesh_scale: MeshScale,
+	origin: Vec3A,
+	allow_par: bool,
+	folded: &mut Vec<Affine3A>,
+	vertices: &mut [Vertex],
+) -> Option<(Vec3, Vec3)> {
 	let MeshScale { scale, centre } = mesh_scale;
 	let inv_scale = Vec3A::ONE / scale;
 	let scaled_centre = scale * centre;
@@ -622,10 +768,11 @@ fn skin_with_bounds(source: &SkinSource, matrices: &[Affine3A], mesh_scale: Mesh
 	let scale2 = scale * scale;
 	let inv_scale2 = inv_scale * inv_scale;
 	let unweighted_pos = (origin * inv_scale + centre).to_array();
-	let folded: Vec<Affine3A> = matrices.iter().map(|m| fold_bone(m, scale, inv_scale, scaled_centre)).collect();
-	let mut vertices = source.vertices.clone();
-	let (low, high) = if source.used.len() >= 4096 {
-		let all_used = source.used_bits.is_empty();
+	folded.clear();
+	folded.extend(matrices.iter().map(|m| fold_bone(m, scale, inv_scale, scaled_centre)));
+	let folded_slice = folded.as_slice();
+	let all_used = source.used_bits.is_empty();
+	let (low, high) = if allow_par && source.used.len() >= 4096 {
 		vertices
 			.par_chunks_mut(1024)
 			.enumerate()
@@ -635,7 +782,7 @@ fn skin_with_bounds(source: &SkinSource, matrices: &[Affine3A], mesh_scale: Mesh
 				for (offset, vertex) in slice.iter_mut().enumerate() {
 					let index = base + offset;
 					if all_used || ((source.used_bits[index >> 6] >> (index & 63)) & 1) != 0 {
-						skin_vertex(vertex, source.weights[index], source.joints[index], &folded, centre, unweighted_pos, uniform_scale, scale2, inv_scale2);
+						skin_vertex(vertex, source.weights[index], source.joints[index], folded_slice, centre, unweighted_pos, uniform_scale, scale2, inv_scale2);
 						let pos = Vec3::from(vertex.position);
 						low = low.min(pos);
 						high = high.max(pos);
@@ -644,19 +791,38 @@ fn skin_with_bounds(source: &SkinSource, matrices: &[Affine3A], mesh_scale: Mesh
 				(low, high)
 			})
 			.reduce(|| (Vec3::INFINITY, Vec3::NEG_INFINITY), |(a_l, a_h), (b_l, b_h)| (a_l.min(b_l), a_h.max(b_h)))
+	} else if all_used {
+		let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+		for ((vertex, &weights), &joints) in vertices.iter_mut().zip(&source.weights).zip(&source.joints) {
+			skin_vertex(vertex, weights, joints, folded_slice, centre, unweighted_pos, uniform_scale, scale2, inv_scale2);
+			let pos = Vec3::from(vertex.position);
+			low = low.min(pos);
+			high = high.max(pos);
+		}
+		(low, high)
 	} else {
 		let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
 		for &index in &source.used {
 			let index = index as usize;
 			let vertex = &mut vertices[index];
-			skin_vertex(vertex, source.weights[index], source.joints[index], &folded, centre, unweighted_pos, uniform_scale, scale2, inv_scale2);
+			skin_vertex(vertex, source.weights[index], source.joints[index], folded_slice, centre, unweighted_pos, uniform_scale, scale2, inv_scale2);
 			let pos = Vec3::from(vertex.position);
 			low = low.min(pos);
 			high = high.max(pos);
 		}
 		(low, high)
 	};
-	(vertices, (low.x <= high.x).then_some((low, high)))
+	(low.x <= high.x).then_some((low, high))
+}
+
+/// Linear blend skinning in the part's space of the vertices LOD0 draws (the rest keep their bind
+/// pose), stored back in mesh space, computing the posed LOD0 bounds in the same pass (avoiding a
+/// second scan over the vertex buffer).
+fn skin_with_bounds(source: &SkinSource, matrices: &[Affine3A], mesh_scale: MeshScale, origin: Vec3A) -> (Vec<Vertex>, Option<(Vec3, Vec3)>) {
+	let mut vertices = source.vertices.clone();
+	let mut folded = Vec::with_capacity(matrices.len());
+	let drawn = skin_slice_with_bounds(source, matrices, mesh_scale, origin, true, &mut folded, &mut vertices);
+	(vertices, drawn)
 }
 
 #[cfg(test)]
@@ -666,8 +832,6 @@ fn skin(source: &SkinSource, matrices: &[Affine3A], mesh_scale: MeshScale, origi
 
 #[cfg(test)]
 mod tests {
-	use std::collections::HashMap;
-
 	use glam::{Affine3A, Quat, Vec3, Vec3A};
 
 	use super::{MeshScale, SkinBone, SkinSource, Vertex, bone_matrices, face_matrices, facs, is_identity, skin};
@@ -687,8 +851,8 @@ mod tests {
 			joints,
 			weights,
 			bones: vec![
-				SkinBone { name: "Root".into(), bind: Affine3A::IDENTITY, parent: None },
-				SkinBone { name: "Tip".into(), bind: Affine3A::from_translation(Vec3::Y), parent: Some(0) },
+				SkinBone { name: "Root".into(), bind: Affine3A::IDENTITY, bind_rot_inv: glam::Mat3A::IDENTITY, parent: None },
+				SkinBone { name: "Tip".into(), bind: Affine3A::from_translation(Vec3::Y), bind_rot_inv: glam::Mat3A::IDENTITY, parent: Some(0) },
 			],
 			used,
 			used_bits: Vec::new(),
@@ -700,7 +864,7 @@ mod tests {
 	}
 
 	fn skeleton(bones: &[(&str, Affine3A)]) -> Skeleton {
-		Skeleton { bones: bones.iter().map(|(name, world)| (name.to_string(), *world)).collect::<HashMap<_, _>>(), face: None }
+		Skeleton { bones: bones.iter().map(|(name, world)| (std::sync::Arc::from(*name), *world)).collect(), face: None }
 	}
 
 	fn close(a: [f32; 3], b: [f32; 3]) -> bool {
@@ -931,5 +1095,46 @@ mod tests {
 		);
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	#[test]
+	fn skin_live_pose_into_matches_skin_with_bounds_and_skips_unchanged() {
+		let part = Affine3A::from_rotation_translation(Quat::from_rotation_y(0.45), Vec3::new(3.0, -2.0, 5.0));
+		let local = Affine3A::from_scale_rotation_translation(Vec3::new(2.0, 1.5, 0.75), Quat::IDENTITY, Vec3::new(0.2, -0.3, 0.1));
+		let mesh_scale = MeshScale::of(&local).expect("diagonal local");
+		let source = chain(
+			vec![
+				vertex([0.0, 0.5, 0.0], [1.0, 0.0, 0.0]),
+				vertex([0.5, 2.0, 0.25], [0.0, 1.0, 0.0]),
+				vertex([0.25, 1.0, -0.5], [0.0, 0.0, 1.0]),
+				vertex([1.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+			],
+			vec![[0, 0, 0, 0], [1, 0, 0, 0], [0, 1, 0, 0], [0; 4]],
+			vec![[1.0, 0.0, 0.0, 0.0], [0.25, 0.75, 0.0, 0.0], [0.6, 0.4, 0.0, 0.0], [0.0; 4]],
+		);
+		let tip = part * Affine3A::from_translation(Vec3::Y) * Affine3A::from_rotation_z(0.6);
+		let skel = skeleton(&[("Root", part), ("Tip", tip)]);
+		let matrices = bone_matrices(&source.bones, &skel, &part, mesh_scale);
+		let origin = part.inverse().translation;
+		let (expected_verts, expected_drawn) = super::skin_with_bounds(&source, &matrices, mesh_scale, origin);
+
+		let mut out = vec![bytemuck::Zeroable::zeroed(); source.vertices.len()];
+		let first = super::skin_live_pose_into(&source, &skel, &part, &local, None, false, &mut out);
+		let pose = match first {
+			super::SkinLiveOutcome::Updated { pose, drawn, .. } => {
+				assert_eq!(drawn, expected_drawn);
+				assert_eq!(bytemuck::cast_slice::<_, u8>(&out), bytemuck::cast_slice::<_, u8>(&expected_verts));
+				pose
+			}
+			_ => panic!("expected Updated"),
+		};
+		// Same pose hash -> must return Unchanged without touching `out`.
+		let second = super::skin_live_pose_into(&source, &skel, &part, &local, Some(pose), false, &mut out);
+		assert!(matches!(second, super::SkinLiveOutcome::Unchanged));
+
+		// Empty skeleton (bind pose) -> must return BindPose.
+		let empty_skel = skeleton(&[]);
+		let third = super::skin_live_pose_into(&source, &empty_skel, &part, &local, Some(pose), false, &mut out);
+		assert!(matches!(third, super::SkinLiveOutcome::BindPose));
 	}
 }

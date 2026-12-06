@@ -846,6 +846,19 @@ fn can_fast_patch_tiling(part: &Part, prev: &prepared::PreparedPart) -> bool {
 	decal_insts.next().is_none()
 }
 
+/// Per-part cached bind mesh, skin source, and persistent GPU vertex buffer for remote live
+/// skinned parts (`SkinnedPose`), avoiding per-frame cache locks, string allocations, and
+/// `wgpu::Buffer` reallocations.
+pub(super) struct CachedSkin {
+	uri: String,
+	bind: Arc<super::GpuMesh>,
+	local: Affine3A,
+	source: Arc<super::skinning::SkinSource>,
+	vertex_buffer: wgpu::Buffer,
+	pose: Option<u64>,
+	mesh: Option<Arc<super::GpuMesh>>,
+}
+
 /// Persistent GPU scene state kept across live frames on [`ClipKept`].
 pub(super) struct LiveGpuCache {
 	pub gpu_scene: GpuScene,
@@ -861,8 +874,13 @@ pub(super) struct LiveGpuCache {
 	pub live_retry: Option<(Instant, u64)>,
 	pub prev_flags: Vec<u8>,
 	pub has_flags: bool,
+	pub prev_kept_glass: Vec<usize>,
+	pub prev_highlight_parts: Vec<usize>,
 	pub reusable: Vec<bool>,
 	pub had_failures: Vec<bool>,
+	pub skinned_cache: Vec<Option<CachedSkin>>,
+	pub skin_deferred: Vec<bool>,
+	pub any_skin_deferred: bool,
 	pub geometry: Arc<prepared::PreparedGeometry>,
 	pub instances: Vec<InstanceData>,
 	pub drawn: Vec<Option<(Vec3, Vec3)>>,
@@ -952,6 +970,8 @@ impl LiveGpuCache {
 		let bounds_cache = BoundsCache::from_scene(scene, &drawn);
 		let last_surface_maps = geometry.surface_maps.is_some();
 		let geometry = Arc::new(geometry);
+		let prev_highlight_parts: Vec<usize> = scene.highlights.iter().flat_map(|h| h.parts.iter().copied()).collect();
+		let skinned_cache: Vec<Option<CachedSkin>> = (0..scene.parts.len()).map(|_| None).collect();
 		let cache = Self {
 			gpu_scene,
 			no_lights,
@@ -966,8 +986,13 @@ impl LiveGpuCache {
 			live_retry,
 			prev_flags: flags,
 			has_flags,
+			prev_kept_glass: scene.kept_glass.clone(),
+			prev_highlight_parts,
 			reusable,
 			had_failures,
+			skinned_cache,
+			skin_deferred: vec![false; scene.parts.len()],
+			any_skin_deferred: false,
 			geometry: geometry.clone(),
 			instances,
 			drawn,
@@ -1255,9 +1280,25 @@ impl Renderer {
 			offline_view
 		};
 
-		// Fast flag check: zero allocations when there are no Highlights and no kept_glass (common case).
+		let same_len = cache.prev_parts.len() == scene.parts.len();
+
+		// Fast flag check: skip allocating and scanning per-part flag masks when highlights and
+		// kept_glass indices are identical to the previous frame.
 		let has_flags_now = !scene.highlights.is_empty() || !scene.kept_glass.is_empty();
-		let new_flags: Option<Vec<u8>> = if has_flags_now {
+		let highlight_parts_match = |highlights: &[Highlight], prev: &[usize]| -> bool {
+			let mut cursor = 0usize;
+			for h in highlights {
+				if prev.len().saturating_sub(cursor) < h.parts.len() || &prev[cursor..cursor + h.parts.len()] != h.parts.as_slice() {
+					return false;
+				}
+				cursor += h.parts.len();
+			}
+			cursor == prev.len()
+		};
+		let flags_unchanged = same_len
+			&& cache.prev_kept_glass == scene.kept_glass
+			&& highlight_parts_match(&scene.highlights, &cache.prev_highlight_parts);
+		let new_flags: Option<Vec<u8>> = if !flags_unchanged && has_flags_now {
 			let mut flags = vec![0u8; scene.parts.len()];
 			for highlight in &scene.highlights {
 				for &pos in &highlight.parts {
@@ -1275,8 +1316,14 @@ impl Renderer {
 		} else {
 			None
 		};
-		let flag_at = |pos: usize| new_flags.as_ref().map_or(0u8, |f| f[pos]);
-		let check_flags = has_flags_now || cache.has_flags;
+		let check_flags = !flags_unchanged && (has_flags_now || cache.has_flags);
+		let flag_at = |prev_flags: &[u8], pos: usize| {
+			if flags_unchanged {
+				prev_flags[pos]
+			} else {
+				new_flags.as_ref().map_or(0u8, |f| f[pos])
+			}
+		};
 
 		let surface_maps_present = cache.geometry.surface_maps.is_some();
 		if cache.last_neon_share.to_bits() != neon_share.to_bits()
@@ -1288,7 +1335,6 @@ impl Renderer {
 			return Ok(None);
 		}
 
-		let same_len = cache.prev_parts.len() == scene.parts.len();
 		let mut dirty_parts: Vec<(usize, PartDiff)> = Vec::new();
 		let mut bounds_dirty: Vec<usize> = Vec::new();
 		let mut fast_patches: Vec<(usize, bool, bool, bool)> = Vec::new();
@@ -1298,6 +1344,56 @@ impl Renderer {
 		let mut filler_touched = false;
 		let mut local_filler_touched = false;
 		let mut layout_changed = !same_len;
+
+		let mut deferred_skinned_count = 0usize;
+		let explicit_frustums_cell: std::cell::OnceCell<Option<Vec<Frustum>>> = std::cell::OnceCell::new();
+		let explicit_frustums = || -> Option<&[Frustum]> {
+			explicit_frustums_cell
+				.get_or_init(|| {
+					if !views.is_empty()
+						&& views.iter().all(|v| matches!(v.camera, super::camera::CameraSpec::LookAt { .. } | super::camera::CameraSpec::CFrame { .. }))
+					{
+						Some(
+							views
+								.iter()
+								.map(|view| {
+									let camera = view.camera.place(None, view.width.max(1), view.height.max(1));
+									let aspect = view.width.max(1) as f32 / view.height.max(1) as f32;
+									Frustum::new(camera.view_projection(aspect))
+								})
+								.collect(),
+						)
+					} else {
+						None
+					}
+				})
+				.as_deref()
+		};
+		let skinned_outside_frustums = |part: &Part, draw_bound: (Vec3, f32), frustums: &[Frustum], scene_bounds: Option<(Vec3, Vec3)>| -> bool {
+			if (part.cast_shadow && crate::scene::casts_shadow(part.transparency)) || !part.cframe.is_finite() {
+				return false;
+			}
+			let pad = draw_bound.1 * 2.5 + 4.0;
+			let mut min_b = draw_bound.0 - Vec3::splat(pad);
+			let mut max_b = draw_bound.0 + Vec3::splat(pad);
+			if let Some(skel) = &part.skeleton {
+				let bone_pad = Vec3::splat(draw_bound.1 * 2.0 + 4.0);
+				for world in skel.bones.values() {
+					let p = Vec3::from(world.translation);
+					min_b = min_b.min(p - bone_pad);
+					max_b = max_b.max(p + bone_pad);
+				}
+			}
+			if !min_b.is_finite() || !max_b.is_finite() {
+				return false;
+			}
+			if let Some(outer) = scene_bounds
+				&& !box_strictly_inside((min_b, max_b), outer)
+			{
+				return false;
+			}
+			!frustums.iter().any(|f| f.intersects(Bounds::new((min_b, max_b), Affine3A::IDENTITY)))
+		};
 
 		if same_len {
 			// Find dirty part indices in one tight Arc::ptr_eq pass (falling back to single-pass
@@ -1314,7 +1410,7 @@ impl Renderer {
 					}
 					d
 				};
-				let flag_changed = check_flags && flag_at(pos) != cache.prev_flags[pos];
+				let flag_changed = check_flags && flag_at(&cache.prev_flags, pos) != cache.prev_flags[pos];
 				let must_retry = !cache.reusable[pos] || (!failures_hold && cache.had_failures[pos]);
 				if diff != PartDiff::Same || flag_changed || must_retry {
 					dirty_parts.push((pos, diff));
@@ -1332,6 +1428,7 @@ impl Renderer {
 			stats.any_missing |= cache.any_missing;
 			let sun = (scene.environment.global_shadows && light_grid_enabled()).then(|| grid_sun_for(scene, views, cache.geometry.bounds)).flatten();
 			if dirty_parts.is_empty()
+				&& !cache.any_skin_deferred
 				&& cache.last_global_shadows == scene.environment.global_shadows
 				&& cache.last_grid_sun == sun
 				&& (defer_maps || cache.maps_ready)
@@ -1366,7 +1463,7 @@ impl Renderer {
 				}
 				let can_reuse = cache.reusable[pos]
 					&& (failures_hold || !cache.had_failures[pos])
-					&& (!check_flags || flag_at(pos) == cache.prev_flags[pos]);
+					&& (!check_flags || flag_at(&cache.prev_flags, pos) == cache.prev_flags[pos]);
 				let prev_part = &cache.geometry.parts[pos];
 				match diff {
 					PartDiff::Fast { cframe, tiling: false, transparency: false }
@@ -1388,7 +1485,7 @@ impl Renderer {
 					PartDiff::Fast { cframe, tiling: false, transparency: true }
 						if can_reuse
 							&& prev_part.transform_only_ok
-							&& can_fast_patch_transparency(old_part, new_part, prev_part, viewport, flag_at(pos)) =>
+							&& can_fast_patch_transparency(old_part, new_part, prev_part, viewport, flag_at(&cache.prev_flags, pos)) =>
 					{
 						fast_patches.push((pos, cframe, false, true));
 						if cframe {
@@ -1403,14 +1500,50 @@ impl Renderer {
 							&& prev_part.missing.is_empty()
 							&& prev_part.material_missing.is_empty() =>
 					{
-						skinned_patches.push((pos, cframe));
-						bounds_dirty.push(pos);
+						if !cframe
+							&& flag_at(&cache.prev_flags, pos) == 0
+							&& let Some(frustums) = explicit_frustums()
+							&& skinned_outside_frustums(new_part, prev_part.draws[0].bound, frustums, cache.bounds_cache.bounds)
+						{
+							cache.skin_deferred[pos] = true;
+							cache.any_skin_deferred = true;
+							cache.prev_parts[pos] = new_part.clone();
+							deferred_skinned_count += 1;
+						} else {
+							cache.skin_deferred[pos] = false;
+							skinned_patches.push((pos, cframe));
+							bounds_dirty.push(pos);
+						}
 					}
 					_ => {
+						cache.skin_deferred[pos] = false;
 						full_reprepare.push(pos);
 						bounds_dirty.push(pos);
 					}
 				}
+			}
+
+			// Wake any previously deferred off-frustum skinned parts that entered a view frustum or became shadow casters.
+			if cache.any_skin_deferred {
+				let mut still_deferred = false;
+				for pos in 0..cache.skin_deferred.len() {
+					if !cache.skin_deferred[pos] {
+						continue;
+					}
+					let part = &scene.parts[pos];
+					let prev_part = &cache.geometry.parts[pos];
+					let keep_deferred = flag_at(&cache.prev_flags, pos) == 0
+						&& explicit_frustums()
+							.is_some_and(|frustums| skinned_outside_frustums(part, prev_part.draws[0].bound, frustums, cache.bounds_cache.bounds));
+					if keep_deferred {
+						still_deferred = true;
+					} else {
+						cache.skin_deferred[pos] = false;
+						skinned_patches.push((pos, false));
+						bounds_dirty.push(pos);
+					}
+				}
+				cache.any_skin_deferred = still_deferred;
 			}
 		}
 		let looked_up = Instant::now();
@@ -1466,13 +1599,16 @@ impl Renderer {
 			let mut new_reusable = vec![false; scene.parts.len()];
 			let mut new_had_failures = vec![false; scene.parts.len()];
 			let mut new_flags_vec = vec![0u8; scene.parts.len()];
+			let mut new_skinned_cache: Vec<Option<CachedSkin>> = (0..scene.parts.len()).map(|_| None).collect();
+			let mut new_skin_deferred = vec![false; scene.parts.len()];
 			for new_pos in 0..scene.parts.len() {
 				let new_part = &scene.parts[new_pos];
-				let flag = flag_at(new_pos);
+				let flag = flag_at(&cache.prev_flags, new_pos);
 				new_flags_vec[new_pos] = flag;
 				if let Some(&old_i) = old_by_ptr.get(&(Arc::as_ptr(new_part) as usize))
 					&& cache.reusable[old_i]
-					&& (!scene.live || new_part.skeleton.is_none() || old_i == new_pos)
+					&& !cache.skin_deferred[old_i]
+					&& (!scene.live || new_part.skeleton.is_none() || old_i == new_pos || cache.skinned_cache[old_i].is_some())
 					&& (failures_hold || !cache.had_failures[old_i])
 					&& (!check_flags || flag == cache.prev_flags[old_i])
 				{
@@ -1480,6 +1616,8 @@ impl Renderer {
 					new_prepared[new_pos] = Some(parts[old_i].clone());
 					new_reusable[new_pos] = true;
 					new_had_failures[new_pos] = cache.had_failures[old_i];
+					new_skinned_cache[new_pos] = cache.skinned_cache[old_i].take();
+					new_skin_deferred[new_pos] = false;
 				} else {
 					full_reprepare.push(new_pos);
 					if surface_groups(new_part) != 0 {
@@ -1511,6 +1649,9 @@ impl Renderer {
 			cache.prev_flags = new_flags_vec;
 			cache.reusable = new_reusable;
 			cache.had_failures = new_had_failures;
+			cache.skinned_cache = new_skinned_cache;
+			cache.skin_deferred = new_skin_deferred;
+			cache.any_skin_deferred = false;
 			resized_parts = Some(new_prepared);
 		}
 
@@ -1533,31 +1674,83 @@ impl Renderer {
 			cache.prev_parts[pos] = scene.parts[pos].clone();
 		}
 
-		// 1b. Apply skinned-pose-only patches (e.g. swaying skinned grass/characters) without re-running
-		// material resolution, texture loading, or full prepare_part. Runs skinning in parallel when >= 4.
+		// 1b. Apply skinned-pose-only patches (e.g. animated foliage/characters) without re-running
+		// material resolution, texture loading, or full prepare_part. Remote live parts use per-part
+		// `CachedSkin` with thread-local scratch buffers and parallel `queue.write_buffer` on pre-created
+		// vertex buffers (zero cache locks, zero heap allocs, zero cross-core scratch bouncing).
+		let mut cached_skinned_count = 0usize;
+		let mut fallback_skinned_count = 0usize;
 		if !skinned_patches.is_empty() {
-			let skin_one = |&(pos, cframe_changed): &(usize, bool)| {
-				let res = self
-					.part_mesh(&scene.parts[pos])
-					.map(|drawn| self.skinned_checked(&scene.parts[pos], drawn, scene.live.then_some(pos)));
-				(pos, cframe_changed, res)
-			};
-			let skinned_results: Vec<_> = if skinned_patches.len() >= 4 {
-				use rayon::prelude::*;
-				skinned_patches.par_iter().map(skin_one).collect()
-			} else {
-				skinned_patches.iter().map(skin_one).collect()
-			};
-			for (pos, cframe_changed, res) in skinned_results {
-				let Ok(((new_mesh, local, _), stable)) = res else {
-					full_reprepare.push(pos);
-					continue;
-				};
-				if local != parts[pos].local || new_mesh.bounds != parts[pos].mesh_bounds {
-					full_reprepare.push(pos);
-					continue;
+			let mut cached_jobs: Vec<(usize, bool)> = Vec::new();
+			let mut fallback_jobs: Vec<(usize, bool)> = Vec::new();
+
+			if scene.live {
+				for &(pos, cframe_changed) in &skinned_patches {
+					let part = &scene.parts[pos];
+					let crate::scene::Geometry::MeshPart { mesh: uri, .. } = &part.geometry else {
+						fallback_jobs.push((pos, cframe_changed));
+						continue;
+					};
+					if !is_remote_uri_fast(uri) || part.skeleton.is_none() {
+						fallback_jobs.push((pos, cframe_changed));
+						continue;
+					}
+					let ready = cache.skinned_cache[pos]
+						.as_ref()
+						.is_some_and(|c| c.uri == *uri && c.local == parts[pos].local && c.bind.bounds == parts[pos].mesh_bounds);
+					if !ready {
+						let loaded = self.part_mesh(part).and_then(|(bind, local, _)| {
+							let source = self.skin_source_remote(uri)?;
+							Ok((bind, local, source))
+						});
+						match loaded {
+							Ok((bind, local, source))
+								if source.vertex_count() > 0
+									&& local == parts[pos].local
+									&& bind.bounds == parts[pos].mesh_bounds
+									&& matches!(bind.proof, resources::StampProof::Remote)
+									&& matches!(source.proof, resources::StampProof::Remote) =>
+							{
+								let buf_size = (source.vertex_count() * std::mem::size_of::<super::geometry::Vertex>()) as u64;
+								let vertex_buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+									label: Some("live skinned mesh"),
+									size: buf_size,
+									usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+									mapped_at_creation: false,
+								});
+								cache.skinned_cache[pos] = Some(CachedSkin { uri: uri.clone(), bind, local, source, vertex_buffer, pose: None, mesh: None });
+							}
+							_ => {
+								cache.skinned_cache[pos] = None;
+								fallback_jobs.push((pos, cframe_changed));
+								continue;
+							}
+						}
+					}
+					cached_jobs.push((pos, cframe_changed));
 				}
-				let (first_inst, first_draw) = cache.offsets[pos];
+			} else {
+				fallback_jobs.extend_from_slice(&skinned_patches);
+			}
+			cached_skinned_count = cached_jobs.len();
+			fallback_skinned_count = fallback_jobs.len();
+
+			// Helper to commit a posed mesh back onto `parts[pos]`, `draws[fd]`, and `cache.gpu_scene`.
+			let commit_skinned = |pos: usize,
+			                      cframe_changed: bool,
+			                      new_mesh: Arc<super::GpuMesh>,
+			                      local: Affine3A,
+			                      stable: bool,
+			                      parts: &mut [Arc<prepared::PreparedPart>],
+			                      draws: &mut [DrawItem],
+			                      cache_offsets: &[(u32, u32)],
+			                      cache_instances: &mut [InstanceData],
+			                      cache_drawn: &mut [Option<(Vec3, Vec3)>],
+			                      cache_gpu_scene: &mut GpuScene,
+			                      cache_reusable: &mut [bool],
+			                      cache_prev_parts: &mut [Arc<Part>],
+			                      dirty_inst_indices: &mut Vec<usize>| {
+				let (first_inst, first_draw) = cache_offsets[pos];
 				let (fi, fd) = (first_inst as usize, first_draw as usize);
 				let part = &scene.parts[pos];
 				let world = part.cframe * local;
@@ -1571,7 +1764,7 @@ impl Renderer {
 				let prep = Arc::make_mut(&mut parts[pos]);
 				prep.id = prepared::PreparedPart::next_id();
 				prep.drawn = Some(drawn_box);
-				cache.drawn[pos] = Some(drawn_box);
+				cache_drawn[pos] = Some(drawn_box);
 				if cframe_changed {
 					let projection_box = part.cframe * prep.box_local;
 					let model = Mat4::from(world).to_cols_array_2d();
@@ -1583,10 +1776,10 @@ impl Renderer {
 					prep.instances[0].model = model;
 					prep.instances[0].normal_matrix = normal_matrix;
 					prep.instances[0].part_inverse = part_inverse;
-					cache.instances[fi].model = model;
-					cache.instances[fi].normal_matrix = normal_matrix;
-					cache.instances[fi].part_inverse = part_inverse;
-					cache.gpu_scene.dirty_instances.mark(fi);
+					cache_instances[fi].model = model;
+					cache_instances[fi].normal_matrix = normal_matrix;
+					cache_instances[fi].part_inverse = part_inverse;
+					cache_gpu_scene.dirty_instances.mark(fi);
 					dirty_inst_indices.push(fi);
 					prep.draws[0].bound = bound;
 					draws[fd].bound = bound;
@@ -1597,10 +1790,135 @@ impl Renderer {
 				draws[fd].mesh = new_mesh;
 				draws[fd].center = sort_center;
 				draws[fd].drawn_bounds = drawn_bounds;
-				let (slot, sbounds) = slot_from_draw(&draws[fd], &cache.instances[fi], true);
-				cache.gpu_scene.write_slot(fd, slot, sbounds);
-				cache.reusable[pos] = stable;
-				cache.prev_parts[pos] = scene.parts[pos].clone();
+				let (slot, sbounds) = slot_from_draw(&draws[fd], &cache_instances[fi], true);
+				cache_gpu_scene.write_slot(fd, slot, sbounds);
+				cache_reusable[pos] = stable;
+				cache_prev_parts[pos] = scene.parts[pos].clone();
+			};
+
+			if !cached_jobs.is_empty() {
+				let allow_par_verts = cached_jobs.len() < 4;
+				let skinned_ref = cache.skinned_cache.as_slice();
+				let run_job = |&(pos, cframe_changed): &(usize, bool)| {
+					let cached = skinned_ref[pos].as_ref().expect("populated above");
+					let part = &scene.parts[pos];
+					let skel = part.skeleton.as_ref().expect("checked above");
+					let mut up_ns = 0u64;
+					let mut bytes_len = 0u64;
+					let out = super::skinning::skin_live_pose_tls(&cached.source, skel, &part.cframe, &cached.local, cached.pose, allow_par_verts, |verts| {
+						let bytes: &[u8] = bytemuck::cast_slice(verts);
+						bytes_len = bytes.len() as u64;
+						let t_up = Instant::now();
+						self.gpu.queue.write_buffer(&cached.vertex_buffer, 0, bytes);
+						up_ns = t_up.elapsed().as_nanos() as u64;
+					});
+					if let super::skinning::SkinLiveOutcome::Updated { skin_ns, .. } = out {
+						self.record_live_skin_stats(skin_ns, up_ns, bytes_len);
+					}
+					(pos, cframe_changed, out, bytes_len)
+				};
+				let outcomes: Vec<(usize, bool, super::skinning::SkinLiveOutcome, u64)> = if cached_jobs.len() >= 4 {
+					use rayon::prelude::*;
+					cached_jobs.par_iter().map(run_job).collect()
+				} else {
+					cached_jobs.iter().map(run_job).collect()
+				};
+				for (pos, cframe_changed, outcome, bytes_len) in outcomes {
+					let cached = cache.skinned_cache[pos].as_mut().expect("populated above");
+					let local = cached.local;
+					let new_mesh = match outcome {
+						super::skinning::SkinLiveOutcome::BindPose => {
+							cached.pose = None;
+							cached.bind.clone()
+						}
+						super::skinning::SkinLiveOutcome::Unchanged => match &cached.mesh {
+							Some(existing) => existing.clone(),
+							None => {
+								cached.pose = None;
+								fallback_jobs.push((pos, cframe_changed));
+								continue;
+							}
+						},
+						super::skinning::SkinLiveOutcome::Updated { pose, drawn, .. } => {
+							let bind = &cached.bind;
+							let mesh = Arc::new(super::GpuMesh {
+								vertex_buffer: cached.vertex_buffer.clone(),
+								index_buffer: bind.index_buffer.clone(),
+								lods: bind.lods.clone(),
+								high_quality: bind.high_quality,
+								bounds: bind.bounds,
+								drawn: drawn.unwrap_or(bind.drawn),
+								bind: Some(bind.vertex_buffer.clone()),
+								decal_faces: None,
+								vertex_alpha: bind.vertex_alpha,
+								own_tangents: bind.own_tangents,
+								bytes: bytes_len,
+								proof: resources::StampProof::Remote,
+								_pooled: None,
+							});
+							cached.pose = Some(pose);
+							cached.mesh = Some(mesh.clone());
+							mesh
+						}
+					};
+					commit_skinned(
+						pos,
+						cframe_changed,
+						new_mesh,
+						local,
+						true,
+						&mut parts,
+						&mut draws,
+						&cache.offsets,
+						&mut cache.instances,
+						&mut cache.drawn,
+						&mut cache.gpu_scene,
+						&mut cache.reusable,
+						&mut cache.prev_parts,
+						&mut dirty_inst_indices,
+					);
+				}
+			}
+
+			if !fallback_jobs.is_empty() {
+				let skin_one = |&(pos, cframe_changed): &(usize, bool)| {
+					let res = self
+						.part_mesh(&scene.parts[pos])
+						.map(|drawn| self.skinned_checked(&scene.parts[pos], drawn, scene.live.then_some(pos)));
+					(pos, cframe_changed, res)
+				};
+				let skinned_results: Vec<_> = if fallback_jobs.len() >= 4 {
+					use rayon::prelude::*;
+					fallback_jobs.par_iter().map(skin_one).collect()
+				} else {
+					fallback_jobs.iter().map(skin_one).collect()
+				};
+				for (pos, cframe_changed, res) in skinned_results {
+					let Ok(((new_mesh, local, _), stable)) = res else {
+						full_reprepare.push(pos);
+						continue;
+					};
+					if local != parts[pos].local || new_mesh.bounds != parts[pos].mesh_bounds {
+						full_reprepare.push(pos);
+						continue;
+					}
+					commit_skinned(
+						pos,
+						cframe_changed,
+						new_mesh,
+						local,
+						stable,
+						&mut parts,
+						&mut draws,
+						&cache.offsets,
+						&mut cache.instances,
+						&mut cache.drawn,
+						&mut cache.gpu_scene,
+						&mut cache.reusable,
+						&mut cache.prev_parts,
+						&mut dirty_inst_indices,
+					);
+				}
 			}
 		}
 
@@ -1724,7 +2042,7 @@ impl Renderer {
 			let offline_fallback = offline_errors_before.is_some_and(|before| self.offline_errors() > before);
 			let mut any_new_failure = false;
 			for ((pos, mesh, material, mat_missing, plain), comp) in inputs.into_iter().zip(complete) {
-				let flag = flag_at(pos);
+				let flag = flag_at(&cache.prev_flags, pos);
 				let (part_prep, stable) = self.prepare_part(plain.as_ref().unwrap_or(&scene.parts[pos]), mesh, material, mat_missing, flag, &context);
 				if !part_prep.material_missing.is_empty() || !part_prep.missing.is_empty() {
 					stats.any_missing = true;
@@ -1776,6 +2094,7 @@ impl Renderer {
 				} else {
 					parts[pos] = new_part;
 					cache.prev_parts[pos] = scene.parts[pos].clone();
+					cache.skinned_cache[pos] = None;
 					if check_flags {
 						cache.prev_flags[pos] = flag;
 					}
@@ -1796,6 +2115,14 @@ impl Renderer {
 		if let Some(resized) = resized_parts {
 			parts = resized.into_iter().map(|part| part.expect("every part slot filled")).collect();
 			cache.any_missing = cache.had_failures.iter().any(|&f| f);
+		}
+		if !flags_unchanged {
+			cache.prev_kept_glass.clear();
+			cache.prev_kept_glass.extend_from_slice(&scene.kept_glass);
+			cache.prev_highlight_parts.clear();
+			for h in &scene.highlights {
+				cache.prev_highlight_parts.extend_from_slice(&h.parts);
+			}
 		}
 		cache.has_flags = has_flags_now;
 		let parts_at = Instant::now();
@@ -1933,7 +2260,7 @@ impl Renderer {
 		if profile {
 			let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
 			eprintln!(
-				"profile: geometry split lookup {:.2}, loads and parts {:.2}, bounds {:.2}, maps {:.2}, buffers {:.2}, grid {:.2}, rest {:.2} (gpu_scene {} fast, {} full, len_chg={})",
+				"profile: geometry split lookup {:.2}, loads and parts {:.2}, bounds {:.2}, maps {:.2}, buffers {:.2}, grid {:.2}, rest {:.2} (gpu_scene {} fast, {} skin_c/{} skin_def/{} skin_fb, {} full, len_chg={})",
 				ms(started, looked_up),
 				ms(looked_up, parts_at),
 				ms(parts_at, bounds_at),
@@ -1942,6 +2269,9 @@ impl Renderer {
 				stats.light_grid_ms,
 				(Instant::now() - buffers_at).as_secs_f64() * 1000.0 - stats.light_grid_ms,
 				fast_patches.len(),
+				cached_skinned_count,
+				deferred_skinned_count,
+				fallback_skinned_count,
 				full_reprepare.len(),
 				!same_len,
 			);

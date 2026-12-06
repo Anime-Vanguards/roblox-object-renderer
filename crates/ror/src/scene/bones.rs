@@ -31,7 +31,7 @@ use super::props;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Skeleton {
 	/// World CFrame of each Bone by name.
-	pub bones: HashMap<String, Affine3A>,
+	pub bones: HashMap<Arc<str>, Affine3A, foldhash::fast::RandomState>,
 	/// The part's FaceControls values in [`FACE_CONTROLS`] order ([`face_controls`]); `None` without
 	/// one, or with every value 0 (the neutral face, as without one).
 	pub face: Option<[f32; FACE_CONTROLS.len()]>,
@@ -303,7 +303,7 @@ fn nearest_model(document: &Document, referent: Ref) -> Option<Ref> {
 fn collect(document: &Document, part: Ref) -> Option<Skeleton> {
 	let instance = document.dom.get_by_ref(part)?;
 	let frame = props::cframe(instance, "CFrame")?;
-	let mut skeleton = Skeleton { bones: HashMap::with_capacity(instance.children().len()), face: None };
+	let mut skeleton = Skeleton { bones: HashMap::with_capacity_and_hasher(instance.children().len(), Default::default()), face: None };
 	// each entry carries the world CFrame of the part or Bone it hangs from
 	let mut stack: Vec<(Ref, Affine3A)> = instance.children().iter().rev().map(|&child| (child, frame)).collect();
 	while let Some((referent, parent)) = stack.pop() {
@@ -314,7 +314,9 @@ fn collect(document: &Document, part: Ref) -> Option<Skeleton> {
 			continue;
 		}
 		let world = parent * props::cframe(instance, "CFrame").unwrap_or(Affine3A::IDENTITY);
-		skeleton.bones.entry(instance.name.clone()).or_insert(world);
+		if !skeleton.bones.contains_key(instance.name.as_str()) {
+			skeleton.bones.insert(Arc::from(instance.name.as_str()), world);
+		}
 		for &child in instance.children().iter().rev() {
 			stack.push((child, world));
 		}
@@ -325,6 +327,9 @@ fn collect(document: &Document, part: Ref) -> Option<Skeleton> {
 /// Fast in-place update of a standalone skinned `MeshPart`'s own `Bone` world CFrames (no joined
 /// partner parts, no `FaceControls`, unique bone names). Returns `false` to fall back to `for_part`.
 pub(crate) fn update_own_bones_in_place(document: &Document, part: Ref, skeleton: &mut Skeleton) -> bool {
+	thread_local! {
+		static STACK: std::cell::RefCell<Vec<(Ref, Affine3A)>> = const { std::cell::RefCell::new(Vec::new()) };
+	}
 	let Some(instance) = document.dom.get_by_ref(part) else {
 		return false;
 	};
@@ -335,35 +340,38 @@ pub(crate) fn update_own_bones_in_place(document: &Document, part: Ref, skeleton
 	if expected == 0 {
 		return false;
 	}
-	let mut seen = 0usize;
-	let mut stack: Vec<(Ref, Affine3A)> = Vec::with_capacity(instance.children().len());
-	for &child in instance.children().iter().rev() {
-		stack.push((child, frame));
-	}
-	while let Some((referent, parent)) = stack.pop() {
-		let Some(inst) = document.dom.get_by_ref(referent) else {
-			continue;
-		};
-		if inst.class == "FaceControls" {
-			return false;
+	STACK.with(|cell| {
+		let mut stack = cell.borrow_mut();
+		stack.clear();
+		let mut seen = 0usize;
+		for &child in instance.children().iter().rev() {
+			stack.push((child, frame));
 		}
-		if inst.class != "Bone" {
-			continue;
+		while let Some((referent, parent)) = stack.pop() {
+			let Some(inst) = document.dom.get_by_ref(referent) else {
+				continue;
+			};
+			if inst.class == "FaceControls" {
+				return false;
+			}
+			if inst.class != "Bone" {
+				continue;
+			}
+			seen += 1;
+			if seen > expected {
+				return false;
+			}
+			let world = parent * props::cframe(inst, "CFrame").unwrap_or(Affine3A::IDENTITY);
+			let Some(slot) = skeleton.bones.get_mut(inst.name.as_str()) else {
+				return false;
+			};
+			*slot = world;
+			for &child in inst.children().iter().rev() {
+				stack.push((child, world));
+			}
 		}
-		seen += 1;
-		if seen > expected {
-			return false;
-		}
-		let world = parent * props::cframe(inst, "CFrame").unwrap_or(Affine3A::IDENTITY);
-		let Some(slot) = skeleton.bones.get_mut(inst.name.as_str()) else {
-			return false;
-		};
-		*slot = world;
-		for &child in inst.children().iter().rev() {
-			stack.push((child, world));
-		}
-	}
-	seen == expected
+		seen == expected
+	})
 }
 
 #[cfg(test)]
@@ -398,7 +406,7 @@ mod tests {
 
 	fn body_bones(scene: &Scene) -> Vec<(String, Vec3)> {
 		let part = scene.parts.iter().find(|part| part.path.ends_with("Body") && matches!(part.geometry, Geometry::MeshPart { .. })).expect("Body");
-		let mut bones: Vec<(String, Vec3)> = part.skeleton.as_ref().map(|skeleton| skeleton.bones.iter().map(|(name, world)| (name.clone(), Vec3::from(world.translation))).collect()).unwrap_or_default();
+		let mut bones: Vec<(String, Vec3)> = part.skeleton.as_ref().map(|skeleton| skeleton.bones.iter().map(|(name, world)| (name.to_string(), Vec3::from(world.translation))).collect()).unwrap_or_default();
 		bones.sort_by(|a, b| a.0.cmp(&b.0));
 		bones
 	}
