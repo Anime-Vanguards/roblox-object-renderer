@@ -6516,7 +6516,12 @@ impl Renderer {
 				None => dirty(light_index).then_some(None),
 				Some(kept_shadows::FaceMoments::Kept) => None,
 				Some(kept_shadows::FaceMoments::Whole) => Some(None),
-				Some(kept_shadows::FaceMoments::Texels(rect)) => Some(Some(kept_shadows::moment_tiles(rect, size, moment_size, width, (32, 64)))),
+				Some(kept_shadows::FaceMoments::Texels(rects)) => {
+					let mut tiles: Vec<(u32, u32)> = rects.iter().flat_map(|rect| kept_shadows::moment_tiles(*rect, size, moment_size, width, (32, 64))).collect();
+					tiles.sort_unstable();
+					tiles.dedup();
+					Some(Some(tiles))
+				}
 			}
 		};
 		let device = &self.gpu.device;

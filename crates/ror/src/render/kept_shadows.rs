@@ -59,9 +59,10 @@ struct Lights {
 	statics: Option<wgpu::Texture>,
 	split: Vec<SplitLight>,
 	/// What drew them, with the static casters kept apart: the lights drawn whole, the faces drawn again in part, the
-	/// draws ([`Frame::split_done`]; what the tests read of a frame's ROR_PROFILE note)
+	/// draws, the texels those faces drew again of all theirs ([`Frame::split_done`]; what the tests read of a frame's
+	/// ROR_PROFILE note)
 	#[cfg(test)]
-	counts: [usize; 3],
+	counts: [usize; 5],
 }
 
 /// What drew a light's maps.
@@ -113,7 +114,7 @@ pub(super) struct Frame<'a> {
 	sun: Mutex<Option<Sun>>,
 	/// The lights drawn again of those shadowed, the cascades drawn again of the sun's, and with the casters kept apart
 	/// the faces drawn again and their draws (ROR_PROFILE's note)
-	drawn: Mutex<[usize; 6]>,
+	drawn: Mutex<[usize; 8]>,
 }
 
 /// The lights a frame draws again and the maps it draws them into ([`Frame::lights`]).
@@ -210,7 +211,7 @@ impl KeptShadows {
 			split: self.split,
 			lights: Mutex::new(None),
 			sun: Mutex::new(None),
-			drawn: Mutex::new([0; 6]),
+			drawn: Mutex::new([0; 8]),
 		}
 	}
 
@@ -345,7 +346,7 @@ impl Frame<'_> {
 			statics: None,
 			split: Vec::new(),
 			#[cfg(test)]
-			counts: [0; 3],
+			counts: [0; 5],
 		});
 	}
 
@@ -387,9 +388,9 @@ impl Frame<'_> {
 	}
 
 	/// The maps as this frame leaves them with the static casters kept apart, `lights` what each light's faces hold (kept
-	/// once it is submitted: [`Frame::commit`]); `counts`: the lights drawn whole, the faces drawn again in part and the
-	/// draws (ROR_PROFILE's note).
-	pub fn split_done(&self, using: SplitUse, lights: Vec<SplitLight>, counts: [usize; 3]) {
+	/// once it is submitted: [`Frame::commit`]); `counts`: the lights drawn whole, the faces drawn again in part, the
+	/// draws, and the texels those faces drew again of all theirs (ROR_PROFILE's note).
+	pub fn split_done(&self, using: SplitUse, lights: Vec<SplitLight>, counts: [usize; 5]) {
 		let SplitUse { depth, statics, moments, points, shape, kinds, .. } = using;
 		{
 			let mut drawn = self.drawn.lock();
@@ -397,6 +398,8 @@ impl Frame<'_> {
 			drawn[1] = lights.len();
 			drawn[4] = counts[1];
 			drawn[5] = counts[2];
+			drawn[6] = counts[3];
+			drawn[7] = counts[4];
 		}
 		*self.lights.lock() = Some(Lights {
 			shape,
@@ -495,8 +498,9 @@ impl Frame<'_> {
 
 	/// How much of the maps this frame drew again (ROR_PROFILE's note).
 	pub fn summary(&self) -> String {
-		let [lights, of_lights, cascades, of_cascades, faces, draws] = *self.drawn.lock();
-		let split = if self.split { format!(" ({faces} faces drawn again in part, {draws} draws)") } else { String::new() };
+		let [lights, of_lights, cascades, of_cascades, faces, draws, texels, of_texels] = *self.drawn.lock();
+		let share = 100.0 * texels as f64 / of_texels.max(1) as f64;
+		let split = if self.split { format!(" ({faces} faces drawn again in part over {share:.1}% of their texels, {draws} draws)") } else { String::new() };
 		format!("{} of {} lights{split} and {} of {} cascades drawn again, {} parts gone, {} draws fresh", lights, of_lights, cascades, of_cascades, self.gone.len(), self.fresh.len())
 	}
 
@@ -542,6 +546,13 @@ impl Rect {
 		Rect { x0: self.x0.min(other.x0), y0: self.y0.min(other.y0), x1: self.x1.max(other.x1), y1: self.y1.max(other.y1) }
 	}
 
+	pub fn area(&self) -> u64 {
+		if self.is_empty() {
+			return 0;
+		}
+		(self.x1 - self.x0) as u64 * (self.y1 - self.y0) as u64
+	}
+
 	pub fn overlaps(&self, other: &Rect) -> bool {
 		!self.is_empty() && !other.is_empty() && self.x0 < other.x1 && other.x0 < self.x1 && self.y0 < other.y1 && other.y0 < self.y1
 	}
@@ -554,23 +565,56 @@ impl Rect {
 		Rect { x0: self.x0.saturating_sub(x), y0: self.y0.saturating_sub(y), x1: (self.x1 + x).min(size), y1: (self.y1 + y).min(size) }
 	}
 
-	/// The texels of a face of `size` that `draw` can cover under `face` (its view-projection, world to clip): its
-	/// drawn box's corners projected, 2 texels wider each way for the arithmetic of the vertex shader (which may draw it
-	/// about the light's origin); the whole face when the box does not hold everything it draws or reaches behind the
-	/// light's eye (a perspective projection keeps a box's points within its corners' only in front of it).
-	pub fn of(draw: &DrawItem, face: &Mat4, size: u32) -> Rect {
+	/// The texels of a face of `size` that `draw` can cover under `face` (its view-projection, world to clip, a
+	/// perspective one with its near plane `near` from the eye): [`Rect::within`] of its drawn box, or the whole face
+	/// when the box does not hold everything it draws.
+	pub fn of(draw: &DrawItem, face: &Mat4, size: u32, near: f32) -> Rect {
 		if !draw.bounded() {
 			return Rect::full(size);
 		}
+		Rect::within(draw.drawn_bounds.corners(), face, size, near)
+	}
+
+	/// The texels of a face of `size` that what lies in the box of `corners` (bit 0 of a corner's place its x, bit 1
+	/// its y, bit 2 its z) can cover under `face`, 2 texels wider each way for the arithmetic of the vertex shader
+	/// (which may draw it about the light's origin). The rasteriser keeps only what lies past the near plane (clip z
+	/// 0 and up, `near` and more from the eye), and a perspective projection keeps a convex shape in front of the eye
+	/// within its corners' projections: so the box's part at half `near` and more (its corners there and where its
+	/// edges cross that plane), projected. Nothing when no part of it lies there; the whole face when the projection
+	/// is not finite.
+	pub fn within(corners: [Vec3; 8], face: &Mat4, size: u32, near: f32) -> Rect {
+		let clips = corners.map(|corner| *face * corner.extend(1.0));
+		let plane = 0.5 * near;
+		if plane.is_nan() || plane <= 0.0 || clips.iter().any(|clip| !clip.is_finite()) {
+			return Rect::full(size);
+		}
 		let (mut low, mut high) = (glam::Vec2::splat(f32::INFINITY), glam::Vec2::splat(f32::NEG_INFINITY));
-		for corner in draw.drawn_bounds.corners() {
-			let clip = *face * corner.extend(1.0);
-			if clip.w <= 1e-6 || !clip.is_finite() {
-				return Rect::full(size);
+		let (mut any, mut finite) = (false, true);
+		let mut take = |point: glam::Vec2| {
+			any = true;
+			finite &= point.is_finite();
+			low = low.min(point);
+			high = high.max(point);
+		};
+		for clip in clips {
+			if clip.w >= plane {
+				take(glam::Vec2::new(clip.x, clip.y) / clip.w);
 			}
-			let ndc = glam::Vec2::new(clip.x, clip.y) / clip.w;
-			low = low.min(ndc);
-			high = high.max(ndc);
+		}
+		for bit in [1, 2, 4] {
+			for from in (0..8).filter(|place| place & bit == 0) {
+				let (a, b) = (clips[from], clips[from | bit]);
+				if (a.w >= plane) != (b.w >= plane) {
+					let crossing = a + (b - a) * ((plane - a.w) / (b.w - a.w));
+					take(glam::Vec2::new(crossing.x, crossing.y) / plane);
+				}
+			}
+		}
+		if !any {
+			return Rect { x0: 0, y0: 0, x1: 0, y1: 0 };
+		}
+		if !finite {
+			return Rect::full(size);
 		}
 		let side = size as f32;
 		// framebuffer y runs down
@@ -579,6 +623,61 @@ impl Rect {
 		let (right, bottom) = texel(high.x, low.y);
 		let clamp = |value: f32| value.clamp(0.0, side) as u32;
 		Rect { x0: clamp(left.floor() - 2.0), y0: clamp(top.floor() - 2.0), x1: clamp(right.ceil() + 2.0), y1: clamp(bottom.ceil() + 2.0) }
+	}
+}
+
+/// A few rectangles of a face's texels, apart from each other, that cover every texel of each rectangle added: one
+/// added that overlaps any held joins them, and one more than [`Rects::MOST`] joins the one whose box grows least.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct Rects {
+	held: [Rect; Rects::MOST],
+	count: u8,
+}
+
+impl Rects {
+	pub const MOST: usize = 8;
+
+	pub fn iter(&self) -> impl Iterator<Item = &Rect> {
+		self.held[..self.count as usize].iter()
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.count == 0
+	}
+
+	/// Their box.
+	pub fn bounds(&self) -> Rect {
+		self.iter().fold(Rect::default(), |bounds, rect| bounds.union(*rect))
+	}
+
+	/// The texels they cover.
+	pub fn area(&self) -> u64 {
+		self.iter().map(|rect| rect.area()).sum()
+	}
+
+	fn take(&mut self, at: usize) -> Rect {
+		let rect = self.held[at];
+		self.count -= 1;
+		self.held[at] = self.held[self.count as usize];
+		rect
+	}
+
+	pub fn add(&mut self, mut rect: Rect) {
+		if rect.is_empty() {
+			return;
+		}
+		loop {
+			while let Some(at) = self.held[..self.count as usize].iter().position(|held| held.overlaps(&rect)) {
+				rect = rect.union(self.take(at));
+			}
+			if (self.count as usize) < Self::MOST {
+				self.held[self.count as usize] = rect;
+				self.count += 1;
+				return;
+			}
+			let at = (0..self.count as usize).min_by_key(|&at| self.held[at].union(rect).area() - self.held[at].area()).expect("rects held");
+			rect = rect.union(self.take(at));
+		}
 	}
 }
 
@@ -660,7 +759,7 @@ pub(super) struct FaceChange {
 	/// Casters taken into the static depth (drawn into it whole)
 	pub promoted: Vec<u32>,
 	/// Texels of the face's depth to put back from the static depth and draw the dynamic casters over
-	pub dynamics: Rect,
+	pub dynamics: Rects,
 	/// The face held no caster and holds one now (a point or spot light's: its depth is drawn anew, cleared)
 	pub became_drawn: bool,
 	/// The face held a caster and holds none now (a point or spot light's then takes the empty moments)
@@ -690,7 +789,7 @@ impl SplitLight {
 							change.statics = change.statics.union(kept.statics.remove(at).rect);
 						}
 					} else if let Some(at) = kept.dynamics.iter().position(|member| member.draw == index) {
-						change.dynamics = change.dynamics.union(kept.dynamics.swap_remove(at).rect);
+						change.dynamics.add(kept.dynamics.swap_remove(at).rect);
 					}
 				}
 			}
@@ -702,7 +801,7 @@ impl SplitLight {
 					if let Some(rect) = rect {
 						mask |= 1 << face;
 						self.faces[face].dynamics.push(Member { draw: index, rect: *rect });
-						changes[face].dynamics = changes[face].dynamics.union(*rect);
+						changes[face].dynamics.add(*rect);
 					}
 				}
 				self.masks[draw] = mask;
@@ -728,7 +827,7 @@ impl SplitLight {
 				}
 			}
 			// what the static depth lost there, the face's depth loses too
-			change.dynamics = change.dynamics.union(change.statics);
+			change.dynamics.add(change.statics);
 			change.became_drawn = !was_drawn[face] && kept.drawn();
 			change.became_empty = was_drawn[face] && !kept.drawn();
 		}
@@ -761,7 +860,7 @@ pub(super) enum FaceMoments {
 	/// All of them (a point or spot light's face that holds no caster takes the empty moments)
 	Whole,
 	/// Those its depth's changed texels reach through the blur
-	Texels(Rect),
+	Texels(Rects),
 }
 
 /// The tiles (`tile` moment texels a side, by their place in the grid of them) of a point or spot light's moments of
@@ -843,7 +942,7 @@ impl super::Renderer {
 		let mut moments = vec![FaceMoments::Kept; lights.len() * 6];
 		let mut done = Vec::with_capacity(lights.len());
 		// the lights drawn whole, the faces drawn again in part, the draws
-		let mut counts = [0usize; 3];
+		let mut counts = [0usize; 5];
 		for (light_index, (shadow, face_matrices)) in lights.iter().zip(matrices.chunks(6)).enumerate() {
 			let (origin, reach, aimed) = (shadow.origin, shadow.reach, shadow.aim.w > 0.0);
 			let point = shadow.face <= 0.0;
@@ -861,7 +960,7 @@ impl super::Renderer {
 				let mut any = false;
 				for (face, frustum) in frustums.iter().enumerate() {
 					if draw.in_frustum(frustum) && super::light_face_holds(origin, aimed, super::LIGHT_FACE_AXES[face], cone, draw) {
-						rects[face] = Some(Rect::of(draw, &face_matrices[face], size));
+						rects[face] = Some(Rect::of(draw, &face_matrices[face], size, shadow.near));
 						any = true;
 					}
 				}
@@ -984,16 +1083,22 @@ impl super::Renderer {
 							});
 						}
 						if !change.dynamics.is_empty() {
+							// each changed rectangle put back and its dynamic casters drawn over it there: a texel the
+							// last rectangle holding it put back has every caster that can cover it drawn there after
 							self.split_pass(encoder, &layer_view(&using.depth, layer), wgpu::LoadOp::Load, profile, |pass| {
-								let Rect { x0, y0, x1, y1 } = change.dynamics;
-								pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-								pass.set_pipeline(restore);
-								pass.set_bind_group(0, &restore_group, &[]);
-								pass.draw(0..3, layer..layer + 1);
-								let mut there: Vec<u32> = held.dynamics.iter().filter(|member| member.rect.overlaps(&change.dynamics)).map(|member| member.draw).collect();
-								there.sort_unstable();
-								counts[2] += self.draw_split_casters(pass, geometry, there.into_iter(), passes, groups, &group);
+								for rect in change.dynamics.iter() {
+									let Rect { x0, y0, x1, y1 } = *rect;
+									pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+									pass.set_pipeline(restore);
+									pass.set_bind_group(0, &restore_group, &[]);
+									pass.draw(0..3, layer..layer + 1);
+									let mut there: Vec<u32> = held.dynamics.iter().filter(|member| member.rect.overlaps(rect)).map(|member| member.draw).collect();
+									there.sort_unstable();
+									counts[2] += self.draw_split_casters(pass, geometry, there.into_iter(), passes, groups, &group);
+								}
 							});
+							counts[3] += change.dynamics.area() as usize;
+							counts[4] += (size * size) as usize;
 							moments[layer as usize] = FaceMoments::Texels(change.dynamics);
 						}
 					}
@@ -1104,8 +1209,8 @@ impl super::Renderer {
 				let (texels, row_texels) = match moments[layer as usize] {
 					FaceMoments::Kept => continue,
 					FaceMoments::Whole => (Rect::full(size), Rect::full(size)),
-					FaceMoments::Texels(rect) => {
-						let texels = rect.grown(reach_texels, reach_texels, size);
+					FaceMoments::Texels(rects) => {
+						let texels = rects.bounds().grown(reach_texels, reach_texels, size);
 						(texels, texels.grown(0, reach_texels, size))
 					}
 				};
@@ -1226,6 +1331,92 @@ mod tests {
 	/// part covered or covers it, from its static casters' depth) are the bytes of the frames drawing every shadow map
 	/// whole (the kept maps of whole lights, and a render keeping nothing), frame after frame of the room's parts moving,
 	/// settling, moving again and being added to; and the frames did draw from kept faces.
+	/// The texels a box can cover in a point light's face ([`super::Rect::within`]) hold every point of it the face's
+	/// rasteriser keeps (past the near plane, within the face): boxes about a light at random places and sizes, beside
+	/// it, around it and behind its faces' eyes, each point of a 9 x 9 x 9 grid through each box projected into each
+	/// face. A rod beside the light through two faces' eye planes covers a strip of each (where a box reaching behind a
+	/// face's eye took the whole face), and a box wholly behind a face's eye covers none of it.
+	#[test]
+	fn a_casters_texels_hold_all_it_can_cover() {
+		use super::super::{ShadowLight, light_shadow_matrices_at};
+		use super::Rect;
+		let size = 512u32;
+		let light = ShadowLight { origin: Vec3::new(3.0, 7.0, -2.0), reach: 40.0, aim: glam::Vec4::ZERO, near: 0.05, face: 0.0, range: 40.0 };
+		let faces = light_shadow_matrices_at(&light);
+		let mut seed = 0x9e37_79b9u32;
+		let mut next = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed as f32 / u32::MAX as f32
+		};
+		let corners = |centre: Vec3, extent: Vec3| std::array::from_fn::<Vec3, 8, _>(|index| centre + extent * Vec3::new(if index & 1 == 0 { -1.0 } else { 1.0 }, if index & 2 == 0 { -1.0 } else { 1.0 }, if index & 4 == 0 { -1.0 } else { 1.0 }));
+		let mut kept = 0usize;
+		for case in 0..400 {
+			let reach = if case % 4 == 0 { 2.0 } else { 15.0 };
+			let centre = light.origin + Vec3::new(next() * 2.0 - 1.0, next() * 2.0 - 1.0, next() * 2.0 - 1.0) * reach;
+			let extent = Vec3::new(0.05 + next() * 3.0, 0.05 + next() * 3.0, 0.05 + next() * 3.0);
+			let box_corners = corners(centre, extent);
+			for face in &faces {
+				let rect = Rect::within(box_corners, face, size, light.near);
+				for (i, j, k) in (0..729).map(|n| (n % 9, n / 9 % 9, n / 81)) {
+					let point = centre + extent * (Vec3::new(i as f32, j as f32, k as f32) / 4.0 - 1.0);
+					let clip = *face * point.extend(1.0);
+					if clip.z < 0.0 || clip.x.abs() > clip.w || clip.y.abs() > clip.w {
+						continue;
+					}
+					let (x, y) = ((clip.x / clip.w * 0.5 + 0.5) * size as f32, (0.5 - clip.y / clip.w * 0.5) * size as f32);
+					kept += 1;
+					assert!(x >= rect.x0 as f32 && x <= rect.x1 as f32 && y >= rect.y0 as f32 && y <= rect.y1 as f32, "case {case}: {point} at ({x}, {y}) outside {rect:?}");
+				}
+			}
+		}
+		assert!(kept > 100_000, "{kept} points kept");
+		// a rod 1.5 studs beside the light along x, through the +x and -x faces' eye planes (x = the light's) and seen in
+		// both: each takes the strip along its edge nearest the rod
+		let rod = corners(light.origin + Vec3::new(0.0, 0.0, 1.5), Vec3::new(1.5, 0.3, 0.3));
+		for face in &faces[..2] {
+			let rect = Rect::within(rod, face, size, light.near);
+			assert!(rod.iter().any(|corner| (*face * corner.extend(1.0)).w < 0.0), "the rod reaches behind the face's eye");
+			assert!(!rect.is_empty() && rect.x1 - rect.x0 < size / 4, "{rect:?}: not a strip of the face");
+		}
+		// wholly behind the +x face's eye
+		let behind = corners(light.origin - Vec3::new(5.0, 0.0, 0.0), Vec3::splat(1.0));
+		assert!(Rect::within(behind, &faces[0], size, light.near).is_empty());
+	}
+
+	/// A face's changed rectangles ([`super::Rects`]) each hold whole every rectangle added, lie apart and are at most
+	/// `Rects::MOST`: 2,000 rectangles added at random places and sizes, 40 to a set, each set checked after each one.
+	#[test]
+	fn changed_rects_cover_what_was_added() {
+		use super::{Rect, Rects};
+		let mut seed = 0x2545_f491u32;
+		let mut next = move |most: u32| {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed % most
+		};
+		for _ in 0..50 {
+			let (mut rects, mut added) = (Rects::default(), Vec::new());
+			for _ in 0..40 {
+				let (x0, y0) = (next(1000), next(1000));
+				let wide = if next(4) == 0 { 400 } else { 40 };
+				let rect = Rect { x0, y0, x1: x0 + 1 + next(wide), y1: y0 + 1 + next(40) };
+				rects.add(rect);
+				added.push(rect);
+				let held: Vec<Rect> = rects.iter().copied().collect();
+				assert!(held.len() <= Rects::MOST);
+				for (index, a) in held.iter().enumerate() {
+					assert!(held[index + 1..].iter().all(|b| !a.overlaps(b)), "{held:?} overlap");
+				}
+				for rect in &added {
+					assert!(held.iter().any(|held| held.x0 <= rect.x0 && rect.x1 <= held.x1 && held.y0 <= rect.y0 && rect.y1 <= held.y1), "{rect:?} not within one of {held:?}");
+				}
+			}
+		}
+	}
+
 	#[test]
 	fn static_dynamic_shadows_match_whole_frame_bit_for_bit() {
 		let state = std::env::temp_dir().join(format!("ror-kept-split-test-{}", std::process::id()));
