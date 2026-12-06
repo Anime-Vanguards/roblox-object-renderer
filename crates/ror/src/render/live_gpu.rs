@@ -14,7 +14,7 @@ use bytemuck::Zeroable;
 use glam::{Affine3A, Mat4, Vec3, Vec3A};
 use parking_lot::Mutex;
 
-use super::culling::{Bounds, Frustum};
+use super::culling::{Bounds, Frustum, hollow_in};
 use super::gpu_scene::{self, GpuScene, InstanceSlot, SlotBounds};
 use super::highlights::PreparedHighlights;
 use super::ids::IdPipelines;
@@ -1061,15 +1061,18 @@ fn patch_part_transform_in_place(
 		}
 		for (local_d, draw) in prev.draws.iter_mut().enumerate() {
 			let drawn_bounds = Bounds::new(draw.mesh.drawn, world);
+			let hollow = hollow_in(draw.mesh.hollow, world);
 			let bound = if draw.decal { decal_bound } else { main_bound };
 			draw.center = sort_center;
 			draw.bound = bound;
 			draw.drawn_bounds = drawn_bounds;
+			draw.hollow = hollow;
 			let global_d = first_draw + local_d;
 			let gdraw = &mut draws[global_d];
 			gdraw.center = sort_center;
 			gdraw.bound = bound;
 			gdraw.drawn_bounds = drawn_bounds;
+			gdraw.hollow = hollow;
 			let (slot, sbounds) = slot_from_draw(gdraw, &instances[gdraw.instance as usize], false);
 			gpu_scene.write_slot(global_d, slot, sbounds);
 		}
@@ -1756,6 +1759,7 @@ impl Renderer {
 				let world = part.cframe * local;
 				let drawn_box = transformed_bounds(&local, new_mesh.drawn);
 				let drawn_bounds = Bounds::new(new_mesh.drawn, world);
+				let hollow = hollow_in(new_mesh.hollow, world);
 				let sort_center = if new_mesh.bind.is_some() {
 					world.transform_point3((new_mesh.drawn.0 + new_mesh.drawn.1) * 0.5)
 				} else {
@@ -1787,9 +1791,11 @@ impl Renderer {
 				prep.draws[0].mesh = new_mesh.clone();
 				prep.draws[0].center = sort_center;
 				prep.draws[0].drawn_bounds = drawn_bounds;
+				prep.draws[0].hollow = hollow;
 				draws[fd].mesh = new_mesh;
 				draws[fd].center = sort_center;
 				draws[fd].drawn_bounds = drawn_bounds;
+				draws[fd].hollow = hollow;
 				let (slot, sbounds) = slot_from_draw(&draws[fd], &cache_instances[fi], true);
 				cache_gpu_scene.write_slot(fd, slot, sbounds);
 				cache_reusable[pos] = stable;
@@ -1848,6 +1854,7 @@ impl Renderer {
 								high_quality: bind.high_quality,
 								bounds: bind.bounds,
 								drawn: drawn.unwrap_or(bind.drawn),
+								hollow: (Vec3::ZERO, 0.0),
 								bind: Some(bind.vertex_buffer.clone()),
 								decal_faces: None,
 								vertex_alpha: bind.vertex_alpha,

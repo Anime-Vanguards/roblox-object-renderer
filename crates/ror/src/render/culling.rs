@@ -73,6 +73,29 @@ impl Bounds {
 	}
 }
 
+/// A mesh's hollow ([`super::geometry::CpuMesh::hollow`]) as `world` places it: a ball about where its middle goes
+/// that none of the placed triangles enters. Its radius is the mesh's times the least `world` stretches any direction
+/// (bounded below by the larger of Gershgorin's bound on its columns' dot products and one over its inverse's
+/// Frobenius norm), less a thousandth and the vertex shader's rounding at large world coordinates; 0 where nothing is
+/// left.
+pub fn hollow_in((middle, radius): (Vec3, f32), world: Affine3A) -> (Vec3, f32) {
+	let centre = world.transform_point3(middle);
+	if radius.is_nan() || radius <= 0.0 || !centre.is_finite() {
+		return (centre, 0.0);
+	}
+	let columns = [world.matrix3.x_axis, world.matrix3.y_axis, world.matrix3.z_axis].map(|axis| Vec3::from(axis).as_dvec3());
+	let dot = |i: usize, j: usize| columns[i].dot(columns[j]);
+	// the columns' dot products' least eigenvalue is at least a row's diagonal less its other entries' sizes, at the
+	// least of the rows
+	let gershgorin = (0..3).map(|i| dot(i, i) - (0..3).filter(|&j| j != i).map(|j| dot(i, j).abs()).sum::<f64>()).fold(f64::INFINITY, f64::min);
+	let inverse = glam::DMat3::from_cols(columns[0], columns[1], columns[2]).inverse();
+	let frobenius = 1.0 / (inverse.x_axis.length_squared() + inverse.y_axis.length_squared() + inverse.z_axis.length_squared());
+	let least = gershgorin.max(if frobenius.is_finite() { frobenius } else { 0.0 }).max(0.0);
+	let placed = (radius as f64 * least.sqrt()) as f32;
+	let placed = placed * (1.0 - 1e-3) - 1e-4 - (centre.abs().max_element() + placed) * 4e-6;
+	(centre, if placed.is_finite() && placed > 0.0 { placed } else { 0.0 })
+}
+
 pub(super) struct Frustum {
 	planes: [Vec4; 6],
 }
@@ -94,6 +117,39 @@ impl Frustum {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A mesh's hollow placed by a part's transform ([`hollow_in`]) holds none of the placed triangles: a ball mesh under
+	/// 300 random turns, stretches (0.1 to 50) and shears far from the origin, no point of a grid over each placed triangle
+	/// lies in it; under a turn and an even scale it keeps all but about a thousandth of the scaled radius.
+	#[test]
+	fn a_placed_hollow_holds_none_of_the_placed_triangles() {
+		let mesh = super::super::geometry::sphere(8);
+		let hollow = mesh.hollow();
+		let mut seed = 0x1234_5679u32;
+		let mut next = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed as f32 / u32::MAX as f32
+		};
+		for case in 0..300 {
+			let turn = glam::Mat3::from_quat(glam::Quat::from_euler(glam::EulerRot::XYZ, next() * 6.3, next() * 6.3, next() * 6.3));
+			let shear = glam::Mat3::from_cols(Vec3::X, Vec3::new(next() * 0.6 - 0.3, 1.0, 0.0), Vec3::new(next() * 0.6 - 0.3, next() * 0.6 - 0.3, 1.0));
+			let scale = glam::Mat3::from_diagonal(Vec3::new(0.1 + next() * 50.0, 0.1 + next() * 50.0, 0.1 + next() * 50.0));
+			let world = Affine3A::from_mat3_translation(turn * shear * scale, Vec3::new(next(), next(), next()) * 2000.0 - 1000.0);
+			let (centre, radius) = hollow_in(hollow, world);
+			assert!(radius > 0.0, "case {case}: nothing left of the hollow");
+			for triangle in mesh.indices.chunks_exact(3) {
+				let [a, b, c]: [Vec3; 3] = std::array::from_fn(|corner| world.transform_point3(Vec3::from(mesh.vertices[triangle[corner] as usize].position)));
+				for (i, j) in (0..=4).flat_map(|i| (0..=4 - i).map(move |j| (i, j))) {
+					let point = a + (b - a) * (i as f32 / 4.0) + (c - a) * (j as f32 / 4.0);
+					assert!(point.distance(centre) >= radius, "case {case}: {point} {} from the middle, in the hollow of {radius}", point.distance(centre));
+				}
+			}
+		}
+		let (_, even) = hollow_in(hollow, Affine3A::from_scale_rotation_translation(Vec3::splat(400.0), glam::Quat::from_rotation_y(0.7), Vec3::new(5.0, 4.0, -3.0)));
+		assert!(even > hollow.1 * 400.0 * 0.998 && even < hollow.1 * 400.0, "{even} of {}", hollow.1 * 400.0);
+	}
 
 	#[test]
 	fn clip_planes_keep_crossing_boxes_and_reject_boxes_outside_each_plane() {

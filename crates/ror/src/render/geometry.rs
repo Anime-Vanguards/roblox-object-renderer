@@ -88,6 +88,58 @@ fn bounds_of(vertices: &[Vertex], indices: &[u32]) -> (Vec3, Vec3) {
 	(min, max)
 }
 
+/// Meshes with more triangles than this (all their levels together) are not searched for a hollow ([`CpuMesh::hollow`])
+const HOLLOW_MOST_TRIANGLES: usize = 65_536;
+
+impl CpuMesh {
+	/// The largest ball about the middle of its box that none of its triangles (of any level) enters: that middle and
+	/// the ball's radius, in mesh space. The radius is 0 where a triangle passes within a fiftieth of the box's half
+	/// diagonal of the middle (no room worth keeping), where the mesh has more than [`HOLLOW_MOST_TRIANGLES`] triangles,
+	/// and where a corner is not a number or not a vertex. A local light whose shadow faces reach no farther than the
+	/// ball draws none of the mesh there (render::kept_shadows).
+	pub fn hollow(&self) -> (Vec3, f32) {
+		let middle = (self.bounds.0 + self.bounds.1) * 0.5;
+		let least = ((self.bounds.1 - self.bounds.0) * 0.5).length() as f64 * 0.02;
+		if self.indices.len() / 3 > HOLLOW_MOST_TRIANGLES || !middle.is_finite() || !least.is_finite() {
+			return (middle, 0.0);
+		}
+		let from = middle.as_dvec3();
+		let mut nearest = f64::INFINITY;
+		for triangle in self.indices.chunks_exact(3) {
+			let mut corners = [glam::DVec3::ZERO; 3];
+			for (corner, &index) in corners.iter_mut().zip(triangle) {
+				match self.vertices.get(index as usize).map(|vertex| Vec3::from(vertex.position)) {
+					Some(position) if position.is_finite() => *corner = position.as_dvec3(),
+					_ => return (middle, 0.0),
+				}
+			}
+			nearest = nearest.min(triangle_distance(from, corners));
+			if nearest.is_nan() || nearest <= least {
+				return (middle, 0.0);
+			}
+		}
+		let radius = nearest as f32;
+		(middle, if radius.is_finite() { radius } else { 0.0 })
+	}
+}
+
+/// The distance from `point` to the nearest point of the triangle `a b c`: to its plane where `point` lies over its
+/// inside, else to its nearest edge (a triangle with no area is its edges).
+fn triangle_distance(point: glam::DVec3, [a, b, c]: [glam::DVec3; 3]) -> f64 {
+	let segment = |from: glam::DVec3, to: glam::DVec3| {
+		let along = to - from;
+		let length = along.length_squared();
+		let t = if length > 0.0 { ((point - from).dot(along) / length).clamp(0.0, 1.0) } else { 0.0 };
+		point.distance(from + along * t)
+	};
+	let normal = (b - a).cross(c - a);
+	let area = normal.length_squared();
+	if area > 0.0 && [(a, b), (b, c), (c, a)].into_iter().all(|(from, to)| (to - from).cross(point - from).dot(normal) >= 0.0) {
+		return (point - a).dot(normal).abs() / area.sqrt();
+	}
+	segment(a, b).min(segment(b, c)).min(segment(c, a))
+}
+
 struct Builder {
 	mesh: CpuMesh,
 	/// A point strictly inside the (convex) shape; faces are turned away from it.
@@ -568,6 +620,35 @@ mod tests {
 		let made = from_mesh(&ror_mesh::decode_mesh(&bytes).expect("a mesh"));
 		assert!(!made.own_tangents);
 		assert!((Vec3::from_slice(&made.vertices[0].tangent[..3]).length() - 1.0).abs() < 1e-4);
+	}
+
+	/// A mesh's hollow ([`CpuMesh::hollow`]) is the distance from its box's middle to its nearest triangle: no point of
+	/// a grid over each triangle (16 steps along two edges) lies nearer, and one lies within an eighth of the longest
+	/// edge of it. A box's is half its side and a ball's a little under its radius; a triangle through the middle
+	/// leaves none.
+	#[test]
+	fn a_mesh_s_hollow_is_its_nearest_triangle() {
+		for (name, mesh) in [("block", block()), ("ball", sphere(8)), ("cylinder", cylinder(6))] {
+			let (middle, radius) = mesh.hollow();
+			let (mut nearest, mut longest) = (f32::INFINITY, 0.0f32);
+			for triangle in mesh.indices.chunks_exact(3) {
+				let [a, b, c]: [Vec3; 3] = std::array::from_fn(|corner| Vec3::from(mesh.vertices[triangle[corner] as usize].position));
+				longest = longest.max(a.distance(b)).max(b.distance(c)).max(c.distance(a));
+				for (i, j) in (0..=16).flat_map(|i| (0..=16 - i).map(move |j| (i, j))) {
+					nearest = nearest.min((a + (b - a) * (i as f32 / 16.0) + (c - a) * (j as f32 / 16.0)).distance(middle));
+				}
+			}
+			assert!(radius > 0.0 && radius <= nearest * (1.0 + 1e-6) && nearest <= radius + longest / 8.0, "{name}: hollow {radius}, the grid's nearest {nearest}");
+		}
+		assert!((block().hollow().1 - 0.5).abs() < 1e-6, "{:?}", block().hollow());
+		let ball = sphere(8).hollow().1;
+		assert!(ball > 0.45 && ball < 0.5, "{ball}");
+		let mut crossed = block();
+		let first = crossed.vertices.len() as u32;
+		let vertex = crossed.vertices[0];
+		crossed.vertices.extend([Vec3::new(-0.4, -0.1, 0.0), Vec3::new(0.4, -0.1, 0.0), Vec3::new(0.0, 0.3, 0.0)].map(|position| Vertex { position: position.into(), ..vertex }));
+		crossed.indices.extend([first, first + 1, first + 2]);
+		assert_eq!(crossed.hollow().1, 0.0);
 	}
 
 	/// A mesh's normals are drawn as a client's vertex buffers hold them: signed bytes of 127.

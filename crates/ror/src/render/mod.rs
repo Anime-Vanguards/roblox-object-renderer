@@ -2024,6 +2024,10 @@ struct DrawItem {
 	bound: (Vec3, f32),
 	/// The posed mesh vertices in world space, for clip-volume culling.
 	drawn_bounds: culling::Bounds,
+	/// A ball in world space none of its triangles enters (its mesh's [`GpuMesh::hollow`] placed:
+	/// [`culling::hollow_in`]; radius 0: none): a local light whose shadow faces all lie inside it draws none of it
+	/// (kept_shadows)
+	hollow: (Vec3, f32),
 	/// A Decal / Texture over its part (drawn after the opaque parts, in `decal_order`)
 	decal: bool,
 	/// ForceField: reads the opaque scene's depth (its contact glow)
@@ -2062,6 +2066,8 @@ impl DrawItem {
 			&& self.bound.0.to_array().map(f32::to_bits) == other.bound.0.to_array().map(f32::to_bits)
 			&& self.bound.1.to_bits() == other.bound.1.to_bits()
 			&& self.drawn_bounds == other.drawn_bounds
+			&& self.hollow.0.to_array().map(f32::to_bits) == other.hollow.0.to_array().map(f32::to_bits)
+			&& self.hollow.1.to_bits() == other.hollow.1.to_bits()
 			&& self.decal_order == other.decal_order
 	}
 
@@ -5967,6 +5973,7 @@ impl Renderer {
 					center: if mesh.bind.is_some() { world.transform_point3((mesh.drawn.0 + mesh.drawn.1) * 0.5) } else { sort_point(part) },
 					bound: (Vec3::from(part.cframe.translation), 0.0),
 					drawn_bounds: culling::Bounds::new(mesh.drawn, world),
+					hollow: culling::hollow_in(mesh.hollow, world),
 					decal: true,
 					forcefield: false,
 					write_depth: false,
@@ -6166,6 +6173,7 @@ impl Renderer {
 			out.main = Some((index, draws.len()));
 			draws.push(DrawItem {
 				drawn_bounds: culling::Bounds::new(mesh.drawn, world),
+				hollow: culling::hollow_in(mesh.hollow, world),
 				mesh,
 				indices: lod,
 				runs: None,
@@ -6264,6 +6272,7 @@ impl Renderer {
 				});
 				draws.push(DrawItem {
 					drawn_bounds: culling::Bounds::new(mesh.drawn, world),
+					hollow: culling::hollow_in(mesh.hollow, world),
 					mesh: mesh.clone(),
 					indices: draw_lod(&mesh),
 					runs: None,

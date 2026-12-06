@@ -951,9 +951,16 @@ impl super::Renderer {
 			// an aimed light's one face (the shader reads no other)
 			let face_count = if aimed { 1 } else { 6 };
 			let frustums: Vec<culling::Frustum> = face_matrices[..face_count].iter().map(|matrix| culling::Frustum::new(*matrix)).collect();
+			let farthest = face_matrices[..face_count].iter().map(|matrix| farthest_kept(matrix, origin)).fold(0.0f32, f32::max);
 			// a caster of the light's faces as render_light_shadow_maps takes them, with the texels it can cover in each
 			let face_of = |draw: &DrawItem| -> Option<[Option<Rect>; 6]> {
 				if !(draw.casts_light_shadow && !draw.decal && draw.bound.0.distance(origin) <= reach + draw.bound.1 * 2.0) {
+					return None;
+				}
+				// one whose triangles all lie past the farthest any face keeps (a shell round the light) draws nothing
+				// there: whatever it does it changes no texel
+				let (middle, radius) = draw.hollow;
+				if radius > 0.0 && middle.distance(origin) + farthest < radius {
 					return None;
 				}
 				let mut rects = [None; 6];
@@ -1269,6 +1276,24 @@ impl super::Renderer {
 	}
 }
 
+/// The farthest from `origin` a point the face `matrix` keeps can lie (past its near plane, before its far one and
+/// within its sides, as its rasteriser clips): a corner of that frustum, a little over for rounding; infinite where the
+/// matrix has no inverse. A caster whose triangles all lie farther away (a shell round the light: [`DrawItem`]'s
+/// `hollow`) draws nothing in the face.
+fn farthest_kept(matrix: &Mat4, origin: Vec3) -> f32 {
+	let inverse = matrix.inverse();
+	let mut farthest = 0.0f32;
+	for corner in 0..8 {
+		let clip = Vec3::new(if corner & 1 == 0 { -1.0 } else { 1.0 }, if corner & 2 == 0 { -1.0 } else { 1.0 }, if corner & 4 == 0 { 0.0 } else { 1.0 });
+		let distance = inverse.project_point3(clip).distance(origin);
+		if !distance.is_finite() {
+			return f32::INFINITY;
+		}
+		farthest = farthest.max(distance);
+	}
+	farthest * 1.001 + 1e-3
+}
+
 /// The members' draws in order.
 fn sorted(members: &[Member]) -> std::vec::IntoIter<u32> {
 	let mut draws: Vec<u32> = members.iter().map(|member| member.draw).collect();
@@ -1291,6 +1316,11 @@ mod tests {
 	/// frame 4 to 18 (long enough to settle into the static depth, then taken out of it) and from 40 on, one turning in
 	/// place, and from frame 22 one more part (the parts' draws laid out anew).
 	fn room(frame: usize) -> crate::scene::Scene {
+		room_in(frame, None)
+	}
+
+	/// [`room`] in a ball 400 studs across round it all, turned by `shell` radians about Y.
+	fn room_in(frame: usize, shell: Option<f32>) -> crate::scene::Scene {
 		let t = frame as f32;
 		let mut model = ModelBuilder::new("KeptShadows");
 		let part = |name: &str, cframe: Affine3A, size: Vec3| PartSpec { name: name.into(), cframe, size, color: [255; 3], material: 272, ..Default::default() };
@@ -1319,6 +1349,9 @@ mod tests {
 		model.part(&part("Turning", Affine3A::from_rotation_translation(Quat::from_rotation_y(t * 0.3), Vec3::new(6.0, 3.0, 4.0)), Vec3::new(6.0, 0.5, 1.0)));
 		if frame >= 22 {
 			model.part(&part("Late", Affine3A::from_translation(Vec3::new(-3.0, 1.0, 12.0)), Vec3::splat(2.0)));
+		}
+		if let Some(turn) = shell {
+			model.part(&PartSpec { shape: Some(0), ..part("Shell", Affine3A::from_rotation_translation(Quat::from_rotation_y(turn), Vec3::new(0.0, 4.0, 0.0)), Vec3::splat(400.0)) });
 		}
 		let mut scene = crate::scene::extract::extract(&model.into_document());
 		let environment = &mut scene.environment;
@@ -1383,6 +1416,72 @@ mod tests {
 		// wholly behind the +x face's eye
 		let behind = corners(light.origin - Vec3::new(5.0, 0.0, 0.0), Vec3::splat(1.0));
 		assert!(Rect::within(behind, &faces[0], size, light.near).is_empty());
+	}
+
+	/// No point a light's face keeps lies farther from the light than [`super::farthest_kept`]: points about point and
+	/// spot lights at random, those each face keeps (past its near plane, before its far one, within its sides), and some
+	/// of them past four fifths of it.
+	#[test]
+	fn a_face_keeps_nothing_past_its_farthest() {
+		use super::super::{ShadowLight, light_shadow_matrices_at};
+		let mut seed = 0x51ed_270bu32;
+		let mut next = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed as f32 / u32::MAX as f32
+		};
+		let lights = [
+			ShadowLight { origin: Vec3::new(3.0, 7.0, -2.0), reach: 40.0, aim: glam::Vec4::ZERO, near: 0.05, face: 0.0, range: 40.0 },
+			ShadowLight { origin: Vec3::new(-50.0, 12.0, 8.0), reach: 25.0, aim: glam::Vec4::new(0.0, -1.0, 0.0, 40f32.to_radians().tan()), near: 0.05, face: 0.0, range: 25.0 },
+			ShadowLight { origin: Vec3::new(0.0, 3.0, 90.0), reach: 12.0, aim: glam::Vec4::new(0.6, -0.8, 0.0, 1.2), near: 0.3, face: 0.0, range: 12.0 },
+		];
+		for light in &lights {
+			let faces = light_shadow_matrices_at(light);
+			let count = if light.aim.w > 0.0 { 1 } else { 6 };
+			for face in &faces[..count] {
+				let farthest = super::farthest_kept(face, light.origin);
+				let mut most = 0.0f32;
+				for _ in 0..40_000 {
+					let point = light.origin + (Vec3::new(next(), next(), next()) * 2.0 - 1.0) * light.reach * 2.0;
+					let clip = *face * point.extend(1.0);
+					if clip.z < 0.0 || clip.z > clip.w || clip.x.abs() > clip.w || clip.y.abs() > clip.w {
+						continue;
+					}
+					let distance = point.distance(light.origin);
+					assert!(distance <= farthest, "{point} kept {distance} from the light, past {farthest}");
+					most = most.max(distance);
+				}
+				assert!(most > farthest * 0.8, "the farthest kept {most} of {farthest}");
+			}
+		}
+	}
+
+	/// A ball round the room's four lights, turning every frame, is none of their casters: no face reaches its triangles
+	/// (each light's farthest kept point lies inside its hollow), so the lights draw again just what they draw with it
+	/// still, and the frames are the bytes of a render keeping nothing (which draws it into every face).
+	#[test]
+	fn a_shell_round_the_lights_casts_into_none_of_their_faces() {
+		let state = std::env::temp_dir().join(format!("ror-kept-shell-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let views = [ViewRequest { width: 192, height: 192, camera: CameraSpec::LookAt { eye: [0.0, 60.0, 0.01], target: [0.0, 0.0, 0.0], fov: 80.0 }, background: Background::Color([0.0; 3]), bloom: false, ..Default::default() }];
+		let (turning, still) = (ClipKept::live(), ClipKept::live());
+		for frame in 0..26 {
+			let (from_turning, _) = renderer.render_kept(&room_in(frame, Some(frame as f32 * 0.4)), &views, &turning).unwrap();
+			renderer.render_kept(&room_in(frame, Some(0.0)), &views, &still).unwrap();
+			let (fresh, _) = renderer.render(&room_in(frame, Some(frame as f32 * 0.4)), &views).unwrap();
+			let lit = from_turning[0].rgba.chunks(4).filter(|pixel| pixel[0] > 8).count();
+			assert!(lit > 1000, "frame {frame}: the lights reach the floor ({lit} pixels lit)");
+			let differing = from_turning[0].rgba.chunks(4).zip(fresh[0].rgba.chunks(4)).filter(|(a, b)| a != b).count();
+			assert_eq!(differing, 0, "frame {frame}: the kept faces differ from a render keeping nothing");
+			let counts = |kept: &ClipKept| kept.shadows.state.lock().lights.as_ref().expect("the lights' maps kept").counts;
+			assert_eq!(counts(&turning), counts(&still), "frame {frame}: the turning shell drew faces again (lights drawn whole, faces in part, draws, texels)");
+		}
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
 	}
 
 	/// A face's changed rectangles ([`super::Rects`]) each hold whole every rectangle added, lie apart and are at most
