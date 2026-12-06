@@ -1715,6 +1715,7 @@ pub struct PreparedSky {
 /// next frame whose emitters, beams and trails name the same textures in the same order takes them as
 /// they are. A recorded fight's 368 emitters and 71 beams (145 textures) looked their textures up
 /// and made their bind groups again every frame, 1.1 ms of each frame's draw thread.
+#[derive(Clone)]
 struct EffectBindings {
 	/// Of the scene's effects' textures in order
 	hash: u64,
@@ -4970,7 +4971,7 @@ impl Renderer {
 							frame.instances.clone(),
 							frame.drawn.clone(),
 							frame.offsets.clone(),
-							frame.context.clone(),
+							neon_share,
 							offline_view,
 							retry,
 							self.dropped_failures(offline_view),
@@ -5076,17 +5077,20 @@ impl Renderer {
 		let offline_view = self.assets.is_offline_view();
 		let now = Instant::now();
 		let dropped = self.dropped_failures(offline_view);
-		let fast_sig = clip.filter(|_| gpu_scene::enabled()).and_then(|_| live_gpu::effect_fast_signature(scene));
+		let fast_enabled = clip.is_some() && gpu_scene::enabled();
 		let levels_now = resources::levels_version();
-		if let (Some(clip), Some(sig)) = (clip, fast_sig) {
+		if fast_enabled
+			&& let Some(clip) = clip
+		{
 			let mut guard = clip.effects_fast.lock();
 			if let Some(fast) = guard.as_mut()
-				&& let Some(found) = fast.try_reuse(scene, sig, levels_now, offline_view, now, dropped)
+				&& let Some(found) = fast.try_reuse_fast(scene, levels_now, offline_view, now, dropped)
 			{
 				missing.extend(found.missing.iter().cloned());
 				return found;
 			}
 		}
+		let fast_sig = fast_enabled.then(|| live_gpu::effect_fast_signature(scene)).flatten();
 		let (hash, local_keys, untrusted_effects) = effect_hash(scene);
 		*untrusted += untrusted_effects;
 		let matches = |effects: &EffectBindings| {
@@ -5101,6 +5105,9 @@ impl Renderer {
 			if let Some(sig) = fast_sig {
 				let mut guard = clip.effects_fast.lock();
 				live_gpu::FastEffectBindings::merge_into(&mut guard, scene, sig, levels_now, offline_view, None, found.clone(), None);
+				if clip.live_gpu {
+					*clip.effects.lock() = None;
+				}
 			}
 			missing.extend(found.missing.iter().cloned());
 			return found;
@@ -5169,11 +5176,9 @@ impl Renderer {
 		let offline_only = offline_view && had_failures;
 		let made = Arc::new(EffectBindings { hash, held, particles, beams, trails, missing: effect_missing, retry, offline_only });
 		if all_stable {
+			let mut stored_in_fast = false;
 			if let Some(clip) = clip {
 				let keep_in_clip = !had_failures || retry.is_some() || offline_view;
-				if keep_in_clip {
-					*clip.effects.lock() = Some(made.clone());
-				}
 				if let Some(sig) = fast_sig
 					&& (keep_in_clip || clip.live_gpu)
 				{
@@ -5190,9 +5195,15 @@ impl Renderer {
 						made.clone(),
 						Some(&loaded_by_uri),
 					);
+					stored_in_fast = clip.live_gpu;
+				}
+				if keep_in_clip && !stored_in_fast {
+					*clip.effects.lock() = Some(made.clone());
+				} else if stored_in_fast {
+					*clip.effects.lock() = None;
 				}
 			}
-			if !has_offline_stand_in && (!had_failures || retry.is_some()) {
+			if !stored_in_fast && !has_offline_stand_in && (!had_failures || retry.is_some()) {
 				let mut kept = self.effect_bindings.lock();
 				kept.retain(|existing| !(existing.hash == hash && (!offline_only || existing.offline_only)));
 				if kept.len() >= EFFECT_BINDINGS_KEPT {

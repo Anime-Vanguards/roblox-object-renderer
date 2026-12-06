@@ -28,6 +28,11 @@ const RIGID_ROD: f32 = 0.1;
 /// The classes a client draws pieces of
 const DRAWN: [&str; 8] = ["RopeConstraint", "RodConstraint", "SpringConstraint", "HingeConstraint", "BallSocketConstraint", "PrismaticConstraint", "CylindricalConstraint", "RigidConstraint"];
 
+/// Whether `class` is a constraint subclass a Roblox client can ever draw pieces for.
+pub(super) fn is_drawn_class(class: &str) -> bool {
+	DRAWN.contains(&class)
+}
+
 /// Whether `part` is a constraint's piece ([`parts`]: its class the constraint's). A client lights them as
 /// SmoothPlastic without its specular, and they neither cast nor take ambient occlusion
 /// (render::Renderer::prepare_part, mesh.wgsl SHADING_ADORN).

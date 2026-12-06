@@ -21,7 +21,7 @@ use super::ids::IdPipelines;
 use super::{
 	ClipKept, DrawItem, EffectBindings, GPU_FULL, InstanceData, LightData, MaterialKey, ORGANIC_NOISE, PartContext, PartInput, PartMaterial, PartMesh, Renderer,
 	TEX_DECAL, TEX_DECAL_FACE_ONLY, TEX_DECAL_MESH_UV, TEX_DECAL_TILED, TEX_ORGANIC, TextureUse, ViewRequest, grid_sun_for, light_grid_enabled, lightgrid, names_local_file,
-	particles, prepared, residency, resources, reuse, sort_point, surface_groups, transcode,
+	particles, prepared, residency, resources, reuse, sort_point, surface_groups, transcode, transformed_bounds,
 };
 use crate::scene::{Highlight, Part, Scene};
 use super::RenderStats;
@@ -92,6 +92,12 @@ pub(super) struct FastEffectBindings {
 	pub offline_view: bool,
 	pub live_retry: Option<(Instant, u64)>,
 	pub bindings: Arc<EffectBindings>,
+	particle_keys: Vec<(Option<String>, bool)>,
+	beam_keys: Vec<Option<String>>,
+	trail_keys: Vec<Option<String>>,
+	particle_missing: Vec<bool>,
+	beam_missing: Vec<bool>,
+	trail_missing: Vec<bool>,
 	particle_none: [Option<ParticleGroupEntry>; 2],
 	particle_uri: [HashMap<String, ParticleGroupEntry>; 2],
 	beam_none: Option<BeamGroupEntry>,
@@ -108,13 +114,14 @@ impl FastEffectBindings {
 		retry_ok && live_ok
 	}
 
-	/// Returns cached bindings in O(1) when `sig` matches, or assembles new bindings from cached
-	/// per-URI bind groups in O(effects) with zero `wgpu::Device::create_bind_group` calls when
-	/// only existing effects toggled or switched to previously seen texture URIs.
-	pub(super) fn try_reuse(
+	/// O(effects) zero-hash, zero-alloc incremental reuse: returns cached `EffectBindings` directly
+	/// when all effect URIs match, patches ONLY changed indices in place via `Arc::make_mut` when
+	/// lengths match and all changed URIs are cached (zero `HashSet`/vec allocations), or assembles
+	/// from cached per-URI bind groups when lengths change. Returns `None` if any URI is a local
+	/// file or unseen in the per-URI cache.
+	pub(super) fn try_reuse_fast(
 		&mut self,
 		scene: &Scene,
-		sig: (u64, u64, usize, usize, usize),
 		levels_now: u64,
 		offline_view: bool,
 		now: Instant,
@@ -130,10 +137,115 @@ impl FastEffectBindings {
 		{
 			return None;
 		}
-		if self.sig == sig {
+		// Super-fast in-place path when counts match: zero hashing/allocations even if other unchanged
+		// effects have missing-texture warnings, as long as changed slots neither had nor add warnings.
+		if scene.particles.len() == self.particle_keys.len()
+			&& scene.beams.len() == self.beam_keys.len()
+			&& scene.trails.len() == self.trail_keys.len()
+		{
+			let mut changed_p: Vec<(usize, (Arc<wgpu::BindGroup>, bool))> = Vec::new();
+			let mut changed_b: Vec<(usize, Option<Arc<wgpu::BindGroup>>)> = Vec::new();
+			let mut changed_t: Vec<(usize, Option<Arc<wgpu::BindGroup>>)> = Vec::new();
+			let mut fell_back_missing = false;
+
+			for (i, (emitter, (prev_uri, prev_pack))) in scene.particles.iter().zip(&self.particle_keys).enumerate() {
+				if emitter.first_pack == *prev_pack && emitter.texture.as_deref() == prev_uri.as_deref() {
+					continue;
+				}
+				if let Some(uri) = emitter.texture.as_deref()
+					&& !is_remote_uri_fast(uri)
+					&& names_local_file(uri)
+				{
+					return None;
+				}
+				let pack = usize::from(emitter.first_pack);
+				let entry = match emitter.texture.as_deref() {
+					None => self.particle_none[pack].as_ref()?,
+					Some(uri) => self.particle_uri[pack].get(uri)?,
+				};
+				if self.particle_missing[i] || entry.2.is_some() {
+					fell_back_missing = true;
+					break;
+				}
+				changed_p.push((i, (entry.0.clone(), entry.1)));
+			}
+			if !fell_back_missing {
+				for (i, (beam, prev_uri)) in scene.beams.iter().zip(&self.beam_keys).enumerate() {
+					if beam.texture.as_deref() == prev_uri.as_deref() {
+						continue;
+					}
+					if let Some(uri) = beam.texture.as_deref()
+						&& !is_remote_uri_fast(uri)
+						&& names_local_file(uri)
+					{
+						return None;
+					}
+					let entry = match beam.texture.as_deref() {
+						None => self.beam_none.as_ref()?,
+						Some(uri) => self.beam_uri.get(uri)?,
+					};
+					if self.beam_missing[i] || entry.1.is_some() {
+						fell_back_missing = true;
+						break;
+					}
+					changed_b.push((i, entry.0.clone()));
+				}
+			}
+			if !fell_back_missing {
+				for (i, (trail, prev_uri)) in scene.trails.iter().zip(&self.trail_keys).enumerate() {
+					if trail.texture.as_deref() == prev_uri.as_deref() {
+						continue;
+					}
+					if let Some(uri) = trail.texture.as_deref()
+						&& !is_remote_uri_fast(uri)
+						&& names_local_file(uri)
+					{
+						return None;
+					}
+					let entry = match trail.texture.as_deref() {
+						None => self.trail_none.as_ref()?,
+						Some(uri) => self.trail_uri.get(uri)?,
+					};
+					if self.trail_missing[i] || entry.1.is_some() {
+						fell_back_missing = true;
+						break;
+					}
+					changed_t.push((i, entry.0.clone()));
+				}
+			}
+			if !fell_back_missing {
+				if changed_p.is_empty() && changed_b.is_empty() && changed_t.is_empty() {
+					return Some(self.bindings.clone());
+				}
+				let bindings = Arc::make_mut(&mut self.bindings);
+				bindings.hash = 0;
+				bindings.held.clear();
+				self.sig = (0, 0, usize::MAX, usize::MAX, usize::MAX);
+				for (i, val) in changed_p {
+					bindings.particles[i] = val;
+					self.particle_keys[i] = (scene.particles[i].texture.clone(), scene.particles[i].first_pack);
+				}
+				for (i, val) in changed_b {
+					bindings.beams[i] = val;
+					self.beam_keys[i] = scene.beams[i].texture.clone();
+				}
+				for (i, val) in changed_t {
+					bindings.trails[i] = val;
+					self.trail_keys[i] = scene.trails[i].texture.clone();
+				}
+				return Some(self.bindings.clone());
+			}
+		}
+
+		// Length changed or missing-asset entries present: verify no local files and assemble from cached maps.
+		let sig = effect_fast_signature(scene)?;
+		if self.sig == sig
+			&& scene.particles.len() == self.particle_keys.len()
+			&& scene.beams.len() == self.beam_keys.len()
+			&& scene.trails.len() == self.trail_keys.len()
+		{
 			return Some(self.bindings.clone());
 		}
-		// Assemble per-URI from cached bind groups without touching GPU or texture cache locks.
 		let mut particles = Vec::with_capacity(scene.particles.len());
 		let mut beams = Vec::with_capacity(scene.beams.len());
 		let mut trails = Vec::with_capacity(scene.trails.len());
@@ -142,12 +254,16 @@ impl FastEffectBindings {
 		let mut reported_b: std::collections::HashSet<Option<&str>> = std::collections::HashSet::new();
 		let mut reported_t: std::collections::HashSet<Option<&str>> = std::collections::HashSet::new();
 
+		let mut particle_missing = Vec::with_capacity(scene.particles.len());
+		let mut beam_missing = Vec::with_capacity(scene.beams.len());
+		let mut trail_missing = Vec::with_capacity(scene.trails.len());
 		for emitter in &scene.particles {
 			let pack = usize::from(emitter.first_pack);
 			let entry = match emitter.texture.as_deref() {
 				None => self.particle_none[pack].as_ref()?,
 				Some(uri) => self.particle_uri[pack].get(uri)?,
 			};
+			particle_missing.push(entry.2.is_some());
 			if let Some(why) = &entry.2
 				&& reported_p.insert((emitter.texture.as_deref(), emitter.first_pack))
 			{
@@ -160,6 +276,7 @@ impl FastEffectBindings {
 				None => self.beam_none.as_ref()?,
 				Some(uri) => self.beam_uri.get(uri)?,
 			};
+			beam_missing.push(entry.1.is_some());
 			if let Some(why) = &entry.1
 				&& reported_b.insert(beam.texture.as_deref())
 			{
@@ -172,6 +289,7 @@ impl FastEffectBindings {
 				None => self.trail_none.as_ref()?,
 				Some(uri) => self.trail_uri.get(uri)?,
 			};
+			trail_missing.push(entry.1.is_some());
 			if let Some(why) = &entry.1
 				&& reported_t.insert(trail.texture.as_deref())
 			{
@@ -191,6 +309,12 @@ impl FastEffectBindings {
 			offline_only: self.bindings.offline_only,
 		});
 		self.sig = sig;
+		self.particle_keys = scene.particles.iter().map(|e| (e.texture.clone(), e.first_pack)).collect();
+		self.beam_keys = scene.beams.iter().map(|b| b.texture.clone()).collect();
+		self.trail_keys = scene.trails.iter().map(|t| t.texture.clone()).collect();
+		self.particle_missing = particle_missing;
+		self.beam_missing = beam_missing;
+		self.trail_missing = trail_missing;
 		self.bindings = made.clone();
 		Some(made)
 	}
@@ -210,6 +334,9 @@ impl FastEffectBindings {
 	) {
 		let bindings_base_zero = bindings.held.iter().all(|(tex, _)| tex.held().is_some_and(|h| h.base == 0));
 		let reuse_maps = slot.as_ref().is_some_and(|prev| prev.offline_view == offline_view && (prev.all_base_zero || prev.levels_version == levels_version));
+		let particle_keys: Vec<(Option<String>, bool)> = scene.particles.iter().map(|e| (e.texture.clone(), e.first_pack)).collect();
+		let beam_keys: Vec<Option<String>> = scene.beams.iter().map(|b| b.texture.clone()).collect();
+		let trail_keys: Vec<Option<String>> = scene.trails.iter().map(|t| t.texture.clone()).collect();
 		let fast = if reuse_maps {
 			let fast = slot.as_mut().expect("checked above");
 			fast.sig = sig;
@@ -217,6 +344,12 @@ impl FastEffectBindings {
 			fast.all_base_zero &= bindings_base_zero;
 			fast.live_retry = live_retry;
 			fast.bindings = bindings.clone();
+			fast.particle_keys = particle_keys;
+			fast.beam_keys = beam_keys;
+			fast.trail_keys = trail_keys;
+			fast.particle_missing.clear();
+			fast.beam_missing.clear();
+			fast.trail_missing.clear();
 			fast
 		} else {
 			*slot = Some(Self {
@@ -226,6 +359,12 @@ impl FastEffectBindings {
 				offline_view,
 				live_retry,
 				bindings: bindings.clone(),
+				particle_keys,
+				beam_keys,
+				trail_keys,
+				particle_missing: Vec::with_capacity(scene.particles.len()),
+				beam_missing: Vec::with_capacity(scene.beams.len()),
+				trail_missing: Vec::with_capacity(scene.trails.len()),
 				particle_none: [None, None],
 				particle_uri: [HashMap::new(), HashMap::new()],
 				beam_none: None,
@@ -262,6 +401,7 @@ impl FastEffectBindings {
 			} else {
 				None
 			};
+			fast.particle_missing.push(reason.is_some());
 			let entry = (group.clone(), *loaded, reason);
 			match emitter.texture.as_deref() {
 				None => fast.particle_none[pack] = Some(entry),
@@ -278,6 +418,7 @@ impl FastEffectBindings {
 			} else {
 				None
 			};
+			fast.beam_missing.push(reason.is_some());
 			let entry = (group.clone(), reason);
 			match beam.texture.as_deref() {
 				None => fast.beam_none = Some(entry),
@@ -294,6 +435,7 @@ impl FastEffectBindings {
 			} else {
 				None
 			};
+			fast.trail_missing.push(reason.is_some());
 			let entry = (group.clone(), reason);
 			match trail.texture.as_deref() {
 				None => fast.trail_none = Some(entry),
@@ -572,14 +714,22 @@ fn can_fast_patch_transparency(old: &Part, new: &Part, prev: &prepared::Prepared
 		&& crate::scene::casts_shadow(old.transparency) == crate::scene::casts_shadow(new.transparency)
 }
 
-/// Exhaustive comparison of every `Part` field except `cframe` (plus `collision` and `referent`,
-/// which do not enter `prepare_part`). Optional flags permit tiled `Texture` offset/stud changes
-/// and/or in-bucket `transparency` changes for fast in-place `InstanceData` patching.
-fn part_same_except_cframe_inner(a: &Part, b: &Part, allow_tiling_diff: bool, allow_transparency_diff: bool) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartDiff {
+	Same,
+	Fast { cframe: bool, tiling: bool, transparency: bool },
+	SkinnedPose { cframe: bool },
+	Full,
+}
+
+/// Single-pass exhaustive comparison of every `Part` field (except `collision` and `referent`, which
+/// do not enter `prepare_part`), classifying the diff into exact equality, fast in-place patch,
+/// skinned-pose-only patch, or full re-prepare without scanning fields multiple times.
+fn classify_part_diff(a: &Part, b: &Part) -> PartDiff {
 	let Part {
 		path,
 		class,
-		cframe: _,
+		cframe,
 		size,
 		geometry,
 		color,
@@ -606,7 +756,7 @@ fn part_same_except_cframe_inner(a: &Part, b: &Part, allow_tiling_diff: bool, al
 	let Part {
 		path: b_path,
 		class: b_class,
-		cframe: _,
+		cframe: b_cframe,
 		size: b_size,
 		geometry: b_geometry,
 		color: b_color,
@@ -630,9 +780,8 @@ fn part_same_except_cframe_inner(a: &Part, b: &Part, allow_tiling_diff: bool, al
 		collision: _,
 		referent: _,
 	} = b;
-	*size == *b_size
+	let core_same = *size == *b_size
 		&& *material == *b_material
-		&& (allow_transparency_diff || transparency.to_bits() == b_transparency.to_bits())
 		&& *color == *b_color
 		&& reflectance.to_bits() == b_reflectance.to_bits()
 		&& *cast_shadow == *b_cast_shadow
@@ -642,21 +791,43 @@ fn part_same_except_cframe_inner(a: &Part, b: &Part, allow_tiling_diff: bool, al
 		&& *seed == *b_seed
 		&& *surfaces == *b_surfaces
 		&& *body_part == *b_body_part
-		&& skeleton.is_none()
-		&& b_skeleton.is_none()
 		&& *class == *b_class
 		&& *material_variant == *b_material_variant
 		&& *vertex_color == *b_vertex_color
 		&& *texture == *b_texture
 		&& *geometry == *b_geometry
 		&& *surface_appearance == *b_surface_appearance
-		&& (if allow_tiling_diff { decals_same_except_tiling(decals, b_decals) } else { *decals == *b_decals })
 		&& *composite == *b_composite
-		&& *path == *b_path
-}
-
-pub(super) fn part_same_except_cframe(a: &Part, b: &Part) -> bool {
-	part_same_except_cframe_inner(a, b, false, false)
+		&& *path == *b_path;
+	if !core_same {
+		return PartDiff::Full;
+	}
+	let cframe_changed = !cframe_bits_eq(*cframe, *b_cframe);
+	let transparency_changed = transparency.to_bits() != b_transparency.to_bits();
+	let decals_exact = *decals == *b_decals;
+	if skeleton.is_some() || b_skeleton.is_some() {
+		if transparency_changed || !decals_exact || skeleton.is_none() || b_skeleton.is_none() {
+			return PartDiff::Full;
+		}
+		let skel_same = match (skeleton, b_skeleton) {
+			(Some(sa), Some(sb)) => Arc::ptr_eq(sa, sb) || sa == sb,
+			_ => false,
+		};
+		if !cframe_changed && skel_same {
+			return PartDiff::Same;
+		}
+		return PartDiff::SkinnedPose { cframe: cframe_changed };
+	}
+	if !cframe_changed && !transparency_changed && decals_exact {
+		return PartDiff::Same;
+	}
+	if decals_exact {
+		return PartDiff::Fast { cframe: cframe_changed, tiling: false, transparency: transparency_changed };
+	}
+	if !transparency_changed && decals_same_except_tiling(decals, b_decals) {
+		return PartDiff::Fast { cframe: cframe_changed, tiling: true, transparency: false };
+	}
+	PartDiff::Full
 }
 
 fn can_fast_patch_tiling(part: &Part, prev: &prepared::PreparedPart) -> bool {
@@ -680,7 +851,11 @@ pub(super) struct LiveGpuCache {
 	pub gpu_scene: GpuScene,
 	pub no_lights: wgpu::Buffer,
 	pub prev_parts: Vec<Arc<Part>>,
-	pub context: Vec<u8>,
+	pub last_materials: crate::scene::Materials,
+	pub last_neon_share: f32,
+	pub last_viewport: bool,
+	pub last_surface_maps: bool,
+	pub last_play: bool,
 	pub offline_view: bool,
 	pub retry: Option<prepared::Retry>,
 	pub live_retry: Option<(Instant, u64)>,
@@ -705,13 +880,11 @@ pub(super) struct LiveGpuCache {
 #[inline]
 fn slot_from_draw(draw: &DrawItem, inst: &InstanceData, skinned: bool) -> (InstanceSlot, SlotBounds) {
 	let flags = gpu_scene::draw_flags(draw, skinned);
-	let (center, radius) = draw.drawn_bounds.sphere();
+	let (center, extent) = draw.drawn_bounds.center_extent();
+	let radius = extent.length();
 	let mesh_id = (Arc::as_ptr(&draw.mesh) as usize >> 4) as u32;
 	let material_id = (Arc::as_ptr(&draw.material) as usize >> 4) as u32;
 	let slot = InstanceSlot::from_instance(inst, material_id, mesh_id, flags, draw.instance, radius);
-	// SlotBounds half-extent derived from drawn_bounds sphere/corners
-	let corners = draw.drawn_bounds.corners();
-	let extent = (corners[7] - corners[0]) * 0.5;
 	let bounds = SlotBounds {
 		center_radius: [center.x, center.y, center.z, radius],
 		extent_pad: [extent.x, extent.y, extent.z, 0.0],
@@ -731,16 +904,25 @@ impl LiveGpuCache {
 		mut instances: Vec<InstanceData>,
 		drawn: Vec<Option<(Vec3, Vec3)>>,
 		offsets: Vec<(u32, u32)>,
-		context: Vec<u8>,
+		neon_share: f32,
 		offline_view: bool,
 		retry: Option<prepared::Retry>,
 		dropped_failures: u64,
 		flags: Vec<u8>,
-		reusable: Vec<bool>,
+		mut reusable: Vec<bool>,
 		had_failures: Vec<bool>,
 		maps_ready: bool,
 		last_grid_sun: Option<Vec3>,
 	) -> (Self, Arc<prepared::PreparedGeometry>) {
+		// Within a single live clip's `LiveGpuCache`, stable live skinned parts whose slot index
+		// has not shifted keep their posed vertex buffer valid until their `Arc<Part>` changes.
+		if scene.live {
+			for (pos, part) in scene.parts.iter().enumerate() {
+				if part.skeleton.is_some() && !had_failures[pos] {
+					reusable[pos] = true;
+				}
+			}
+		}
 		let mut gpu_scene = GpuScene::new();
 		gpu_scene.clusters.rebuild(&mut instances);
 		gpu_scene.dirty_instances.mark_range(0..instances.len());
@@ -768,12 +950,17 @@ impl LiveGpuCache {
 		let any_missing = had_failures.iter().any(|&f| f);
 		let live_retry = (any_missing && retry.is_none() && !offline_view).then(|| (Instant::now() + LIVE_RETRY_WINDOW, dropped_failures));
 		let bounds_cache = BoundsCache::from_scene(scene, &drawn);
+		let last_surface_maps = geometry.surface_maps.is_some();
 		let geometry = Arc::new(geometry);
 		let cache = Self {
 			gpu_scene,
 			no_lights,
 			prev_parts: scene.parts.clone(),
-			context,
+			last_materials: scene.materials.clone(),
+			last_neon_share: neon_share,
+			last_viewport: scene.environment.viewport.is_some(),
+			last_surface_maps,
+			last_play: scene.play,
 			offline_view,
 			retry,
 			live_retry,
@@ -798,13 +985,14 @@ impl LiveGpuCache {
 	}
 }
 
-/// Applies an O(1) transform and/or tiled-`Texture` offset patch for one `BasePart`.
-/// Preserves `prev.id` when only decal tiling changed (so `KeptShadows` does not invalidate static
-/// shadow maps), and bumps `PreparedPart::id` whenever `cframe` changed.
+/// Applies an O(1) in-place transform, tiled-`Texture` offset, and/or in-bucket transparency patch
+/// directly on `part_arc` via `Arc::make_mut` (zero heap allocations when uniquely owned).
+/// Preserves `PreparedPart::id` when only decal tiling changed (so `KeptShadows` does not invalidate
+/// static shadow maps), and bumps `PreparedPart::id` whenever `cframe` changed.
 #[allow(clippy::too_many_arguments)]
-fn patch_part_transform(
+fn patch_part_transform_in_place(
 	part: &Part,
-	prev: &prepared::PreparedPart,
+	part_arc: &mut Arc<prepared::PreparedPart>,
 	instances: &mut [InstanceData],
 	draws: &mut [DrawItem],
 	first_inst: usize,
@@ -814,26 +1002,14 @@ fn patch_part_transform(
 	transparency_changed: bool,
 	gpu_scene: &mut GpuScene,
 	dirty_inst_indices: &mut Vec<usize>,
-) -> Arc<prepared::PreparedPart> {
-	let id = if cframe_changed { prepared::PreparedPart::next_id() } else { prev.id };
-	if prev.instances.is_empty() && prev.draws.is_empty() {
-		return Arc::new(prepared::PreparedPart {
-			id,
-			instances: Vec::new(),
-			draws: Vec::new(),
-			main: prev.main,
-			drawn: prev.drawn,
-			organic: prev.organic,
-			material_missing: prev.material_missing.clone(),
-			missing: prev.missing.clone(),
-			local: prev.local,
-			box_local: prev.box_local,
-			mesh_bounds: prev.mesh_bounds,
-			transform_only_ok: prev.transform_only_ok,
-		});
+) {
+	let prev = Arc::make_mut(part_arc);
+	if cframe_changed {
+		prev.id = prepared::PreparedPart::next_id();
 	}
-	let mut new_instances = prev.instances.clone();
-	let mut new_draws = prev.draws.clone();
+	if prev.instances.is_empty() && prev.draws.is_empty() {
+		return;
+	}
 
 	if cframe_changed {
 		let world = part.cframe * prev.local;
@@ -847,7 +1023,7 @@ fn patch_part_transform(
 		let main_bound = (world.transform_point3((low + high) * 0.5), (high - low).length() * 0.5 * scale);
 		let decal_bound = (Vec3::from(part.cframe.translation), 0.0);
 
-		for (local_i, inst) in new_instances.iter_mut().enumerate() {
+		for (local_i, inst) in prev.instances.iter_mut().enumerate() {
 			inst.model = model;
 			inst.normal_matrix = normal_matrix;
 			inst.part_inverse = part_inverse;
@@ -858,7 +1034,7 @@ fn patch_part_transform(
 			gpu_scene.dirty_instances.mark(global_i);
 			dirty_inst_indices.push(global_i);
 		}
-		for (local_d, draw) in new_draws.iter_mut().enumerate() {
+		for (local_d, draw) in prev.draws.iter_mut().enumerate() {
 			let drawn_bounds = Bounds::new(draw.mesh.drawn, world);
 			let bound = if draw.decal { decal_bound } else { main_bound };
 			draw.center = sort_center;
@@ -876,7 +1052,7 @@ fn patch_part_transform(
 
 	if tiling_changed {
 		let mut decal_iter = part.decals.iter();
-		for (local_i, inst) in new_instances.iter_mut().enumerate() {
+		for (local_i, inst) in prev.instances.iter_mut().enumerate() {
 			if inst.flags[1] & TEX_DECAL == 0 {
 				continue;
 			}
@@ -897,7 +1073,7 @@ fn patch_part_transform(
 
 	if transparency_changed {
 		let opacity = 1.0 - part.transparency;
-		let inst = &mut new_instances[0];
+		let inst = &mut prev.instances[0];
 		inst.color[3] = opacity;
 		inst.texture[2] = opacity;
 		instances[first_inst].color[3] = opacity;
@@ -908,21 +1084,6 @@ fn patch_part_transform(
 			gpu_scene.write_slot(first_draw, slot, sbounds);
 		}
 	}
-
-	Arc::new(prepared::PreparedPart {
-		id,
-		instances: new_instances,
-		draws: new_draws,
-		main: prev.main,
-		drawn: prev.drawn,
-		organic: prev.organic,
-		material_missing: prev.material_missing.clone(),
-		missing: prev.missing.clone(),
-		local: prev.local,
-		box_local: prev.box_local,
-		mesh_bounds: prev.mesh_bounds,
-		transform_only_ok: prev.transform_only_ok,
-	})
 }
 
 /// Conservative frustum pre-filter for live particle simulation: returns `Some(ahead)` where
@@ -1074,7 +1235,8 @@ impl Renderer {
 		let Some(mut cache) = clip.live_cache.lock().take() else {
 			return Ok(None);
 		};
-		let profile = std::env::var_os("ROR_PROFILE").is_some();
+		static PROFILE_GEOM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+		let profile = *PROFILE_GEOM.get_or_init(|| std::env::var_os("ROR_PROFILE_GEOMETRY").is_some());
 		let started = Instant::now();
 		let offline_view = self.assets.is_offline_view();
 		if cache.offline_view != offline_view {
@@ -1117,15 +1279,20 @@ impl Renderer {
 		let check_flags = has_flags_now || cache.has_flags;
 
 		let surface_maps_present = cache.geometry.surface_maps.is_some();
-		let context_bytes = prepared::part_context(&scene.materials, neon_share, viewport, surface_maps_present, scene.play);
-		if context_bytes != cache.context {
+		if cache.last_neon_share.to_bits() != neon_share.to_bits()
+			|| cache.last_viewport != viewport
+			|| cache.last_surface_maps != surface_maps_present
+			|| cache.last_play != scene.play
+			|| cache.last_materials != scene.materials
+		{
 			return Ok(None);
 		}
 
 		let same_len = cache.prev_parts.len() == scene.parts.len();
-		let mut dirty_parts: Vec<usize> = Vec::new();
+		let mut dirty_parts: Vec<(usize, PartDiff)> = Vec::new();
 		let mut bounds_dirty: Vec<usize> = Vec::new();
 		let mut fast_patches: Vec<(usize, bool, bool, bool)> = Vec::new();
+		let mut skinned_patches: Vec<(usize, bool)> = Vec::new();
 		let mut full_reprepare: Vec<usize> = Vec::new();
 		let mut any_new_surface = false;
 		let mut filler_touched = false;
@@ -1133,23 +1300,24 @@ impl Renderer {
 		let mut layout_changed = !same_len;
 
 		if same_len {
-			// Find dirty part indices in one tight Arc::ptr_eq pass (falling back to value equality
-			// when a caller rebuilt an unchanged Arc<Part>, preserving PreparedPart::id for KeptShadows).
+			// Find dirty part indices in one tight Arc::ptr_eq pass (falling back to single-pass
+			// classify_part_diff when a caller rebuilt an unchanged Arc<Part>, preserving PreparedPart::id).
 			for pos in 0..scene.parts.len() {
 				let old_part = &cache.prev_parts[pos];
 				let new_part = &scene.parts[pos];
-				let changed = if Arc::ptr_eq(old_part, new_part) {
-					false
-				} else if cframe_bits_eq(old_part.cframe, new_part.cframe) && part_same_except_cframe(old_part, new_part) {
-					cache.prev_parts[pos] = new_part.clone();
-					false
+				let diff = if Arc::ptr_eq(old_part, new_part) {
+					PartDiff::Same
 				} else {
-					true
+					let d = classify_part_diff(old_part, new_part);
+					if d == PartDiff::Same {
+						cache.prev_parts[pos] = new_part.clone();
+					}
+					d
 				};
 				let flag_changed = check_flags && flag_at(pos) != cache.prev_flags[pos];
 				let must_retry = !cache.reusable[pos] || (!failures_hold && cache.had_failures[pos]);
-				if changed || flag_changed || must_retry {
-					dirty_parts.push(pos);
+				if diff != PartDiff::Same || flag_changed || must_retry {
+					dirty_parts.push((pos, diff));
 					if surface_groups(new_part) != 0 {
 						any_new_surface = true;
 					}
@@ -1180,8 +1348,8 @@ impl Renderer {
 				return Ok(Some(geometry));
 			}
 
-			// Partition dirty parts into transform/tiling fast patches vs full-reprepare.
-			for &pos in &dirty_parts {
+			// Partition dirty parts into transform/tiling/transparency fast patches, skinned-pose-only patches, or full-reprepare.
+			for &(pos, diff) in &dirty_parts {
 				let old_part = &cache.prev_parts[pos];
 				let new_part = &scene.parts[pos];
 				if !filler_touched
@@ -1196,39 +1364,52 @@ impl Renderer {
 				{
 					local_filler_touched = true;
 				}
-				let base_ok = cache.reusable[pos]
+				let can_reuse = cache.reusable[pos]
 					&& (failures_hold || !cache.had_failures[pos])
-					&& (!check_flags || flag_at(pos) == cache.prev_flags[pos])
-					&& cache.geometry.parts[pos].transform_only_ok
-					&& new_part.skeleton.is_none();
-				let cframe_changed = !cframe_bits_eq(old_part.cframe, new_part.cframe);
-				let transparency_changed = old_part.transparency.to_bits() != new_part.transparency.to_bits();
-				if base_ok && part_same_except_cframe_inner(old_part, new_part, false, false) {
-					fast_patches.push((pos, cframe_changed, false, false));
-					if cframe_changed {
+					&& (!check_flags || flag_at(pos) == cache.prev_flags[pos]);
+				let prev_part = &cache.geometry.parts[pos];
+				match diff {
+					PartDiff::Fast { cframe, tiling: false, transparency: false }
+						if can_reuse && prev_part.transform_only_ok =>
+					{
+						fast_patches.push((pos, cframe, false, false));
+						if cframe {
+							bounds_dirty.push(pos);
+						}
+					}
+					PartDiff::Fast { cframe, tiling: true, transparency: false }
+						if can_reuse && prev_part.transform_only_ok && can_fast_patch_tiling(new_part, prev_part) =>
+					{
+						fast_patches.push((pos, cframe, true, false));
+						if cframe {
+							bounds_dirty.push(pos);
+						}
+					}
+					PartDiff::Fast { cframe, tiling: false, transparency: true }
+						if can_reuse
+							&& prev_part.transform_only_ok
+							&& can_fast_patch_transparency(old_part, new_part, prev_part, viewport, flag_at(pos)) =>
+					{
+						fast_patches.push((pos, cframe, false, true));
+						if cframe {
+							bounds_dirty.push(pos);
+						}
+					}
+					PartDiff::SkinnedPose { cframe }
+						if can_reuse
+							&& prev_part.draws.len() == 1
+							&& prev_part.instances.len() == 1
+							&& !prev_part.draws[0].decal
+							&& prev_part.missing.is_empty()
+							&& prev_part.material_missing.is_empty() =>
+					{
+						skinned_patches.push((pos, cframe));
 						bounds_dirty.push(pos);
 					}
-				} else if base_ok
-					&& !transparency_changed
-					&& part_same_except_cframe_inner(old_part, new_part, true, false)
-					&& can_fast_patch_tiling(new_part, &cache.geometry.parts[pos])
-				{
-					fast_patches.push((pos, cframe_changed, true, false));
-					if cframe_changed {
+					_ => {
+						full_reprepare.push(pos);
 						bounds_dirty.push(pos);
 					}
-				} else if base_ok
-					&& transparency_changed
-					&& part_same_except_cframe_inner(old_part, new_part, false, true)
-					&& can_fast_patch_transparency(old_part, new_part, &cache.geometry.parts[pos], viewport, flag_at(pos))
-				{
-					fast_patches.push((pos, cframe_changed, false, true));
-					if cframe_changed {
-						bounds_dirty.push(pos);
-					}
-				} else {
-					full_reprepare.push(pos);
-					bounds_dirty.push(pos);
 				}
 			}
 		}
@@ -1291,6 +1472,7 @@ impl Renderer {
 				new_flags_vec[new_pos] = flag;
 				if let Some(&old_i) = old_by_ptr.get(&(Arc::as_ptr(new_part) as usize))
 					&& cache.reusable[old_i]
+					&& (!scene.live || new_part.skeleton.is_none() || old_i == new_pos)
 					&& (failures_hold || !cache.had_failures[old_i])
 					&& (!check_flags || flag == cache.prev_flags[old_i])
 				{
@@ -1332,12 +1514,12 @@ impl Renderer {
 			resized_parts = Some(new_prepared);
 		}
 
-		// 1. Apply transform-only, decal-tiling, and in-bucket transparency fast patches in O(dirty).
+		// 1. Apply transform-only, decal-tiling, and in-bucket transparency fast patches in place in O(dirty).
 		for &(pos, cframe_changed, tiling_changed, transparency_changed) in &fast_patches {
 			let (first_inst, first_draw) = cache.offsets[pos];
-			let patched = patch_part_transform(
+			patch_part_transform_in_place(
 				&scene.parts[pos],
-				&parts[pos],
+				&mut parts[pos],
 				&mut cache.instances,
 				&mut draws,
 				first_inst as usize,
@@ -1348,8 +1530,78 @@ impl Renderer {
 				&mut cache.gpu_scene,
 				&mut dirty_inst_indices,
 			);
-			parts[pos] = patched;
 			cache.prev_parts[pos] = scene.parts[pos].clone();
+		}
+
+		// 1b. Apply skinned-pose-only patches (e.g. swaying skinned grass/characters) without re-running
+		// material resolution, texture loading, or full prepare_part. Runs skinning in parallel when >= 4.
+		if !skinned_patches.is_empty() {
+			let skin_one = |&(pos, cframe_changed): &(usize, bool)| {
+				let res = self
+					.part_mesh(&scene.parts[pos])
+					.map(|drawn| self.skinned_checked(&scene.parts[pos], drawn, scene.live.then_some(pos)));
+				(pos, cframe_changed, res)
+			};
+			let skinned_results: Vec<_> = if skinned_patches.len() >= 4 {
+				use rayon::prelude::*;
+				skinned_patches.par_iter().map(skin_one).collect()
+			} else {
+				skinned_patches.iter().map(skin_one).collect()
+			};
+			for (pos, cframe_changed, res) in skinned_results {
+				let Ok(((new_mesh, local, _), stable)) = res else {
+					full_reprepare.push(pos);
+					continue;
+				};
+				if local != parts[pos].local || new_mesh.bounds != parts[pos].mesh_bounds {
+					full_reprepare.push(pos);
+					continue;
+				}
+				let (first_inst, first_draw) = cache.offsets[pos];
+				let (fi, fd) = (first_inst as usize, first_draw as usize);
+				let part = &scene.parts[pos];
+				let world = part.cframe * local;
+				let drawn_box = transformed_bounds(&local, new_mesh.drawn);
+				let drawn_bounds = Bounds::new(new_mesh.drawn, world);
+				let sort_center = if new_mesh.bind.is_some() {
+					world.transform_point3((new_mesh.drawn.0 + new_mesh.drawn.1) * 0.5)
+				} else {
+					sort_point(part)
+				};
+				let prep = Arc::make_mut(&mut parts[pos]);
+				prep.id = prepared::PreparedPart::next_id();
+				prep.drawn = Some(drawn_box);
+				cache.drawn[pos] = Some(drawn_box);
+				if cframe_changed {
+					let projection_box = part.cframe * prep.box_local;
+					let model = Mat4::from(world).to_cols_array_2d();
+					let normal_matrix = Mat4::from_mat3(glam::Mat3::from(world.matrix3).inverse().transpose()).to_cols_array_2d();
+					let part_inverse = Mat4::from(projection_box).inverse().to_cols_array_2d();
+					let (low, high) = prep.mesh_bounds;
+					let scale = world.matrix3.x_axis.length().max(world.matrix3.y_axis.length()).max(world.matrix3.z_axis.length());
+					let bound = (world.transform_point3((low + high) * 0.5), (high - low).length() * 0.5 * scale);
+					prep.instances[0].model = model;
+					prep.instances[0].normal_matrix = normal_matrix;
+					prep.instances[0].part_inverse = part_inverse;
+					cache.instances[fi].model = model;
+					cache.instances[fi].normal_matrix = normal_matrix;
+					cache.instances[fi].part_inverse = part_inverse;
+					cache.gpu_scene.dirty_instances.mark(fi);
+					dirty_inst_indices.push(fi);
+					prep.draws[0].bound = bound;
+					draws[fd].bound = bound;
+				}
+				prep.draws[0].mesh = new_mesh.clone();
+				prep.draws[0].center = sort_center;
+				prep.draws[0].drawn_bounds = drawn_bounds;
+				draws[fd].mesh = new_mesh;
+				draws[fd].center = sort_center;
+				draws[fd].drawn_bounds = drawn_bounds;
+				let (slot, sbounds) = slot_from_draw(&draws[fd], &cache.instances[fi], true);
+				cache.gpu_scene.write_slot(fd, slot, sbounds);
+				cache.reusable[pos] = stable;
+				cache.prev_parts[pos] = scene.parts[pos].clone();
+			}
 		}
 
 		// 2. Apply full-reprepare ONLY on parts that changed beyond CFrame/tiling (or are skinned/new).
@@ -1360,7 +1612,18 @@ impl Renderer {
 			let dropped_before = dropped_now;
 			let context = PartContext { neon_share, viewport, surface_maps: surface_maps.is_some(), play: scene.play, stand_ins, local_keys: None };
 			let preloaded: Mutex<Vec<Arc<resources::GpuTexture>>> = Mutex::default();
-			let meshes: Vec<PartMesh> = full_reprepare.iter().map(|&index| self.part_mesh(&scene.parts[index]).map(|drawn| self.skinned_checked(&scene.parts[index], drawn, scene.live.then_some(index)))).collect();
+			let meshes: Vec<PartMesh> = if full_reprepare.len() >= 4 {
+				use rayon::prelude::*;
+				full_reprepare
+					.par_iter()
+					.map(|&index| self.part_mesh(&scene.parts[index]).map(|drawn| self.skinned_checked(&scene.parts[index], drawn, scene.live.then_some(index))))
+					.collect()
+			} else {
+				full_reprepare
+					.iter()
+					.map(|&index| self.part_mesh(&scene.parts[index]).map(|drawn| self.skinned_checked(&scene.parts[index], drawn, scene.live.then_some(index))))
+					.collect()
+			};
 			type ResolvedMaterial = (PartMaterial, Vec<String>, Option<(Part, String)>);
 			let mut resolved: Vec<ResolvedMaterial> = full_reprepare
 				.iter()
@@ -1477,7 +1740,7 @@ impl Renderer {
 					}
 				}
 				let material_offline_fallback = offline_fallback && !comp;
-				cache.reusable[pos] = !material_offline_fallback && stable && (scene.parts[pos].skeleton.is_none() || !scene.live);
+				cache.reusable[pos] = !material_offline_fallback && stable;
 				cache.had_failures[pos] = !comp || !new_part.missing.is_empty() || !new_part.material_missing.is_empty() || offline_fallback;
 				if cache.had_failures[pos] {
 					cache.any_missing = true;
@@ -1928,9 +2191,32 @@ mod tests {
 				first_pack: false,
 				wind: Vec3::ZERO,
 			};
-			// One visible textured emitter and one far behind the camera (exercising frustum pre-filter).
+			// One visible textured emitter, one far behind the camera, and one visible Beam whose texture cycles.
 			scene.particles.push(make_emitter("Workspace.VisibleFx", Vec3::new(0.0, 3.0, 0.0), Some(fx_uri_a)));
 			scene.particles.push(make_emitter("Workspace.BehindFx", Vec3::new(0.0, 3.0, -500.0), Some(fx_uri_b)));
+			scene.beams.push(crate::scene::beams::Beam {
+				path: "Workspace.Ribbon".into(),
+				referent: rbx_dom_weak::types::Ref::none(),
+				attachment0: Affine3A::from_translation(Vec3::new(-3.0, 4.0, 0.0)),
+				attachment1: Affine3A::from_translation(Vec3::new(3.0, 4.0, 0.0)),
+				color: vec![(0.0, Vec3::ONE), (1.0, Vec3::ONE)],
+				transparency: vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)],
+				brightness: 1.0,
+				light_emission: 0.0,
+				light_influence: 0.0,
+				texture: Some(fx_uri_a.to_string()),
+				texture_length: 1.0,
+				texture_mode: 0,
+				texture_speed: 0.0,
+				texture_offset: 0.0,
+				width0: 1.5,
+				width1: 1.5,
+				curve_size0: 0.0,
+				curve_size1: 0.0,
+				segments: 4,
+				face_camera: true,
+				z_offset: 0.0,
+			});
 
 			let kept = ClipKept::live();
 			let views = [ViewRequest {
@@ -1989,13 +2275,15 @@ mod tests {
 						spawned.cframe = Affine3A::from_translation(Vec3::new(-2.0, 3.0, -2.0));
 					}
 					10 => {
-						// Despawn part (exercises incremental !same_len removal) + swap emitter URI to cached fx_uri_b.
+						// Despawn part (exercises incremental !same_len removal) + swap emitter & beam URIs to cached fx_uri_b.
 						scene.parts.pop();
 						scene.particles[0].texture = Some(fx_uri_b.to_string());
+						scene.beams[0].texture = Some(fx_uri_b.to_string());
 					}
 					11 => {
-						// Swap emitter URI back to cached fx_uri_a (exercises FastEffectBindings per-URI reuse).
+						// Swap emitter & beam URIs back to cached fx_uri_a (exercises FastEffectBindings in-place Arc::make_mut reuse).
 						scene.particles[0].texture = Some(fx_uri_a.to_string());
+						scene.beams[0].texture = Some(fx_uri_a.to_string());
 					}
 					12 => {
 						// Remove off-frustum emitter + move + scroll simultaneously.

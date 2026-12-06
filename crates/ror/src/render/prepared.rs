@@ -30,6 +30,7 @@ static NEXT_PART_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One part's draws and instances, indexed from its own first instance and draw (a scene's
 /// preparation lays them after the parts before it).
+#[derive(Clone)]
 pub(super) struct PreparedPart {
 	/// Monotonic identifier unique to this prepared part instance (for clip-local deduplication).
 	pub id: u64,

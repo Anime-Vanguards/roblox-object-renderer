@@ -1212,8 +1212,220 @@ fn analyze_gui_2d(dom: &WeakDom, root: Ref, allow_solid_fill: bool, allow_scale_
 	(None, scale_invariant)
 }
 
+/// Fast canonical 64-bit FNV-1a hash of a pruned GUI [`WeakDom`] subtree rooted at `root`.
+/// Independent of arbitrary `Ref` IDs (internal `Ref` targets are hashed by DFS ordinal),
+/// matching identical GUI trees deterministically without running `rbx_binary::to_writer` LZ4
+/// compression.
+fn hash_gui_dom(dom: &WeakDom, root: Ref) -> u64 {
+	use std::fmt::Write as _;
+
+	// First assign stable DFS ordinals so internal Ref properties hash identically across clones.
+	let mut order: Vec<Ref> = Vec::new();
+	let mut ordinals: std::collections::HashMap<Ref, u32, foldhash::fast::RandomState> = Default::default();
+	let mut stack = vec![root];
+	while let Some(id) = stack.pop() {
+		let Some(inst) = dom.get_by_ref(id) else {
+			continue;
+		};
+		let ord = (order.len() as u32) + 1;
+		ordinals.insert(id, ord);
+		order.push(id);
+		for &child in inst.children().iter().rev() {
+			stack.push(child);
+		}
+	}
+
+	// Domain tag so direct-DOM hashes never collide with `.rbxm` byte hashes.
+	let mut h = fnv1a_extend(0xcbf29ce484222325u64, b"ROR_GUI_DOM_V1\0");
+	let mut keys: Vec<&rbx_dom_weak::Ustr> = Vec::new();
+	let mut fmt_buf = String::new();
+	let hash_f32 = |h: u64, v: f32| -> u64 {
+		let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
+		fnv1a_extend(h, &bits.to_le_bytes())
+	};
+	let hash_f64 = |h: u64, v: f64| -> u64 {
+		let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
+		fnv1a_extend(h, &bits.to_le_bytes())
+	};
+	let hash_str = |h: u64, s: &str| -> u64 {
+		let h = fnv1a_extend(h, &(s.len() as u32).to_le_bytes());
+		fnv1a_extend(h, s.as_bytes())
+	};
+
+	for id in order {
+		let Some(inst) = dom.get_by_ref(id) else {
+			continue;
+		};
+		h = hash_str(h, inst.class.as_str());
+		h = hash_str(h, inst.name.as_str());
+		h = fnv1a_extend(h, &(inst.children().len() as u32).to_le_bytes());
+		keys.clear();
+		keys.extend(inst.properties.keys());
+		keys.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+		h = fnv1a_extend(h, &(keys.len() as u32).to_le_bytes());
+		for &k in &keys {
+			h = hash_str(h, k.as_str());
+			let Some(val) = inst.properties.get(k) else {
+				continue;
+			};
+			match val {
+				Variant::Bool(b) => {
+					h = fnv1a_extend(h, &[1, u8::from(*b)]);
+				}
+				Variant::Int32(n) => {
+					h = fnv1a_extend(h, &[2]);
+					h = fnv1a_extend(h, &n.to_le_bytes());
+				}
+				Variant::Int64(n) => {
+					h = fnv1a_extend(h, &[3]);
+					h = fnv1a_extend(h, &n.to_le_bytes());
+				}
+				Variant::Float32(v) => {
+					h = fnv1a_extend(h, &[4]);
+					h = hash_f32(h, *v);
+				}
+				Variant::Float64(v) => {
+					h = fnv1a_extend(h, &[5]);
+					h = hash_f64(h, *v);
+				}
+				Variant::String(s) => {
+					h = fnv1a_extend(h, &[6]);
+					h = hash_str(h, s.as_str());
+				}
+				Variant::ContentId(c) => {
+					h = fnv1a_extend(h, &[7]);
+					h = hash_str(h, c.as_str());
+				}
+				Variant::Content(c) => {
+					h = fnv1a_extend(h, &[8]);
+					match c.value() {
+						ContentType::None => h = fnv1a_extend(h, &[0]),
+						ContentType::Uri(u) => {
+							h = fnv1a_extend(h, &[1]);
+							h = hash_str(h, u);
+						}
+						ContentType::Object(r) => {
+							h = fnv1a_extend(h, &[2]);
+							let ord = ordinals.get(r).copied().unwrap_or(0);
+							h = fnv1a_extend(h, &ord.to_le_bytes());
+						}
+						other => {
+							fmt_buf.clear();
+							let _ = write!(&mut fmt_buf, "{other:?}");
+							h = fnv1a_extend(h, &[3]);
+							h = hash_str(h, &fmt_buf);
+						}
+					}
+				}
+				Variant::Enum(e) => {
+					h = fnv1a_extend(h, &[9]);
+					h = fnv1a_extend(h, &e.to_u32().to_le_bytes());
+				}
+				Variant::UDim(u) => {
+					h = fnv1a_extend(h, &[10]);
+					h = hash_f32(h, u.scale);
+					h = fnv1a_extend(h, &u.offset.to_le_bytes());
+				}
+				Variant::UDim2(u) => {
+					h = fnv1a_extend(h, &[11]);
+					h = hash_f32(h, u.x.scale);
+					h = fnv1a_extend(h, &u.x.offset.to_le_bytes());
+					h = hash_f32(h, u.y.scale);
+					h = fnv1a_extend(h, &u.y.offset.to_le_bytes());
+				}
+				Variant::Vector2(v) => {
+					h = fnv1a_extend(h, &[12]);
+					h = hash_f32(h, v.x);
+					h = hash_f32(h, v.y);
+				}
+				Variant::Vector3(v) => {
+					h = fnv1a_extend(h, &[13]);
+					h = hash_f32(h, v.x);
+					h = hash_f32(h, v.y);
+					h = hash_f32(h, v.z);
+				}
+				Variant::Color3(c) => {
+					h = fnv1a_extend(h, &[14]);
+					h = hash_f32(h, c.r);
+					h = hash_f32(h, c.g);
+					h = hash_f32(h, c.b);
+				}
+				Variant::Color3uint8(c) => {
+					h = fnv1a_extend(h, &[15, c.r, c.g, c.b]);
+				}
+				Variant::Rect(r) => {
+					h = fnv1a_extend(h, &[16]);
+					h = hash_f32(h, r.min.x);
+					h = hash_f32(h, r.min.y);
+					h = hash_f32(h, r.max.x);
+					h = hash_f32(h, r.max.y);
+				}
+				Variant::Font(f) => {
+					h = fnv1a_extend(h, &[17]);
+					h = hash_str(h, &f.family);
+					h = fnv1a_extend(h, &(f.weight.as_u16()).to_le_bytes());
+					h = fnv1a_extend(h, &[f.style as u8]);
+					if let Some(cached) = &f.cached_face_id {
+						h = fnv1a_extend(h, &[1]);
+						h = hash_str(h, cached);
+					} else {
+						h = fnv1a_extend(h, &[0]);
+					}
+				}
+				Variant::ColorSequence(seq) => {
+					h = fnv1a_extend(h, &[18]);
+					h = fnv1a_extend(h, &(seq.keypoints.len() as u32).to_le_bytes());
+					for kp in &seq.keypoints {
+						h = hash_f32(h, kp.time);
+						h = hash_f32(h, kp.color.r);
+						h = hash_f32(h, kp.color.g);
+						h = hash_f32(h, kp.color.b);
+					}
+				}
+				Variant::NumberSequence(seq) => {
+					h = fnv1a_extend(h, &[19]);
+					h = fnv1a_extend(h, &(seq.keypoints.len() as u32).to_le_bytes());
+					for kp in &seq.keypoints {
+						h = hash_f32(h, kp.time);
+						h = hash_f32(h, kp.value);
+						h = hash_f32(h, kp.envelope);
+					}
+				}
+				Variant::NumberRange(r) => {
+					h = fnv1a_extend(h, &[20]);
+					h = hash_f32(h, r.min);
+					h = hash_f32(h, r.max);
+				}
+				Variant::Ref(r) => {
+					h = fnv1a_extend(h, &[21]);
+					let ord = ordinals.get(r).copied().unwrap_or(0);
+					h = fnv1a_extend(h, &ord.to_le_bytes());
+				}
+				Variant::BrickColor(bc) => {
+					h = fnv1a_extend(h, &[22]);
+					h = fnv1a_extend(h, &(*bc as u16).to_le_bytes());
+				}
+				Variant::BinaryString(b) => {
+					let bytes: &[u8] = b.as_ref();
+					h = fnv1a_extend(h, &[23]);
+					h = fnv1a_extend(h, &(bytes.len() as u32).to_le_bytes());
+					h = fnv1a_extend(h, bytes);
+				}
+				other => {
+					fmt_buf.clear();
+					let _ = write!(&mut fmt_buf, "{other:?}");
+					h = fnv1a_extend(h, &[255]);
+					h = hash_str(h, &fmt_buf);
+				}
+			}
+		}
+	}
+	h
+}
+
 struct GuiContent {
 	bytes: Vec<u8>,
+	base_hash: u64,
 	dom: Option<GuiDom>,
 	local_files: Vec<PathBuf>,
 	solid: Option<[u8; 4]>,
@@ -1223,16 +1435,23 @@ struct GuiContent {
 /// The GUI's subtree as a binary model of its own (references to instances outside it cleared) and
 /// the local files referenced inside it: what rur draws. A ViewportFrame's world is left out: rur
 /// draws a ViewportFrame's background alone (render::guis draws the world), and a world that moves
-/// would otherwise make a new image (a new rur call) every frame. Fails as rbx_binary does on a
-/// property holding a value of another type than its class gives it.
-fn content(document: &Document, referent: Ref, allow_solid_fill: bool, allow_scale_invariant: bool) -> Result<GuiContent, rbx_binary::EncodeError> {
+/// would otherwise make a new image (a new rur call) every frame. When `direct_dom_only` is true,
+/// skips `rbx_binary::to_writer` LZ4 serialization and hashes the pruned [`WeakDom`] directly.
+fn content(document: &Document, referent: Ref, allow_solid_fill: bool, allow_scale_invariant: bool, direct_dom_only: bool) -> Result<GuiContent, rbx_binary::EncodeError> {
 	let (dom, clone) = subtree_gui_only(document, referent);
 	let (solid, scale_invariant) = analyze_gui_2d(&dom, clone, allow_solid_fill, allow_scale_invariant);
 	let local_files = collect_local_files(&dom, clone);
-	let mut bytes = Vec::new();
-	rbx_binary::to_writer(&mut bytes, &dom, &[clone])?;
+	let (bytes, base_hash) = if direct_dom_only {
+		let hash = hash_gui_dom(&dom, clone);
+		(Vec::new(), hash)
+	} else {
+		let mut bytes = Vec::new();
+		rbx_binary::to_writer(&mut bytes, &dom, &[clone])?;
+		let hash = fnv1a(&bytes);
+		(bytes, hash)
+	};
 	let gui_dom = solid.is_none().then(|| GuiDom { dom: Arc::new(dom), root: clone });
-	Ok(GuiContent { bytes, dom: gui_dom, local_files, solid, scale_invariant })
+	Ok(GuiContent { bytes, base_hash, dom: gui_dom, local_files, solid, scale_invariant })
 }
 
 /// Copies a GUI subtree directly without ViewportFrame worlds and with ViewportFrames rewritten to
@@ -1694,6 +1913,16 @@ pub(super) fn world_gui_kind(document: &Document, instance: &Instance) -> Option
 /// A SurfaceGui, BillboardGui or ScreenGui as drawn, or `None` when Studio draws nothing for it
 /// (recording why in `skipped`).
 pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &mut Vec<String>, skipped: &mut Vec<SkippedGui>) -> Option<Gui> {
+	read_inner(document, referent, instance, warnings, skipped, false)
+}
+
+/// Like [`read`], skipping `.rbxm` LZ4 serialization for world GUIs (`SurfaceGui` / `BillboardGui`)
+/// with no `ViewportFrame`s when an in-process `rur` draws them directly from [`GuiDom`].
+pub(crate) fn read_direct(document: &Document, referent: Ref, instance: &Instance, warnings: &mut Vec<String>, skipped: &mut Vec<SkippedGui>) -> Option<Gui> {
+	read_inner(document, referent, instance, warnings, skipped, true)
+}
+
+fn read_inner(document: &Document, referent: Ref, instance: &Instance, warnings: &mut Vec<String>, skipped: &mut Vec<SkippedGui>, direct_world: bool) -> Option<Gui> {
 	let path = document.path_of(referent);
 	if !props::bool(instance, "Enabled", true) {
 		skipped.push(SkippedGui { path, reason: "disabled".into() });
@@ -1784,7 +2013,8 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &
 	// player's)
 	let viewports = viewports(document, referent, matches!(kind, GuiKind::Surface(_)), z_index_behavior == 0, warnings);
 	let allow_scale_invariant = viewports.is_empty() && clips && matches!(&kind, GuiKind::Billboard(bb) if bb.size[1] == 0.0 && bb.size[3] == 0.0);
-	let GuiContent { bytes: content, dom, local_files, solid, scale_invariant } = match content(document, referent, allow_solid_fill, allow_scale_invariant) {
+	let direct_dom_only = direct_world && viewports.is_empty() && matches!(kind, GuiKind::Surface(_) | GuiKind::Billboard(_));
+	let GuiContent { bytes: content, base_hash: base_content_hash, dom, local_files, solid, scale_invariant } = match content(document, referent, allow_solid_fill, allow_scale_invariant, direct_dom_only) {
 		Ok(result) => result,
 		Err(error) => {
 			warnings.push(format!("{path}: could not serialise the GUI (not drawn): {error}"));
@@ -1792,7 +2022,6 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &
 			return None;
 		}
 	};
-	let base_content_hash = fnv1a(&content);
 	let (content_hash, _) = stamp_gui_hash(base_content_hash, &local_files);
 	Some(Gui {
 		viewports,

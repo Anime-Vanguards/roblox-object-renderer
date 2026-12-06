@@ -50,6 +50,12 @@ impl Bounds {
 		(self.center, self.extent.length())
 	}
 
+	/// The box's center and half-extent.
+	#[inline]
+	pub fn center_extent(&self) -> (Vec3, Vec3) {
+		(self.center, self.extent)
+	}
+
 	/// The box's eight corners.
 	pub fn corners(&self) -> [Vec3; 8] {
 		std::array::from_fn(|index| {

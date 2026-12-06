@@ -124,8 +124,9 @@ impl Weighed for SkinSource {
 	}
 }
 
-/// Live scenes' skinned parts kept at once (a few units' worth; more empties them all).
-const LIVE_KEPT: usize = 64;
+/// Live scenes' skinned parts kept at once (enough for animated foliage and characters
+/// without per-frame buffer thrashing; more empties them all).
+const LIVE_KEPT: usize = 512;
 
 /// A live scene's skinned part (`Scene::live`): the pose last written and the buffer it is in.
 struct LivePart {
@@ -448,9 +449,18 @@ impl Renderer {
 		let (vertices, drawn) = skin_with_bounds(source, matrices, mesh_scale, origin);
 		let skinned = start.elapsed();
 		let bytes: &[u8] = bytemuck::cast_slice(&vertices);
-		let mut live = self.skins.live.lock();
-		let vertex_buffer = match stable.then(|| live.get(&slot).filter(|part| part.mesh.vertex_buffer.size() == bytes.len() as u64)).flatten() {
-			Some(part) => part.mesh.vertex_buffer.clone(),
+		let existing = stable
+			.then(|| {
+				self.skins
+					.live
+					.lock()
+					.get(&slot)
+					.filter(|part| part.mesh.vertex_buffer.size() == bytes.len() as u64)
+					.map(|part| part.mesh.vertex_buffer.clone())
+			})
+			.flatten();
+		let vertex_buffer = match existing {
+			Some(buffer) => buffer,
 			None => self.gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("live skinned mesh"), size: bytes.len() as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
 		};
 		// ordered after the draws already submitted with it, before the next submit's
@@ -472,6 +482,7 @@ impl Renderer {
 			_pooled: None,
 		});
 		if stable {
+			let mut live = self.skins.live.lock();
 			if live.len() >= LIVE_KEPT && !live.contains_key(&slot) {
 				live.clear();
 			}

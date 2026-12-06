@@ -779,7 +779,7 @@ fn atlas_dom(requests: &[Request], cells: &[(u32, u32)], (width, height): (u32, 
 	let mut roots = Vec::with_capacity(requests.len());
 	for (index, request) in requests.iter().enumerate() {
 		let decoded;
-		let (content, gui): (&WeakDom, rbx_dom_weak::types::Ref) = match request.dom.as_ref().filter(|_| use_dom) {
+		let (content, gui): (&WeakDom, rbx_dom_weak::types::Ref) = match request.dom.as_ref().filter(|_| use_dom || request.content.is_empty()) {
 			Some(held) => (held.dom.as_ref(), held.root),
 			None => {
 				decoded = rbx_binary::from_reader(request.content.as_slice()).map_err(|error| anyhow!("GUI content: {error}"))?;
