@@ -45,6 +45,12 @@ pub(super) struct PreparedPart {
 	pub material_missing: Vec<String>,
 	/// What its draws could not load (its material's own are reported before them)
 	pub missing: Vec<String>,
+	/// Cached mesh-local transform, decal projection-box local transform, and mesh AABB for O(1) CFrame-only patching.
+	pub local: Affine3A,
+	pub box_local: Affine3A,
+	pub mesh_bounds: (Vec3, Vec3),
+	/// True when every draw/instance of this part can be updated purely from `part.cframe` (non-skinned, no joint surfaces).
+	pub transform_only_ok: bool,
 }
 
 impl PreparedPart {

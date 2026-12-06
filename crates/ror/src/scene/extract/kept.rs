@@ -143,9 +143,15 @@ pub(crate) struct KeptWalk {
 	totals: [u32; LISTS],
 	/// The entries ahead of the slots' in each list: the notes ahead of the warnings, the MaterialService's variants
 	bases: [u32; LISTS],
-	occluders: Vec<Occluder>,
-	occluders_changed: bool,
-	shared_occluders: Arc<Vec<Occluder>>,
+	occluders: Arc<Vec<Occluder>>,
+	empty_occluders: Arc<Vec<Occluder>>,
+	occluders_detached: bool,
+	highlight_count: usize,
+	highlights_dirty: bool,
+	highlight_overflow_warning: Option<String>,
+	name_tags_dirty: bool,
+	humanoid_parents: FastMap<Ref, u32>,
+	humanoid_parent_of: FastMap<Ref, Ref>,
 	glass: FastMap<Ref, Part>,
 	unfitted: FastMap<Ref, Vec<String>>,
 	/// The slots each instance's change marks besides those its place in the tree does (module docs): referents of
@@ -180,9 +186,15 @@ impl KeptWalk {
 			valid: 0,
 			totals: [0; LISTS],
 			bases: [0; LISTS],
-			occluders: Vec::new(),
-			occluders_changed: true,
-			shared_occluders: Arc::new(Vec::new()),
+			occluders: Arc::new(Vec::new()),
+			empty_occluders: Arc::new(Vec::new()),
+			occluders_detached: false,
+			highlight_count: 0,
+			highlights_dirty: true,
+			highlight_overflow_warning: None,
+			name_tags_dirty: true,
+			humanoid_parents: FastMap::default(),
+			humanoid_parent_of: FastMap::default(),
 			glass: FastMap::default(),
 			unfitted: FastMap::default(),
 			readers: FastMap::default(),
@@ -210,9 +222,23 @@ impl KeptWalk {
 			block.push((referent, depth, entries));
 		}
 		walk.stepped = block.len();
-		walk.insert(0, block);
+		walk.insert(document, 0, block);
 		walk.finish(document);
 		walk
+	}
+
+	/// Detaches `NameTag.occluders` once per frame before mutating `self.occluders` so `Arc::make_mut`
+	/// updates the vector in place without cloning.
+	fn occluders_mut(&mut self) -> &mut Vec<Occluder> {
+		if !self.occluders_detached {
+			self.occluders_detached = true;
+			for gui in &mut self.scene.guis {
+				if let GuiKind::NameTag(tag) = &mut gui.kind {
+					tag.occluders = self.empty_occluders.clone();
+				}
+			}
+		}
+		Arc::make_mut(&mut self.occluders)
 	}
 
 	/// The scene at the document's state.
@@ -236,14 +262,36 @@ impl KeptWalk {
 			return;
 		}
 		let mut marked: FastSet<Ref> = FastSet::default();
+		let mut cframe_only: FastSet<Ref> = FastSet::default();
+		let mut gui_frame_only: FastSet<Ref> = FastSet::default();
 		let mut moved: Vec<Ref> = Vec::new();
 		let mut environment = false;
 		let mut joints = true;
 		for &(referent, name) in &changes.props {
+			if let Some(inst) = document.dom.get_by_ref(referent)
+				&& matches!(inst.class.as_str(), "Humanoid" | "Player" | "Players" | "Team" | "Teams")
+			{
+				self.name_tags_dirty = true;
+			}
+			if name.as_str() == "CFrame" {
+				if self.try_mark_part_cframe(document, referent, &mut marked, &mut cframe_only, &mut gui_frame_only, &mut environment) {
+					continue;
+				}
+				if self.try_mark_attachment_cframe(document, referent, &mut marked, &mut gui_frame_only) {
+					continue;
+				}
+			}
+			if self.try_mark_part_visual_or_size(document, referent, name.as_str(), &mut marked, &mut gui_frame_only, &mut environment) {
+				continue;
+			}
 			self.mark_property(document, referent, name.as_str(), &mut marked, &mut environment);
 			if matches!(name.as_str(), "Part0" | "Part1") && self.joints.as_ref().is_some_and(|kept| !kept.hold(std::iter::once(super::super::playback::Change::Property(referent, name)))) {
 				joints = false;
 			}
+		}
+		if !changes.parents.is_empty() || !changes.came.is_empty() || !changes.orders.is_empty() {
+			self.highlights_dirty = true;
+			self.name_tags_dirty = true;
 		}
 		for &(referent, old) in &changes.parents {
 			self.mark_moved(document, referent, old, &mut marked, &mut environment);
@@ -304,19 +352,299 @@ impl KeptWalk {
 				block.push((referent, depth, entries));
 			}
 			self.moved += block.len();
-			self.insert(index, block);
+			self.insert(document, index, block);
+		}
+		// O(1) in-place update for plain BaseParts whose only change was CFrame (not also marked for full step)
+		if !cframe_only.is_empty() {
+			self.settle(self.slots.len());
+			let mut fast_indices: Vec<(usize, Ref)> = cframe_only
+				.into_iter()
+				.filter(|referent| !marked.contains(referent) && !fresh.contains(referent))
+				.filter_map(|referent| self.index(referent).map(|index| (index, referent)))
+				.collect();
+			fast_indices.sort_unstable_by_key(|&(index, _)| index);
+			for (index, referent) in fast_indices {
+				if !self.update_part_cframe(document, index, referent) {
+					marked.insert(referent);
+				} else {
+					self.stepped += 1;
+				}
+			}
+		}
+		// O(1) in-place placement update for SurfaceGui/BillboardGui when only their adornee's CFrame changed
+		if !gui_frame_only.is_empty() {
+			self.settle(self.slots.len());
+			let mut fast_guis: Vec<(usize, Ref)> = gui_frame_only
+				.into_iter()
+				.filter(|referent| !marked.contains(referent) && !fresh.contains(referent))
+				.filter_map(|referent| self.index(referent).map(|index| (index, referent)))
+				.collect();
+			fast_guis.sort_unstable_by_key(|&(index, _)| index);
+			for (index, referent) in fast_guis {
+				if !self.update_gui_frame(document, index, referent) {
+					marked.insert(referent);
+				} else {
+					self.stepped += 1;
+				}
+			}
 		}
 		// the marked slots stepped again, in the walk's order
 		let mut indices: Vec<usize> = marked.iter().filter(|referent| !fresh.contains(referent)).filter_map(|&referent| self.index(referent)).collect();
 		indices.sort_unstable();
 		for index in indices {
-			let referent = self.slots[index].referent;
+			let slot = self.slots[index];
+			let referent = slot.referent;
+			if slot.counts == [0; LISTS]
+				&& !slot.part
+				&& slot.highlight.is_none()
+				&& !slot.skinned
+				&& !self.glass.contains_key(&referent)
+				&& document.dom.get_by_ref(referent).is_some_and(|instance| !slot_can_emit(document, instance))
+			{
+				continue;
+			}
 			let entries = self.step(document, referent, &mut context);
 			self.replace(index, entries);
 			self.stepped += 1;
 		}
 		self.stepped += fresh.len();
 		self.finish(document);
+	}
+
+	/// Fast path for a `BasePart.CFrame` change: queues the part itself into `cframe_only` (while still marking
+	/// every dependent slot into `marked`, and pure world-GUI placement updates into `gui_frame_only`) when the
+	/// slot holds a plain single non-skinned, non-glass part (drawn or invisible) with no lights/effects/GUIs.
+	/// Returns `false` to fall back to `mark_property`.
+	fn try_mark_part_cframe(
+		&self,
+		document: &Document,
+		referent: Ref,
+		marked: &mut FastSet<Ref>,
+		cframe_only: &mut FastSet<Ref>,
+		gui_frame_only: &mut FastSet<Ref>,
+		environment: &mut bool,
+	) -> bool {
+		let Some(instance) = document.dom.get_by_ref(referent) else {
+			return false;
+		};
+		if !props::is_a(instance, "BasePart") || instance.class == "Terrain" {
+			return false;
+		}
+		let Some(index) = self.index(referent) else {
+			return false;
+		};
+		let slot = &self.slots[index];
+		let plain_drawn = slot.part && slot.counts[PARTS] == 1;
+		let plain_invisible = !slot.part && slot.counts[PARTS] == 0;
+		if slot.skinned
+			|| !(plain_drawn || plain_invisible)
+			|| slot.counts[LIGHTS] != 0
+			|| slot.counts[BEAMS] != 0
+			|| slot.counts[PARTICLES] != 0
+			|| slot.counts[TRAILS] != 0
+			|| slot.counts[GUIS] != 0
+			|| slot.counts[SKIPPED] != 0
+			|| slot.counts[VARIANTS] != 0
+			|| slot.counts[WARNINGS] != 0
+			|| slot.counts[OCCLUDERS] > 1
+			|| self.glass.contains_key(&referent)
+			|| in_environment(document, referent)
+		{
+			return false;
+		}
+		if props::cframe(instance, "CFrame").is_none() {
+			return false;
+		}
+		let _ = environment;
+		cframe_only.insert(referent);
+		framed_by_split(document, referent, marked, Some(gui_frame_only));
+		// A BasePart's CFrame is never read by an ancestor BasePart/Model/Folder — only by an enclosing LayerCollector (ViewportFrame).
+		let mut ancestor_ref = instance.parent();
+		while let Some(ancestor) = document.dom.get_by_ref(ancestor_ref) {
+			if props::class_is_a(ancestor.class.as_str(), "LayerCollector") {
+				marked.insert(ancestor_ref);
+			}
+			ancestor_ref = ancestor.parent();
+		}
+		// A Humanoid's name tag only reads its sibling `Head` part's CFrame/Size.
+		if instance.name == "Head"
+			&& self.humanoid_parents.contains_key(&instance.parent())
+			&& let Some(parent) = document.dom.get_by_ref(instance.parent())
+		{
+			for &child in parent.children() {
+				if document.dom.get_by_ref(child).is_some_and(|sibling| sibling.class == "Humanoid") {
+					marked.insert(child);
+				}
+			}
+		}
+		models_above(document, referent, Some(referent), marked, Some(gui_frame_only));
+		self.read_by_split(document, referent, marked, gui_frame_only);
+		true
+	}
+
+	/// Fast path for an `Attachment` or `Bone` `CFrame` change under a `BasePart` or `Attachment`:
+	/// `walk_one` emits nothing for the attachment itself, and its enclosing `BasePart` only reads
+	/// the attachment if it (or a nested attachment) holds a `Light`.
+	fn try_mark_attachment_cframe(&self, document: &Document, referent: Ref, marked: &mut FastSet<Ref>, gui_frame_only: &mut FastSet<Ref>) -> bool {
+		let Some(instance) = document.dom.get_by_ref(referent) else {
+			return false;
+		};
+		if !matches!(instance.class.as_str(), "Attachment" | "Bone") || in_environment(document, referent) {
+			return false;
+		}
+		let parent = instance.parent();
+		let Some(parent_inst) = document.dom.get_by_ref(parent) else {
+			return false;
+		};
+		if !props::is_a(parent_inst, "BasePart") && !props::is_a(parent_inst, "Attachment") {
+			return false;
+		}
+		framed_by_split(document, referent, marked, Some(gui_frame_only));
+		let has_light = attachment_has_light(document, referent);
+		let is_bone = instance.class == "Bone";
+		let mut current = parent;
+		let mut past_part = false;
+		while let Some(ancestor) = document.dom.get_by_ref(current) {
+			if is_bone && !past_part {
+				self.read_by(current, marked);
+			}
+			if !past_part {
+				if props::is_a(ancestor, "BasePart") {
+					if has_light {
+						marked.insert(current);
+					}
+					past_part = true;
+				} else if has_light
+					&& matches!(ancestor.class.as_str(), "Attachment" | "Bone")
+					&& document.dom.get_by_ref(ancestor.parent()).is_some_and(|p| !props::is_a(p, "BasePart") && !props::is_a(p, "Attachment"))
+				{
+					marked.insert(current);
+				}
+			}
+			if props::class_is_a(ancestor.class.as_str(), "LayerCollector") {
+				marked.insert(current);
+			}
+			current = ancestor.parent();
+		}
+		self.read_by_split(document, referent, marked, gui_frame_only);
+		true
+	}
+
+	/// Fast mark path for `BasePart` appearance properties (`Color`, `Transparency`, `Reflectance`,
+	/// `Material`, `CastShadow`, `DoubleSided` — which never affect child effects, model boxes, or
+	/// world GUIs), `BasePart.Size` (which routes dependent `SurfaceGui`/`BillboardGui` to
+	/// `gui_frame_only`), and `Texture` tiling offsets (`OffsetStudsU/V`, `StudsPerTileU/V`).
+	fn try_mark_part_visual_or_size(
+		&self,
+		document: &Document,
+		referent: Ref,
+		name: &str,
+		marked: &mut FastSet<Ref>,
+		gui_frame_only: &mut FastSet<Ref>,
+		environment: &mut bool,
+	) -> bool {
+		let Some(instance) = document.dom.get_by_ref(referent) else {
+			return false;
+		};
+		if instance.class == "Texture" && matches!(name, "OffsetStudsU" | "OffsetStudsV" | "StudsPerTileU" | "StudsPerTileV") {
+			*environment |= in_environment(document, referent);
+			above(document, referent, marked);
+			return true;
+		}
+		if !props::is_a(instance, "BasePart") || instance.class == "Terrain" {
+			return false;
+		}
+		if matches!(name, "Color" | "Color3" | "Transparency" | "Reflectance" | "Material" | "MaterialVariant" | "MaterialVariantSerialized" | "CastShadow" | "DoubleSided") {
+			*environment |= in_environment(document, referent);
+			marked.insert(referent);
+			let mut ancestor_ref = instance.parent();
+			while let Some(ancestor) = document.dom.get_by_ref(ancestor_ref) {
+				if props::class_is_a(ancestor.class.as_str(), "LayerCollector") {
+					marked.insert(ancestor_ref);
+				}
+				ancestor_ref = ancestor.parent();
+			}
+			if self.humanoid_parents.contains_key(&instance.parent())
+				&& let Some(parent) = document.dom.get_by_ref(instance.parent())
+			{
+				for &child in parent.children() {
+					if document.dom.get_by_ref(child).is_some_and(|sibling| props::is_a(sibling, "BasePart")) {
+						marked.insert(child);
+					}
+				}
+			}
+			return true;
+		}
+		if name == "Size" {
+			*environment |= in_environment(document, referent);
+			marked.insert(referent);
+			framed_by_split(document, referent, marked, Some(gui_frame_only));
+			let mut ancestor_ref = instance.parent();
+			while let Some(ancestor) = document.dom.get_by_ref(ancestor_ref) {
+				if props::class_is_a(ancestor.class.as_str(), "LayerCollector") {
+					marked.insert(ancestor_ref);
+				}
+				ancestor_ref = ancestor.parent();
+			}
+			if self.humanoid_parents.contains_key(&instance.parent())
+				&& let Some(parent) = document.dom.get_by_ref(instance.parent())
+			{
+				for &child in parent.children() {
+					if document.dom.get_by_ref(child).is_some_and(|sibling| sibling.class == "Humanoid" || props::is_a(sibling, "BasePart")) {
+						marked.insert(child);
+					}
+				}
+			}
+			models_above(document, referent, None, marked, Some(gui_frame_only));
+			self.read_by_split(document, referent, marked, gui_frame_only);
+			return true;
+		}
+		false
+	}
+
+	/// Applies a plain `BasePart.CFrame` change directly to `scene.parts` and `self.occluders` in O(1).
+	fn update_part_cframe(&mut self, document: &Document, index: usize, referent: Ref) -> bool {
+		let Some(instance) = document.dom.get_by_ref(referent) else {
+			return false;
+		};
+		let Some(cframe) = props::cframe(instance, "CFrame") else {
+			return false;
+		};
+		let offsets = self.offsets[index];
+		if self.slots[index].part {
+			let part_idx = (self.bases[PARTS] + offsets[PARTS]) as usize;
+			let part = Arc::make_mut(&mut self.scene.parts[part_idx]);
+			part.cframe = cframe;
+			part.seed = document.loaded_seed(referent).unwrap_or_else(|| super::super::part_seed(glam::Vec3::from(cframe.translation), part.size));
+		}
+		if self.slots[index].counts[OCCLUDERS] == 1 {
+			let occ_idx = (self.bases[OCCLUDERS] + offsets[OCCLUDERS]) as usize;
+			self.occluders_mut()[occ_idx].frame = cframe;
+		}
+		true
+	}
+
+	/// Updates only a `SurfaceGui` or `BillboardGui`'s world placement in O(1) when only its adornee's
+	/// `CFrame` changed (skipping `.rbxm` serialization and `GuiDom` rebuild). Returns `false` to fall
+	/// back to a full `step()`.
+	fn update_gui_frame(&mut self, document: &Document, index: usize, referent: Ref) -> bool {
+		let slot = self.slots[index];
+		if slot.counts[GUIS] != 1 || slot.counts[WARNINGS] != 0 || slot.counts[SKIPPED] != 0 || slot.counts[OCCLUDERS] != 0 {
+			return false;
+		}
+		let Some(instance) = document.dom.get_by_ref(referent) else {
+			return false;
+		};
+		let gui_idx = (self.bases[GUIS] + self.offsets[index][GUIS]) as usize;
+		let gui = &mut self.scene.guis[gui_idx];
+		if !gui.viewports.is_empty() || !matches!(gui.kind, GuiKind::Surface(_) | GuiKind::Billboard(_)) {
+			return false;
+		}
+		let Some(kind) = guis::world_gui_kind(document, instance) else {
+			return false;
+		};
+		gui.kind = kind;
+		true
 	}
 
 	/// Puts back what history faded in place ([`KeptWalk::faded`]).
@@ -357,7 +685,16 @@ impl KeptWalk {
 		let Some(instance) = document.dom.get_by_ref(referent) else {
 			return Entries::default();
 		};
+		if !slot_can_emit(document, instance) {
+			return Entries::default();
+		}
 		let class = instance.class.as_str();
+		if self.without_screen
+			&& class == "ScreenGui"
+			&& document.dom.get_by_ref(instance.parent()).is_some_and(|p| matches!(p.class.as_str(), "PlayerGui" | "StarterGui"))
+		{
+			return Entries::default();
+		}
 		let skinned = class == "MeshPart" && props::bool(instance, "HasSkinnedMesh", false);
 		let mut scene = std::mem::take(&mut self.scratch);
 		let mut part_indices: FastMap<Ref, usize> = FastMap::default();
@@ -477,8 +814,8 @@ impl KeptWalk {
 		framed_by(document, referent, marked);
 		above(document, referent, marked);
 		let part = props::is_a(instance, "BasePart");
-		if let Some(parent) = document.dom.get_by_ref(instance.parent())
-			&& holds_humanoid(document, parent)
+		if self.humanoid_parents.contains_key(&instance.parent())
+			&& let Some(parent) = document.dom.get_by_ref(instance.parent())
 		{
 			for &child in parent.children() {
 				let Some(sibling) = document.dom.get_by_ref(child) else {
@@ -490,7 +827,7 @@ impl KeptWalk {
 			}
 		}
 		if part || props::is_a(instance, "Model") {
-			models_above(document, referent, marked);
+			models_above(document, referent, None, marked, None);
 		}
 		if instance.class == "Bone" {
 			// (a skeleton reads the Bones under a part joined to it)
@@ -531,12 +868,12 @@ impl KeptWalk {
 		};
 		marked.insert(parent);
 		above(document, child_or(parent, child, document), marked);
-		models_above(document, child_or(parent, child, document), marked);
-		models_above(document, parent, marked);
+		models_above(document, child_or(parent, child, document), None, marked, None);
+		models_above(document, parent, None, marked, None);
 		let humanoid = document.dom.get_by_ref(child).is_some_and(|child| child.class == "Humanoid");
 		if humanoid {
 			marked.extend(subtree(document, parent));
-		} else if holds_humanoid(document, instance) {
+		} else if self.humanoid_parents.contains_key(&parent) || holds_humanoid(document, instance) {
 			marked.extend(instance.children().iter().copied().filter(|&sibling| document.dom.get_by_ref(sibling).is_some_and(|sibling| sibling.class == "Humanoid" || props::is_a(sibling, "BasePart"))));
 		}
 		// (an emitter's seed counts its namesakes before it)
@@ -547,6 +884,18 @@ impl KeptWalk {
 	fn read_by(&self, referent: Ref, marked: &mut FastSet<Ref>) {
 		if let Some(readers) = self.readers.get(&referent) {
 			marked.extend(readers.iter().copied());
+		}
+	}
+
+	fn read_by_split(&self, document: &Document, referent: Ref, marked: &mut FastSet<Ref>, gui_frame_only: &mut FastSet<Ref>) {
+		if let Some(readers) = self.readers.get(&referent) {
+			for &reader in readers {
+				if document.dom.get_by_ref(reader).is_some_and(|inst| matches!(inst.class.as_str(), "SurfaceGui" | "BillboardGui")) {
+					gui_frame_only.insert(reader);
+				} else {
+					marked.insert(reader);
+				}
+			}
 		}
 	}
 
@@ -613,7 +962,7 @@ impl KeptWalk {
 	}
 
 	/// Puts `block`'s slots (a subtree's, in walk order) and their entries in at `index`.
-	fn insert(&mut self, index: usize, block: Vec<(Ref, u32, Entries)>) {
+	fn insert(&mut self, document: &Document, index: usize, block: Vec<(Ref, u32, Entries)>) {
 		if block.is_empty() {
 			return;
 		}
@@ -633,6 +982,16 @@ impl KeptWalk {
 			for (total, count) in self.totals.iter_mut().zip(counts) {
 				*total += count;
 			}
+			if entries.highlight.is_some() {
+				self.highlight_count += 1;
+			}
+			if let Some(inst) = document.dom.get_by_ref(referent)
+				&& inst.class == "Humanoid"
+			{
+				let parent = inst.parent();
+				self.humanoid_parent_of.insert(referent, parent);
+				*self.humanoid_parents.entry(parent).or_insert(0) += 1;
+			}
 			slots.push(Slot { referent, depth, id, counts, part: entries.part, highlight: entries.highlight, skinned: entries.skinned });
 			self.keep_aside(referent, &entries);
 			if entries.particles.iter().chain(&lists.particles).next().is_some() || !entries.beams.is_empty() || !entries.trails.is_empty() {
@@ -649,9 +1008,7 @@ impl KeptWalk {
 			lists.warnings.extend(entries.warnings);
 			lists.occluders.extend(entries.occluders);
 		}
-		if !lists.occluders.is_empty() {
-			self.occluders_changed = true;
-		}
+		self.highlights_dirty = true;
 		self.splice(offsets, [0; LISTS], lists);
 		let count = slots.len();
 		self.slots.splice(index..index, slots);
@@ -671,17 +1028,26 @@ impl KeptWalk {
 				*count += slot_count;
 			}
 		}
+		self.highlights_dirty = true;
 		let removed = self.splice(offsets, counts, Entries::default());
 		if !removed.particles.is_empty() || !removed.beams.is_empty() || !removed.trails.is_empty() {
 			self.lineage_stale = true;
-		}
-		if !removed.occluders.is_empty() {
-			self.occluders_changed = true;
 		}
 		for (total, count) in self.totals.iter_mut().zip(counts) {
 			*total -= count;
 		}
 		for slot in self.slots.drain(index..end) {
+			if slot.highlight.is_some() {
+				self.highlight_count -= 1;
+			}
+			if let Some(parent) = self.humanoid_parent_of.remove(&slot.referent)
+				&& let Some(count) = self.humanoid_parents.get_mut(&parent)
+			{
+				*count -= 1;
+				if *count == 0 {
+					self.humanoid_parents.remove(&parent);
+				}
+			}
 			self.ids.remove(&slot.referent);
 			self.at[slot.id as usize] = u32::MAX;
 			self.free.push(slot.id);
@@ -699,37 +1065,101 @@ impl KeptWalk {
 	/// Puts a slot's new entries in place of its old ones.
 	fn replace(&mut self, index: usize, entries: Entries) {
 		let offsets = self.offsets_at(index);
-		let old = self.slots[index].counts;
+		let old_slot = self.slots[index];
+		let old = old_slot.counts;
 		let counts = entries.counts();
-		let referent = self.slots[index].referent;
+		let referent = old_slot.referent;
+		let had_glass = self.glass.contains_key(&referent);
 		self.keep_aside(referent, &entries);
+		let had_highlight = old_slot.highlight.is_some();
+		let has_highlight = entries.highlight.is_some();
+		if had_highlight != has_highlight {
+			if has_highlight {
+				self.highlight_count += 1;
+			} else {
+				self.highlight_count -= 1;
+			}
+		}
+		let part_eligibility_changed = if old_slot.part && entries.part && old[PARTS] == counts[PARTS] && counts[PARTS] >= 1 {
+			let old_part = &self.scene.parts[(self.bases[PARTS] + offsets[PARTS]) as usize];
+			let new_part = &entries.parts[0];
+			part_highlight_eligible(old_part) != part_highlight_eligible(new_part)
+		} else {
+			old_slot.part != entries.part || old[PARTS] != counts[PARTS]
+		};
+		if had_highlight || has_highlight || part_eligibility_changed || had_glass || entries.glass.is_some() {
+			self.highlights_dirty = true;
+		}
+		if entries.guis.iter().any(|gui| matches!(gui.kind, GuiKind::NameTag(_))) {
+			self.name_tags_dirty = true;
+		}
 		let slot = &mut self.slots[index];
 		(slot.part, slot.highlight, slot.skinned, slot.counts) = (entries.part, entries.highlight, entries.skinned, counts);
 		let start = |list: usize| (self.bases[list] + offsets[list]) as usize;
-		// (an effect's path and referent name its lineage)
-		let effects = |particles: &[ParticleEmitter], beams: &[super::super::beams::Beam], trails: &[super::super::trails::Trail]| -> Vec<(String, Option<Ref>)> {
-			particles.iter().map(|emitter| (emitter.path.clone(), emitter.referent)).chain(beams.iter().map(|beam| (beam.path.clone(), Some(beam.referent)))).chain(trails.iter().map(|trail| (trail.path.clone(), Some(trail.referent)))).collect()
-		};
-		let before = effects(
-			&self.scene.particles[start(PARTICLES)..start(PARTICLES) + old[PARTICLES] as usize],
-			&self.scene.beams[start(BEAMS)..start(BEAMS) + old[BEAMS] as usize],
-			&self.scene.trails[start(TRAILS)..start(TRAILS) + old[TRAILS] as usize],
-		);
-		if before != effects(&entries.particles, &entries.beams, &entries.trails) {
-			self.lineage_stale = true;
-		}
-		if !entries.occluders.is_empty() || old[OCCLUDERS] > 0 {
-			let at = start(OCCLUDERS);
-			if self.occluders[at..at + old[OCCLUDERS] as usize] != entries.occluders[..] {
-				self.occluders_changed = true;
+		if old[PARTICLES] > 0 || old[BEAMS] > 0 || old[TRAILS] > 0 || counts[PARTICLES] > 0 || counts[BEAMS] > 0 || counts[TRAILS] > 0 {
+			let p_old = &self.scene.particles[start(PARTICLES)..start(PARTICLES) + old[PARTICLES] as usize];
+			let b_old = &self.scene.beams[start(BEAMS)..start(BEAMS) + old[BEAMS] as usize];
+			let t_old = &self.scene.trails[start(TRAILS)..start(TRAILS) + old[TRAILS] as usize];
+			let same = p_old.len() == entries.particles.len()
+				&& b_old.len() == entries.beams.len()
+				&& t_old.len() == entries.trails.len()
+				&& p_old.iter().zip(&entries.particles).all(|(a, b)| a.path == b.path && a.referent == b.referent)
+				&& b_old.iter().zip(&entries.beams).all(|(a, b)| a.path == b.path && a.referent == b.referent)
+				&& t_old.iter().zip(&entries.trails).all(|(a, b)| a.path == b.path && a.referent == b.referent);
+			if !same {
+				self.lineage_stale = true;
 			}
 		}
-		self.splice(offsets, old, entries);
-		if counts != old {
+		if counts == old {
+			self.overwrite(offsets, counts, entries);
+		} else {
+			self.splice(offsets, old, entries);
 			for ((total, count), old) in self.totals.iter_mut().zip(counts).zip(old) {
 				*total = *total + count - old;
 			}
 			self.valid = self.valid.min(index + 1);
+		}
+	}
+
+	/// Overwrites a slot's entries in place when every list's count is unchanged (zero allocations or shifts).
+	fn overwrite(&mut self, offsets: [u32; LISTS], counts: [u32; LISTS], entries: Entries) {
+		fn write_slice<T>(dst: &mut [T], start: usize, src: Vec<T>) {
+			for (slot, value) in dst[start..start + src.len()].iter_mut().zip(src) {
+				*slot = value;
+			}
+		}
+		let start = |list: usize| (self.bases[list] + offsets[list]) as usize;
+		if counts[PARTS] > 0 {
+			write_slice(&mut self.scene.parts, start(PARTS), entries.parts);
+		}
+		if counts[LIGHTS] > 0 {
+			write_slice(&mut self.scene.lights, start(LIGHTS), entries.lights);
+		}
+		if counts[BEAMS] > 0 {
+			write_slice(&mut self.scene.beams, start(BEAMS), entries.beams);
+		}
+		if counts[PARTICLES] > 0 {
+			write_slice(&mut self.scene.particles, start(PARTICLES), entries.particles);
+		}
+		if counts[TRAILS] > 0 {
+			write_slice(&mut self.scene.trails, start(TRAILS), entries.trails);
+		}
+		if counts[GUIS] > 0 {
+			write_slice(&mut self.scene.guis, start(GUIS), entries.guis);
+		}
+		if counts[SKIPPED] > 0 {
+			write_slice(&mut self.scene.skipped_guis, start(SKIPPED), entries.skipped);
+		}
+		if counts[VARIANTS] > 0 {
+			write_slice(&mut self.scene.materials.variants, start(VARIANTS), entries.variants);
+		}
+		if counts[WARNINGS] > 0 {
+			write_slice(&mut self.scene.warnings, start(WARNINGS), entries.warnings);
+		}
+		if counts[OCCLUDERS] > 0 {
+			let start_occ = start(OCCLUDERS);
+			let occluders = self.occluders_mut();
+			write_slice(occluders, start_occ, entries.occluders);
 		}
 	}
 
@@ -758,9 +1188,16 @@ impl KeptWalk {
 
 	/// Puts `entries` in place of the `counts` entries at `offsets` in each list, giving back those.
 	fn splice(&mut self, offsets: [u32; LISTS], counts: [u32; LISTS], entries: Entries) -> Entries {
+		let bases = self.bases;
 		let range = |list: usize| {
-			let start = (self.bases[list] + offsets[list]) as usize;
+			let start = (bases[list] + offsets[list]) as usize;
 			start..start + counts[list] as usize
+		};
+		let occ_range = range(OCCLUDERS);
+		let occluders = if !occ_range.is_empty() || !entries.occluders.is_empty() {
+			self.occluders_mut().splice(occ_range, entries.occluders).collect()
+		} else {
+			Vec::new()
 		};
 		let scene = &mut self.scene;
 		Entries {
@@ -773,7 +1210,7 @@ impl KeptWalk {
 			skipped: scene.skipped_guis.splice(range(SKIPPED), entries.skipped).collect(),
 			variants: scene.materials.variants.splice(range(VARIANTS), entries.variants).collect(),
 			warnings: scene.warnings.splice(range(WARNINGS), entries.warnings).collect(),
-			occluders: self.occluders.splice(range(OCCLUDERS), entries.occluders).collect(),
+			occluders,
 			..Default::default()
 		}
 	}
@@ -781,43 +1218,56 @@ impl KeptWalk {
 	/// What the walk's end and the notes add ([`super::finish_walk`], [`super::noted`]), from the slots.
 	fn finish(&mut self, document: &Document) {
 		self.settle(self.slots.len());
+		let base_parts = (self.bases[PARTS] + self.totals[PARTS]) as usize;
+		let rebuild_highlights = self.highlights_dirty || self.scene.parts.len() != base_parts + self.scene.kept_glass.len();
 		let scene = &mut self.scene;
-		// past the slots' entries: the Glass the Highlights cover, the warnings at the end, the StarterGui's GUIs
-		scene.parts.truncate((self.bases[PARTS] + self.totals[PARTS]) as usize);
-		scene.kept_glass.clear();
 		scene.warnings.truncate((self.bases[WARNINGS] + self.totals[WARNINGS]) as usize);
 		scene.guis.truncate((self.bases[GUIS] + self.totals[GUIS]) as usize);
 		scene.skipped_guis.truncate((self.bases[SKIPPED] + self.totals[SKIPPED]) as usize);
-		let highlights: Vec<(Ref, bool)> = self.slots.iter().filter_map(|slot| slot.highlight.map(|enabled| (slot.referent, enabled))).collect();
-		let mut part_indices: FastMap<Ref, usize> = FastMap::default();
-		if !highlights.is_empty() {
-			let mut glass_left: FastSet<Ref> = self.glass.keys().copied().collect();
-			for &(referent, _) in &highlights {
-				for adorned in adorned_parts(document, referent) {
-					if let Some(&id) = self.ids.get(&adorned) {
-						let index = self.at[id as usize] as usize;
-						if self.slots[index].part {
-							part_indices.insert(adorned, (self.bases[PARTS] + self.offsets[index][PARTS]) as usize);
+		if rebuild_highlights {
+			self.highlights_dirty = false;
+			scene.parts.truncate(base_parts);
+			scene.kept_glass.clear();
+			let highlights: Vec<(Ref, bool)> = if self.highlight_count == 0 {
+				Vec::new()
+			} else {
+				self.slots.iter().filter_map(|slot| slot.highlight.map(|enabled| (slot.referent, enabled))).collect()
+			};
+			let mut part_indices: FastMap<Ref, usize> = FastMap::default();
+			if !highlights.is_empty() {
+				let mut glass_left: FastSet<Ref> = self.glass.keys().copied().collect();
+				for &(referent, _) in &highlights {
+					for adorned in adorned_parts(document, referent) {
+						if let Some(&id) = self.ids.get(&adorned) {
+							let index = self.at[id as usize] as usize;
+							if self.slots[index].part {
+								part_indices.insert(adorned, (self.bases[PARTS] + self.offsets[index][PARTS]) as usize);
+							}
+						}
+						// (not a character's: read_highlight)
+						if glass_left.remove(&adorned)
+							&& let Some(part) = self.glass.get(&adorned).filter(|part| !part.in_character)
+						{
+							part_indices.insert(adorned, scene.parts.len());
+							scene.kept_glass.push(scene.parts.len());
+							scene.parts.push(Arc::new(part.clone()));
 						}
 					}
-					// (not a character's: read_highlight)
-					if glass_left.remove(&adorned)
-						&& let Some(part) = self.glass.get(&adorned).filter(|part| !part.in_character)
-					{
-						part_indices.insert(adorned, scene.parts.len());
-						scene.kept_glass.push(scene.parts.len());
-						scene.parts.push(Arc::new(part.clone()));
-					}
 				}
+			}
+			scene.highlights = highlights.iter().filter(|(_, enabled)| *enabled).filter_map(|&(referent, _)| read_highlight(document, referent, &part_indices, &scene.parts)).collect();
+			if scene.highlights.len() > MAX_HIGHLIGHTS {
+				self.highlight_overflow_warning = Some(format!("{} Highlights: Studio draws at most {MAX_HIGHLIGHTS} at once (the first {MAX_HIGHLIGHTS} in the file drawn)", scene.highlights.len()));
+				scene.highlights.truncate(MAX_HIGHLIGHTS);
+			} else {
+				self.highlight_overflow_warning = None;
 			}
 		}
 		if document.is_place && document.material_service.is_none() && !scene.parts.is_empty() {
 			scene.warnings.push("the place has no MaterialService: its parts draw with the pre-2022 materials, as Roblox loads such a file (a MaterialService with Use2022Materials on draws the 2022 ones)".into());
 		}
-		scene.highlights = highlights.iter().filter(|(_, enabled)| *enabled).filter_map(|&(referent, _)| read_highlight(document, referent, &part_indices, &scene.parts)).collect();
-		if scene.highlights.len() > MAX_HIGHLIGHTS {
-			scene.warnings.push(format!("{} Highlights: Studio draws at most {MAX_HIGHLIGHTS} at once (the first {MAX_HIGHLIGHTS} in the file drawn)", scene.highlights.len()));
-			scene.highlights.truncate(MAX_HIGHLIGHTS);
+		if let Some(warning) = &self.highlight_overflow_warning {
+			scene.warnings.push(warning.clone());
 		}
 		if self.lineage_stale {
 			self.lineage_stale = false;
@@ -843,33 +1293,36 @@ impl KeptWalk {
 			}
 		}
 		self.starter_guis = 0;
-		for &referent in document.starter_guis() {
-			if let Some(instance) = document.dom.get_by_ref(referent)
-				&& instance.class == "ScreenGui"
-				&& let Some(gui) = guis::read(document, referent, instance, &mut scene.warnings, &mut scene.skipped_guis)
-				&& !self.without_screen
-			{
-				scene.guis.push(gui);
-				self.starter_guis += 1;
+		if !self.without_screen {
+			for &referent in document.starter_guis() {
+				if let Some(instance) = document.dom.get_by_ref(referent)
+					&& instance.class == "ScreenGui"
+					&& let Some(gui) = guis::read(document, referent, instance, &mut scene.warnings, &mut scene.skipped_guis)
+				{
+					scene.guis.push(gui);
+					self.starter_guis += 1;
+				}
 			}
 		}
 		// the name tags' occluders and viewer (noted)
-		if scene.guis.iter().any(|gui| matches!(gui.kind, GuiKind::NameTag(_))) {
-			if self.occluders_changed {
-				self.occluders_changed = false;
+		if self.name_tags_dirty {
+			self.name_tags_dirty = false;
+			self.occluders_detached = false;
+			if scene.guis.iter().any(|gui| matches!(gui.kind, GuiKind::NameTag(_))) {
+				let viewer = guis::viewer(document).map(Arc::new);
 				for gui in &mut scene.guis {
+					guis::tag_team(document, gui, &mut scene.warnings);
 					if let GuiKind::NameTag(tag) = &mut gui.kind {
-						tag.occluders = Arc::new(Vec::new());
+						tag.occluders = self.occluders.clone();
+						tag.viewer = viewer.clone();
 					}
 				}
-				self.shared_occluders = Arc::new(self.occluders.clone());
 			}
-			let viewer = guis::viewer(document).map(Arc::new);
+		} else if self.occluders_detached {
+			self.occluders_detached = false;
 			for gui in &mut scene.guis {
-				guis::tag_team(document, gui, &mut scene.warnings);
 				if let GuiKind::NameTag(tag) = &mut gui.kind {
-					tag.occluders = self.shared_occluders.clone();
-					tag.viewer = viewer.clone();
+					tag.occluders = self.occluders.clone();
 				}
 			}
 		}
@@ -906,8 +1359,69 @@ fn subtree(document: &Document, referent: Ref) -> Vec<Ref> {
 	found
 }
 
-/// What a step framed by `referent` hangs from it: its children, down through all but parts, Models and GUIs.
+/// Whether a drawn `Part` qualifies for a `Highlight` (matching `extract::read_highlight`).
+#[inline]
+fn part_highlight_eligible(part: &Part) -> bool {
+	!part.shadow_only
+		&& if part.in_character {
+			part.transparency < 1.0
+		} else {
+			part.transparency <= super::super::OPAQUE_TRANSPARENCY || part.material == 1568
+		}
+}
+
+/// Whether `walk_one`, `step_occluders`, or `note_reads` can ever emit anything for `instance`
+/// under its current parent. Classes outside this set (e.g. `Model`, `Folder`, `Script`, `Decal`,
+/// `PointLight`, `Attachment`/`Bone` under a `BasePart` or `Attachment`) always produce empty `Entries`.
+fn slot_can_emit(document: &Document, instance: &Instance) -> bool {
+	let class = instance.class.as_str();
+	if props::class_is_a(class, "LayerCollector")
+		|| class == "Humanoid"
+		|| (props::class_is_a(class, "BasePart") && class != "Terrain")
+		|| matches!(
+			class,
+			"Highlight" | "Beam" | "WrapLayer" | "ParticleEmitter" | "Trail" | "Fire" | "Smoke" | "Sparkles" | "Explosion" | "ForceField" | "MaterialVariant"
+		)
+		|| props::class_is_a(class, "Constraint")
+	{
+		return true;
+	}
+	if matches!(class, "Attachment" | "Bone") {
+		return document.dom.get_by_ref(instance.parent()).is_some_and(|parent| !props::is_a(parent, "BasePart") && !props::is_a(parent, "Attachment"));
+	}
+	false
+}
+
+/// Whether an `Attachment` or `Bone` (or any nested `Attachment`/`Bone` under it) holds a Light.
+fn attachment_has_light(document: &Document, referent: Ref) -> bool {
+	let Some(instance) = document.dom.get_by_ref(referent) else {
+		return false;
+	};
+	for &child in instance.children() {
+		let Some(inside) = document.dom.get_by_ref(child) else {
+			continue;
+		};
+		match inside.class.as_str() {
+			"PointLight" | "SpotLight" | "SurfaceLight" => return true,
+			"Attachment" | "Bone" => {
+				if attachment_has_light(document, child) {
+					return true;
+				}
+			}
+			_ => {}
+		}
+	}
+	false
+}
+
+/// What a step framed by `referent` hangs from it: its emitting children, down through all but parts, Models and GUIs.
 fn framed_by(document: &Document, referent: Ref, marked: &mut FastSet<Ref>) {
+	framed_by_split(document, referent, marked, None);
+}
+
+/// Like [`framed_by`], routing pure world-GUI (`SurfaceGui` / `BillboardGui`) children into
+/// `gui_frame_only` when provided (used on pure `CFrame` updates where 2D GUI content is unchanged).
+fn framed_by_split(document: &Document, referent: Ref, marked: &mut FastSet<Ref>, mut gui_frame_only: Option<&mut FastSet<Ref>>) {
 	let Some(instance) = document.dom.get_by_ref(referent) else {
 		return;
 	};
@@ -916,8 +1430,16 @@ fn framed_by(document: &Document, referent: Ref, marked: &mut FastSet<Ref>) {
 		let Some(instance) = document.dom.get_by_ref(current) else {
 			continue;
 		};
-		marked.insert(current);
 		let class = instance.class.as_str();
+		if slot_can_emit(document, instance) {
+			if let Some(gui_only) = gui_frame_only.as_deref_mut()
+				&& matches!(class, "SurfaceGui" | "BillboardGui")
+			{
+				gui_only.insert(current);
+			} else {
+				marked.insert(current);
+			}
+		}
 		if !(props::class_is_a(class, "BasePart") || props::class_is_a(class, "Model") || props::class_is_a(class, "LayerCollector")) {
 			stack.extend(instance.children().iter().copied());
 		}
@@ -930,7 +1452,9 @@ fn above(document: &Document, referent: Ref, marked: &mut FastSet<Ref>) {
 	let mut past_part = false;
 	while let Some(instance) = document.dom.get_by_ref(current) {
 		if !past_part {
-			marked.insert(current);
+			if slot_can_emit(document, instance) {
+				marked.insert(current);
+			}
 			past_part = props::is_a(instance, "BasePart");
 		} else if props::class_is_a(instance.class.as_str(), "LayerCollector") {
 			marked.insert(current);
@@ -944,22 +1468,50 @@ fn child_or(parent: Ref, child: Ref, document: &Document) -> Ref {
 	if document.dom.get_by_ref(child).is_some_and(|instance| instance.parent() == parent) { child } else { parent }
 }
 
-/// The steps framed by the Models at and above `referent`: their attachments, GUIs and Humanoids (a Model's pivot
-/// and box, its name tag).
-fn models_above(document: &Document, referent: Ref, marked: &mut FastSet<Ref>) {
+/// The steps framed by the Models at and above `referent`: their attachments and unadorned/self-adorned
+/// `BillboardGui`s (a Model's pivot and box). Skips `Workspace`, which is a `Model` by inheritance but
+/// never supplies a model pivot (`beams::world_cframe`) or model adornee (`guis::billboard_frame`).
+fn models_above(
+	document: &Document,
+	referent: Ref,
+	cframe_only_part: Option<Ref>,
+	marked: &mut FastSet<Ref>,
+	mut gui_frame_only: Option<&mut FastSet<Ref>>,
+) {
 	let mut current = referent;
 	while let Some(instance) = document.dom.get_by_ref(current) {
-		if props::is_a(instance, "Model") {
+		if props::is_a(instance, "Model") && instance.class != "Workspace" {
+			let pivot_affected = match cframe_only_part {
+				None => true,
+				Some(moved_part) => {
+					if let Some(primary) = props::reference(instance, "PrimaryPart")
+						&& document.dom.get_by_ref(primary).and_then(|p| props::cframe(p, "CFrame")).is_some()
+					{
+						primary == moved_part
+					} else {
+						props::cframe(instance, "WorldPivotData").is_none()
+					}
+				}
+			};
 			for &child in instance.children() {
 				let Some(inside) = document.dom.get_by_ref(child) else {
 					continue;
 				};
 				let class = inside.class.as_str();
 				if matches!(class, "Attachment" | "Bone") {
-					marked.insert(child);
-					framed_by(document, child, marked);
-				} else if class == "Humanoid" || props::class_is_a(class, "LayerCollector") {
-					marked.insert(child);
+					if pivot_affected {
+						marked.insert(child);
+						framed_by_split(document, child, marked, gui_frame_only.as_deref_mut());
+					}
+				} else if class == "BillboardGui" {
+					let adornee = props::reference(inside, "Adornee");
+					if adornee.is_none() || adornee == Some(current) {
+						if let Some(gui_only) = gui_frame_only.as_deref_mut() {
+							gui_only.insert(child);
+						} else {
+							marked.insert(child);
+						}
+					}
 				}
 			}
 		}
@@ -973,12 +1525,15 @@ fn holds_humanoid(document: &Document, instance: &Instance) -> bool {
 }
 
 /// What a step reading `referent`'s frame reads: up its attachment chain to the part, or to a Model's pivot (its
-/// PrimaryPart, or every part in it).
+/// PrimaryPart, or every part in it). Stops at `Workspace` (which does not provide a Model frame).
 fn frame_reads(document: &Document, referent: Ref, read: &mut Vec<Ref>) {
 	let mut current = referent;
 	while let Some(instance) = document.dom.get_by_ref(current) {
-		read.push(current);
 		let class = instance.class.as_str();
+		if class == "Workspace" {
+			return;
+		}
+		read.push(current);
 		if props::class_is_a(class, "Model") {
 			if let Some(Variant::Ref(primary)) = instance.properties.get(&rbx_dom_weak::ustr("PrimaryPart"))
 				&& primary.is_some()
@@ -1041,6 +1596,257 @@ fn step_occluders(document: &Document, referent: Ref, instance: &Instance, out: 
 			// Enum.PartType.Ball 0
 			let ball = instance.class == "Part" && props::enum_value(instance, "Shape", 1) == 0;
 			out.push(Occluder { frame: cframe, half: size * 0.5, ball, owner: owner_of(current) });
+		}
+	}
+}
+
+#[cfg(test)]
+mod fuzz_tests {
+	use super::*;
+	use rbx_dom_weak::types::{CFrame, Color3, Matrix3, Variant, Vector3};
+	use rbx_dom_weak::{InstanceBuilder, WeakDom, ustr};
+
+	fn next_u64(rng: &mut u64) -> u64 {
+		*rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+		*rng
+	}
+
+	fn rand_f32(rng: &mut u64, lo: f32, hi: f32) -> f32 {
+		let u = ((next_u64(rng) >> 40) as f32) / ((1u32 << 24) as f32);
+		lo + (hi - lo) * u
+	}
+
+	fn make_cframe(x: f32, y: f32, z: f32) -> Variant {
+		Variant::CFrame(CFrame::new(Vector3::new(x, y, z), Matrix3::identity()))
+	}
+
+	/// 300-frame differential fuzz: `KeptWalk::update` (exercising O(1) `update_part_cframe`,
+	/// in-place `overwrite`, `highlight_count`, `Arc::make_mut` occluders, reparents, spawns,
+	/// despawns, lights, highlights, and glass) matches full `extract::extract` with 0 differing frames.
+	#[test]
+	fn kept_walk_300_frame_fuzz_matches_full_extract_zero_diff() {
+		let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+		let root = dom.root_ref();
+		let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+		let parked = dom.insert(root, InstanceBuilder::new("ReplicatedStorage"));
+		let folder_a = dom.insert(ws, InstanceBuilder::new("Folder").with_name("FolderA"));
+		let folder_b = dom.insert(ws, InstanceBuilder::new("Folder").with_name("FolderB"));
+
+		let mut rng = 0x5eed_cafe_beef_1234u64;
+		let mut parts: Vec<Ref> = Vec::new();
+		for i in 0..48usize {
+			let parent = if i % 2 == 0 { folder_a } else { folder_b };
+			let r = dom.insert(
+				parent,
+				InstanceBuilder::new("Part")
+					.with_name(format!("P{i}"))
+					.with_property("CFrame", make_cframe(rand_f32(&mut rng, -50.0, 50.0), rand_f32(&mut rng, 0.0, 20.0), rand_f32(&mut rng, -50.0, 50.0)))
+					.with_property("Size", Variant::Vector3(Vector3::new(2.0, 2.0, 2.0)))
+					.with_property("Color", Variant::Color3(Color3::new(0.5, 0.6, 0.7)))
+					.with_property("Transparency", Variant::Float32(0.0)),
+			);
+			parts.push(r);
+		}
+		// Attach a PointLight to part 0 so moving part 0 tests the non-plain-part fallback!
+		let _light = dom.insert(
+			parts[0],
+			InstanceBuilder::new("PointLight")
+				.with_name("Lamp")
+				.with_property("Brightness", Variant::Float32(1.5))
+				.with_property("Range", Variant::Float32(16.0)),
+		);
+		// Workspace-level Attachment + BillboardGui (tests Workspace exclusion in frame_reads/models_above).
+		let ws_att = dom.insert(ws, InstanceBuilder::new("Attachment").with_name("WsAtt").with_property("CFrame", make_cframe(1.0, 2.0, 3.0)));
+		let _ws_att_light = dom.insert(ws_att, InstanceBuilder::new("PointLight").with_name("WsLamp").with_property("Brightness", Variant::Float32(1.0)).with_property("Range", Variant::Float32(8.0)));
+		let _ws_bb = dom.insert(ws, InstanceBuilder::new("BillboardGui").with_name("WsBB").with_property("Adornee", Variant::Ref(parts[1])));
+		// SurfaceGui mounted directly on a moving BasePart (tests O(1) update_gui_frame) + invisible moving BasePart.
+		let _part_sg = dom.insert(parts[7], InstanceBuilder::new("SurfaceGui").with_name("PanelSG"));
+		let invis_part = dom.insert(
+			folder_a,
+			InstanceBuilder::new("Part")
+				.with_name("InvisAnchor")
+				.with_property("CFrame", make_cframe(0.0, 2.0, 0.0))
+				.with_property("Size", Variant::Vector3(Vector3::new(2.0, 2.0, 2.0)))
+				.with_property("Transparency", Variant::Float32(1.0)),
+		);
+		parts.push(invis_part);
+		// Character Model with Humanoid + Head + moving Limb.
+		let char_model = dom.insert(ws, InstanceBuilder::new("Model").with_name("Hero"));
+		let _hum = dom.insert(char_model, InstanceBuilder::new("Humanoid").with_name("Humanoid"));
+		let char_head = dom.insert(char_model, InstanceBuilder::new("Part").with_name("Head").with_property("CFrame", make_cframe(0.0, 5.0, 0.0)).with_property("Size", Variant::Vector3(Vector3::new(2.0, 1.0, 1.0))));
+		let char_limb = dom.insert(char_model, InstanceBuilder::new("Part").with_name("LeftArm").with_property("CFrame", make_cframe(-2.0, 3.0, 0.0)).with_property("Size", Variant::Vector3(Vector3::new(1.0, 2.0, 1.0))));
+		parts.push(char_head);
+		parts.push(char_limb);
+		// Model with PrimaryPart, Attachment, unadorned BillboardGui, and cross-adorned BillboardGui.
+		let prop_model = dom.insert(ws, InstanceBuilder::new("Model").with_name("PropModel"));
+		let prop_primary = dom.insert(prop_model, InstanceBuilder::new("Part").with_name("Root").with_property("CFrame", make_cframe(10.0, 1.0, 0.0)).with_property("Size", Variant::Vector3(Vector3::new(2.0, 2.0, 2.0))));
+		let prop_child = dom.insert(prop_model, InstanceBuilder::new("Part").with_name("Wing").with_property("CFrame", make_cframe(13.0, 1.0, 0.0)).with_property("Size", Variant::Vector3(Vector3::new(2.0, 2.0, 2.0))));
+		dom.get_by_ref_mut(prop_model).unwrap().properties.insert(ustr("PrimaryPart"), Variant::Ref(prop_primary));
+		let _model_att = dom.insert(prop_model, InstanceBuilder::new("Attachment").with_name("PivotAtt").with_property("CFrame", make_cframe(0.0, 1.0, 0.0)));
+		let _model_bb_self = dom.insert(prop_model, InstanceBuilder::new("BillboardGui").with_name("SelfBB"));
+		let _model_bb_other = dom.insert(prop_model, InstanceBuilder::new("BillboardGui").with_name("OtherBB").with_property("Adornee", Variant::Ref(parts[3])));
+		parts.push(prop_primary);
+		parts.push(prop_child);
+		// Attachments & Bone under BaseParts: one with PointLight, one plain driving a Beam + ParticleEmitter.
+		let att_lit = dom.insert(parts[4], InstanceBuilder::new("Attachment").with_name("LitAtt").with_property("CFrame", make_cframe(0.0, 1.0, 0.0)));
+		let _att_lamp = dom.insert(att_lit, InstanceBuilder::new("PointLight").with_name("AttLamp").with_property("Brightness", Variant::Float32(2.0)).with_property("Range", Variant::Float32(12.0)));
+		let att_plain = dom.insert(parts[6], InstanceBuilder::new("Attachment").with_name("PlainAtt").with_property("CFrame", make_cframe(0.5, 0.0, 0.0)));
+		let bone_nested = dom.insert(att_plain, InstanceBuilder::new("Bone").with_name("Bone0").with_property("CFrame", make_cframe(0.0, 0.5, 0.0)));
+		let _emitter = dom.insert(bone_nested, InstanceBuilder::new("ParticleEmitter").with_name("Sparks"));
+		let _beam = dom.insert(
+			ws,
+			InstanceBuilder::new("Beam")
+				.with_name("Laser")
+				.with_property("Attachment0", Variant::Ref(att_lit))
+				.with_property("Attachment1", Variant::Ref(att_plain)),
+		);
+		let attachments = [att_lit, att_plain, bone_nested];
+		let mut highlight_ref: Option<Ref> = None;
+
+		let normalize_occluders = |scene: &Scene| -> Scene {
+			let mut out = scene.clone();
+			for gui in &mut out.guis {
+				if let GuiKind::NameTag(tag) = &mut gui.kind {
+					let mut occs = (*tag.occluders).clone();
+					occs.sort_unstable_by_key(|o| {
+						(
+							o.frame.translation.x.to_bits(),
+							o.frame.translation.y.to_bits(),
+							o.frame.translation.z.to_bits(),
+							o.half.x.to_bits(),
+							o.half.y.to_bits(),
+							o.half.z.to_bits(),
+							o.ball,
+						)
+					});
+					tag.occluders = Arc::new(occs);
+				}
+			}
+			out
+		};
+
+		let mut doc = Document::new(dom);
+		let mut kept = KeptWalk::new(&doc, false);
+		assert_eq!(normalize_occluders(kept.scene()), normalize_occluders(&super::super::extract(&doc)), "frame 0");
+
+		let mut spawned_id = 100usize;
+		for step in 1..=300usize {
+			let mut changes = Changes::default();
+			// Move 3..10 parts via CFrame (most are plain parts hitting try_mark_part_cframe!)
+			let moves = 3 + (next_u64(&mut rng) as usize % 8);
+			for _ in 0..moves {
+				if parts.is_empty() {
+					break;
+				}
+				let r = parts[next_u64(&mut rng) as usize % parts.len()];
+				if let Some(inst) = doc.dom.get_by_ref_mut(r) {
+					inst.properties.insert(
+						ustr("CFrame"),
+						make_cframe(rand_f32(&mut rng, -80.0, 80.0), rand_f32(&mut rng, -10.0, 40.0), rand_f32(&mut rng, -80.0, 80.0)),
+					);
+					changes.props.push((r, ustr("CFrame")));
+				}
+			}
+			// Move 1..3 attachments/bones via CFrame (exercises try_mark_attachment_cframe!).
+			for _ in 0..(1 + (next_u64(&mut rng) as usize % 3)) {
+				let a = attachments[next_u64(&mut rng) as usize % attachments.len()];
+				if let Some(inst) = doc.dom.get_by_ref_mut(a) {
+					inst.properties.insert(
+						ustr("CFrame"),
+						make_cframe(rand_f32(&mut rng, -4.0, 4.0), rand_f32(&mut rng, -4.0, 4.0), rand_f32(&mut rng, -4.0, 4.0)),
+					);
+					changes.props.push((a, ustr("CFrame")));
+				}
+			}
+			// Periodically mutate non-CFrame props, glass, highlights, reparent, spawn, or remove.
+			match step % 14 {
+				13 => {
+					// Reparent att_plain between BasePart and prop_model (flips slot_can_emit!).
+					let old_p = doc.dom.get_by_ref(att_plain).unwrap().parent();
+					let new_p = if old_p == parts[6] { prop_model } else { parts[6] };
+					doc.dom.transfer_within(att_plain, new_p);
+					changes.parents.push((att_plain, old_p));
+				}
+				12 => {
+					// Toggle PrimaryPart on prop_model.
+					let next_primary = if (step / 14) % 2 == 0 { Ref::none() } else { prop_primary };
+					doc.dom.get_by_ref_mut(prop_model).unwrap().properties.insert(ustr("PrimaryPart"), Variant::Ref(next_primary));
+					changes.props.push((prop_model, ustr("PrimaryPart")));
+				}
+				1 => {
+					if let Some(&r) = parts.get(next_u64(&mut rng) as usize % parts.len().max(1))
+						&& let Some(inst) = doc.dom.get_by_ref_mut(r)
+					{
+						inst.properties.insert(ustr("Transparency"), Variant::Float32(rand_f32(&mut rng, 0.0, 1.0)));
+						changes.props.push((r, ustr("Transparency")));
+					}
+				}
+				3 => {
+					// Toggle invisible Glass on a part (tests glass fast-path exclusion).
+					if let Some(&r) = parts.get(2)
+						&& let Some(inst) = doc.dom.get_by_ref_mut(r)
+					{
+						let glass = (step / 12) % 2 == 0;
+						inst.properties.insert(ustr("Material"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(if glass { 1568 } else { 256 })));
+						inst.properties.insert(ustr("Transparency"), Variant::Float32(if glass { 1.0 } else { 0.0 }));
+						changes.props.push((r, ustr("Material")));
+						changes.props.push((r, ustr("Transparency")));
+					}
+				}
+				5 => {
+					// Add or remove a Highlight (tests highlight_count tracking).
+					if let Some(h) = highlight_ref.take() {
+						doc.dom.transfer_within(h, parked);
+						changes.parents.push((h, folder_a));
+					} else {
+						let h = doc.dom.insert(folder_a, InstanceBuilder::new("Highlight").with_name("HL"));
+						highlight_ref = Some(h);
+						changes.came.push(h);
+					}
+				}
+				7 => {
+					// Reparent a plain part between folders.
+					if parts.len() > 5 {
+						let r = parts[5];
+						let old_parent = doc.dom.get_by_ref(r).unwrap().parent();
+						let new_parent = if old_parent == folder_a { folder_b } else { folder_a };
+						doc.dom.transfer_within(r, new_parent);
+						changes.parents.push((r, old_parent));
+					}
+				}
+				9 => {
+					// Spawn a new part.
+					let name = format!("S{spawned_id}");
+					spawned_id += 1;
+					let r = doc.dom.insert(
+						folder_b,
+						InstanceBuilder::new("Part")
+							.with_name(name)
+							.with_property("CFrame", make_cframe(rand_f32(&mut rng, -40.0, 40.0), 5.0, rand_f32(&mut rng, -40.0, 40.0)))
+							.with_property("Size", Variant::Vector3(Vector3::new(3.0, 1.0, 3.0))),
+					);
+					parts.push(r);
+					changes.came.push(r);
+				}
+				11 => {
+					// Despawn the last spawned part (keep initial scene parts).
+					if parts.len() > 53 {
+						let r = parts.pop().unwrap();
+						let old_parent = doc.dom.get_by_ref(r).unwrap().parent();
+						doc.dom.transfer_within(r, parked);
+						changes.parents.push((r, old_parent));
+					}
+				}
+				_ => {}
+			}
+			kept.update(&doc, &changes);
+			let reference = super::super::extract(&doc);
+			assert_eq!(
+				normalize_occluders(kept.scene()),
+				normalize_occluders(&reference),
+				"KeptWalk diverged from full extract on frame {step}"
+			);
+			assert_eq!(kept.scene(), KeptWalk::new(&doc, false).scene(), "KeptWalk::update diverged from KeptWalk::new on frame {step}");
 		}
 	}
 }

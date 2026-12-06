@@ -1,0 +1,2024 @@
+//! Persistent live-frame GPU scene fast path (`LiveGpuCache`), O(dirty) transform-only part
+//! patching, incremental bit-exact framing bounds, zero-alloc effect signature check, and
+//! conservative frustum pre-filtering for particle simulation.
+//!
+//! Gated by `gpu_scene::enabled()` (`ROR_GPU_SCENE=0` restores full per-frame `prepare_geometry`).
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Result, anyhow};
+use bytemuck::Zeroable;
+use glam::{Affine3A, Mat4, Vec3, Vec3A};
+use parking_lot::Mutex;
+
+use super::culling::{Bounds, Frustum};
+use super::gpu_scene::{self, GpuScene, InstanceSlot, SlotBounds};
+use super::highlights::PreparedHighlights;
+use super::ids::IdPipelines;
+use super::{
+	ClipKept, DrawItem, EffectBindings, GPU_FULL, InstanceData, LightData, MaterialKey, ORGANIC_NOISE, PartContext, PartInput, PartMaterial, PartMesh, Renderer,
+	TEX_DECAL, TEX_DECAL_FACE_ONLY, TEX_DECAL_MESH_UV, TEX_DECAL_TILED, TEX_ORGANIC, TextureUse, ViewRequest, grid_sun_for, light_grid_enabled, lightgrid, names_local_file,
+	particles, prepared, residency, resources, reuse, sort_point, surface_groups, transcode,
+};
+use crate::scene::{Highlight, Part, Scene};
+use super::RenderStats;
+
+/// Per-clip cache of [`PreparedHighlights`] so unchanged Highlights do not allocate a new GPU id
+/// buffer and bind group every frame.
+pub(super) struct CachedHighlights {
+	styles: Vec<Highlight>,
+	part_draws: Vec<Option<(u32, usize)>>,
+	instance_count: usize,
+	prepared: Option<Arc<PreparedHighlights>>,
+}
+
+impl CachedHighlights {
+	pub(super) fn get_or_build(
+		slot: &mut Option<Self>,
+		device: &wgpu::Device,
+		pipelines: &IdPipelines,
+		highlights: &[Highlight],
+		part_draws: &[Option<(u32, usize)>],
+		instance_count: usize,
+	) -> Option<Arc<PreparedHighlights>> {
+		let capped = &highlights[..highlights.len().min(255)];
+		if let Some(cached) = slot.as_ref()
+			&& cached.instance_count == instance_count
+			&& cached.styles == capped
+		{
+			let mut cursor = 0usize;
+			let mut draws_match = true;
+			'outer: for h in capped {
+				for &part in &h.parts {
+					let current = part_draws.get(part).copied().flatten();
+					if cached.part_draws.get(cursor).copied().flatten() != current {
+						draws_match = false;
+						break 'outer;
+					}
+					cursor += 1;
+				}
+			}
+			if draws_match && cursor == cached.part_draws.len() {
+				return cached.prepared.clone();
+			}
+		}
+		let mut sig = Vec::new();
+		for h in capped {
+			for &part in &h.parts {
+				sig.push(part_draws.get(part).copied().flatten());
+			}
+		}
+		let prepared = PreparedHighlights::new(device, pipelines, highlights, part_draws, instance_count).map(Arc::new);
+		*slot = Some(Self { styles: capped.to_vec(), part_draws: sig, instance_count, prepared: prepared.clone() });
+		prepared
+	}
+}
+
+/// Hold window for permanent/stand-in asset failures on live views (matches `resources::FAILURE_TTL`).
+const LIVE_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+type ParticleGroupEntry = (Arc<wgpu::BindGroup>, bool, Option<String>);
+type BeamGroupEntry = (Option<Arc<wgpu::BindGroup>>, Option<String>);
+
+/// Zero-alloc fast check + per-URI bind-group cache for `ClipKept::effects_fast` when no effect
+/// references a local file.
+pub(super) struct FastEffectBindings {
+	pub sig: (u64, u64, usize, usize, usize),
+	pub levels_version: u64,
+	pub all_base_zero: bool,
+	pub offline_view: bool,
+	pub live_retry: Option<(Instant, u64)>,
+	pub bindings: Arc<EffectBindings>,
+	particle_none: [Option<ParticleGroupEntry>; 2],
+	particle_uri: [HashMap<String, ParticleGroupEntry>; 2],
+	beam_none: Option<BeamGroupEntry>,
+	beam_uri: HashMap<String, BeamGroupEntry>,
+	trail_none: Option<BeamGroupEntry>,
+	trail_uri: HashMap<String, BeamGroupEntry>,
+	held: Vec<(Arc<resources::GpuTexture>, wgpu::TextureView)>,
+}
+
+impl FastEffectBindings {
+	fn retry_holds(&self, now: Instant, dropped: u64) -> bool {
+		let retry_ok = self.bindings.retry.is_none_or(|retry| retry.holds(now, dropped));
+		let live_ok = self.live_retry.is_none_or(|(until, was_dropped)| now < until && dropped == was_dropped);
+		retry_ok && live_ok
+	}
+
+	/// Returns cached bindings in O(1) when `sig` matches, or assembles new bindings from cached
+	/// per-URI bind groups in O(effects) with zero `wgpu::Device::create_bind_group` calls when
+	/// only existing effects toggled or switched to previously seen texture URIs.
+	pub(super) fn try_reuse(
+		&mut self,
+		scene: &Scene,
+		sig: (u64, u64, usize, usize, usize),
+		levels_now: u64,
+		offline_view: bool,
+		now: Instant,
+		dropped: u64,
+	) -> Option<Arc<EffectBindings>> {
+		// Once every held effect texture is at base level 0 (`load_whole_in`), its `TextureView`
+		// is permanently immutable, so unrelated material textures bumping global `levels_version`
+		// never invalidate these effect bind groups.
+		if (!self.all_base_zero && self.levels_version != levels_now)
+			|| self.offline_view != offline_view
+			|| (self.bindings.offline_only && !offline_view)
+			|| !self.retry_holds(now, dropped)
+		{
+			return None;
+		}
+		if self.sig == sig {
+			return Some(self.bindings.clone());
+		}
+		// Assemble per-URI from cached bind groups without touching GPU or texture cache locks.
+		let mut particles = Vec::with_capacity(scene.particles.len());
+		let mut beams = Vec::with_capacity(scene.beams.len());
+		let mut trails = Vec::with_capacity(scene.trails.len());
+		let mut missing = Vec::new();
+		let mut reported_p: std::collections::HashSet<(Option<&str>, bool)> = std::collections::HashSet::new();
+		let mut reported_b: std::collections::HashSet<Option<&str>> = std::collections::HashSet::new();
+		let mut reported_t: std::collections::HashSet<Option<&str>> = std::collections::HashSet::new();
+
+		for emitter in &scene.particles {
+			let pack = usize::from(emitter.first_pack);
+			let entry = match emitter.texture.as_deref() {
+				None => self.particle_none[pack].as_ref()?,
+				Some(uri) => self.particle_uri[pack].get(uri)?,
+			};
+			if let Some(why) = &entry.2
+				&& reported_p.insert((emitter.texture.as_deref(), emitter.first_pack))
+			{
+				missing.push(format!("{}: {why}", emitter.path));
+			}
+			particles.push((entry.0.clone(), entry.1));
+		}
+		for beam in &scene.beams {
+			let entry = match beam.texture.as_deref() {
+				None => self.beam_none.as_ref()?,
+				Some(uri) => self.beam_uri.get(uri)?,
+			};
+			if let Some(why) = &entry.1
+				&& reported_b.insert(beam.texture.as_deref())
+			{
+				missing.push(format!("{}: {why}", beam.path));
+			}
+			beams.push(entry.0.clone());
+		}
+		for trail in &scene.trails {
+			let entry = match trail.texture.as_deref() {
+				None => self.trail_none.as_ref()?,
+				Some(uri) => self.trail_uri.get(uri)?,
+			};
+			if let Some(why) = &entry.1
+				&& reported_t.insert(trail.texture.as_deref())
+			{
+				missing.push(format!("{}: {why}", trail.path));
+			}
+			trails.push(entry.0.clone());
+		}
+
+		let made = Arc::new(EffectBindings {
+			hash: 0,
+			held: Vec::new(),
+			particles,
+			beams,
+			trails,
+			missing,
+			retry: self.bindings.retry,
+			offline_only: self.bindings.offline_only,
+		});
+		self.sig = sig;
+		self.bindings = made.clone();
+		Some(made)
+	}
+
+	/// Merges a freshly built [`EffectBindings`] into the per-clip fast cache, retaining previously
+	/// seen per-URI bind groups while `levels_version` and `offline_view` hold.
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn merge_into(
+		slot: &mut Option<Self>,
+		scene: &Scene,
+		sig: (u64, u64, usize, usize, usize),
+		levels_version: u64,
+		offline_view: bool,
+		live_retry: Option<(Instant, u64)>,
+		bindings: Arc<EffectBindings>,
+		loaded_by_uri: Option<&HashMap<String, Arc<resources::GpuTexture>>>,
+	) {
+		let bindings_base_zero = bindings.held.iter().all(|(tex, _)| tex.held().is_some_and(|h| h.base == 0));
+		let reuse_maps = slot.as_ref().is_some_and(|prev| prev.offline_view == offline_view && (prev.all_base_zero || prev.levels_version == levels_version));
+		let fast = if reuse_maps {
+			let fast = slot.as_mut().expect("checked above");
+			fast.sig = sig;
+			fast.levels_version = levels_version;
+			fast.all_base_zero &= bindings_base_zero;
+			fast.live_retry = live_retry;
+			fast.bindings = bindings.clone();
+			fast
+		} else {
+			*slot = Some(Self {
+				sig,
+				levels_version,
+				all_base_zero: bindings_base_zero,
+				offline_view,
+				live_retry,
+				bindings: bindings.clone(),
+				particle_none: [None, None],
+				particle_uri: [HashMap::new(), HashMap::new()],
+				beam_none: None,
+				beam_uri: HashMap::new(),
+				trail_none: None,
+				trail_uri: HashMap::new(),
+				held: Vec::new(),
+			});
+			slot.as_mut().expect("just inserted")
+		};
+
+		// Keep any newly held textures alive for the clip so cached BindGroups stay backed.
+		for (tex, view) in &bindings.held {
+			if !fast.held.iter().any(|(existing, _)| existing.id == tex.id) {
+				fast.held.push((tex.clone(), view.clone()));
+			}
+		}
+
+		let find_reason = |path: &str, fallback: &str| -> String {
+			let prefix = format!("{path}: ");
+			bindings
+				.missing
+				.iter()
+				.find_map(|line| line.strip_prefix(&prefix).map(str::to_string))
+				.unwrap_or_else(|| fallback.to_string())
+		};
+
+		for (emitter, (group, loaded)) in scene.particles.iter().zip(&bindings.particles) {
+			let pack = usize::from(emitter.first_pack);
+			let reason = if !*loaded {
+				emitter.texture.as_ref().map(|_| find_reason(&emitter.path, "missing particle texture (its particles are not drawn)"))
+			} else if let Some(loaded_map) = loaded_by_uri {
+				transcode::emitter_key(emitter).and_then(|key| loaded_map.get(&key)).and_then(|t| t.stand_in.as_deref().map(str::to_string))
+			} else {
+				None
+			};
+			let entry = (group.clone(), *loaded, reason);
+			match emitter.texture.as_deref() {
+				None => fast.particle_none[pack] = Some(entry),
+				Some(uri) => {
+					fast.particle_uri[pack].insert(uri.to_string(), entry);
+				}
+			}
+		}
+		for (beam, group) in scene.beams.iter().zip(&bindings.beams) {
+			let reason = if group.is_none() {
+				beam.texture.as_ref().map(|_| find_reason(&beam.path, "missing beam texture (not drawn)"))
+			} else if let Some(loaded_map) = loaded_by_uri {
+				beam.texture.as_deref().map(transcode::image_key).and_then(|key| loaded_map.get(&key)).and_then(|t| t.stand_in.as_deref().map(str::to_string))
+			} else {
+				None
+			};
+			let entry = (group.clone(), reason);
+			match beam.texture.as_deref() {
+				None => fast.beam_none = Some(entry),
+				Some(uri) => {
+					fast.beam_uri.insert(uri.to_string(), entry);
+				}
+			}
+		}
+		for (trail, group) in scene.trails.iter().zip(&bindings.trails) {
+			let reason = if group.is_none() {
+				trail.texture.as_ref().map(|_| find_reason(&trail.path, "missing trail texture (not drawn)"))
+			} else if let Some(loaded_map) = loaded_by_uri {
+				trail.texture.as_deref().map(transcode::image_key).and_then(|key| loaded_map.get(&key)).and_then(|t| t.stand_in.as_deref().map(str::to_string))
+			} else {
+				None
+			};
+			let entry = (group.clone(), reason);
+			match trail.texture.as_deref() {
+				None => fast.trail_none = Some(entry),
+				Some(uri) => {
+					fast.trail_uri.insert(uri.to_string(), entry);
+				}
+			}
+		}
+	}
+}
+
+#[inline]
+fn is_remote_uri_fast(uri: &str) -> bool {
+	uri.is_empty()
+		|| uri.starts_with("rbxassetid://")
+		|| uri.starts_with("rbxasset://")
+		|| uri.starts_with("http://")
+		|| uri.starts_with("https://")
+		|| uri.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Computes a zero-allocation 128-bit signature of every effect's texture URI and `first_pack`
+/// flag in order, returning `None` if any effect names a local file (so local files always run
+/// full stamp-checked `effect_hash`).
+pub(super) fn effect_fast_signature(scene: &Scene) -> Option<(u64, u64, usize, usize, usize)> {
+	let mut h1 = foldhash::quality::FixedState::with_seed(0x9e37_79b9_7f4a_7c15).build_hasher();
+	let mut h2 = foldhash::quality::FixedState::with_seed(0xd1b5_4a32_d192_ed03).build_hasher();
+	let mut feed = |uri: Option<&str>, tag: u8| -> bool {
+		tag.hash(&mut h1);
+		tag.hash(&mut h2);
+		match uri {
+			None => {
+				false.hash(&mut h1);
+				false.hash(&mut h2);
+				true
+			}
+			Some(uri) => {
+				if !is_remote_uri_fast(uri) && names_local_file(uri) {
+					return false;
+				}
+				true.hash(&mut h1);
+				true.hash(&mut h2);
+				uri.hash(&mut h1);
+				uri.hash(&mut h2);
+				true
+			}
+		}
+	};
+	for emitter in &scene.particles {
+		if !feed(emitter.texture.as_deref(), 1 + u8::from(emitter.first_pack)) {
+			return None;
+		}
+	}
+	for beam in &scene.beams {
+		if !feed(beam.texture.as_deref(), 3) {
+			return None;
+		}
+	}
+	for trail in &scene.trails {
+		if !feed(trail.texture.as_deref(), 4) {
+			return None;
+		}
+	}
+	Some((h1.finish(), h2.finish(), scene.particles.len(), scene.beams.len(), scene.trails.len()))
+}
+
+use std::hash::BuildHasher;
+
+/// Incremental cache of `Scene::framing_bounds_drawn` that updates in O(dirty) when moving parts
+/// stay on the same side of the median / 90th-percentile distance quantiles and do not shrink an
+/// extreme boundary, matching `Scene::framing_bounds_drawn` bit-for-bit.
+pub(super) struct BoundsCache {
+	middle: Vec3,
+	p90_dist: f32,
+	limit: f32,
+	bounds: Option<(Vec3, Vec3)>,
+	centers: Vec<Vec3>,
+	boxes: Vec<(Vec3, Vec3)>,
+}
+
+#[inline]
+fn part_world_box(part: &Part, drawn: Option<(Vec3, Vec3)>) -> (Vec3, Vec3) {
+	let half = part.size * 0.5;
+	let (low, high) = drawn.unwrap_or((-half, half));
+	let center = Vec3::from(part.cframe.transform_point3a(Vec3A::from((low + high) * 0.5)));
+	let extent = Vec3::from(part.cframe.matrix3.abs() * Vec3A::from((high - low) * 0.5));
+	(center - extent, center + extent)
+}
+
+#[inline]
+fn strictly_same_side(old: f32, new: f32, pivot: f32) -> bool {
+	(old < pivot && new < pivot) || (old > pivot && new > pivot)
+}
+
+#[inline]
+fn box_strictly_inside(inner: (Vec3, Vec3), outer: (Vec3, Vec3)) -> bool {
+	inner.0.x > outer.0.x && inner.0.y > outer.0.y && inner.0.z > outer.0.z && inner.1.x < outer.1.x && inner.1.y < outer.1.y && inner.1.z < outer.1.z
+}
+
+impl BoundsCache {
+	pub fn from_scene(scene: &Scene, drawn: &[Option<(Vec3, Vec3)>]) -> Self {
+		let centers: Vec<Vec3> = scene.parts.iter().map(|part| Vec3::from(part.cframe.translation)).collect();
+		let boxes: Vec<(Vec3, Vec3)> = scene.parts.iter().enumerate().map(|(i, part)| part_world_box(part, drawn.get(i).copied().flatten())).collect();
+		if scene.parts.len() <= 8 {
+			let bounds = scene.framing_bounds_drawn(drawn);
+			return Self { middle: Vec3::ZERO, p90_dist: 0.0, limit: 0.0, bounds, centers, boxes };
+		}
+		let median = |axis: usize| {
+			let mut values: Vec<f32> = centers.iter().map(|center| center[axis]).collect();
+			let middle = values.len() / 2;
+			*values.select_nth_unstable_by(middle, f32::total_cmp).1
+		};
+		let middle = Vec3::new(median(0), median(1), median(2));
+		let mut distances: Vec<f32> = centers.iter().map(|center| center.distance(middle)).collect();
+		let tenth = distances.len() * 9 / 10;
+		let p90_dist = *distances.select_nth_unstable_by(tenth, f32::total_cmp).1;
+		let limit = (p90_dist * 10.0).max(50.0);
+		let mut min = Vec3::splat(f32::INFINITY);
+		let mut max = Vec3::splat(f32::NEG_INFINITY);
+		for (i, &(low, high)) in boxes.iter().enumerate() {
+			if centers[i].distance(middle) <= limit {
+				min = min.min(low);
+				max = max.max(high);
+			}
+		}
+		let bounds = if min.x <= max.x {
+			Some((min, max))
+		} else {
+			let mut all_min = Vec3::splat(f32::INFINITY);
+			let mut all_max = Vec3::splat(f32::NEG_INFINITY);
+			for &(low, high) in &boxes {
+				all_min = all_min.min(low);
+				all_max = all_max.max(high);
+			}
+			(all_min.x <= all_max.x).then_some((all_min, all_max))
+		};
+		Self { middle, p90_dist, limit, bounds, centers, boxes }
+	}
+
+	pub fn update_dirty(&mut self, scene: &Scene, drawn: &[Option<(Vec3, Vec3)>], dirty: &[usize]) -> Option<(Vec3, Vec3)> {
+		if scene.parts.len() <= 8 || scene.parts.len() != self.centers.len() || self.bounds.is_none() {
+			*self = Self::from_scene(scene, drawn);
+			return self.bounds;
+		}
+		if dirty.is_empty() {
+			return self.bounds;
+		}
+		let (mut cur_min, mut cur_max) = self.bounds.expect("checked above");
+		let mut need_rebuild = false;
+		let mut updates: Vec<(usize, Vec3, (Vec3, Vec3), bool)> = Vec::with_capacity(dirty.len());
+		for &pos in dirty {
+			let old_center = self.centers[pos];
+			let new_center = Vec3::from(scene.parts[pos].cframe.translation);
+			let old_box = self.boxes[pos];
+			let new_box = part_world_box(&scene.parts[pos], drawn.get(pos).copied().flatten());
+			if !new_center.is_finite() || !new_box.0.is_finite() || !new_box.1.is_finite() {
+				need_rebuild = true;
+				break;
+			}
+			// Check median invariance on all 3 axes (or unchanged coordinate)
+			let center_same = old_center.x.to_bits() == new_center.x.to_bits()
+				&& old_center.y.to_bits() == new_center.y.to_bits()
+				&& old_center.z.to_bits() == new_center.z.to_bits();
+			if !center_same {
+				let axis_ok = (old_center.x.to_bits() == new_center.x.to_bits() || strictly_same_side(old_center.x, new_center.x, self.middle.x))
+					&& (old_center.y.to_bits() == new_center.y.to_bits() || strictly_same_side(old_center.y, new_center.y, self.middle.y))
+					&& (old_center.z.to_bits() == new_center.z.to_bits() || strictly_same_side(old_center.z, new_center.z, self.middle.z));
+				if !axis_ok {
+					need_rebuild = true;
+					break;
+				}
+			}
+			let old_dist = old_center.distance(self.middle);
+			let new_dist = new_center.distance(self.middle);
+			if old_dist.to_bits() != new_dist.to_bits() && !strictly_same_side(old_dist, new_dist, self.p90_dist) {
+				need_rebuild = true;
+				break;
+			}
+			let was_in = old_dist <= self.limit;
+			let now_in = new_dist <= self.limit;
+			if was_in != now_in {
+				need_rebuild = true;
+				break;
+			}
+			if was_in && !box_strictly_inside(old_box, (cur_min, cur_max)) {
+				// Boundary part moved: could shrink overall min/max if new_box moved inward
+				if new_box.0.x > old_box.0.x
+					|| new_box.0.y > old_box.0.y
+					|| new_box.0.z > old_box.0.z
+					|| new_box.1.x < old_box.1.x
+					|| new_box.1.y < old_box.1.y
+					|| new_box.1.z < old_box.1.z
+				{
+					need_rebuild = true;
+					break;
+				}
+			}
+			updates.push((pos, new_center, new_box, now_in));
+		}
+		if need_rebuild {
+			*self = Self::from_scene(scene, drawn);
+			return self.bounds;
+		}
+		for (pos, new_center, new_box, now_in) in updates {
+			self.centers[pos] = new_center;
+			self.boxes[pos] = new_box;
+			if now_in {
+				cur_min = cur_min.min(new_box.0);
+				cur_max = cur_max.max(new_box.1);
+			}
+		}
+		self.bounds = Some((cur_min, cur_max));
+		self.bounds
+	}
+}
+
+#[inline]
+fn cframe_bits_eq(a: Affine3A, b: Affine3A) -> bool {
+	let cols_eq = |u: Vec3A, v: Vec3A| u.x.to_bits() == v.x.to_bits() && u.y.to_bits() == v.y.to_bits() && u.z.to_bits() == v.z.to_bits();
+	cols_eq(a.matrix3.x_axis, b.matrix3.x_axis)
+		&& cols_eq(a.matrix3.y_axis, b.matrix3.y_axis)
+		&& cols_eq(a.matrix3.z_axis, b.matrix3.z_axis)
+		&& cols_eq(a.translation, b.translation)
+}
+
+#[inline]
+fn decals_same_except_tiling(a: &[crate::scene::Decal], b: &[crate::scene::Decal]) -> bool {
+	if a.len() != b.len() {
+		return false;
+	}
+	a.iter().zip(b).all(|(x, y)| {
+		x.face == y.face
+			&& x.texture == y.texture
+			&& x.color == y.color
+			&& x.transparency.to_bits() == y.transparency.to_bits()
+			&& x.z_index == y.z_index
+			&& x.tiling.is_some() == y.tiling.is_some()
+			&& x.uv_offset[0].to_bits() == y.uv_offset[0].to_bits()
+			&& x.uv_offset[1].to_bits() == y.uv_offset[1].to_bits()
+			&& x.uv_scale[0].to_bits() == y.uv_scale[0].to_bits()
+			&& x.uv_scale[1].to_bits() == y.uv_scale[1].to_bits()
+	})
+}
+
+#[inline]
+fn part_lightgrid_same(a: &Part, b: &Part) -> bool {
+	a.cast_shadow == b.cast_shadow
+		&& a.transparency.to_bits() == b.transparency.to_bits()
+		&& a.size == b.size
+		&& cframe_bits_eq(a.cframe, b.cframe)
+		&& a.geometry == b.geometry
+}
+
+#[inline]
+fn part_local_filler_same(a: &Part, b: &Part) -> bool {
+	part_lightgrid_same(a, b) && a.collision == b.collision
+}
+
+#[inline]
+fn can_fast_patch_transparency(old: &Part, new: &Part, prev: &prepared::PreparedPart, viewport: bool, flag: u8) -> bool {
+	if flag & 2 != 0
+		|| new.shadow_only
+		|| !new.decals.is_empty()
+		|| new.surface_appearance.is_some()
+		|| prev.instances.len() != 1
+		|| prev.draws.len() != 1
+		|| prev.draws[0].shadow_cutout
+	{
+		return false;
+	}
+	let opaque = if viewport { 0.0 } else { crate::scene::opaque_transparency(new) };
+	old.transparency > opaque
+		&& old.transparency < 1.0
+		&& new.transparency > opaque
+		&& new.transparency < 1.0
+		&& crate::scene::casts_shadow(old.transparency) == crate::scene::casts_shadow(new.transparency)
+}
+
+/// Exhaustive comparison of every `Part` field except `cframe` (plus `collision` and `referent`,
+/// which do not enter `prepare_part`). Optional flags permit tiled `Texture` offset/stud changes
+/// and/or in-bucket `transparency` changes for fast in-place `InstanceData` patching.
+fn part_same_except_cframe_inner(a: &Part, b: &Part, allow_tiling_diff: bool, allow_transparency_diff: bool) -> bool {
+	let Part {
+		path,
+		class,
+		cframe: _,
+		size,
+		geometry,
+		color,
+		material,
+		material_variant,
+		transparency,
+		reflectance,
+		cast_shadow,
+		shadow_only,
+		double_sided,
+		texture,
+		vertex_color,
+		surface_appearance,
+		decals,
+		surfaces,
+		skeleton,
+		body_part,
+		composite,
+		in_character,
+		seed,
+		collision: _,
+		referent: _,
+	} = a;
+	let Part {
+		path: b_path,
+		class: b_class,
+		cframe: _,
+		size: b_size,
+		geometry: b_geometry,
+		color: b_color,
+		material: b_material,
+		material_variant: b_material_variant,
+		transparency: b_transparency,
+		reflectance: b_reflectance,
+		cast_shadow: b_cast_shadow,
+		shadow_only: b_shadow_only,
+		double_sided: b_double_sided,
+		texture: b_texture,
+		vertex_color: b_vertex_color,
+		surface_appearance: b_surface_appearance,
+		decals: b_decals,
+		surfaces: b_surfaces,
+		skeleton: b_skeleton,
+		body_part: b_body_part,
+		composite: b_composite,
+		in_character: b_in_character,
+		seed: b_seed,
+		collision: _,
+		referent: _,
+	} = b;
+	*size == *b_size
+		&& *material == *b_material
+		&& (allow_transparency_diff || transparency.to_bits() == b_transparency.to_bits())
+		&& *color == *b_color
+		&& reflectance.to_bits() == b_reflectance.to_bits()
+		&& *cast_shadow == *b_cast_shadow
+		&& *shadow_only == *b_shadow_only
+		&& *double_sided == *b_double_sided
+		&& *in_character == *b_in_character
+		&& *seed == *b_seed
+		&& *surfaces == *b_surfaces
+		&& *body_part == *b_body_part
+		&& skeleton.is_none()
+		&& b_skeleton.is_none()
+		&& *class == *b_class
+		&& *material_variant == *b_material_variant
+		&& *vertex_color == *b_vertex_color
+		&& *texture == *b_texture
+		&& *geometry == *b_geometry
+		&& *surface_appearance == *b_surface_appearance
+		&& (if allow_tiling_diff { decals_same_except_tiling(decals, b_decals) } else { *decals == *b_decals })
+		&& *composite == *b_composite
+		&& *path == *b_path
+}
+
+pub(super) fn part_same_except_cframe(a: &Part, b: &Part) -> bool {
+	part_same_except_cframe_inner(a, b, false, false)
+}
+
+fn can_fast_patch_tiling(part: &Part, prev: &prepared::PreparedPart) -> bool {
+	if part.shadow_only || !prev.missing.is_empty() {
+		return false;
+	}
+	let mut decal_insts = prev.instances.iter().filter(|inst| inst.flags[1] & TEX_DECAL != 0);
+	for decal in &part.decals {
+		let Some(inst) = decal_insts.next() else {
+			return false;
+		};
+		if decal.tiling.is_some() && (inst.flags[1] & TEX_DECAL_TILED == 0 || inst.flags[2] != decal.face.min(5)) {
+			return false;
+		}
+	}
+	decal_insts.next().is_none()
+}
+
+/// Persistent GPU scene state kept across live frames on [`ClipKept`].
+pub(super) struct LiveGpuCache {
+	pub gpu_scene: GpuScene,
+	pub no_lights: wgpu::Buffer,
+	pub prev_parts: Vec<Arc<Part>>,
+	pub context: Vec<u8>,
+	pub offline_view: bool,
+	pub retry: Option<prepared::Retry>,
+	pub live_retry: Option<(Instant, u64)>,
+	pub prev_flags: Vec<u8>,
+	pub has_flags: bool,
+	pub reusable: Vec<bool>,
+	pub had_failures: Vec<bool>,
+	pub geometry: Arc<prepared::PreparedGeometry>,
+	pub instances: Vec<InstanceData>,
+	pub drawn: Vec<Option<(Vec3, Vec3)>>,
+	pub offsets: Vec<(u32, u32)>,
+	pub bounds_cache: BoundsCache,
+	pub maps_ready: bool,
+	pub maps_levels_version: u64,
+	pub last_grid_sun: Option<Vec3>,
+	pub last_global_shadows: bool,
+	pub any_organic: bool,
+	pub any_detail_lobe: bool,
+	pub any_missing: bool,
+}
+
+#[inline]
+fn slot_from_draw(draw: &DrawItem, inst: &InstanceData, skinned: bool) -> (InstanceSlot, SlotBounds) {
+	let flags = gpu_scene::draw_flags(draw, skinned);
+	let (center, radius) = draw.drawn_bounds.sphere();
+	let mesh_id = (Arc::as_ptr(&draw.mesh) as usize >> 4) as u32;
+	let material_id = (Arc::as_ptr(&draw.material) as usize >> 4) as u32;
+	let slot = InstanceSlot::from_instance(inst, material_id, mesh_id, flags, draw.instance, radius);
+	// SlotBounds half-extent derived from drawn_bounds sphere/corners
+	let corners = draw.drawn_bounds.corners();
+	let extent = (corners[7] - corners[0]) * 0.5;
+	let bounds = SlotBounds {
+		center_radius: [center.x, center.y, center.z, radius],
+		extent_pad: [extent.x, extent.y, extent.z, 0.0],
+	};
+	(slot, bounds)
+}
+
+impl LiveGpuCache {
+	/// Seeds a fresh [`LiveGpuCache`] from the result of a full `prepare_geometry` pass, replacing
+	/// `geometry.instances` and `geometry.no_lights` with the persistent [`GpuScene`] buffers before
+	/// wrapping `geometry` in an `Arc` so leased frame-0 buffers return cleanly to the lease pool.
+	#[allow(clippy::too_many_arguments)]
+	pub fn seed(
+		gpu: &super::gpu::Gpu,
+		scene: &Scene,
+		mut geometry: prepared::PreparedGeometry,
+		mut instances: Vec<InstanceData>,
+		drawn: Vec<Option<(Vec3, Vec3)>>,
+		offsets: Vec<(u32, u32)>,
+		context: Vec<u8>,
+		offline_view: bool,
+		retry: Option<prepared::Retry>,
+		dropped_failures: u64,
+		flags: Vec<u8>,
+		reusable: Vec<bool>,
+		had_failures: Vec<bool>,
+		maps_ready: bool,
+		last_grid_sun: Option<Vec3>,
+	) -> (Self, Arc<prepared::PreparedGeometry>) {
+		let mut gpu_scene = GpuScene::new();
+		gpu_scene.clusters.rebuild(&mut instances);
+		gpu_scene.dirty_instances.mark_range(0..instances.len());
+		let instance_buffer = gpu_scene.sync_instances(gpu, &instances);
+		for (draw_idx, draw) in geometry.draws.iter().enumerate() {
+			let inst = &instances[draw.instance as usize];
+			let part_idx = geometry.draw_parts[draw_idx] as usize;
+			let skinned = scene.parts.get(part_idx).is_some_and(|p| p.skeleton.is_some());
+			let (slot, bounds) = slot_from_draw(draw, inst, skinned);
+			gpu_scene.write_slot(draw_idx, slot, bounds);
+		}
+		gpu_scene.truncate_slots(geometry.draws.len());
+		let no_lights = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+			label: Some("gpu_scene no lights"),
+			size: std::mem::size_of::<LightData>() as u64,
+			usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+			mapped_at_creation: false,
+		});
+		gpu.queue.write_buffer(&no_lights, 0, bytemuck::bytes_of(&LightData::zeroed()));
+		geometry.instances = instance_buffer;
+		geometry.no_lights = no_lights.clone();
+		let has_flags = flags.iter().any(|&f| f != 0);
+		let any_organic = geometry.parts.iter().any(|p| p.organic);
+		let any_detail_lobe = !scene.materials.use_2022 && instances.iter().any(|inst| inst.lobe[2] > 0.0);
+		let any_missing = had_failures.iter().any(|&f| f);
+		let live_retry = (any_missing && retry.is_none() && !offline_view).then(|| (Instant::now() + LIVE_RETRY_WINDOW, dropped_failures));
+		let bounds_cache = BoundsCache::from_scene(scene, &drawn);
+		let geometry = Arc::new(geometry);
+		let cache = Self {
+			gpu_scene,
+			no_lights,
+			prev_parts: scene.parts.clone(),
+			context,
+			offline_view,
+			retry,
+			live_retry,
+			prev_flags: flags,
+			has_flags,
+			reusable,
+			had_failures,
+			geometry: geometry.clone(),
+			instances,
+			drawn,
+			offsets,
+			bounds_cache,
+			maps_ready,
+			maps_levels_version: resources::levels_version(),
+			last_grid_sun,
+			last_global_shadows: scene.environment.global_shadows,
+			any_organic,
+			any_detail_lobe,
+			any_missing,
+		};
+		(cache, geometry)
+	}
+}
+
+/// Applies an O(1) transform and/or tiled-`Texture` offset patch for one `BasePart`.
+/// Preserves `prev.id` when only decal tiling changed (so `KeptShadows` does not invalidate static
+/// shadow maps), and bumps `PreparedPart::id` whenever `cframe` changed.
+#[allow(clippy::too_many_arguments)]
+fn patch_part_transform(
+	part: &Part,
+	prev: &prepared::PreparedPart,
+	instances: &mut [InstanceData],
+	draws: &mut [DrawItem],
+	first_inst: usize,
+	first_draw: usize,
+	cframe_changed: bool,
+	tiling_changed: bool,
+	transparency_changed: bool,
+	gpu_scene: &mut GpuScene,
+	dirty_inst_indices: &mut Vec<usize>,
+) -> Arc<prepared::PreparedPart> {
+	let id = if cframe_changed { prepared::PreparedPart::next_id() } else { prev.id };
+	if prev.instances.is_empty() && prev.draws.is_empty() {
+		return Arc::new(prepared::PreparedPart {
+			id,
+			instances: Vec::new(),
+			draws: Vec::new(),
+			main: prev.main,
+			drawn: prev.drawn,
+			organic: prev.organic,
+			material_missing: prev.material_missing.clone(),
+			missing: prev.missing.clone(),
+			local: prev.local,
+			box_local: prev.box_local,
+			mesh_bounds: prev.mesh_bounds,
+			transform_only_ok: prev.transform_only_ok,
+		});
+	}
+	let mut new_instances = prev.instances.clone();
+	let mut new_draws = prev.draws.clone();
+
+	if cframe_changed {
+		let world = part.cframe * prev.local;
+		let projection_box = part.cframe * prev.box_local;
+		let model = Mat4::from(world).to_cols_array_2d();
+		let normal_matrix = Mat4::from_mat3(glam::Mat3::from(world.matrix3).inverse().transpose()).to_cols_array_2d();
+		let part_inverse = Mat4::from(projection_box).inverse().to_cols_array_2d();
+		let sort_center = sort_point(part);
+		let (low, high) = prev.mesh_bounds;
+		let scale = world.matrix3.x_axis.length().max(world.matrix3.y_axis.length()).max(world.matrix3.z_axis.length());
+		let main_bound = (world.transform_point3((low + high) * 0.5), (high - low).length() * 0.5 * scale);
+		let decal_bound = (Vec3::from(part.cframe.translation), 0.0);
+
+		for (local_i, inst) in new_instances.iter_mut().enumerate() {
+			inst.model = model;
+			inst.normal_matrix = normal_matrix;
+			inst.part_inverse = part_inverse;
+			let global_i = first_inst + local_i;
+			instances[global_i].model = model;
+			instances[global_i].normal_matrix = normal_matrix;
+			instances[global_i].part_inverse = part_inverse;
+			gpu_scene.dirty_instances.mark(global_i);
+			dirty_inst_indices.push(global_i);
+		}
+		for (local_d, draw) in new_draws.iter_mut().enumerate() {
+			let drawn_bounds = Bounds::new(draw.mesh.drawn, world);
+			let bound = if draw.decal { decal_bound } else { main_bound };
+			draw.center = sort_center;
+			draw.bound = bound;
+			draw.drawn_bounds = drawn_bounds;
+			let global_d = first_draw + local_d;
+			let gdraw = &mut draws[global_d];
+			gdraw.center = sort_center;
+			gdraw.bound = bound;
+			gdraw.drawn_bounds = drawn_bounds;
+			let (slot, sbounds) = slot_from_draw(gdraw, &instances[gdraw.instance as usize], false);
+			gpu_scene.write_slot(global_d, slot, sbounds);
+		}
+	}
+
+	if tiling_changed {
+		let mut decal_iter = part.decals.iter();
+		for (local_i, inst) in new_instances.iter_mut().enumerate() {
+			if inst.flags[1] & TEX_DECAL == 0 {
+				continue;
+			}
+			let Some(decal) = decal_iter.next() else {
+				break;
+			};
+			if let Some(t) = &decal.tiling {
+				let mesh_uv = (inst.flags[1] & TEX_DECAL_MESH_UV != 0) && (inst.flags[1] & TEX_DECAL_FACE_ONLY == 0);
+				let head = if mesh_uv { glam::Vec2::new(part.size.x.min(part.size.z), part.size.y).max(glam::Vec2::splat(1e-4)) } else { glam::Vec2::ONE };
+				let tiling = [t.studs_per_tile_u / head.x, t.studs_per_tile_v / head.y, t.offset_studs_u / head.x, t.offset_studs_v / head.y];
+				inst.tiling = tiling;
+				let global_i = first_inst + local_i;
+				instances[global_i].tiling = tiling;
+				gpu_scene.dirty_instances.mark(global_i);
+			}
+		}
+	}
+
+	if transparency_changed {
+		let opacity = 1.0 - part.transparency;
+		let inst = &mut new_instances[0];
+		inst.color[3] = opacity;
+		inst.texture[2] = opacity;
+		instances[first_inst].color[3] = opacity;
+		instances[first_inst].texture[2] = opacity;
+		gpu_scene.dirty_instances.mark(first_inst);
+		if !cframe_changed {
+			let (slot, sbounds) = slot_from_draw(&draws[first_draw], &instances[first_inst], false);
+			gpu_scene.write_slot(first_draw, slot, sbounds);
+		}
+	}
+
+	Arc::new(prepared::PreparedPart {
+		id,
+		instances: new_instances,
+		draws: new_draws,
+		main: prev.main,
+		drawn: prev.drawn,
+		organic: prev.organic,
+		material_missing: prev.material_missing.clone(),
+		missing: prev.missing.clone(),
+		local: prev.local,
+		box_local: prev.box_local,
+		mesh_bounds: prev.mesh_bounds,
+		transform_only_ok: prev.transform_only_ok,
+	})
+}
+
+/// Conservative frustum pre-filter for live particle simulation: returns `Some(ahead)` where
+/// emitters whose conservative world bounding box lies completely outside every view's frustum
+/// skip `particles::simulate` (`Vec::new()`), while all potentially visible emitters run the
+/// exact `particles::simulate(emitter)`. Uses rayon parallelism matching `prepare_particles`.
+/// Produces 0 px diff.
+pub(super) fn frustum_filter_particles(
+	scene: &Scene,
+	groups: &[(Arc<wgpu::BindGroup>, bool)],
+	views: &[ViewRequest],
+	bounds: Option<(Vec3, Vec3)>,
+) -> Option<Vec<Vec<particles::Particle>>> {
+	if views.is_empty() || scene.particles.is_empty() {
+		return None;
+	}
+	let frustums: Vec<Frustum> = views
+		.iter()
+		.map(|view| {
+			let camera = view.camera.place(bounds, view.width.max(1), view.height.max(1));
+			let aspect = view.width.max(1) as f32 / view.height.max(1) as f32;
+			Frustum::new(camera.view_projection(aspect))
+		})
+		.collect();
+	let run = |(emitter, (_, loaded)): (&crate::scene::particles::ParticleEmitter, &(Arc<wgpu::BindGroup>, bool))| {
+		if !*loaded || emitter_strictly_outside_frustums(emitter, &frustums) {
+			Vec::new()
+		} else {
+			particles::simulate(emitter)
+		}
+	};
+	let total_births: usize = scene.particles.iter().map(|emitter| emitter.births.as_ref().map_or(0, Vec::len)).sum();
+	let out = if scene.particles.len() < 8 || total_births < 256 || !crate::par::spread(scene.particles.len(), crate::par::CLIP_EMITTERS) {
+		scene.particles.iter().zip(groups).map(run).collect()
+	} else {
+		use rayon::prelude::*;
+		scene.particles.par_iter().zip(groups.par_iter()).map(run).collect()
+	};
+	Some(out)
+}
+
+#[inline]
+fn mat3a_bits_eq(a: glam::Mat3A, b: glam::Mat3A) -> bool {
+	let col_eq = |u: Vec3A, v: Vec3A| u.x.to_bits() == v.x.to_bits() && u.y.to_bits() == v.y.to_bits() && u.z.to_bits() == v.z.to_bits();
+	col_eq(a.x_axis, b.x_axis) && col_eq(a.y_axis, b.y_axis) && col_eq(a.z_axis, b.z_axis)
+}
+
+#[inline]
+fn mat3a_near_orthonormal(m: glam::Mat3A) -> bool {
+	(m.x_axis.length_squared() - 1.0).abs() <= 0.05
+		&& (m.y_axis.length_squared() - 1.0).abs() <= 0.05
+		&& (m.z_axis.length_squared() - 1.0).abs() <= 0.05
+}
+
+fn emitter_strictly_outside_frustums(emitter: &crate::scene::particles::ParticleEmitter, frustums: &[Frustum]) -> bool {
+	// Never cull camera-following emitters, negative-drag emitters, non-finite transforms, or non-live steady emitters.
+	if emitter.follow.is_some() || emitter.drag < 0.0 || !emitter.cframe.is_finite() {
+		return false;
+	}
+	let Some(births) = &emitter.births else {
+		return false;
+	};
+	if births.is_empty() {
+		return true;
+	}
+	let max_size = emitter.size_keys.iter().map(|&(_, value, envelope)| value.abs() + envelope.abs()).fold(0.0f32, f32::max);
+	if !emitter.size_keys.is_empty() && max_size == 0.0 {
+		return true;
+	}
+	let max_squash = emitter.squash.iter().map(|&(_, value, envelope)| value.abs() + envelope.abs()).fold(0.0f32, f32::max);
+	if !max_size.is_finite() || !max_squash.is_finite() || max_size > 200.0 || max_squash > 4.0 {
+		return false;
+	}
+	let mut min_pos = Vec3A::splat(f32::INFINITY);
+	let mut max_pos = Vec3A::splat(f32::NEG_INFINITY);
+	let mut max_size_sq = 0.0f32;
+	let mut max_age = 0.0f32;
+	let mut last_bm: Option<glam::Mat3A> = None;
+	let mut last_fm: Option<glam::Mat3A> = None;
+	for birth in births {
+		if birth.age < 0.0 || !birth.age.is_finite() || !birth.cframe.is_finite() || !birth.size.is_finite() {
+			return false;
+		}
+		let bm = birth.cframe.matrix3;
+		if !last_bm.is_some_and(|prev| mat3a_bits_eq(prev, bm)) {
+			if !mat3a_near_orthonormal(bm) {
+				return false;
+			}
+			last_bm = Some(bm);
+		}
+		let origin = if emitter.locked_to_part {
+			let follow = birth.follow.unwrap_or(emitter.cframe);
+			if !follow.is_finite() {
+				return false;
+			}
+			let fm = follow.matrix3;
+			if !last_fm.is_some_and(|prev| mat3a_bits_eq(prev, fm)) {
+				if !mat3a_near_orthonormal(fm) {
+					return false;
+				}
+				last_fm = Some(fm);
+			}
+			follow.translation
+		} else {
+			birth.cframe.translation
+		};
+		min_pos = min_pos.min(origin);
+		max_pos = max_pos.max(origin);
+		max_size_sq = max_size_sq.max(birth.size.length_squared());
+		max_age = max_age.max(birth.age);
+	}
+	let max_half = max_size_sq.sqrt() * 0.5;
+	let max_age = max_age.min(20.0);
+	let max_speed = emitter.speed.0.abs().max(emitter.speed.1.abs());
+	let wind = emitter.wind.length();
+	let accel = emitter.acceleration.length();
+	let shape_scale = (1.0 + emitter.shape_partial.abs()).max(1.5);
+	let quad_pad = max_size * 2.0f32.powf(max_squash) * 2.5 + emitter.z_offset.abs();
+	let dt = max_age.max(1.0 / 60.0);
+	let travel = (max_speed + wind) * dt + 0.5 * accel * max_age * max_age;
+	let pad = (max_half * shape_scale + travel) * 1.1 + quad_pad + 2.0;
+	if !pad.is_finite() {
+		return false;
+	}
+	let aabb = Bounds::new((Vec3::from(min_pos) - Vec3::splat(pad), Vec3::from(max_pos) + Vec3::splat(pad)), Affine3A::IDENTITY);
+	!frustums.iter().any(|f| f.intersects(aabb))
+}
+
+impl Renderer {
+	/// Fast O(dirty) live geometry preparation backed by [`LiveGpuCache`] and [`GpuScene`].
+	/// Handles transform-only updates, tiled-`Texture` offset updates, full per-part re-preparation,
+	/// and incremental part-count changes (spawn/despawn) without falling back to whole-scene
+	/// preparation. Returns `Ok(None)` only on first frame, offline-mode flip, context change,
+	/// new surface-map introduction, or `ROR_GPU_SCENE=0`.
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn prepare_live_fast(
+		&self,
+		scene: &Scene,
+		stats: &mut RenderStats,
+		neon_share: f32,
+		lease: &reuse::Lease,
+		views: &[ViewRequest],
+		defer_maps: bool,
+		clip: &ClipKept,
+	) -> Result<Option<Arc<prepared::PreparedGeometry>>> {
+		if !clip.live_gpu || !gpu_scene::enabled() {
+			return Ok(None);
+		}
+		let Some(mut cache) = clip.live_cache.lock().take() else {
+			return Ok(None);
+		};
+		let profile = std::env::var_os("ROR_PROFILE").is_some();
+		let started = Instant::now();
+		let offline_view = self.assets.is_offline_view();
+		if cache.offline_view != offline_view {
+			return Ok(None);
+		}
+		let viewport = scene.environment.viewport.is_some();
+		let now = Instant::now();
+		let dropped_now = self.dropped_failures(offline_view);
+		let failures_hold = if !cache.any_missing {
+			true
+		} else if let Some(retry) = cache.retry {
+			retry.holds(now, dropped_now)
+		} else if let Some((until, was_dropped)) = cache.live_retry {
+			now < until && dropped_now == was_dropped
+		} else {
+			offline_view
+		};
+
+		// Fast flag check: zero allocations when there are no Highlights and no kept_glass (common case).
+		let has_flags_now = !scene.highlights.is_empty() || !scene.kept_glass.is_empty();
+		let new_flags: Option<Vec<u8>> = if has_flags_now {
+			let mut flags = vec![0u8; scene.parts.len()];
+			for highlight in &scene.highlights {
+				for &pos in &highlight.parts {
+					if let Some(slot) = flags.get_mut(pos) {
+						*slot |= 1;
+					}
+				}
+			}
+			for &pos in &scene.kept_glass {
+				if let Some(slot) = flags.get_mut(pos) {
+					*slot |= 2;
+				}
+			}
+			Some(flags)
+		} else {
+			None
+		};
+		let flag_at = |pos: usize| new_flags.as_ref().map_or(0u8, |f| f[pos]);
+		let check_flags = has_flags_now || cache.has_flags;
+
+		let surface_maps_present = cache.geometry.surface_maps.is_some();
+		let context_bytes = prepared::part_context(&scene.materials, neon_share, viewport, surface_maps_present, scene.play);
+		if context_bytes != cache.context {
+			return Ok(None);
+		}
+
+		let same_len = cache.prev_parts.len() == scene.parts.len();
+		let mut dirty_parts: Vec<usize> = Vec::new();
+		let mut bounds_dirty: Vec<usize> = Vec::new();
+		let mut fast_patches: Vec<(usize, bool, bool, bool)> = Vec::new();
+		let mut full_reprepare: Vec<usize> = Vec::new();
+		let mut any_new_surface = false;
+		let mut filler_touched = false;
+		let mut local_filler_touched = false;
+		let mut layout_changed = !same_len;
+
+		if same_len {
+			// Find dirty part indices in one tight Arc::ptr_eq pass (falling back to value equality
+			// when a caller rebuilt an unchanged Arc<Part>, preserving PreparedPart::id for KeptShadows).
+			for pos in 0..scene.parts.len() {
+				let old_part = &cache.prev_parts[pos];
+				let new_part = &scene.parts[pos];
+				let changed = if Arc::ptr_eq(old_part, new_part) {
+					false
+				} else if cframe_bits_eq(old_part.cframe, new_part.cframe) && part_same_except_cframe(old_part, new_part) {
+					cache.prev_parts[pos] = new_part.clone();
+					false
+				} else {
+					true
+				};
+				let flag_changed = check_flags && flag_at(pos) != cache.prev_flags[pos];
+				let must_retry = !cache.reusable[pos] || (!failures_hold && cache.had_failures[pos]);
+				if changed || flag_changed || must_retry {
+					dirty_parts.push(pos);
+					if surface_groups(new_part) != 0 {
+						any_new_surface = true;
+					}
+				}
+			}
+			if any_new_surface && !surface_maps_present {
+				return Ok(None);
+			}
+			let looked_up = Instant::now();
+
+			// Zero-dirty super fast path!
+			stats.any_missing |= cache.any_missing;
+			let sun = (scene.environment.global_shadows && light_grid_enabled()).then(|| grid_sun_for(scene, views, cache.geometry.bounds)).flatten();
+			if dirty_parts.is_empty()
+				&& cache.last_global_shadows == scene.environment.global_shadows
+				&& cache.last_grid_sun == sun
+				&& (defer_maps || cache.maps_ready)
+			{
+				let geometry = cache.geometry.clone();
+				*clip.live_cache.lock() = Some(cache);
+				if profile {
+					let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+					eprintln!(
+						"profile: geometry split lookup {:.2}, loads and parts 0.00, maps 0.00, buffers 0.00, grid 0.00, rest 0.00 (gpu_scene 0 dirty)",
+						ms(looked_up - started)
+					);
+				}
+				return Ok(Some(geometry));
+			}
+
+			// Partition dirty parts into transform/tiling fast patches vs full-reprepare.
+			for &pos in &dirty_parts {
+				let old_part = &cache.prev_parts[pos];
+				let new_part = &scene.parts[pos];
+				if !filler_touched
+					&& (lightgrid::is_filler(old_part) || lightgrid::is_filler(new_part))
+					&& !part_lightgrid_same(old_part, new_part)
+				{
+					filler_touched = true;
+				}
+				if !local_filler_touched
+					&& (lightgrid::is_local_filler(old_part) || lightgrid::is_local_filler(new_part))
+					&& !part_local_filler_same(old_part, new_part)
+				{
+					local_filler_touched = true;
+				}
+				let base_ok = cache.reusable[pos]
+					&& (failures_hold || !cache.had_failures[pos])
+					&& (!check_flags || flag_at(pos) == cache.prev_flags[pos])
+					&& cache.geometry.parts[pos].transform_only_ok
+					&& new_part.skeleton.is_none();
+				let cframe_changed = !cframe_bits_eq(old_part.cframe, new_part.cframe);
+				let transparency_changed = old_part.transparency.to_bits() != new_part.transparency.to_bits();
+				if base_ok && part_same_except_cframe_inner(old_part, new_part, false, false) {
+					fast_patches.push((pos, cframe_changed, false, false));
+					if cframe_changed {
+						bounds_dirty.push(pos);
+					}
+				} else if base_ok
+					&& !transparency_changed
+					&& part_same_except_cframe_inner(old_part, new_part, true, false)
+					&& can_fast_patch_tiling(new_part, &cache.geometry.parts[pos])
+				{
+					fast_patches.push((pos, cframe_changed, true, false));
+					if cframe_changed {
+						bounds_dirty.push(pos);
+					}
+				} else if base_ok
+					&& transparency_changed
+					&& part_same_except_cframe_inner(old_part, new_part, false, true)
+					&& can_fast_patch_transparency(old_part, new_part, &cache.geometry.parts[pos], viewport, flag_at(pos))
+				{
+					fast_patches.push((pos, cframe_changed, false, true));
+					if cframe_changed {
+						bounds_dirty.push(pos);
+					}
+				} else {
+					full_reprepare.push(pos);
+					bounds_dirty.push(pos);
+				}
+			}
+		}
+		let looked_up = Instant::now();
+		stats.any_missing |= cache.any_missing;
+
+		// Take ownership of previous geometry vectors with ZERO clones when strong_count == 1.
+		let prev_geom = match Arc::try_unwrap(cache.geometry) {
+			Ok(geom) => geom,
+			Err(arc) => prepared::PreparedGeometry {
+				draws: arc.draws.clone(),
+				instances: arc.instances.clone(),
+				no_lights: arc.no_lights.clone(),
+				light_grid: arc.light_grid.clone(),
+				light_grid_texture: arc.light_grid_texture.clone(),
+				bounds: arc.bounds,
+				organic_noise: arc.organic_noise.clone(),
+				surface_maps: arc.surface_maps.clone(),
+				detail_maps: arc.detail_maps.clone(),
+				part_draws: arc.part_draws.clone(),
+				parts: arc.parts.clone(),
+				draw_parts: arc.draw_parts.clone(),
+				instance_count: arc.instance_count,
+				bytes: arc.bytes,
+				held: arc.held,
+				missing: arc.missing.clone(),
+				families: std::sync::OnceLock::new(),
+				local_fillers: arc.local_fillers.clone(),
+			},
+		};
+		let mut draws = prev_geom.draws;
+		let mut parts = prev_geom.parts;
+		let mut part_draws = prev_geom.part_draws;
+		let mut draw_parts = prev_geom.draw_parts;
+		let mut organic_noise = prev_geom.organic_noise;
+		let surface_maps = prev_geom.surface_maps;
+		let mut detail_maps = prev_geom.detail_maps;
+		let mut light_grid = prev_geom.light_grid;
+		let mut light_grid_texture = prev_geom.light_grid_texture;
+		let prev_families = prev_geom.families;
+		let prev_local_fillers = prev_geom.local_fillers;
+		let mut dirty_inst_indices: Vec<usize> = Vec::with_capacity(fast_patches.len() * 2 + full_reprepare.len() * 2);
+
+		// When part count changed (spawn/despawn), match unchanged parts by Arc pointer in O(N) so
+		// only truly new/changed parts run `prepare_part` instead of rebuilding all thousands of parts.
+		let mut resized_parts: Option<Vec<Option<Arc<prepared::PreparedPart>>>> = None;
+		if !same_len {
+			let mut old_by_ptr: HashMap<usize, usize> = HashMap::with_capacity(cache.prev_parts.len());
+			for (old_i, old_part) in cache.prev_parts.iter().enumerate() {
+				old_by_ptr.insert(Arc::as_ptr(old_part) as usize, old_i);
+			}
+			let mut old_used = vec![false; cache.prev_parts.len()];
+			let mut new_prepared: Vec<Option<Arc<prepared::PreparedPart>>> = vec![None; scene.parts.len()];
+			let mut new_reusable = vec![false; scene.parts.len()];
+			let mut new_had_failures = vec![false; scene.parts.len()];
+			let mut new_flags_vec = vec![0u8; scene.parts.len()];
+			for new_pos in 0..scene.parts.len() {
+				let new_part = &scene.parts[new_pos];
+				let flag = flag_at(new_pos);
+				new_flags_vec[new_pos] = flag;
+				if let Some(&old_i) = old_by_ptr.get(&(Arc::as_ptr(new_part) as usize))
+					&& cache.reusable[old_i]
+					&& (failures_hold || !cache.had_failures[old_i])
+					&& (!check_flags || flag == cache.prev_flags[old_i])
+				{
+					old_used[old_i] = true;
+					new_prepared[new_pos] = Some(parts[old_i].clone());
+					new_reusable[new_pos] = true;
+					new_had_failures[new_pos] = cache.had_failures[old_i];
+				} else {
+					full_reprepare.push(new_pos);
+					if surface_groups(new_part) != 0 {
+						any_new_surface = true;
+					}
+					if !filler_touched && lightgrid::is_filler(new_part) {
+						filler_touched = true;
+					}
+					if !local_filler_touched && lightgrid::is_local_filler(new_part) {
+						local_filler_touched = true;
+					}
+				}
+			}
+			if any_new_surface && !surface_maps_present {
+				return Ok(None);
+			}
+			for (old_i, &used) in old_used.iter().enumerate() {
+				if !used {
+					let old_part = &cache.prev_parts[old_i];
+					if !filler_touched && lightgrid::is_filler(old_part) {
+						filler_touched = true;
+					}
+					if !local_filler_touched && lightgrid::is_local_filler(old_part) {
+						local_filler_touched = true;
+					}
+				}
+			}
+			cache.prev_parts = scene.parts.clone();
+			cache.prev_flags = new_flags_vec;
+			cache.reusable = new_reusable;
+			cache.had_failures = new_had_failures;
+			resized_parts = Some(new_prepared);
+		}
+
+		// 1. Apply transform-only, decal-tiling, and in-bucket transparency fast patches in O(dirty).
+		for &(pos, cframe_changed, tiling_changed, transparency_changed) in &fast_patches {
+			let (first_inst, first_draw) = cache.offsets[pos];
+			let patched = patch_part_transform(
+				&scene.parts[pos],
+				&parts[pos],
+				&mut cache.instances,
+				&mut draws,
+				first_inst as usize,
+				first_draw as usize,
+				cframe_changed,
+				tiling_changed,
+				transparency_changed,
+				&mut cache.gpu_scene,
+				&mut dirty_inst_indices,
+			);
+			parts[pos] = patched;
+			cache.prev_parts[pos] = scene.parts[pos].clone();
+		}
+
+		// 2. Apply full-reprepare ONLY on parts that changed beyond CFrame/tiling (or are skinned/new).
+		let mut new_draw_indices: Vec<usize> = Vec::new();
+		if !full_reprepare.is_empty() {
+			let stand_ins = Some(&clip.stand_ins);
+			let offline_errors_before = offline_view.then(|| self.offline_errors());
+			let dropped_before = dropped_now;
+			let context = PartContext { neon_share, viewport, surface_maps: surface_maps.is_some(), play: scene.play, stand_ins, local_keys: None };
+			let preloaded: Mutex<Vec<Arc<resources::GpuTexture>>> = Mutex::default();
+			let meshes: Vec<PartMesh> = full_reprepare.iter().map(|&index| self.part_mesh(&scene.parts[index]).map(|drawn| self.skinned_checked(&scene.parts[index], drawn, scene.live.then_some(index)))).collect();
+			type ResolvedMaterial = (PartMaterial, Vec<String>, Option<(Part, String)>);
+			let mut resolved: Vec<ResolvedMaterial> = full_reprepare
+				.iter()
+				.map(|&index| {
+					let mut missing = Vec::new();
+					let material = self.part_material(&scene.parts[index], &scene.materials, &mut missing, stand_ins);
+					(material, missing, None)
+				})
+				.collect();
+			if scene.play {
+				let mut unique_keys: Vec<&MaterialKey> = Vec::new();
+				let mut key_index: HashMap<&MaterialKey, usize> = HashMap::new();
+				let mut part_key: Vec<Option<usize>> = Vec::with_capacity(resolved.len());
+				for (&pos, (material, ..)) in full_reprepare.iter().zip(&resolved) {
+					if scene.parts[pos].surface_appearance.is_some() {
+						let idx = *key_index.entry(&material.key).or_insert_with(|| {
+							let idx = unique_keys.len();
+							unique_keys.push(&material.key);
+							idx
+						});
+						part_key.push(Some(idx));
+					} else {
+						part_key.push(None);
+					}
+				}
+				if !unique_keys.is_empty() {
+					let mut checked: HashMap<(String, TextureUse), Result<Arc<resources::GpuTexture>, String>> = HashMap::new();
+					let key_errors: Vec<Option<String>> = unique_keys
+						.iter()
+						.map(|key| {
+							key.textures().find_map(|(uri, usage)| {
+								let k = (uri.to_string(), usage);
+								if let Some(prev) = checked.get(&k) {
+									return prev.as_ref().err().cloned();
+								}
+								let res = self.load_texture_in(uri, usage, stand_ins).map_err(|e| format!("{e:#}"));
+								if let Ok(tex) = &res {
+									preloaded.lock().push(tex.clone());
+								}
+								let err = res.as_ref().err().cloned();
+								checked.insert(k, res);
+								err
+							})
+						})
+						.collect();
+					for ((&pos, key_idx), (material, missing, without)) in full_reprepare.iter().zip(part_key).zip(&mut resolved) {
+						if let Some(idx) = key_idx
+							&& let Some(error) = &key_errors[idx]
+						{
+							let part = &scene.parts[pos];
+							let appearance = part.surface_appearance.as_ref().expect("key_idx set only with surface_appearance");
+							let (plain, reason) = Self::unplayable_part(part, appearance, error);
+							*material = self.part_material(&plain, &scene.materials, missing, stand_ins);
+							*without = Some((plain, reason));
+						}
+					}
+				}
+			}
+			let mut keys = Vec::with_capacity(resolved.len());
+			let mut complete = Vec::with_capacity(resolved.len());
+			let mut material_missing: Vec<Vec<String>> = Vec::with_capacity(resolved.len());
+			let mut plain: Vec<Option<Part>> = Vec::with_capacity(resolved.len());
+			for (material, mut missing, without) in resolved {
+				complete.push(missing.is_empty());
+				stats.missing.extend(missing.iter().cloned());
+				keys.push(material);
+				plain.push(without.map(|(part, reason)| {
+					stats.missing.push(reason.clone());
+					missing.push(reason);
+					part
+				}));
+				material_missing.push(missing);
+			}
+			for material in &keys {
+				for (uri, usage) in material.key.textures() {
+					if let Ok(tex) = self.load_texture_in(uri, usage, stand_ins) {
+						preloaded.lock().push(tex);
+					}
+				}
+			}
+			for &pos in &full_reprepare {
+				let part = &scene.parts[pos];
+				if !part.shadow_only {
+					for decal in &part.decals {
+						let uri = transcode::image_key(&decal.texture);
+						if let Ok(tex) = self.load_texture_in(&uri, TextureUse::Color, stand_ins) {
+							preloaded.lock().push(tex);
+						}
+					}
+				}
+			}
+			if !cache.any_organic && keys.iter().any(|m| m.flags & TEX_ORGANIC != 0) {
+				cache.any_organic = true;
+				organic_noise = self.load_whole(ORGANIC_NOISE, TextureUse::Data).map_err(|error| stats.missing.push(format!("Organic pattern noise: {error:#}"))).ok();
+			}
+			let inputs: Vec<PartInput> = full_reprepare.iter().copied().zip(meshes).zip(keys).zip(material_missing).zip(plain).map(|((((pos, mesh), mat), mat_missing), plain)| (pos, mesh, mat, mat_missing, plain)).collect();
+			let mut reported_guard = clip.reported_parts.lock();
+			let offline_fallback = offline_errors_before.is_some_and(|before| self.offline_errors() > before);
+			let mut any_new_failure = false;
+			for ((pos, mesh, material, mat_missing, plain), comp) in inputs.into_iter().zip(complete) {
+				let flag = flag_at(pos);
+				let (part_prep, stable) = self.prepare_part(plain.as_ref().unwrap_or(&scene.parts[pos]), mesh, material, mat_missing, flag, &context);
+				if !part_prep.material_missing.is_empty() || !part_prep.missing.is_empty() {
+					stats.any_missing = true;
+					reported_guard.insert(part_prep.id);
+				}
+				stats.missing.extend(part_prep.missing.iter().cloned());
+				let new_part = Arc::new(part_prep);
+				if !layout_changed {
+					let old_part = &parts[pos];
+					let same_counts = new_part.instances.len() == old_part.instances.len() && new_part.draws.len() == old_part.draws.len();
+					if !same_counts {
+						layout_changed = true;
+					}
+				}
+				let material_offline_fallback = offline_fallback && !comp;
+				cache.reusable[pos] = !material_offline_fallback && stable && (scene.parts[pos].skeleton.is_none() || !scene.live);
+				cache.had_failures[pos] = !comp || !new_part.missing.is_empty() || !new_part.material_missing.is_empty() || offline_fallback;
+				if cache.had_failures[pos] {
+					cache.any_missing = true;
+					any_new_failure = true;
+				}
+				if !layout_changed {
+					let (first_inst, first_draw) = cache.offsets[pos];
+					let (fi, fd) = (first_inst as usize, first_draw as usize);
+					cache.instances[fi..fi + new_part.instances.len()].copy_from_slice(&new_part.instances);
+					for local_i in 0..new_part.instances.len() {
+						let gi = fi + local_i;
+						cache.gpu_scene.dirty_instances.mark(gi);
+						dirty_inst_indices.push(gi);
+					}
+					let skinned = scene.parts[pos].skeleton.is_some();
+					for (local_d, item) in new_part.draws.iter().enumerate() {
+						let mut placed_item = item.clone();
+						placed_item.instance += first_inst;
+						if placed_item.decal {
+							placed_item.decal_order.0 += first_draw;
+						}
+						let gd = fd + local_d;
+						let (slot, sbounds) = slot_from_draw(&placed_item, &cache.instances[placed_item.instance as usize], skinned);
+						cache.gpu_scene.write_slot(gd, slot, sbounds);
+						draws[gd] = placed_item;
+						new_draw_indices.push(gd);
+					}
+					part_draws[pos] = new_part.main.map(|(main, idx)| (main + first_inst, idx + fd));
+					cache.drawn[pos] = new_part.drawn;
+				}
+				if let Some(resized) = resized_parts.as_mut() {
+					resized[pos] = Some(new_part);
+				} else {
+					parts[pos] = new_part;
+					cache.prev_parts[pos] = scene.parts[pos].clone();
+					if check_flags {
+						cache.prev_flags[pos] = flag;
+					}
+				}
+			}
+			drop(reported_guard);
+			drop(preloaded);
+			if any_new_failure {
+				let after = self.failures(offline_view);
+				let before = prepared::Failures { retried: None, dropped: dropped_before };
+				cache.retry = prepared::Retry::of(before, after);
+				cache.live_retry = (cache.retry.is_none() && !offline_view).then(|| (Instant::now() + LIVE_RETRY_WINDOW, after.dropped));
+			}
+			if let Some(full) = stats.missing.iter().find(|reason| reason.contains(GPU_FULL)) {
+				return Err(anyhow!("{} parts: {full}", scene.parts.len()));
+			}
+		}
+		if let Some(resized) = resized_parts {
+			parts = resized.into_iter().map(|part| part.expect("every part slot filled")).collect();
+			cache.any_missing = cache.had_failures.iter().any(|&f| f);
+		}
+		cache.has_flags = has_flags_now;
+		let parts_at = Instant::now();
+
+		// 3. If part count or any draw/instance count changed, rebuild flat layout cleanly.
+		if layout_changed {
+			let laid = prepared::Layout::of(&parts);
+			cache.instances = laid.instances;
+			draws = laid.draws;
+			part_draws = laid.part_draws;
+			draw_parts = laid.draw_parts;
+			cache.drawn = laid.drawn;
+			cache.offsets = laid.offsets;
+			cache.gpu_scene.clusters.rebuild(&mut cache.instances);
+			cache.gpu_scene.dirty_instances.mark_range(0..cache.instances.len());
+			for (draw_idx, draw) in draws.iter().enumerate() {
+				let inst = &cache.instances[draw.instance as usize];
+				let p_idx = draw_parts[draw_idx] as usize;
+				let skinned = scene.parts.get(p_idx).is_some_and(|p| p.skeleton.is_some());
+				let (slot, sbounds) = slot_from_draw(draw, inst, skinned);
+				cache.gpu_scene.write_slot(draw_idx, slot, sbounds);
+			}
+			cache.gpu_scene.truncate_slots(draws.len());
+			if cache.maps_ready {
+				// Reused parts already have resident base-0 maps (immutable once held); only check newly prepared parts' draws.
+				new_draw_indices.clear();
+				for &pos in &full_reprepare {
+					let first_draw = cache.offsets[pos].1 as usize;
+					let count = parts[pos].draws.len();
+					new_draw_indices.extend(first_draw..first_draw + count);
+				}
+			} else {
+				cache.maps_ready = false;
+			}
+		} else if !dirty_inst_indices.is_empty() {
+			cache.gpu_scene.clusters.update_dirty(&mut cache.instances, &dirty_inst_indices, &mut cache.gpu_scene.dirty_instances);
+		}
+
+		// 4. Detail normal maps check (only when pre-2022 materials).
+		if !scene.materials.use_2022 && !cache.any_detail_lobe && (layout_changed || !full_reprepare.is_empty()) && cache.instances.iter().any(|inst| inst.lobe[2] > 0.0) {
+			cache.any_detail_lobe = true;
+			detail_maps = Some(self.detail_maps(&mut stats.missing));
+		}
+
+		// 5. Incremental bit-exact framing bounds + resident material maps check.
+		let bounds = if !same_len {
+			cache.bounds_cache = BoundsCache::from_scene(scene, &cache.drawn);
+			cache.bounds_cache.bounds
+		} else {
+			cache.bounds_cache.update_dirty(scene, &cache.drawn, &bounds_dirty)
+		};
+		let bounds_at = Instant::now();
+		if !defer_maps {
+			if !cache.maps_ready {
+				// `ClipKept::live()` (`whole_maps == true`) always loads textures whole and never uses
+				// feedback residency, so skip the expensive `worth_feedback` scan and mark ready once loaded.
+				let load_whole = clip.whole_maps
+					|| !residency::worth_feedback(&draws, &cache.instances, views, bounds, self.residency_from.load(std::sync::atomic::Ordering::Relaxed));
+				if load_whole {
+					let mut seen = std::collections::HashSet::new();
+					let whole: Vec<(&Arc<resources::GpuTexture>, u32)> = draws
+						.iter()
+						.flat_map(|draw| draw.material.maps.iter().flatten())
+						.filter(|map| map.id != 0 && map.held().is_none_or(|held| held.base > 0) && seen.insert(map.id))
+						.map(|map| (map, 0))
+						.collect();
+					if !whole.is_empty() {
+						self.staging.read(&self.gpu, &whole, &|bytes| self.gpu_room(bytes)).map_err(|error| anyhow!("{} parts: {error:#}", scene.parts.len()))?;
+					}
+					cache.maps_ready = true;
+					cache.maps_levels_version = resources::levels_version();
+				}
+			} else if !new_draw_indices.is_empty() {
+				let mut seen = std::collections::HashSet::new();
+				let whole: Vec<(&Arc<resources::GpuTexture>, u32)> = new_draw_indices
+					.iter()
+					.flat_map(|&idx| draws[idx].material.maps.iter().flatten())
+					.filter(|map| map.id != 0 && map.held().is_none_or(|held| held.base > 0) && seen.insert(map.id))
+					.map(|map| (map, 0))
+					.collect();
+				if !whole.is_empty() {
+					self.staging.read(&self.gpu, &whole, &|bytes| self.gpu_room(bytes)).map_err(|error| anyhow!("{} parts: {error:#}", scene.parts.len()))?;
+					cache.maps_levels_version = resources::levels_version();
+				}
+			}
+		}
+		let maps_at = Instant::now();
+
+		// 6. Sync dirty ranges to the persistent `InstanceData` GPU storage buffer.
+		// Compact `InstanceSlot`/`SlotBounds` remain synchronized on CPU with dirty bits ready for
+		// WP-X2 GPU culling (`GpuScene::sync_slots`), avoiding redundant GPU writes until consumed.
+		let instance_buffer = cache.gpu_scene.sync_instances(&self.gpu, &cache.instances);
+		let buffers_at = Instant::now();
+
+		// 7. Light grid: skip completely when no dirty part is a lightgrid filler and sun/global_shadows unchanged.
+		let light_grid_start = Instant::now();
+		let grid_sun = (scene.environment.global_shadows && light_grid_enabled()).then(|| grid_sun_for(scene, views, bounds)).flatten();
+		let need_grid = scene.environment.global_shadows != cache.last_global_shadows || grid_sun != cache.last_grid_sun || filler_touched;
+		if need_grid {
+			let grid = (scene.environment.global_shadows && light_grid_enabled()).then(|| self.light_grid(scene, lease, grid_sun, true)).flatten();
+			light_grid = grid.as_ref().map(|g| (g.view.clone(), g.origin, g.size, g.sun));
+			light_grid_texture = grid.as_ref().map(|g| g.texture.clone());
+			if let Some(texture) = &light_grid_texture {
+				lease.hand_out(texture);
+			}
+			cache.last_grid_sun = grid_sun;
+			cache.last_global_shadows = scene.environment.global_shadows;
+		}
+		stats.light_grid_ms = light_grid_start.elapsed().as_secs_f64() * 1000.0;
+
+		let instance_count = cache.instances.len().max(1);
+		let no_lights = cache.no_lights.clone();
+		let prepared_geom = Arc::new(prepared::PreparedGeometry {
+			draws,
+			instances: instance_buffer,
+			no_lights,
+			light_grid,
+			light_grid_texture,
+			bounds,
+			organic_noise,
+			surface_maps,
+			detail_maps,
+			part_draws,
+			parts,
+			draw_parts,
+			instance_count,
+			bytes: 0,
+			held: 0,
+			missing: Vec::new(),
+			families: if full_reprepare.is_empty() && !layout_changed { prev_families } else { std::sync::OnceLock::new() },
+			local_fillers: if local_filler_touched { Arc::new(std::sync::OnceLock::new()) } else { prev_local_fillers },
+		});
+		cache.geometry = prepared_geom.clone();
+		*clip.live_cache.lock() = Some(cache);
+		if profile {
+			let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
+			eprintln!(
+				"profile: geometry split lookup {:.2}, loads and parts {:.2}, bounds {:.2}, maps {:.2}, buffers {:.2}, grid {:.2}, rest {:.2} (gpu_scene {} fast, {} full, len_chg={})",
+				ms(started, looked_up),
+				ms(looked_up, parts_at),
+				ms(parts_at, bounds_at),
+				ms(bounds_at, maps_at),
+				ms(maps_at, buffers_at),
+				stats.light_grid_ms,
+				(Instant::now() - buffers_at).as_secs_f64() * 1000.0 - stats.light_grid_ms,
+				fast_patches.len(),
+				full_reprepare.len(),
+				!same_len,
+			);
+		}
+		Ok(Some(prepared_geom))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::scene::{Geometry, Part, Scene};
+
+	#[test]
+	fn bounds_cache_matches_framing_bounds_drawn_bit_for_bit() {
+		let mut rng = 0xdead_beef_cafe_1234u64;
+		fn next_u64(rng: &mut u64) -> u64 {
+			*rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+			*rng
+		}
+		fn rand_f32(rng: &mut u64, lo: f32, hi: f32) -> f32 {
+			let u = ((next_u64(rng) >> 40) as f32) / ((1u32 << 24) as f32);
+			lo + (hi - lo) * u
+		}
+		let make_part = |pos: Vec3, size: Vec3| {
+			Arc::new(Part {
+				path: "P".into(),
+				class: "Part".into(),
+				cframe: Affine3A::from_translation(pos),
+				size,
+				geometry: Geometry::Block,
+				color: Vec3::ONE,
+				material: 256,
+				material_variant: String::new(),
+				transparency: 0.0,
+				reflectance: 0.0,
+				cast_shadow: true,
+				shadow_only: false,
+				double_sided: false,
+				texture: None,
+				vertex_color: Vec3::ONE,
+				surface_appearance: None,
+				decals: Vec::new(),
+				surfaces: [0; 6],
+				skeleton: None,
+				body_part: None,
+				composite: None,
+				in_character: false,
+				seed: 1,
+				collision: None,
+				referent: None,
+			})
+		};
+		let n = 64usize;
+		let mut scene = Scene::default();
+		for _ in 0..n {
+			scene.parts.push(make_part(
+				Vec3::new(rand_f32(&mut rng, -100.0, 100.0), rand_f32(&mut rng, -50.0, 50.0), rand_f32(&mut rng, -100.0, 100.0)),
+				Vec3::new(rand_f32(&mut rng, 1.0, 10.0), rand_f32(&mut rng, 1.0, 10.0), rand_f32(&mut rng, 1.0, 10.0)),
+			));
+		}
+		let drawn = vec![None; n];
+		let mut cache = BoundsCache::from_scene(&scene, &drawn);
+		let assert_eq_bounds = |got: Option<(Vec3, Vec3)>, want: Option<(Vec3, Vec3)>, step: usize| {
+			let (g, w) = (got.unwrap(), want.unwrap());
+			assert_eq!([g.0.x.to_bits(), g.0.y.to_bits(), g.0.z.to_bits()], [w.0.x.to_bits(), w.0.y.to_bits(), w.0.z.to_bits()], "step {step} min");
+			assert_eq!([g.1.x.to_bits(), g.1.y.to_bits(), g.1.z.to_bits()], [w.1.x.to_bits(), w.1.y.to_bits(), w.1.z.to_bits()], "step {step} max");
+		};
+		assert_eq_bounds(cache.bounds, scene.framing_bounds_drawn(&drawn), 0);
+		for step in 1..=200 {
+			let count = 1 + (next_u64(&mut rng) as usize % 8);
+			let mut dirty = Vec::new();
+			for _ in 0..count {
+				let idx = next_u64(&mut rng) as usize % n;
+				if !dirty.contains(&idx) {
+					dirty.push(idx);
+				}
+			}
+			for &idx in &dirty {
+				let p = Arc::make_mut(&mut scene.parts[idx]);
+				p.cframe = Affine3A::from_translation(Vec3::new(rand_f32(&mut rng, -120.0, 120.0), rand_f32(&mut rng, -60.0, 60.0), rand_f32(&mut rng, -120.0, 120.0)));
+			}
+			let got = cache.update_dirty(&scene, &drawn, &dirty);
+			let want = scene.framing_bounds_drawn(&drawn);
+			assert_eq_bounds(got, want, step);
+		}
+	}
+
+	/// Multi-frame live GPU parity: `ClipKept::live()` (`LiveGpuCache` + `GpuScene` + fast effect
+	/// bindings + conservative particle frustum filter) must match fresh `ClipKept::new()` pixel-for-pixel
+	/// (0 differing bytes) across transform-only motion, material/transparency swaps, highlight changes,
+	/// part spawn/despawn, local lights, and both visible and off-frustum particle emitters.
+	#[test]
+	fn live_gpu_fast_path_matches_fresh_render_zero_pixel_diff() {
+		use super::super::{CameraSpec, ClipKept, Renderer, ViewRequest, content_key, texture_files};
+		use crate::scene::{Decal, Highlight, Light, LightKind, Tiling, particles::ParticleEmitter, playback::Birth};
+
+		let state = std::env::temp_dir().join(format!("ror-live-gpu-parity-{}", std::process::id()));
+		let _ = std::fs::create_dir_all(&state);
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+
+		// Pre-populate two remote-keyed textures for tiled-Texture scrolling and effect-URI reuse.
+		let make_tex = |name: &str, uri: &str, hi: [u8; 4], lo: [u8; 4]| {
+			let side = 32u32;
+			let rgba: Vec<u8> = (0..side * side)
+				.flat_map(|i| if ((i % side) / 8 + (i / side) / 8).is_multiple_of(2) { hi } else { lo })
+				.collect();
+			let mut img = ror_image::Image::from_rgba8(side, side, rgba);
+			ror_image::generate_mips_with(&mut img, ror_image::MipFilter::Triangle, true);
+			let path = state.join(name);
+			assert!(texture_files::write(&path, &img, TextureUse::Color));
+			let key = transcode::image_key(uri);
+			let _ = renderer
+				.textures
+				.get_or_load(&(content_key(&key), TextureUse::Color), || texture_files::open(&path, &key).ok_or_else(|| anyhow!("tex")));
+		};
+		let tile_uri = "rbxassetid://990011";
+		let fx_uri_a = "rbxassetid://990022";
+		let fx_uri_b = "rbxassetid://990033";
+		make_tex("tile.tex", tile_uri, [240, 200, 40, 255], [30, 50, 180, 255]);
+		make_tex("fx_a.tex", fx_uri_a, [255, 120, 80, 255], [255, 255, 255, 200]);
+		make_tex("fx_b.tex", fx_uri_b, [80, 220, 255, 255], [200, 255, 255, 200]);
+
+		let make_part = |name: &str, pos: Vec3, size: Vec3, color: Vec3, transparency: f32, material: u32| {
+			Arc::new(Part {
+				path: format!("Workspace.{name}"),
+				class: "Part".into(),
+				cframe: Affine3A::from_translation(pos),
+				size,
+				geometry: Geometry::Block,
+				color,
+				material,
+				material_variant: String::new(),
+				transparency,
+				reflectance: 0.0,
+				cast_shadow: true,
+				shadow_only: false,
+				double_sided: false,
+				texture: None,
+				vertex_color: Vec3::ONE,
+				surface_appearance: None,
+				decals: Vec::new(),
+				surfaces: [0; 6],
+				skeleton: None,
+				body_part: None,
+				composite: None,
+				in_character: false,
+				seed: 7,
+				collision: None,
+				referent: None,
+			})
+		};
+
+		for scene_live in [false, true] {
+			let mut scene = Scene { live: scene_live, play: true, ..Default::default() };
+			scene.parts.push(make_part("Floor", Vec3::new(0.0, -1.0, 0.0), Vec3::new(40.0, 2.0, 40.0), Vec3::new(0.45, 0.48, 0.52), 0.0, 256));
+			scene.parts.push(make_part("MoverA", Vec3::new(-4.0, 2.0, 0.0), Vec3::new(3.0, 3.0, 3.0), Vec3::new(0.85, 0.25, 0.2), 0.0, 256));
+			scene.parts.push(make_part("MoverB", Vec3::new(4.0, 2.5, -1.0), Vec3::new(2.5, 4.0, 2.5), Vec3::new(0.2, 0.7, 0.9), 0.35, 1568));
+			scene.parts.push(make_part("Swapper", Vec3::new(0.0, 1.5, 4.0), Vec3::new(3.0, 2.0, 3.0), Vec3::new(0.25, 0.85, 0.35), 0.0, 1088));
+			// Attach a tiled Texture decal on Floor top face (tests fast decal-tiling patch!).
+			Arc::make_mut(&mut scene.parts[0]).decals.push(Decal {
+				face: 1,
+				texture: tile_uri.into(),
+				color: Vec3::ONE,
+				transparency: 0.0,
+				z_index: 1,
+				tiling: Some(Tiling { studs_per_tile_u: 4.0, studs_per_tile_v: 4.0, offset_studs_u: 0.0, offset_studs_v: 0.0 }),
+				uv_offset: [0.0; 2],
+				uv_scale: [1.0; 2],
+			});
+			scene.lights.push(Light {
+				path: "Workspace.Lamp".into(),
+				kind: LightKind::Point,
+				cframe: Affine3A::from_translation(Vec3::new(0.0, 8.0, 0.0)),
+				part_size: Vec3::ZERO,
+				color: Vec3::new(1.0, 0.92, 0.8),
+				brightness: 2.0,
+				range: 24.0,
+				angle: 90.0,
+				face: 0,
+				shadows: true,
+				placed: false,
+			});
+
+			let make_emitter = |path: &str, pos: Vec3, tex: Option<&str>| ParticleEmitter {
+				path: path.into(),
+				cframe: Affine3A::from_translation(pos),
+				size: Vec3::splat(2.0),
+				attachment: false,
+				enabled: true,
+				rate: 20.0,
+				lifetime: (1.0, 1.0),
+				speed: (2.0, 3.0),
+				spread_angle: glam::Vec2::new(10.0, 10.0),
+				acceleration: Vec3::ZERO,
+				drag: 0.0,
+				velocity_inheritance: 0.0,
+				locked_to_part: false,
+				emission_direction: 1,
+				shape: 0,
+				shape_in_out: 0,
+				shape_style: 0,
+				shape_partial: 1.0,
+				rotation: (0.0, 0.0),
+				rot_speed: (0.0, 0.0),
+				size_keys: vec![(0.0, 1.0, 0.0), (1.0, 1.0, 0.0)],
+				squash: vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)],
+				transparency: vec![(0.0, 0.0, 0.0), (1.0, 1.0, 0.0)],
+				color: vec![(0.0, Vec3::ONE), (1.0, Vec3::ONE)],
+				light_emission: 0.0,
+				light_influence: 1.0,
+				brightness: 1.0,
+				texture: tex.map(str::to_string),
+				orientation: 0,
+				z_offset: 0.0,
+				time_scale: 1.0,
+				flipbook_layout: 0,
+				flipbook_mode: 0,
+				flipbook_framerate: (1.0, 1.0),
+				flipbook_start_random: false,
+				flipbook_blend_frames: false,
+				flipbook_size: (1, 1),
+				bursts: Vec::new(),
+				referent: None,
+				births: Some(vec![Birth {
+					age: 0.25,
+					lived: 0.25,
+					cframe: Affine3A::from_translation(pos),
+					velocity: Vec3::ZERO,
+					size: Vec3::splat(2.0),
+					follow: None,
+					stream: 1,
+					index: 0,
+				}]),
+				follow: None,
+				seed: 42,
+				emit_count: None,
+				mount: None,
+				cap: crate::scene::particles::EMISSION_CAP,
+				linear: false,
+				white_share: 0.0,
+				size_seconds: None,
+				alpha_ramp: (0.0, 0.0),
+				spin_texture: false,
+				first_pack: false,
+				wind: Vec3::ZERO,
+			};
+			// One visible textured emitter and one far behind the camera (exercising frustum pre-filter).
+			scene.particles.push(make_emitter("Workspace.VisibleFx", Vec3::new(0.0, 3.0, 0.0), Some(fx_uri_a)));
+			scene.particles.push(make_emitter("Workspace.BehindFx", Vec3::new(0.0, 3.0, -500.0), Some(fx_uri_b)));
+
+			let kept = ClipKept::live();
+			let views = [ViewRequest {
+				width: 160,
+				height: 90,
+				camera: CameraSpec::LookAt { eye: [14.0, 11.0, -14.0], target: [0.0, 1.5, 0.0], fov: 65.0 },
+				..Default::default()
+			}];
+
+			for frame in 0..13usize {
+				match frame {
+					0 => {}
+					1..=3 => {
+						let t = frame as f32;
+						let a = Arc::make_mut(&mut scene.parts[1]);
+						a.cframe = Affine3A::from_rotation_translation(glam::Quat::from_rotation_y(t * 0.4), Vec3::new(-4.0 + t * 1.2, 2.0 + t * 0.3, t * 0.5));
+						let b = Arc::make_mut(&mut scene.parts[2]);
+						b.cframe = Affine3A::from_translation(Vec3::new(4.0 - t * 0.6, 2.5, -1.0 + t * 0.7));
+						// Pulse in-bucket transparency on MoverB (exercises fast transparency patch!).
+						b.transparency = 0.2 + t * 0.15;
+						// Scroll tiled texture without moving Floor (exercises tiling-only fast patch).
+						if let Some(tiling) = &mut Arc::make_mut(&mut scene.parts[0]).decals[0].tiling {
+							tiling.offset_studs_u = t * 0.75;
+							tiling.offset_studs_v = -t * 0.5;
+						}
+					}
+					4 => {}
+					5 => {
+						let a = Arc::make_mut(&mut scene.parts[1]);
+						a.cframe = Affine3A::from_translation(Vec3::new(-1.0, 3.0, 1.5));
+						let s = Arc::make_mut(&mut scene.parts[3]);
+						s.color = Vec3::new(0.95, 0.8, 0.15);
+						s.transparency = 0.4;
+						s.material = 288;
+					}
+					6 => {
+						scene.highlights.push(Highlight {
+							parts: vec![1],
+							fill_color: Vec3::new(1.0, 0.1, 0.1),
+							fill_transparency: 0.5,
+							outline_color: Vec3::ONE,
+							outline_transparency: 0.0,
+							depth_mode: 0,
+						});
+					}
+					7 => {
+						scene.highlights.clear();
+						let a = Arc::make_mut(&mut scene.parts[1]);
+						a.cframe = Affine3A::from_translation(Vec3::new(1.5, 2.2, -2.0));
+					}
+					8 => {
+						scene.parts.push(make_part("Spawned", Vec3::new(-3.0, 2.0, -3.0), Vec3::new(2.0, 2.0, 2.0), Vec3::new(0.9, 0.3, 0.8), 0.0, 256));
+					}
+					9 => {
+						let spawned = Arc::make_mut(&mut scene.parts[4]);
+						spawned.cframe = Affine3A::from_translation(Vec3::new(-2.0, 3.0, -2.0));
+					}
+					10 => {
+						// Despawn part (exercises incremental !same_len removal) + swap emitter URI to cached fx_uri_b.
+						scene.parts.pop();
+						scene.particles[0].texture = Some(fx_uri_b.to_string());
+					}
+					11 => {
+						// Swap emitter URI back to cached fx_uri_a (exercises FastEffectBindings per-URI reuse).
+						scene.particles[0].texture = Some(fx_uri_a.to_string());
+					}
+					12 => {
+						// Remove off-frustum emitter + move + scroll simultaneously.
+						scene.particles.pop();
+						if let Some(tiling) = &mut Arc::make_mut(&mut scene.parts[0]).decals[0].tiling {
+							tiling.offset_studs_u = 3.25;
+						}
+					}
+					_ => unreachable!(),
+				}
+				let (fast_imgs, _) = renderer.render_kept(&scene, &views, &kept).expect("fast render");
+				let fresh = ClipKept::new();
+				let (ref_imgs, _) = renderer.render_kept(&scene, &views, &fresh).expect("fresh render");
+				assert!(kept.live_cache.lock().is_some(), "live={scene_live} frame {frame}: live_cache must stay seeded");
+				let diff_pixels = fast_imgs[0]
+					.rgba
+					.chunks_exact(4)
+					.zip(ref_imgs[0].rgba.chunks_exact(4))
+					.filter(|(a, b)| a != b)
+					.count();
+				assert_eq!(diff_pixels, 0, "live={scene_live} frame {frame}: LiveGpuCache diverged by {diff_pixels} pixels vs fresh render");
+			}
+		}
+		let _ = std::fs::remove_dir_all(&state);
+	}
+}

@@ -1644,6 +1644,53 @@ fn billboard_anchor(document: &Document, instance: &Instance) -> Option<(Affine3
 	None
 }
 
+/// Recomputes only the world placement (`GuiKind::Surface` or `GuiKind::Billboard`) for an
+/// already-extracted world GUI when only its adornee/parent transform changed (skipping `.rbxm`
+/// serialization, hashing, and `GuiDom` reconstruction). Returns `None` if disabled, invalid, or
+/// not a `SurfaceGui`/`BillboardGui` (caller falls back to full [`read`]).
+pub(super) fn world_gui_kind(document: &Document, instance: &Instance) -> Option<GuiKind> {
+	if !props::bool(instance, "Enabled", true) {
+		return None;
+	}
+	match instance.class.as_str() {
+		"SurfaceGui" => {
+			let target = props::reference(instance, "Adornee").unwrap_or_else(|| instance.parent());
+			let part = document.dom.get_by_ref(target).filter(|part| props::is_a(part, "BasePart"))?;
+			if !beams::drawn(document, target) {
+				return None;
+			}
+			let cframe = props::cframe(part, "CFrame")?;
+			let size = props::vec3(part, "Size", Vec3::new(4.0, 1.0, 2.0));
+			let face = props::enum_value(instance, "Face", 5).min(5);
+			let canvas = if props::enum_value(instance, "SizingMode", 0) == 1 {
+				let pixels_per_stud = props::f32(instance, "PixelsPerStud", 50.0);
+				face_size(size, face).map(|studs| studs * pixels_per_stud)
+			} else {
+				props::vec2(instance, "CanvasSize", [800.0, 600.0])
+			};
+			if canvas[0] <= 0.0 || canvas[1] <= 0.0 {
+				return None;
+			}
+			Some(GuiKind::Surface(SurfaceGui { cframe, size, face, canvas, z_offset: props::f32(instance, "ZOffset", 0.0) }))
+		}
+		"BillboardGui" => {
+			let (frame, half) = billboard_anchor(document, instance)?;
+			let size = props::udim2(instance, "Size").unwrap_or([0.0; 4]);
+			let world_offset = props::vec3(instance, "StudsOffsetWorldSpace", Vec3::ZERO) + props::vec3(instance, "ExtentsOffsetWorldSpace", Vec3::ZERO) * half;
+			Some(GuiKind::Billboard(BillboardGui {
+				anchor: Vec3::from(frame.translation),
+				half_axes: [Vec3::from(frame.matrix3.x_axis) * half.x, Vec3::from(frame.matrix3.y_axis) * half.y, Vec3::from(frame.matrix3.z_axis) * half.z],
+				size,
+				size_offset: props::vec2(instance, "SizeOffset", [0.0; 2]),
+				camera_offset: props::vec3(instance, "StudsOffset", Vec3::ZERO),
+				extents_offset: props::vec3(instance, "ExtentsOffset", Vec3::ZERO),
+				world_offset: frame.transform_vector3(world_offset),
+			}))
+		}
+		_ => None,
+	}
+}
+
 /// A SurfaceGui, BillboardGui or ScreenGui as drawn, or `None` when Studio draws nothing for it
 /// (recording why in `skipped`).
 pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &mut Vec<String>, skipped: &mut Vec<SkippedGui>) -> Option<Gui> {

@@ -47,6 +47,14 @@ pub struct ClipKept {
 	/// Its last frame's effect bindings (allows reusing offline stand-in bindings within this clip
 	/// without keeping offline GPU values in the shared renderer cache)
 	effects: Mutex<Option<Arc<EffectBindings>>>,
+	/// Zero-alloc fast check for unchanged remote effect bindings
+	effects_fast: Mutex<Option<live_gpu::FastEffectBindings>>,
+	/// Cached `PreparedHighlights` so unchanged Highlights skip per-frame GPU buffer/bind-group creation
+	highlights_cache: Mutex<Option<live_gpu::CachedHighlights>>,
+	/// Persistent live-frame GPU scene state (`ROR_GPU_SCENE=0` disables)
+	live_cache: Mutex<Option<live_gpu::LiveGpuCache>>,
+	/// Uses the persistent live-frame `GpuScene` fast path ([`ClipKept::live`])
+	live_gpu: bool,
 	/// Offline stand-in textures decoded during this clip, keyed by `(cache_key, usage)`
 	stand_ins: ClipStandIns,
 	/// PreparedPart IDs whose missing-asset reasons were already emitted on an earlier frame of this clip
@@ -82,6 +90,10 @@ impl ClipKept {
 			residency: Default::default(),
 			geometry: Default::default(),
 			effects: Mutex::default(),
+			effects_fast: Mutex::default(),
+			highlights_cache: Mutex::default(),
+			live_cache: Mutex::default(),
+			live_gpu: false,
 			stand_ins: Default::default(),
 			reported_parts: Mutex::default(),
 			worlds: Mutex::default(),
@@ -108,6 +120,7 @@ impl ClipKept {
 			whole_maps: !switch("ROR_LIVE_RESIDENCY", "1"),
 			kept_shadows: !switch("ROR_LIVE_SHADOWS", "0"),
 			shadows: kept_shadows::KeptShadows::new(!switch("ROR_STATIC_SHADOW_SPLIT", "0")),
+			live_gpu: true,
 			..Self::new()
 		}
 	}
@@ -150,6 +163,7 @@ pub mod environment;
 pub mod geometry;
 pub mod gpu;
 pub mod gpu_scene;
+mod live_gpu;
 pub mod guis;
 mod gui_files;
 mod highlights;
@@ -2346,7 +2360,7 @@ struct Prepared {
 	/// Each trail's texture bind group (`None` as beams')
 	trail_textures: Vec<Option<Arc<wgpu::BindGroup>>>,
 	/// The scene's Highlights, when any covers a drawn part.
-	highlights: Option<highlights::PreparedHighlights>,
+	highlights: Option<Arc<highlights::PreparedHighlights>>,
 	/// Every emitter's particles and texture
 	particles: particles::PreparedParticles,
 }
@@ -4879,78 +4893,116 @@ impl Renderer {
 			Some(PreparedSky { maps, missing, key, particles, untrusted_hashes, .. }) => (Some((maps, missing, untrusted_hashes)), key, particles),
 			None => (None, None, None),
 		};
-		let key = key.or_else(|| scene_key(scene));
-		let keyed = Instant::now();
-		let has_key = key.is_some();
-		stats.untrusted_stamp_hashes += key.as_ref().map_or(0, |key| key.untrusted_hashes);
-		// a clip's frame after one that moved starts from that frame (prepared::ClipGeometry): it is not
-		// a scene kept whole (moving scenes are not), and looking for one compared its whole key
-		let clip_geometry = clip.map(|clip| &clip.geometry);
-		let last = clip_geometry.and_then(|clip| clip.last.lock().take());
-		let offline_view = self.assets.is_offline_view();
-		let found = if last.as_ref().is_some_and(|last| last.moving) { None } else { key.as_ref().and_then(|key| self.preparations.get(key, self.dropped_failures(offline_view), offline_view)) };
-		let geometry = match found {
-			Some(geometry) => {
-				stats.geometry_reused = true;
-				// what its loads could not load, reported as its fresh preparation reported it
-				stats.missing.extend(geometry.missing.iter().cloned());
-				if let (Some(clip), Some(mut last)) = (clip_geometry, last) {
-					last.moving = false;
-					*clip.last.lock() = Some(last);
+		let fast_geometry = if sky.is_none()
+			&& let Some(clip) = clip
+		{
+			self.prepare_live_fast(scene, stats, neon_share, lease, views, defer_maps, clip)?
+		} else {
+			None
+		};
+		let (keyed, has_key, geometry) = if let Some(geometry) = fast_geometry {
+			(prepare_start, false, geometry)
+		} else {
+			let key = key.or_else(|| scene_key(scene));
+			let keyed = Instant::now();
+			let has_key = key.is_some();
+			stats.untrusted_stamp_hashes += key.as_ref().map_or(0, |key| key.untrusted_hashes);
+			// a clip's frame after one that moved starts from that frame (prepared::ClipGeometry): it is not
+			// a scene kept whole (moving scenes are not), and looking for one compared its whole key
+			let clip_geometry = clip.map(|clip| &clip.geometry);
+			let last = clip_geometry.and_then(|clip| clip.last.lock().take());
+			let offline_view = self.assets.is_offline_view();
+			let found = if last.as_ref().is_some_and(|last| last.moving) { None } else { key.as_ref().and_then(|key| self.preparations.get(key, self.dropped_failures(offline_view), offline_view)) };
+			let geometry = match found {
+				Some(geometry) => {
+					stats.geometry_reused = true;
+					// what its loads could not load, reported as its fresh preparation reported it
+					stats.missing.extend(geometry.missing.iter().cloned());
+					if let (Some(clip), Some(mut last)) = (clip_geometry, last) {
+						last.moving = false;
+						*clip.last.lock() = Some(last);
+					}
+					self.under_this_sun(scene, geometry, views, lease)
 				}
-				self.under_this_sun(scene, geometry, views, lease)
-			}
-			None => {
-				let failures = self.failures(offline_view);
-				let missing_before = stats.missing.len();
-				let any_missing_before = stats.any_missing;
-				let (mut geometry, moving, frame, remembered, offline_fallback, all_stable, skipped_missing) = self.prepare_geometry(scene, stats, neon_share, key.as_deref(), lease, views, defer_maps, last, clip)?;
-				// A missing asset can succeed on a later request: a scene some of whose loads failed is kept
-				// only while the caches remember every failure it met, until the first of them is retried
-				// (prepared::Retry), keeping their ordinary retry policy. An offline view that hit any
-				// offline miss or silent fallback (e.g. TexturePack layers or Head mesh) stays offline-only
-				// so it can never poison online renders. A scene some of whose parts changed since the last
-				// is moving: its next frame differs again (its parts are kept instead, `prepare_geometry`),
-				// unless it is drawn again unchanged (Preparations::repeated). A scene whose local files
-				// moved between keying and loading (`!all_stable`) is drawn for this render alone and never
-				// kept under the stale key.
-				let had_failures = stats.missing.len() > missing_before || (stats.any_missing && !any_missing_before) || offline_fallback;
-				let retry = (had_failures && remembered).then(|| prepared::Retry::of(failures, self.failures(offline_view))).flatten();
-				let offline_only = offline_view && had_failures;
-				let keep = all_stable && (!had_failures || retry.is_some()) && key.as_ref().is_some_and(|key| !moving || self.preparations.repeated(key));
-				if keep && moving {
-					// (prepare_geometry counts what a moving scene holds as nothing and skips cloning
-					// `missing`: a moving frame is normally not inserted into the shared scene cache)
-					geometry.held = Self::held_by(&geometry.draws, geometry.organic_noise.as_ref(), geometry.surface_maps.as_ref());
-				}
-				if keep && (moving || skipped_missing) {
-					if skipped_missing {
-						let mut full = Vec::new();
-						for part in &geometry.parts {
-							full.extend(part.material_missing.iter().cloned());
-							full.extend(part.missing.iter().cloned());
+				None => {
+					let failures = self.failures(offline_view);
+					let missing_before = stats.missing.len();
+					let any_missing_before = stats.any_missing;
+					let (mut geometry, moving, frame, remembered, offline_fallback, all_stable, skipped_missing) = self.prepare_geometry(scene, stats, neon_share, key.as_deref(), lease, views, defer_maps, last, clip)?;
+					let had_failures = stats.missing.len() > missing_before || (stats.any_missing && !any_missing_before) || offline_fallback;
+					let retry = (had_failures && remembered).then(|| prepared::Retry::of(failures, self.failures(offline_view))).flatten();
+					let offline_only = offline_view && had_failures;
+					let keep = all_stable && (!had_failures || retry.is_some()) && key.as_ref().is_some_and(|key| !moving || self.preparations.repeated(key));
+					if keep && moving {
+						geometry.held = Self::held_by(&geometry.draws, geometry.organic_noise.as_ref(), geometry.surface_maps.as_ref());
+					}
+					if keep && (moving || skipped_missing) {
+						if skipped_missing {
+							let mut full = Vec::new();
+							for part in &geometry.parts {
+								full.extend(part.material_missing.iter().cloned());
+								full.extend(part.missing.iter().cloned());
+							}
+							full.extend(stats.missing[missing_before..].iter().cloned());
+							geometry.missing = full;
+						} else {
+							geometry.missing = stats.missing[missing_before..].to_vec();
 						}
-						full.extend(stats.missing[missing_before..].iter().cloned());
-						geometry.missing = full;
+					}
+					let (seeded_live, geometry) = if all_stable
+						&& gpu_scene::enabled()
+						&& let (Some(clip_ref), Some(frame)) = (clip.filter(|c| c.live_gpu), frame.as_ref())
+					{
+						let maps_ready = !defer_maps
+							&& geometry
+								.draws
+								.iter()
+								.flat_map(|draw| draw.material.maps.iter().flatten())
+								.all(|map| map.id == 0 || map.held().is_some_and(|held| held.base == 0));
+						let last_grid_sun = (scene.environment.global_shadows && light_grid_enabled()).then(|| grid_sun_for(scene, views, geometry.bounds)).flatten();
+						if let Some(texture) = &geometry.light_grid_texture {
+							lease.hand_out(texture);
+						}
+						let (cache, geometry) = live_gpu::LiveGpuCache::seed(
+							&self.gpu,
+							scene,
+							geometry,
+							frame.instances.clone(),
+							frame.drawn.clone(),
+							frame.offsets.clone(),
+							frame.context.clone(),
+							offline_view,
+							retry,
+							self.dropped_failures(offline_view),
+							frame.flags.clone(),
+							frame.reusable.clone(),
+							frame.had_failures.clone(),
+							maps_ready,
+							last_grid_sun,
+						);
+						*clip_ref.live_cache.lock() = Some(cache);
+						(true, geometry)
 					} else {
-						geometry.missing = stats.missing[missing_before..].to_vec();
+						(false, Arc::new(geometry))
+					};
+					if !seeded_live {
+						if all_stable
+							&& let (Some(clip), Some(frame), Some(key)) = (clip_geometry, frame, key.clone())
+						{
+							*clip.last.lock() = Some(frame.finish(key, geometry.clone(), moving, retry));
+						}
+						if keep && let Some(key) = key && self.preparations.insert(key, geometry.clone(), retry, offline_only) {
+							lease.forget_buffer(&geometry.instances);
+							lease.forget_buffer(&geometry.no_lights);
+							if let Some(texture) = &geometry.light_grid_texture {
+								lease.hand_out(texture);
+							}
+						}
 					}
+					geometry
 				}
-				let geometry = Arc::new(geometry);
-				if all_stable
-					&& let (Some(clip), Some(frame), Some(key)) = (clip_geometry, frame, key.clone())
-				{
-					*clip.last.lock() = Some(frame.finish(key, geometry.clone(), moving, retry));
-				}
-				if keep && let Some(key) = key && self.preparations.insert(key, geometry.clone(), retry, offline_only) {
-					lease.forget_buffer(&geometry.instances);
-					lease.forget_buffer(&geometry.no_lights);
-					if let Some(texture) = &geometry.light_grid_texture {
-						lease.hand_out(texture);
-					}
-				}
-				geometry
-			}
+			};
+			(keyed, has_key, geometry)
 		};
 		let assets_start = Instant::now();
 		let environment = match sky {
@@ -4967,7 +5019,13 @@ impl Renderer {
 		let (beam_textures, trail_textures) = (effects.beams.clone(), effects.trails.clone());
 		// views of their layers alone draw no particle: none is simulated for them (ViewRequest::layers_only),
 		// unless the scene has no part to frame and its effects' bounds frame it
-		let ahead = if geometry.bounds.is_some() && !views.is_empty() && views.iter().all(ViewRequest::layers_alone) { Some(effects.particles.iter().map(|_| Vec::new()).collect()) } else { ahead };
+		let ahead = if geometry.bounds.is_some() && !views.is_empty() && views.iter().all(ViewRequest::layers_alone) {
+			Some(effects.particles.iter().map(|_| Vec::new()).collect())
+		} else if ahead.is_none() && clip.is_some_and(|c| c.live_gpu) && gpu_scene::enabled() && geometry.bounds.is_some() {
+			live_gpu::frustum_filter_particles(scene, &effects.particles, views, geometry.bounds)
+		} else {
+			ahead
+		};
 		let particles = self.prepare_particles(scene, &effects.particles, ahead);
 		let particles_at = Instant::now();
 		drop(effects);
@@ -4986,8 +5044,11 @@ impl Renderer {
 		};
 		let highlights = if scene.highlights.is_empty() {
 			None
+		} else if let Some(clip) = clip.filter(|c| c.live_gpu && gpu_scene::enabled()) {
+			let mut guard = clip.highlights_cache.lock();
+			live_gpu::CachedHighlights::get_or_build(&mut guard, lease.device(), self.id_pipelines(), &scene.highlights, &geometry.part_draws, geometry.instance_count)
 		} else {
-			highlights::PreparedHighlights::new(lease.device(), self.id_pipelines(), &scene.highlights, &geometry.part_draws, geometry.instance_count)
+			highlights::PreparedHighlights::new(lease.device(), self.id_pipelines(), &scene.highlights, &geometry.part_draws, geometry.instance_count).map(Arc::new)
 		};
 		if std::env::var_os("ROR_PROFILE").is_some() {
 			let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
@@ -5012,11 +5073,22 @@ impl Renderer {
 	/// cache. Offline views with missing or stand-in textures stay offline-only (and offline stand-ins
 	/// live only on `clip` so the shared cache holds no offline GPU values at rest).
 	fn effect_bindings(&self, scene: &Scene, missing: &mut Vec<String>, untrusted: &mut usize, clip: Option<&ClipKept>) -> Arc<EffectBindings> {
-		let (hash, local_keys, untrusted_effects) = effect_hash(scene);
-		*untrusted += untrusted_effects;
 		let offline_view = self.assets.is_offline_view();
 		let now = Instant::now();
 		let dropped = self.dropped_failures(offline_view);
+		let fast_sig = clip.filter(|_| gpu_scene::enabled()).and_then(|_| live_gpu::effect_fast_signature(scene));
+		let levels_now = resources::levels_version();
+		if let (Some(clip), Some(sig)) = (clip, fast_sig) {
+			let mut guard = clip.effects_fast.lock();
+			if let Some(fast) = guard.as_mut()
+				&& let Some(found) = fast.try_reuse(scene, sig, levels_now, offline_view, now, dropped)
+			{
+				missing.extend(found.missing.iter().cloned());
+				return found;
+			}
+		}
+		let (hash, local_keys, untrusted_effects) = effect_hash(scene);
+		*untrusted += untrusted_effects;
 		let matches = |effects: &EffectBindings| {
 			effects.hash == hash
 				&& (!effects.offline_only || offline_view)
@@ -5026,10 +5098,18 @@ impl Renderer {
 		if let Some(clip) = clip
 			&& let Some(found) = clip.effects.lock().as_ref().filter(|effects| matches(effects)).cloned()
 		{
+			if let Some(sig) = fast_sig {
+				let mut guard = clip.effects_fast.lock();
+				live_gpu::FastEffectBindings::merge_into(&mut guard, scene, sig, levels_now, offline_view, None, found.clone(), None);
+			}
 			missing.extend(found.missing.iter().cloned());
 			return found;
 		}
 		if let Some(found) = self.effect_bindings.lock().iter().find(|effects| matches(effects)).cloned() {
+			if let (Some(clip), Some(sig)) = (clip, fast_sig) {
+				let mut guard = clip.effects_fast.lock();
+				live_gpu::FastEffectBindings::merge_into(&mut guard, scene, sig, levels_now, offline_view, None, found.clone(), None);
+			}
 			missing.extend(found.missing.iter().cloned());
 			return found;
 		}
@@ -5081,7 +5161,7 @@ impl Renderer {
 		let beams = self.beam_textures_with(scene, &loaded_by_uri, missing);
 		let trails = self.trail_textures_with(scene, &loaded_by_uri, missing);
 		let particles = self.particle_groups_with(scene, &loaded_by_uri, missing);
-		let held = loaded_by_uri.into_values().filter_map(|texture| texture.held().map(|held| (texture, held.view))).collect();
+		let held = loaded_by_uri.values().filter_map(|texture| texture.held().map(|held| (texture.clone(), held.view))).collect();
 		let effect_missing = missing[failed_before..].to_vec();
 		let offline_fallback = offline_errors_before.is_some_and(|before| self.offline_errors() > before) || has_offline_stand_in;
 		let had_failures = !effect_missing.is_empty() || offline_fallback;
@@ -5089,10 +5169,28 @@ impl Renderer {
 		let offline_only = offline_view && had_failures;
 		let made = Arc::new(EffectBindings { hash, held, particles, beams, trails, missing: effect_missing, retry, offline_only });
 		if all_stable {
-			if let Some(clip) = clip
-				&& (!had_failures || retry.is_some() || offline_view)
-			{
-				*clip.effects.lock() = Some(made.clone());
+			if let Some(clip) = clip {
+				let keep_in_clip = !had_failures || retry.is_some() || offline_view;
+				if keep_in_clip {
+					*clip.effects.lock() = Some(made.clone());
+				}
+				if let Some(sig) = fast_sig
+					&& (keep_in_clip || clip.live_gpu)
+				{
+					let live_retry = (had_failures && retry.is_none() && !offline_view)
+						.then(|| (Instant::now() + std::time::Duration::from_secs(30), self.dropped_failures(offline_view)));
+					let mut guard = clip.effects_fast.lock();
+					live_gpu::FastEffectBindings::merge_into(
+						&mut guard,
+						scene,
+						sig,
+						resources::levels_version(),
+						offline_view,
+						live_retry,
+						made.clone(),
+						Some(&loaded_by_uri),
+					);
+				}
 			}
 			if !has_offline_stand_in && (!had_failures || retry.is_some()) {
 				let mut kept = self.effect_bindings.lock();
@@ -5140,7 +5238,8 @@ impl Renderer {
 		let kept_glass: std::collections::HashSet<usize> = scene.kept_glass.iter().copied().collect();
 		let flags: Vec<u8> = (0..scene.parts.len()).map(|position| u8::from(highlighted.contains(&position)) | (u8::from(kept_glass.contains(&position)) << 1)).collect();
 		let context = PartContext { neon_share, viewport: scene.environment.viewport.is_some(), surface_maps: surface_maps.is_some(), play: scene.play, stand_ins, local_keys: key.map(|key| &key.local_keys) };
-		let table = key.map(|_| prepared::part_context(&scene.materials, neon_share, context.viewport, context.surface_maps, context.play));
+		let table = (key.is_some() || clip.is_some_and(|c| c.live_gpu && gpu_scene::enabled()))
+			.then(|| prepared::part_context(&scene.materials, neon_share, context.viewport, context.surface_maps, context.play));
 		// the parts the last frame of a clip prepared the same (prepared::ClipGeometry), the others looked
 		// for among the kept ones. When the part count changed (parts spawned or despawned mid-clip),
 		// unchanged parts are still taken from the last clip frame by key so they are not prepared anew.
@@ -5645,6 +5744,10 @@ impl Renderer {
 			organic: material.flags & TEX_ORGANIC != 0,
 			material_missing,
 			missing: Vec::new(),
+			local: Affine3A::IDENTITY,
+			box_local: Affine3A::IDENTITY,
+			mesh_bounds: (Vec3::ZERO, Vec3::ZERO),
+			transform_only_ok: false,
 		};
 		let mut stable = true;
 		let (instances, draws, missing) = (&mut out.instances, &mut out.draws, &mut out.missing);
@@ -5730,7 +5833,11 @@ impl Renderer {
 			// 2-stud box), normalised to -0.5..0.5
 			let (box_min, box_max) = transformed_bounds(&local, mesh.bounds);
 			let box_size = (box_max - box_min).max(Vec3::splat(1e-4));
-			let projection_box = part.cframe * Affine3A::from_translation((box_min + box_max) * 0.5) * Affine3A::from_scale(box_size);
+			let box_local = Affine3A::from_translation((box_min + box_max) * 0.5) * Affine3A::from_scale(box_size);
+			out.local = local;
+			out.box_local = box_local;
+			out.mesh_bounds = mesh.bounds;
+			let projection_box = part.cframe * box_local;
 			let part_inverse = Mat4::from(projection_box).inverse();
 			let special_mesh = match &part.geometry {
 				Geometry::Special { mesh_type, .. } => Some(*mesh_type),
@@ -5863,10 +5970,12 @@ impl Renderer {
 			let highlight_only = part.transparency >= 1.0 && !part.shadow_only;
 			let kept_glass = highlight_only && place & 2 != 0;
 			if highlight_only && !kept_glass && place & 1 == 0 {
+				out.transform_only_ok = part.skeleton.is_none() && mesh.bind.is_none();
 				return (out, stable);
 			}
 			// a shadow-only part (scene::SHADOW_ONLY) is here for the shadow maps alone
 			if part.shadow_only && !part.cast_shadow {
+				out.transform_only_ok = part.skeleton.is_none() && mesh.bind.is_none();
 				return (out, stable);
 			}
 			let material = self.material_bind_group_in(&key, missing, context.stand_ins);
@@ -6042,6 +6151,7 @@ impl Renderer {
 			// first two alone at 0.3)
 			let vertex_cutout = flags & TEX_VERTEX_ALPHA != 0 && !context.viewport && !part.shadow_only && mesh.vertex_alpha;
 			let shadow_cutout = casts && ((flags & TEX_MATERIAL == 0 && (flags & TEX_ALPHA_TRANSPARENCY != 0 || texture_cutout)) || vertex_cutout);
+			let no_mesh_bind = mesh.bind.is_none();
 			out.main = Some((index, draws.len()));
 			draws.push(DrawItem {
 				drawn_bounds: culling::Bounds::new(mesh.drawn, world),
@@ -6082,9 +6192,11 @@ impl Renderer {
 				highlight_only: highlight_only || part.shadow_only,
 				occludes: !adornment,
 			});
+			let draws_before_joints = draws.len();
 			if !highlight_only && !part.shadow_only {
 				self.push_joints(part, instances, draws, missing);
 			}
+			out.transform_only_ok = part.skeleton.is_none() && no_mesh_bind && draws.len() == draws_before_joints;
 		}
 		(out, stable)
 	}

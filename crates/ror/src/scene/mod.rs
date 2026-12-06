@@ -23,6 +23,7 @@ pub mod particles;
 pub mod playback;
 pub mod props;
 pub mod trails;
+pub mod typed_delta;
 
 use std::sync::Arc;
 

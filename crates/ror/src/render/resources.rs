@@ -6,6 +6,12 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+static LEVELS_VERSION: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn levels_version() -> u64 {
+	LEVELS_VERSION.load(Ordering::Acquire)
+}
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, anyhow};
@@ -366,6 +372,7 @@ impl GpuTexture {
 		let mut current = self.held.write();
 		if current.as_ref().is_none_or(|current| current.base > held.base) {
 			*current = Some(held);
+			LEVELS_VERSION.fetch_add(1, Ordering::Release);
 		}
 	}
 
@@ -405,6 +412,7 @@ impl GpuTexture {
 		}
 		let held = source.read(gpu, &mut file, base, room)?;
 		*self.held.write() = Some(held.clone());
+		LEVELS_VERSION.fetch_add(1, Ordering::Release);
 		Ok(held)
 	}
 
