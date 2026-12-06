@@ -149,6 +149,7 @@ mod sky_image_tests;
 pub mod environment;
 pub mod geometry;
 pub mod gpu;
+pub mod gpu_scene;
 pub mod guis;
 mod gui_files;
 mod highlights;
