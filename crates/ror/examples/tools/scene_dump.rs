@@ -46,7 +46,7 @@ pub fn main() -> anyhow::Result<()> {
 	}
 	for emitter in &scene.particles {
 		match &emitter.births {
-			Some(births) => println!("particles {} births {} (ages {:?})", emitter.path, births.len(), births.iter().map(|birth| birth.age).take(8).collect::<Vec<_>>()),
+			Some(births) => println!("particles {} births {} (ages {:?})", emitter.path, births.len(), births.iter().map(|birth| emitter.age(birth)).take(8).collect::<Vec<_>>()),
 			None => println!("particles {:?}", emitter),
 		}
 	}

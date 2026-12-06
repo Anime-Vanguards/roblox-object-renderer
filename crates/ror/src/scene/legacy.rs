@@ -570,6 +570,7 @@ fn emitter(document: &Document, referent: Ref, class: &str, system: System, plac
 		bursts: Vec::new(),
 		referent: Some(referent),
 		births: None,
+		clocks: (0.0, 0.0),
 		follow: None,
 		seed,
 		emit_count: (system.count > 0).then_some(system.count),

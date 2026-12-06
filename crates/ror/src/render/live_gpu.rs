@@ -1143,7 +1143,7 @@ pub(super) fn frustum_filter_particles(
 			particles::simulate(emitter)
 		}
 	};
-	let total_births: usize = scene.particles.iter().map(|emitter| emitter.births.as_ref().map_or(0, Vec::len)).sum();
+	let total_births: usize = scene.particles.iter().map(|emitter| emitter.births.as_ref().map_or(0, |births| births.len())).sum();
 	let out = if scene.particles.len() < 8 || total_births < 256 || !crate::par::spread(scene.particles.len(), crate::par::CLIP_EMITTERS) {
 		scene.particles.iter().zip(groups).map(run).collect()
 	} else {
@@ -1191,8 +1191,9 @@ fn emitter_strictly_outside_frustums(emitter: &crate::scene::particles::Particle
 	let mut max_age = 0.0f32;
 	let mut last_bm: Option<glam::Mat3A> = None;
 	let mut last_fm: Option<glam::Mat3A> = None;
-	for birth in births {
-		if birth.age < 0.0 || !birth.age.is_finite() || !birth.cframe.is_finite() || !birth.size.is_finite() {
+	for birth in births.iter() {
+		let age = emitter.age(birth);
+		if age < 0.0 || !age.is_finite() || !birth.cframe.is_finite() || !birth.size.is_finite() {
 			return false;
 		}
 		let bm = birth.cframe.matrix3;
@@ -1221,7 +1222,7 @@ fn emitter_strictly_outside_frustums(emitter: &crate::scene::particles::Particle
 		min_pos = min_pos.min(origin);
 		max_pos = max_pos.max(origin);
 		max_size_sq = max_size_sq.max(birth.size.length_squared());
-		max_age = max_age.max(birth.age);
+		max_age = max_age.max(age);
 	}
 	let max_half = max_size_sq.sqrt() * 0.5;
 	let max_age = max_age.min(20.0);
@@ -2505,16 +2506,17 @@ mod tests {
 				flipbook_size: (1, 1),
 				bursts: Vec::new(),
 				referent: None,
-				births: Some(vec![Birth {
-					age: 0.25,
-					lived: 0.25,
+				births: Some(std::sync::Arc::new(std::collections::VecDeque::from([Birth {
+					born: 0.0,
+					spawned: 0.0,
 					cframe: Affine3A::from_translation(pos),
 					velocity: Vec3::ZERO,
 					size: Vec3::splat(2.0),
 					follow: None,
 					stream: 1,
 					index: 0,
-				}]),
+				}]))),
+				clocks: (0.25, 0.25),
 				follow: None,
 				seed: 42,
 				emit_count: None,

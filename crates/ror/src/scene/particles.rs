@@ -89,7 +89,10 @@ pub struct ParticleEmitter {
 	/// The ParticleEmitter instance (its playback's events).
 	pub referent: Option<Ref>,
 	/// A playback's particles (when and where each was emitted) instead of the steady state.
-	pub births: Option<Vec<super::playback::Birth>>,
+	pub births: Option<super::playback::Births>,
+	/// Its particle time and its spawning clock at the moment drawn, which its births' ages are read on ([`Self::age`],
+	/// [`Self::lived`]).
+	pub clocks: (f32, f32),
 	/// It rides on a part the game keeps under the camera (scene::follow): its steady state is drawn
 	/// there, and a clip moves the part with its camera.
 	pub follow: Option<super::follow::Follow>,
@@ -128,6 +131,17 @@ pub struct ParticleEmitter {
 }
 
 impl ParticleEmitter {
+	/// A birth's age at the moment drawn, in its particle time.
+	pub fn age(&self, birth: &super::playback::Birth) -> f32 {
+		(self.clocks.0 - birth.born).max(0.0)
+	}
+
+	/// A birth's age by the spawning clock (its death test): as [`Self::age`] but for the frame a TimeScale changes in,
+	/// which still spawns and kills at the old TimeScale (particle-rate-edges front).
+	pub fn lived(&self, birth: &super::playback::Birth) -> f32 {
+		(self.clocks.1 - birth.spawned).max(0.0)
+	}
+
 	/// Columns and rows of the flipbook grid (1 x 1 without one).
 	pub fn flipbook_grid(&self) -> (u32, u32) {
 		match self.flipbook_layout {
@@ -409,6 +423,7 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, _warnings: 
 		bursts: Vec::new(),
 		referent: Some(referent),
 		births: None,
+		clocks: (0.0, 0.0),
 		follow: super::follow::of(document, referent),
 		seed: seed(document, referent),
 		emit_count: None,

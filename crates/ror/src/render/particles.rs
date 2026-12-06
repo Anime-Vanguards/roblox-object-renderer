@@ -90,7 +90,7 @@ const AGE_EDGE: f32 = 1e-4;
 /// clock: sheets of Lifetime 20.5, 21, 25, 30 and 1000 show Lifetime 20's frame at 3 s, 19.5 its own;
 /// Transparency 0 -> 1 over a Lifetime of 1000 half faded at 10 s, as over 20; Lifetimes 30 and 1000 drawn at
 /// 19.8 s and gone at 20.2; a Lifetime read back as the file or a script set it, 1000 or 30-40).
-const LONGEST_LIFE: f32 = 20.0;
+pub(crate) const LONGEST_LIFE: f32 = 20.0;
 
 /// Seconds within which a frozen particle's spawning-clock age still counts as within its Lifetime
 /// ([`particle`]).
@@ -725,11 +725,11 @@ pub fn simulate_all(scene: &Scene) -> Vec<Vec<Particle>> {
 pub fn simulate(emitter: &ParticleEmitter) -> Vec<Particle> {
 	let mut particles = Vec::new();
 	if let Some(births) = &emitter.births {
-		for birth in births {
+		for birth in births.iter() {
 			let mut rng = Rng::new(emitter.seed, birth.stream);
 			// a part moved by its CFrame lends its particles no velocity, whatever VelocityInheritance
 			// (particle-moving inherit: the same still line as without it)
-			let Some(mut particle) = particle(emitter, &birth.cframe, birth.size, Vec3::ZERO, birth.age, birth.lived, birth.index, &mut rng) else {
+			let Some(mut particle) = particle(emitter, &birth.cframe, birth.size, Vec3::ZERO, emitter.age(birth), emitter.lived(birth), birth.index, &mut rng) else {
 				continue;
 			};
 			// a burst's streams start at 2^40 (scene::playback), Rate's count up from 1
@@ -1527,6 +1527,7 @@ mod tests {
 			bursts: Vec::new(),
 			referent: None,
 			births: None,
+			clocks: (0.0, 0.0),
 			follow: None,
 			seed: 7,
 			emit_count: None,

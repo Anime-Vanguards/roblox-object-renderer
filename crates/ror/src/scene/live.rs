@@ -113,6 +113,14 @@ pub struct Live {
 	/// Camera bit-signature and moment of the last [`Live::frame`]
 	last_drawn_camera: Option<([u32; 12], u32, Option<u32>)>,
 	last_drawn_time: f32,
+	/// The last kept frame's ms: grow, apply, extract, history ([`Live::frame_times`]), and the history's parts: before the
+	/// particles, the particles, after them ([`super::playback::HistoryStats`])
+	times: [f64; 4],
+	history_parts: [f64; 3],
+	/// The emitters the kept frames drew, and those of them that went on from the frame before
+	/// ([`super::playback::HistoryStats::emitters_kept`])
+	emitters_drawn: u64,
+	emitters_kept: u64,
 }
 
 /// Bit-exact signature of a [`CameraSpec::CFrame`] (what [`Live::camera`] always returns), for change detection.
@@ -172,6 +180,10 @@ impl Live {
 			max_event_at: f32::NEG_INFINITY,
 			last_drawn_camera: None,
 			last_drawn_time: f32::NEG_INFINITY,
+			times: [0.0; 4],
+			history_parts: [0.0; 3],
+			emitters_drawn: 0,
+			emitters_kept: 0,
 		}
 	}
 
@@ -390,6 +402,12 @@ impl Live {
 		Ok(self.kept.as_ref().expect("kept above").2.scene())
 	}
 
+	/// The ms the last frame's kept scene took to grow by its take, to apply it, to step the walk and to work out its
+	/// history (as `ROR_PROFILE` prints them).
+	pub fn frame_times(&self) -> [f64; 4] {
+		self.times
+	}
+
 	/// The frames `ROR_LIVE_CHECK` found the kept scene different in (tests).
 	#[cfg(test)]
 	fn differed(&self) -> u64 {
@@ -461,13 +479,17 @@ impl Live {
 		let (state, applied, walk) = self.kept.as_mut().expect("kept above");
 		let history = state.resolved().apply_history_timed(applied, walk.scene_mut());
 		let history_at = started.elapsed();
+		self.emitters_drawn += walk.scene().particles.len() as u64;
+		self.emitters_kept += history.emitters_kept;
 		if let Some(compare) = compare {
 			*compare = Some(applied.copy());
 		}
+		let ms = |duration: std::time::Duration| duration.as_secs_f64() * 1000.0;
+		self.times = [ms(grown_at), ms(applied_at - grown_at), ms(extracted_at - applied_at), ms(history_at - extracted_at)];
+		self.history_parts = [history.before_ms, history.particle_ms, history.after_ms];
 		if profile {
-			let ms = |duration: std::time::Duration| duration.as_secs_f64() * 1000.0;
 			eprintln!(
-				"profile: live kept {:.2} ms: grow {:.2}, apply {:.2}, extract {:.2}, history {:.2} [before {:.2}, particles {:.2} in {} steps, after {:.2}] ({} actions, {} motion tracks; {} props, {} parents, {} came; {} stepped, {} moved in{}{})",
+				"profile: live kept {:.2} ms: grow {:.3}, apply {:.3}, extract {:.3}, history {:.3} [before {:.3}, particles {:.3} in {} steps, {} of {} emitters kept, after {:.3}] ({} actions, {} motion tracks; {} props, {} parents, {} came; {} stepped, {} moved in{}{})",
 				ms(started.elapsed()),
 				ms(grown_at),
 				ms(applied_at - grown_at),
@@ -476,6 +498,8 @@ impl Live {
 				history.before_ms,
 				history.particle_ms,
 				history.particle_substeps,
+				history.emitters_kept,
+				walk.scene().particles.len(),
 				history.after_ms,
 				self.playback.actions.len(),
 				self.playback.motion.len(),
@@ -596,7 +620,7 @@ fn differs(a: &Document, b: &Document) -> Option<String> {
 			return Some(format!("{}: children {:?}, kept {:?}", a.path_of(referent), instance.children(), other.children()));
 		}
 		for (name, value) in &instance.properties {
-			if other.properties.get(name) != Some(value) {
+			if !super::playback::same_value(other.properties.get(name), Some(value)) {
 				return Some(format!("{}.{name}: {value:?}, kept {:?}", a.path_of(referent), other.properties.get(name)));
 			}
 		}
@@ -1035,5 +1059,300 @@ mod tests {
 			}
 			assert_eq!((live.differed(), live.documents_differed()), (0, 0), "seed {seed}");
 		}
+	}
+
+	/// A long session of moving emitters ([`live_history_matches_anew_across_moving_emitters_bursts_and_long_sessions`]): a
+	/// part's and an attachment's on a rig that walks round and turns (and holds still a while), a still one's, a burst-only
+	/// one's; bursts, Rate switched off and on, Clears, lifetimes short enough that births die all along, and a camera that
+	/// cuts away from them and back.
+	struct Session {
+		seed: u64,
+		frame: u32,
+		away: bool,
+		smoke_out: bool,
+	}
+
+	impl Session {
+		fn next(&mut self) -> u64 {
+			self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+			self.seed >> 33
+		}
+
+		fn chance(&mut self, percent: u64) -> bool {
+			self.next() % 100 < percent
+		}
+
+		fn world() -> InstanceBuilder {
+			let emitter = |name: &str, rate: f32, life: (f32, f32)| {
+				InstanceBuilder::new("ParticleEmitter").with_name(name).with_property("Rate", rate).with_property("Lifetime", rbx_dom_weak::types::NumberRange::new(life.0, life.1)).with_property("Speed", rbx_dom_weak::types::NumberRange::new(2.0, 4.0))
+			};
+			let body = InstanceBuilder::new("Part")
+				.with_name("Body")
+				.with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+				.with_property("CFrame", CFrame::new(Vector3::new(0.0, 3.0, 4.0), Matrix3::identity()))
+				.with_child(InstanceBuilder::new("Attachment").with_name("Tip").with_property("CFrame", CFrame::new(Vector3::new(0.5, 1.0, 0.0), Matrix3::identity())).with_child(emitter("Wisp", 30.0, (0.4, 0.8))))
+				.with_child(emitter("Sparks", 25.0, (0.5, 1.0)));
+			let post = InstanceBuilder::new("Part").with_name("Post").with_property("CFrame", CFrame::new(Vector3::new(5.0, 2.0, 0.0), Matrix3::identity())).with_child(emitter("Smoke", 12.0, (1.0, 2.0)));
+			let ground = InstanceBuilder::new("Part").with_name("Ground").with_property("CFrame", CFrame::new(Vector3::new(-5.0, 1.0, 0.0), Matrix3::identity())).with_child(emitter("Dust", 0.0, (0.3, 0.6)));
+			InstanceBuilder::new("Folder").with_name("World").with_child(InstanceBuilder::new("Model").with_name("Rig").with_child(body)).with_child(post).with_child(ground)
+		}
+
+		fn take(&mut self) -> Take {
+			let mut actions = Vec::new();
+			let mut motion = Vec::new();
+			let roots = if self.frame == 0 { vec![(Self::world(), String::new())] } else { Vec::new() };
+			let frame = self.frame;
+			self.frame += 1;
+			let t = at(frame);
+			// the camera looks at the emitters, or cuts away from them for a while
+			if self.chance(3) {
+				self.away = !self.away;
+			}
+			let x = if self.away { 400.0 } else { (frame as f64 * 0.02).sin() * 2.0 };
+			let camera = serde_json::json!([{"at": t, "cframe": [x, 6.0, 16.0, 1.0, 0.0, 0.0, 0.0, 0.94, 0.33, 0.0, -0.33, 0.94], "fov": 70.0}]);
+			// the rig walks round, turning, or holds still (no key) for a while
+			if frame == 0 || self.chance(80) {
+				let angle = frame as f64 * 0.05;
+				let (sin, cos) = angle.sin_cos();
+				motion.push(serde_json::json!({"keys": [{"at": t, "cframe": [4.0 * sin, 3.0, 4.0 * cos, cos, 0.0, sin, 0.0, 1.0, 0.0, -sin, 0.0, cos]}], "target": "World.Rig.Body"}));
+			}
+			if self.chance(6) {
+				actions.push(serde_json::json!({"at": t, "emit": 1 + self.next() % 6, "target": "World.Rig.Body.Sparks"}));
+			}
+			if self.chance(8) {
+				actions.push(serde_json::json!({"at": t, "emit": 1 + self.next() % 6, "target": "World.Ground.Dust"}));
+			}
+			if self.chance(4) {
+				actions.push(serde_json::json!({"at": t, "enabled": self.chance(50), "target": "World.Rig.Body.Sparks"}));
+			}
+			if self.chance(4) {
+				actions.push(serde_json::json!({"at": t, "enabled": self.chance(60), "target": "World.Rig.Body.Tip.Wisp"}));
+			}
+			if self.chance(2) {
+				actions.push(serde_json::json!({"at": t, "clear": true, "target": "World.Post.Smoke"}));
+			}
+			// Smoke leaves the world and comes back: it goes on from the scans it left
+			if self.chance(3) {
+				self.smoke_out = !self.smoke_out;
+				actions.push(serde_json::json!({"at": t, "parent": if self.smoke_out { "" } else { "World.Post" }, "target": "World.Post.Smoke"}));
+			}
+			if self.chance(2) {
+				actions.push(serde_json::json!({"at": t, "clear": true, "target": "World.Rig.Body.Sparks"}));
+			}
+			let playback = serde_json::json!({"actions": actions, "motion": motion, "frames": [t]});
+			(roots, Vec::new(), playback, camera)
+		}
+	}
+
+	#[test]
+	fn live_history_matches_anew_across_moving_emitters_bursts_and_long_sessions() {
+		// (the forms before, `ROR_LIVE_HISTORY_FAST=0`, keep a moving emitter at the frame its kept walk last read, not
+		// where it is drawn anew: the gap the tracked emitter frame closes, so they're not held to this)
+		if !crate::scene::playback::history_fast() {
+			return;
+		}
+		for seed in [3u64, 11] {
+			// the kept scene against the one resolved anew each frame (`compared`), and its history bit for bit against a
+			// live scene that resolves each frame anew
+			let mut kept = Live::new().with_mode(super::Mode::Check);
+			let mut anew = Live::new().with_mode(super::Mode::Anew);
+			let mut session = Session { seed, frame: 0, away: false, smoke_out: false };
+			while session.frame < 500 {
+				let (roots, refs, playback, camera) = session.take();
+				let parents: Vec<String> = roots.iter().map(|(_, parent)| parent.clone()).collect();
+				let scene = (!roots.is_empty()).then(|| model(roots.into_iter().map(|(root, _)| root).collect()));
+				let playback = serde_json::to_vec(&playback).unwrap();
+				let camera = serde_json::to_vec(&camera).unwrap();
+				for live in [&mut kept, &mut anew] {
+					live.push(LiveFrame { scene: scene.as_deref(), parents: &parents, refs: &refs, playback: &playback, camera: &camera }).unwrap();
+				}
+				let drawn = kept.frame().unwrap();
+				let kept_hash = history_hash(drawn);
+				let births: usize = drawn.particles.iter().map(|emitter| emitter.births.as_ref().map_or(0, |births| births.len())).sum();
+				let drawn_anew = anew.frame().unwrap();
+				if kept_hash != history_hash(drawn_anew) {
+					panic!("seed {seed}: frame {} ({births} births): {}", session.frame, history_difference(drawn, drawn_anew));
+				}
+			}
+			assert_eq!((kept.differed(), kept.documents_differed()), (0, 0), "seed {seed}");
+			// (the emitters went on from the frame before, not worked out again: the clears, switches and bursts only)
+			assert!(kept.emitters_kept * 10 >= kept.emitters_drawn * 8, "seed {seed}: {} of {} emitters went on", kept.emitters_kept, kept.emitters_drawn);
+		}
+	}
+
+	/// Where two frames' histories first differ ([`history_hash`]), kept / anew.
+	fn history_difference(a: &Scene, b: &Scene) -> String {
+		if a.time.to_bits() != b.time.to_bits() {
+			return format!("time {} / {}", a.time, b.time);
+		}
+		for (x, y) in a.particles.iter().zip(&b.particles) {
+			let path = &x.path;
+			if x.path != y.path || x.cframe != y.cframe || x.transparency != y.transparency {
+				return format!("{path}: emitter {:?} / {:?}", (&x.path, x.cframe, &x.transparency), (&y.path, y.cframe, &y.transparency));
+			}
+			let (p, q) = (x.births.as_deref(), y.births.as_deref());
+			if p.map(|births| births.len()) != q.map(|births| births.len()) {
+				let streams = |emitter: &crate::scene::particles::ParticleEmitter| emitter.births.as_deref().map(|births| births.iter().map(|birth| (birth.stream, emitter.age(birth))).collect::<Vec<_>>());
+				return format!("{path}: births {:?} / {:?}", streams(x), streams(y));
+			}
+			for (index, (u, v)) in p.into_iter().flatten().zip(q.into_iter().flatten()).enumerate() {
+				if format!("{u:?}") != format!("{v:?}") {
+					return format!("{path}: birth {index}: {u:?} / {v:?}");
+				}
+			}
+		}
+		if a.particles.len() != b.particles.len() {
+			return format!("{} / {} emitters", a.particles.len(), b.particles.len());
+		}
+		for (x, y) in a.trails.iter().zip(&b.trails) {
+			if format!("{x:?}") != format!("{y:?}") {
+				return format!("trail {}: {:?} / {:?}", x.path, (x.time, x.dropped_length, &x.points), (y.time, y.dropped_length, &y.points));
+			}
+		}
+		for (x, y) in a.beams.iter().zip(&b.beams) {
+			if x.texture_offset.to_bits() != y.texture_offset.to_bits() {
+				return format!("beam {}: offset {} / {}", x.path, x.texture_offset, y.texture_offset);
+			}
+		}
+		"no difference found".into()
+	}
+
+	/// What a frame's history wrote into a scene, bit for bit: each emitter's frame, opacities and births, each trail's
+	/// points, each beam's scroll, the moment.
+	fn history_hash(scene: &Scene) -> u64 {
+		let mut hash = 0xcbf2_9ce4_8422_2325u64;
+		let mut add = |word: u64| hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+		let affine = |add: &mut dyn FnMut(u64), affine: &glam::Affine3A| affine.to_cols_array().iter().for_each(|value| add(u64::from(value.to_bits())));
+		add(u64::from(scene.time.to_bits()));
+		for emitter in &scene.particles {
+			add(emitter.path.len() as u64);
+			affine(&mut add, &emitter.cframe);
+			for key in &emitter.transparency {
+				add((u64::from(key.0.to_bits()) << 32) | u64::from(key.1.to_bits()));
+				add(u64::from(key.2.to_bits()));
+			}
+			match &emitter.births {
+				None => add(u64::MAX),
+				Some(births) => {
+					add(births.len() as u64);
+					for birth in births.iter() {
+						add((u64::from(emitter.age(birth).to_bits()) << 32) | u64::from(emitter.lived(birth).to_bits()));
+						affine(&mut add, &birth.cframe);
+						birth.velocity.to_array().iter().chain(birth.size.to_array().iter()).for_each(|value| add(u64::from(value.to_bits())));
+						add(birth.stream);
+						add(birth.index);
+						match &birth.follow {
+							Some(follow) => affine(&mut add, follow),
+							None => add(u64::MAX - 1),
+						}
+					}
+				}
+			}
+		}
+		for trail in &scene.trails {
+			add((u64::from(trail.time.to_bits()) << 32) | u64::from(trail.dropped_length.to_bits()));
+			add(trail.points.len() as u64);
+			for point in &trail.points {
+				add(u64::from(point.time.to_bits()) | (u64::from(point.starts_strip) << 32));
+				point.position0.to_array().iter().chain(point.position1.to_array().iter()).for_each(|value| add(u64::from(value.to_bits())));
+			}
+		}
+		for beam in &scene.beams {
+			add(u64::from(beam.texture_offset.to_bits()));
+		}
+		hash
+	}
+
+	/// A written recording of play (`rur play --session`'s `record`: scene.rbxm, playback.json and camera.json in the folder
+	/// `ROR_LIVE_REPLAY`) handed to a live scene without the screen, as rur's play window hands a run over: a frame's
+	/// entries a take (the written file's instances all in the first). One line a frame into `ROR_LIVE_REPLAY_OUT`: the
+	/// frame, its moment, the ms of grow, apply, extract and history, the births drawn, [`history_hash`], the emitters kept
+	/// and drawn, and the history's ms before the particles, of them and after.
+	/// `ROR_LIVE_REPLAY_FRAMES` stops after that many frames; `ROR_LIVE_REPLAY_CHECK=1` resolves each frame anew as well and
+	/// counts the frames whose scenes differ.
+	#[test]
+	#[ignore = "needs a recording: ROR_LIVE_REPLAY=<folder>"]
+	fn replay_a_written_recording() {
+		use std::io::Write;
+		let Some(folder) = std::env::var_os("ROR_LIVE_REPLAY").map(std::path::PathBuf::from) else {
+			return;
+		};
+		let limit = std::env::var("ROR_LIVE_REPLAY_FRAMES").ok().and_then(|value| value.parse::<usize>().ok()).unwrap_or(usize::MAX);
+		let check = std::env::var("ROR_LIVE_REPLAY_CHECK").is_ok_and(|value| value == "1");
+		let scene = std::fs::read(folder.join("scene.rbxm")).unwrap();
+		let playback: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join("playback.json")).unwrap()).unwrap();
+		let camera: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join("camera.json")).unwrap()).unwrap();
+		let frames: Vec<f64> = playback["frames"].as_array().unwrap().iter().map(|frame| frame.as_f64().unwrap()).collect();
+		let frames = &frames[..frames.len().min(limit)];
+		// the take each entry comes in: the first frame at or after it
+		let take_of = |at: f64| frames.partition_point(|&frame| frame < at - 1e-6);
+		let mut actions: Vec<Vec<serde_json::Value>> = vec![Vec::new(); frames.len()];
+		for action in playback["actions"].as_array().into_iter().flatten() {
+			let take = take_of(action["at"].as_f64().unwrap_or(0.0));
+			if take < frames.len() {
+				actions[take].push(action.clone());
+			}
+		}
+		let mut motion: Vec<Vec<serde_json::Value>> = vec![Vec::new(); frames.len()];
+		for entry in playback["motion"].as_array().into_iter().flatten() {
+			let mut by_take: std::collections::BTreeMap<usize, Vec<serde_json::Value>> = std::collections::BTreeMap::new();
+			for key in entry["keys"].as_array().into_iter().flatten() {
+				by_take.entry(take_of(key["at"].as_f64().unwrap_or(0.0))).or_default().push(key.clone());
+			}
+			let physics_from = entry.get("physics_from").and_then(serde_json::Value::as_f64);
+			for (take, keys) in by_take.into_iter().filter(|(take, _)| *take < frames.len()) {
+				let mut part = entry.clone();
+				part["keys"] = serde_json::Value::Array(keys);
+				// (physics takes the part over from its moment on)
+				if physics_from.is_some_and(|from| frames[take] < from) {
+					part.as_object_mut().unwrap().remove("physics_from");
+				}
+				motion[take].push(part);
+			}
+		}
+		let mut keys: Vec<Vec<serde_json::Value>> = vec![Vec::new(); frames.len()];
+		for key in camera.as_array().into_iter().flatten() {
+			let take = take_of(key["at"].as_f64().unwrap_or(0.0));
+			if take < frames.len() {
+				keys[take].push(key.clone());
+			}
+		}
+		let tops = load::read_bytes(&scene).unwrap().dom.root().children().len();
+		let parents = vec![String::new(); tops];
+		let mut live = Live::new().without_screen();
+		if check {
+			live = live.with_mode(super::Mode::Check);
+		}
+		live.set_aspect(16.0 / 9.0);
+		let mut out = std::env::var_os("ROR_LIVE_REPLAY_OUT").map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
+		let started = std::time::Instant::now();
+		for (index, &frame) in frames.iter().enumerate() {
+			let entries = serde_json::json!({"actions": actions[index], "motion": motion[index], "frames": [frame]});
+			let entries = serde_json::to_vec(&entries).unwrap();
+			let camera = serde_json::to_vec(&keys[index]).unwrap();
+			let first = index == 0;
+			let (kept_before, drawn_before) = (live.emitters_kept, live.emitters_drawn);
+			live.push(LiveFrame { scene: first.then_some(scene.as_slice()), parents: if first { parents.as_slice() } else { &[] }, refs: &[], playback: &entries, camera: &camera }).unwrap();
+			let drawn = live.frame().unwrap();
+			let births: usize = drawn.particles.iter().map(|emitter| emitter.births.as_ref().map_or(0, |births| births.len())).sum();
+			let hash = history_hash(drawn);
+			let [grow, apply, extract, history] = live.frame_times();
+			// (and of the frame's emitters, how many went on from the frame before)
+			let (kept, emitters) = (live.emitters_kept - kept_before, live.emitters_drawn - drawn_before);
+			if let Some(out) = out.as_mut() {
+				let [before, particles, after] = live.history_parts;
+				writeln!(out, "{index}\t{frame:.5}\t{grow:.4}\t{apply:.4}\t{extract:.4}\t{history:.4}\t{births}\t{hash:016x}\t{kept}\t{emitters}\t{before:.4}\t{particles:.4}\t{after:.4}").unwrap();
+			}
+		}
+		eprintln!(
+			"replayed {} frames in {:.1} s ({} actions, {} motion tracks); {} differed, {} documents differed, {} remade",
+			frames.len(),
+			started.elapsed().as_secs_f64(),
+			live.playback.actions.len(),
+			live.playback.motion.len(),
+			live.differed,
+			live.documents_differed,
+			live.remade
+		);
 	}
 }

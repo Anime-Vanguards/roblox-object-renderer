@@ -323,15 +323,16 @@ pub struct MotionKey {
 	pub direction: Option<String>,
 }
 
-/// One particle emission of an emitter's playback: the particle's age at the moment drawn (in the
-/// emitter's particle time), where the emitter was then, its velocity (VelocityInheritance) and the
-/// particle's random stream.
+/// One particle emission of an emitter's playback: when it was born on the emitter's clocks (its age at the moment
+/// drawn is the time on them since: [`ParticleEmitter::age`](super::particles::ParticleEmitter::age)), where the
+/// emitter was then, its velocity (VelocityInheritance) and the particle's random stream.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Birth {
-	pub age: f32,
-	/// Its age by the spawning clock (its death test): as `age` but for the frame a TimeScale changes
-	/// in, which still spawns and kills at the old TimeScale (particle-rate-edges front).
-	pub lived: f32,
+	/// The emitter's particle time it was born at
+	pub born: f32,
+	/// The emitter's spawning clock then (its death test reads its age by that clock:
+	/// [`ParticleEmitter::lived`](super::particles::ParticleEmitter::lived))
+	pub spawned: f32,
 	pub cframe: Affine3A,
 	pub velocity: Vec3,
 	pub stream: u64,
@@ -344,6 +345,10 @@ pub struct Birth {
 	/// took its part over ([`Motion::physics_from`]), or where it was born after that.
 	pub follow: Option<Affine3A>,
 }
+
+/// An emitter's [`Birth`]s at the moment drawn ([`super::particles::ParticleEmitter::births`]): shared, so a live scene's
+/// emitter goes on from the frame before's ([`live_emitters`]) without copying them.
+pub type Births = std::sync::Arc<std::collections::VecDeque<Birth>>;
 
 /// TweenService's easing (`Enum.EasingStyle`, `Enum.EasingDirection`) of a 0..1 fraction.
 pub fn ease(alpha: f32, style: Option<&str>, direction: Option<&str>) -> f32 {
@@ -1078,6 +1083,8 @@ struct Channel {
 	states: Vec<(f32, ChannelState)>,
 	/// How many of `events` (sorted) `states` follow: a live scene's later events go on from there ([`live`])
 	done: usize,
+	/// Some of those is a tween's play
+	tweens: bool,
 }
 
 enum ChannelState {
@@ -1232,6 +1239,7 @@ impl Channel {
 		}
 		self.states = states;
 		self.done = self.events.len();
+		self.tweens = self.events.iter().any(|(_, event)| matches!(event, Event::Tween(_)));
 	}
 
 	/// The property at `t`; None while nothing has changed it.
@@ -1475,6 +1483,22 @@ impl ScaleCurve {
 		self.valid && self.start.to_bits() == start.to_bits()
 	}
 
+	/// Takes the curve on through `scales` appended to those it was made from, each after `start` and the last of them:
+	/// the curve [`ScaleCurve::from_scales`] makes from them all, bit for bit (the same sums in the same order).
+	fn extend(&mut self, scales: &[(f32, f32)]) {
+		let (mut previous, mut scale, mut total) = match self.knots.last() {
+			Some(&(time, scale, total)) => (time, scale, total),
+			None => (self.start, self.initial_scale, 0.0f32),
+		};
+		for &(time, next) in scales {
+			total += (time - previous) * scale;
+			self.knots.push((time, next, total));
+			previous = time;
+			scale = next;
+			self.monotonic &= next >= 0.0;
+		}
+	}
+
 	fn at(&self, t: f32) -> f32 {
 		let index = self.knots.partition_point(|&(time, _, _)| time < t);
 		if index == 0 {
@@ -1522,6 +1546,36 @@ impl Timeline {
 		self.time_curve = ScaleCurve::from_scales(&self.time_scale, start);
 		self.spawn_curve = ScaleCurve::from_scales(&self.spawn_scale, start);
 		self
+	}
+
+	/// Whether [`Timeline::extend_masked`] can take this timeline, `base` [`masked`] by a view (its curves from
+	/// `start`), on through the view's new turns: each after `start`, the turn before and every time the two
+	/// timelines hold.
+	fn masked_extends(&self, base: &Timeline, turns: &[(f32, f32)], start: f32) -> bool {
+		let Some(&(first, _)) = turns.first() else {
+			return false;
+		};
+		let before = |list: &[(f32, f32)]| list.last().is_none_or(|&(time, _)| time < first);
+		first > start
+			&& !self.time_scale.is_empty()
+			&& !self.spawn_scale.is_empty()
+			&& [&self.time_scale, &self.spawn_scale, &base.time_scale, &base.spawn_scale].into_iter().all(|list| before(list.as_slice()))
+			&& turns.windows(2).all(|pair| pair[0].0 < pair[1].0)
+			&& self.time_curve.valid_for(start)
+			&& self.spawn_curve.valid_for(start)
+	}
+
+	/// This timeline, `base` [`masked`] by a view, taken on through the view's new turns `(from, seen)`
+	/// ([`Timeline::masked_extends`]): what masking `base` by the whole view gives, bit for bit (each turn's scale its
+	/// own `seen` times `base`'s, the curves summed on in the same order: [`ScaleCurve::extend`]), without going over
+	/// the session again.
+	fn extend_masked(&mut self, base: &Timeline, turns: &[(f32, f32)]) {
+		let time_scale: Vec<(f32, f32)> = turns.iter().map(|&(from, seen)| (from, step_value(&base.time_scale, from) * seen)).collect();
+		let spawn_scale: Vec<(f32, f32)> = turns.iter().map(|&(from, seen)| (from, step_value(&base.spawn_scale, from) * seen)).collect();
+		self.time_curve.extend(&time_scale);
+		self.spawn_curve.extend(&spawn_scale);
+		self.time_scale.extend(time_scale);
+		self.spawn_scale.extend(spawn_scale);
 	}
 
 	/// When an emitter on this timeline first sends particles out: its first Emit, or its first switch
@@ -1694,16 +1748,19 @@ fn reach_terms(emitter: &super::particles::ParticleEmitter) -> (f32, f32, f32) {
 /// Two step functions of time multiplied (each as [`Timeline::integral`] reads one: a value from its
 /// time on, the first one before it too).
 fn masked(scales: &[(f32, f32)], view: &[(f32, f32)]) -> Vec<(f32, f32)> {
-	let value = |list: &[(f32, f32)], t: f32| -> f32 {
-		match list.partition_point(|(time, _)| *time <= t) {
-			0 => list.first().map_or(1.0, |&(_, value)| value),
-			index => list[index - 1].1,
-		}
-	};
 	let mut times: Vec<f32> = scales.iter().chain(view).map(|&(time, _)| time).collect();
 	times.sort_by(f32::total_cmp);
 	times.dedup();
-	times.into_iter().map(|t| (t, value(scales, t) * value(view, t))).collect()
+	times.into_iter().map(|t| (t, step_value(scales, t) * step_value(view, t))).collect()
+}
+
+/// A step function's value at `t` as [`masked`] reads one: from its time on, the first one before it too (1 where
+/// there is none).
+fn step_value(list: &[(f32, f32)], t: f32) -> f32 {
+	match list.partition_point(|(time, _)| *time <= t) {
+		0 => list.first().map_or(1.0, |&(_, value)| value),
+		index => list[index - 1].1,
+	}
 }
 
 /// What [`Resolved::apply_state`] changed in a document, to put back with [`Undo::restore`]: the
@@ -1842,7 +1899,8 @@ impl Undo {
 }
 
 mod live;
-pub(crate) use live::{Changes, LiveState};
+mod live_emitters;
+pub(crate) use live::{Changes, LiveState, same_value};
 
 /// A property's name for as long as the process runs: a resolution keys its channels by it without
 /// borrowing the playback ([`Resolved`] outlives the playback's growth in a live scene).
@@ -2006,7 +2064,7 @@ impl StateEvents {
 		let channels = &mut self.channels;
 		*self.known.entry((referent, property)).or_insert_with(|| {
 			let initial = document.dom.get_by_ref(referent).and_then(|instance| authored(instance, property));
-			channels.push(Channel { referent, property, alias: names.map(|names| names.legacy), initial, events: Vec::new(), keyframes: None, sorted_keyframes: Vec::new(), states: Vec::new(), done: 0 });
+			channels.push(Channel { referent, property, alias: names.map(|names| names.legacy), initial, events: Vec::new(), keyframes: None, sorted_keyframes: Vec::new(), states: Vec::new(), done: 0, tweens: false });
 			channels.len() - 1
 		})
 	}
@@ -2136,6 +2194,8 @@ pub struct HistoryStats {
 	/// Before the particles (the trails and what comes first), and after them (beams, Roblox's own GUI)
 	pub before_ms: f64,
 	pub after_ms: f64,
+	/// A live scene's emitters that went on from the frame before ([`live_emitters`])
+	pub emitters_kept: u64,
 }
 
 /// A playback ready to apply to one document: targets resolved, events at their frames. Only the
@@ -2202,6 +2262,8 @@ pub struct Resolved<'a> {
 	chrome: parking_lot::Mutex<Option<(ChromePlaces, std::sync::Arc<super::chrome::Track>)>>,
 	/// What a live scene keeps from frame to frame beside ([`live`])
 	live: Option<Box<live::Extra>>,
+	/// The history's fast forms ([`history_fast`]); off, it works out every moment as before them
+	fast: bool,
 	#[cfg(test)]
 	trail_full_scans: std::sync::atomic::AtomicUsize,
 	#[cfg(test)]
@@ -2228,6 +2290,19 @@ enum Mover {
 	Part(Ref, usize),
 	Model(Ref, usize),
 	Attachment(Ref, usize),
+}
+
+/// Whether the history's fast forms are on; `ROR_LIVE_HISTORY_FAST=0` puts back the forms before them exactly. On:
+/// - an emitter on a moving part frames its particles by its exact place on the track, as a trail's attachment is
+///   ([`TrailAnchor::Tracked`]: the track's pose at the moment times the emitter's frame on the part, read from the
+///   document, where it was the pose at the moment times the pose drawn's inverse times the emitter's frame drawn, which
+///   differed by a last bit from moment to moment), so what was worked out for it holds from frame to frame;
+/// - a particle older than any particle lives ([`crate::render::particles::LONGEST_LIFE`], or the emitter's longest
+///   Lifetime under it) is not handed to the draw, which drew none of them;
+/// - a live scene works out each emitter's history from the frame before ([`live_emitters::LiveEmitters`]).
+pub(crate) fn history_fast() -> bool {
+	static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*FAST.get_or_init(|| !std::env::var("ROR_LIVE_HISTORY_FAST").is_ok_and(|value| value.trim() == "0"))
 }
 
 /// One birth recorded by [`RateScan`] so forward steps materialize still-living particles without
@@ -2259,6 +2334,118 @@ struct RateScan {
 	stream: u64,
 	live: std::collections::VecDeque<RateBirth>,
 	capped: bool,
+}
+
+impl RateScan {
+	/// A scan from the grid's first frame.
+	fn new(time: f32, rate: f32, longest: f32) -> Self {
+		Self { burst_rates: Vec::new(), time, rate, longest, index: 0, accumulated: 0.0, deferred: 0.0, on: false, previous: None, stream: 0, live: std::collections::VecDeque::new(), capped: false }
+	}
+
+	/// Steps Rate's accumulator through `frames` from `index` on (the playback's frames through the moment drawn; module
+	/// docs of [`Resolved::emitter_history`]'s Rate). The births already dead at `now` leave the live ring first; a
+	/// `monotonic` clock's births go into it, the others to `direct` (frame, particle time, spawn time, stream). The
+	/// substeps taken.
+	#[allow(clippy::too_many_arguments)]
+	fn step(&mut self, frames: &[f32], timeline: &Timeline, start: f32, now: f32, cleared: f32, longest: f32, rate: f64, monotonic: bool, mut direct: impl FnMut(f32, f32, f32, u64)) -> u64 {
+		while self.live.front().is_some_and(|birth| birth.frame < cleared || (now - birth.pt).max(0.0) > longest) {
+			self.live.pop_front();
+		}
+		self.capped = false;
+		let mut previous_spawn = self.previous.map(|prev| timeline.spawn_time(start, prev));
+		let mut substeps = 0u64;
+		let frame_count = frames.len();
+		let mut index = self.index;
+		while index < frame_count {
+			let frame = frames[index];
+			while self.burst_rates.len() < timeline.emits.len() && timeline.emits[self.burst_rates.len()].at <= frame + 1e-6 {
+				self.burst_rates.push(self.stream);
+			}
+			let enabled = timeline.enabled_at(frame);
+			// Contiguous disabled span: neither `on` nor `enabled` produces births or mutates
+			// accumulator state; jump straight to the next enable event while keeping the exact
+			// `previous` frame needed for its `deferred` head start.
+			if !self.on && !enabled {
+				match timeline.next_enabled_after(frame) {
+					Some(next_on) => {
+						let next_idx = frames.partition_point(|&f| f < next_on - 1e-6).max(index + 1);
+						if next_idx >= frame_count {
+							self.previous = Some(frames[frame_count - 1]);
+							break;
+						}
+						self.previous = Some(frames[next_idx - 1]);
+						previous_spawn = None;
+						index = next_idx;
+						continue;
+					}
+					None => {
+						self.previous = Some(frames[frame_count - 1]);
+						break;
+					}
+				}
+			}
+			substeps += 1;
+			let mut frame_spawn = None;
+			if self.on && let Some(prev) = self.previous {
+				let prev_s = previous_spawn.unwrap_or_else(|| timeline.spawn_time(start, prev));
+				let cur_s = timeline.spawn_time(start, frame);
+				frame_spawn = Some(cur_s);
+				let (counted, rest) = emission_step(cur_s - prev_s, frame - prev);
+				self.accumulated += rate * (self.deferred + counted);
+				self.deferred = rest;
+				if self.accumulated > 1.0 + RATE_WHOLE {
+					let pt = timeline.particle_time(start, frame);
+					let age = (now - pt).max(0.0);
+					while self.accumulated > 1.0 + RATE_WHOLE {
+						self.accumulated -= 1.0;
+						self.stream += 1;
+						if frame >= cleared && age <= longest {
+							if monotonic && !self.capped {
+								if self.live.len() < 8192 {
+									self.live.push_back(RateBirth { frame, pt, cur_s, stream: self.stream });
+								} else {
+									self.capped = true;
+								}
+							} else if !monotonic {
+								direct(frame, pt, cur_s, self.stream);
+							}
+						}
+					}
+				}
+			}
+			if enabled && !self.on {
+				self.accumulated = 0.0;
+				// the enabling frame's own excess over 1/60 s, counted with the next frame
+				self.deferred = match self.previous {
+					Some(prev) => {
+						let prev_s = previous_spawn.unwrap_or_else(|| timeline.spawn_time(start, prev));
+						let cur_s = frame_spawn.unwrap_or_else(|| timeline.spawn_time(start, frame));
+						frame_spawn = Some(cur_s);
+						emission_step(cur_s - prev_s, frame - prev).1
+					}
+					None => 0.0,
+				};
+			}
+			self.on = enabled;
+			self.previous = Some(frame);
+			previous_spawn = frame_spawn;
+			index += 1;
+		}
+		self.index = frame_count;
+		substeps
+	}
+}
+
+/// Where an emitter emits from at the moment drawn ([`Resolved::emitter_place`]): the part, attachment or mount it
+/// follows, that one's frame now, its moving target and how its frame follows that target over time.
+struct EmitterPlace {
+	parent: Ref,
+	parent_now: Affine3A,
+	track: Option<usize>,
+	anchor: TrailAnchor,
+	/// It stays where it is whatever moves (`parent_now` is its own frame): a legacy system with no mount, an emitter
+	/// outside a part or an attachment
+	fixed: bool,
 }
 
 /// How one endpoint of a Trail is anchored over time so [`TrailScan`] keys on exact, time-invariant
@@ -3034,6 +3221,7 @@ impl Playback {
 			views: Default::default(),
 			chrome: Default::default(),
 			live: None,
+			fast: history_fast(),
 			#[cfg(test)]
 			trail_full_scans: Default::default(),
 			#[cfg(test)]
@@ -3108,7 +3296,13 @@ pub(crate) struct Scans {
 impl Resolved<'_> {
 	/// What this moment's history keeps for a later one ([`Scans`]).
 	pub(crate) fn into_scans(self) -> Scans {
-		Scans { grid: self.frames, scans: self.scans.into_inner(), trails: self.trails.into_inner(), beams: self.beams.into_inner() }
+		let mut scans = self.scans.into_inner();
+		let mut beams = self.beams.into_inner();
+		let mut trails = self.trails.into_inner();
+		if let Some(live) = self.live {
+			live.emitters.into_inner().into_scans(&mut scans, &mut beams, &mut trails);
+		}
+		Scans { grid: self.frames, scans, trails, beams }
 	}
 
 	/// Takes up what an earlier moment's history kept, when this one's frames begin with the frames it covered (as
@@ -3204,13 +3398,13 @@ impl Resolved<'_> {
 	/// frame could draw the emitter's particles (a ball about where it emits as far as they reach),
 	/// else 0, masked into `time_scale` and `spawn_scale` with precomputed [`ScaleCurve`]s. Worked
 	/// out once per grid.
-	fn watched_timeline(&self, referent: Ref, base: &Timeline, emitter: &super::particles::ParticleEmitter, track: Option<(usize, Affine3A)>, parent_now: Affine3A, size_channel: Option<&Channel>) -> Option<std::sync::Arc<Timeline>> {
+	fn watched_timeline(&self, referent: Ref, base: &Timeline, emitter: &super::particles::ParticleEmitter, anchor: &TrailAnchor, size_channel: Option<&Channel>) -> Option<std::sync::Arc<Timeline>> {
 		let viewer = &self.playback.viewer;
 		if viewer.is_empty() {
 			return None;
 		}
 		if let Some(live) = &self.live {
-			return Some(self.watched_live(live, referent, base, emitter, track, parent_now, size_channel));
+			return Some(self.watched_live(live, referent, base, emitter, anchor, size_channel));
 		}
 		// a legacy effect's systems that share a random stream (Sparkles' stars and their white cores) share
 		// its seed, so the key tells them apart by path
@@ -3221,8 +3415,11 @@ impl Resolved<'_> {
 		let (reach_a, reach_b, reach_c) = reach_terms(emitter);
 		let mut view: Vec<(f32, f32)> = Vec::new();
 		let mut viewer_idx = 0usize;
-		let static_emitter = track.is_none() && size_channel.is_none();
-		let static_center = Vec3::from(parent_now.translation);
+		let static_emitter = matches!(anchor, TrailAnchor::Static { .. }) && size_channel.is_none();
+		let static_center = match anchor {
+			TrailAnchor::Static { cframe } => Vec3::from(cframe.translation),
+			_ => Vec3::ZERO,
+		};
 		// a Cylinder past ShapePartial 1 or below 0 starts particles past its part's ends (0 for the rest)
 		let static_radius = emitter.size.length() * 0.5 + emitter.spawn_spill(emitter.size) + reach_a + reach_b + reach_c;
 		let mut last_viewer_idx = usize::MAX;
@@ -3238,9 +3435,9 @@ impl Resolved<'_> {
 				}
 				last_seen
 			} else {
-				let center = match track {
-					Some((track_idx, inv)) => Vec3::from(((self.tracks[track_idx].pose(frame) * inv) * parent_now).translation),
-					None => static_center,
+				let center = match anchor {
+					TrailAnchor::Static { .. } => static_center,
+					moving => Vec3::from(moving.sample(&self.tracks, frame).translation),
 				};
 				let size = size_channel.and_then(|channel| channel.at_vec3(frame)).unwrap_or(emitter.size);
 				let radius = size.length() * 0.5 + emitter.spawn_spill(size) + reach_a + reach_b + reach_c;
@@ -3648,6 +3845,26 @@ impl Resolved<'_> {
 		Some(x * x * (3.0 - 2.0 * x))
 	}
 
+	/// Where an emitter's particles start over time ([`history_fast`]): its parent's place on the track that moves it,
+	/// read from the document as a trail's attachment's is ([`Resolved::trail_anchor`]), where that holds; else the pose
+	/// at `t` times the pose's inverse at the moment drawn times the frame it emits from then (`parent_now`); that frame
+	/// where nothing moves it. A legacy effect's system frames itself on its mount, and keeps the second form.
+	fn emitter_anchor(&self, document: &Document, emitter: &super::particles::ParticleEmitter, parent: Ref, track: Option<usize>, parent_now: Affine3A, time: f32) -> TrailAnchor {
+		match track {
+			None => TrailAnchor::Static { cframe: parent_now },
+			Some(index) if self.fast && emitter.mount.is_none() => self.trail_anchor(document, parent, parent_now, Some(index), time),
+			Some(index) => TrailAnchor::Dynamic { track: index, inv: self.tracks[index].pose(time).inverse(), cframe: parent_now },
+		}
+	}
+
+	/// The age past which none of an emitter's particles is alive: its longest Lifetime, under the longest any particle
+	/// lives with the fast forms ([`history_fast`]: a particle `render::particles::particle` draws is younger than its
+	/// Lifetime, at most [`crate::render::particles::LONGEST_LIFE`]).
+	fn longest_life(&self, emitter: &super::particles::ParticleEmitter) -> f32 {
+		let longest = emitter.lifetime.0.max(emitter.lifetime.1);
+		if self.fast { longest.min(crate::render::particles::LONGEST_LIFE) } else { longest }
+	}
+
 	/// Exact anchor for one Trail attachment at `time`: when the attachment rides a moving track
 	/// without an overriding `CFrame` property channel, computes its time-invariant local transform
 	/// relative to `tracks[index].pose(t)` directly from `document` (and `movers.part_in_track` for
@@ -3691,6 +3908,509 @@ impl Resolved<'_> {
 		TrailAnchor::Dynamic { track: index, inv: self.tracks[index].pose(time).inverse(), cframe }
 	}
 
+	/// Where an emitter emits from at the moment drawn ([`EmitterPlace`]); None where its part has no frame.
+	fn emitter_place(&self, document: &Document, emitter: &super::particles::ParticleEmitter, referent: Ref) -> Option<EmitterPlace> {
+		// a legacy effect's system follows its mount (an Explosion's stays where it went off)
+		let parent = emitter.mount.unwrap_or_else(|| document.dom.get_by_ref(referent).map(|instance| instance.parent()).unwrap_or_else(Ref::none));
+		// an emitter outside a part or an attachment stays at the world's origin whatever moves
+		// (vfx-model-emitter)
+		let orphan = emitter.mount.is_none() && document.dom.get_by_ref(parent).is_none_or(|instance| !props::is_a(instance, "BasePart") && !props::is_a(instance, "Attachment"));
+		let fixed = emitter.mount.is_some_and(|mount| mount.is_none()) || orphan;
+		let parent_now = if fixed {
+			emitter.cframe
+		} else {
+			let frame = rest_cframe(document, parent)?;
+			// a legacy effect's system keeps its own frame on the mount (its offset along the effect's up
+			// axis, the turn a system emitting outwards takes): scene::legacy made it from the same rest
+			if emitter.mount.is_some() { emitter.cframe } else { frame }
+		};
+		let track = if fixed { None } else { self.track_of(document, parent) };
+		let anchor = self.emitter_anchor(document, emitter, parent, track, parent_now, self.time);
+		Some(EmitterPlace { parent, parent_now, track, anchor, fixed })
+	}
+
+	/// One emitter's particles at the moment drawn ([`Resolved::apply_history_timed`]), and the substeps its Rate's
+	/// scan took. A live scene's emitter with the fast forms keeps its own scan and view and what this worked out
+	/// (`kept`: [`live_emitters::Kept`]); otherwise the resolution's maps hold them.
+	fn emitter_history(&self, document: &Document, emitter: &mut super::particles::ParticleEmitter, mut kept: Option<&mut live_emitters::Kept>) -> u64 {
+		let time = self.time;
+		let empty_timeline = Timeline::default();
+		let Some(referent) = emitter.referent else {
+			return 0;
+		};
+		// (only legacy effects' systems have a mount)
+		if emitter.mount.is_some()
+			&& let Some(shown) = self.forcefield_onset(document, referent, time)
+		{
+			for key in &mut emitter.transparency {
+				key.1 = 1.0 - shown * (1.0 - key.1);
+				key.2 *= shown;
+			}
+		}
+		let base_timeline = self.timelines.get(&referent).unwrap_or(&empty_timeline);
+		let Some(EmitterPlace { parent, parent_now, track, anchor, fixed }) = self.emitter_place(document, emitter, referent) else {
+			return 0;
+		};
+		let frame_at = |t: f32| anchor.sample(&self.tracks, t);
+		// LockedToPart particles stay behind once physics moves the part (Motion::physics_from)
+		let physics = track.and_then(|index| self.tracks[index].physics_from).filter(|&from| emitter.locked_to_part && time > from);
+		let follow_of = |born: f32| physics.map(|from| frame_at(born.max(from)));
+		// a part emitter spawns over the part's size at the time (an attack run: a burst at 0 from
+		// parts tweened from 0.001 to 20 studs leaves from their centre); a legacy effect's own size
+		let size_index = if emitter.mount.is_none() { self.channel_by_key.get(&(parent, "Size")).copied() } else { None };
+		let size_channel = size_index.map(|index| &self.channels[index]);
+		let size_at = |t: f32| -> Vec3 { size_channel.and_then(|channel| channel.at_vec3(t)).unwrap_or(emitter.size) };
+		let velocity_at = |t: f32| (Vec3::from(frame_at(t + 1.0 / 120.0).translation) - Vec3::from(frame_at(t - 1.0 / 120.0).translation)) * 60.0;
+		// out of the viewer's view the emitter's clock stands still: it neither emits nor ages
+		let watched_tl = match kept.as_deref_mut() {
+			Some(kept) if !self.playback.viewer.is_empty() => {
+				let live = self.live.as_deref().expect("a kept emitter is a live scene's");
+				let version = live.version(referent);
+				let key = live::view_key(self, emitter, &anchor, size_channel);
+				// (one that left the scene and came back goes on from the scan it left: [`live_emitters::LiveEmitters::align`])
+				let view = kept.view.get_or_insert_with(|| live.views.lock().remove(&(referent, emitter.seed, path_key(&emitter.path))).unwrap_or_else(live::ViewScan::new));
+				Some(view.advance(self, live, || base_timeline, emitter, &anchor, size_channel, Some(key), version))
+			}
+			_ => self.watched_timeline(referent, base_timeline, emitter, &anchor, size_channel),
+		};
+		let timeline = watched_tl.as_deref().unwrap_or(base_timeline);
+		let start = -self.playback.prewarm;
+		let now = timeline.particle_time(start, time);
+		let spawn_now = timeline.spawn_time(start, time);
+		let cleared = timeline.last_clear(time).unwrap_or(f32::NEG_INFINITY);
+		let longest = self.longest_life(emitter);
+		let mut births = Vec::new();
+		// (each birth's frame, for a kept emitter: [`live_emitters::Worked::frames`])
+		let mut birth_frames: Vec<f32> = Vec::new();
+		let keeping = kept.is_some();
+		// each particle's place among the emitter's spawns: the burst particles before a burst, and (once
+		// Rate's scan has passed it) the Rate spawns before it
+		let per_burst = emitter.emit_count.unwrap_or(1) as u64;
+		let mut bursts_before = Vec::with_capacity(timeline.emits.len() + 1);
+		bursts_before.push(0u64);
+		for emitted in &timeline.emits {
+			bursts_before.push(bursts_before[bursts_before.len() - 1] + emitted.count as u64 * per_burst);
+		}
+		let mut burst_births: Vec<(usize, usize)> = Vec::new();
+		for (burst, emitted) in timeline.emits.iter().enumerate() {
+			let (at, count) = (emitted.at, emitted.count);
+			if at > time + 1e-6 || at < cleared {
+				continue;
+			}
+			let pt = timeline.particle_time(start, at);
+			let age = (now - pt).max(0.0);
+			// (gone: none of its particles is drawn)
+			if self.fast && age > longest {
+				continue;
+			}
+			let spawned = timeline.spawn_time(start, at);
+			// where its part or attachment is at the burst's frame, whatever moved it between Emit calls
+			// in that frame: a Roblox client spawns an Emit's particles at its next particle step
+			// ([`Action::cframe`])
+			let cframe = frame_at(at);
+			let (velocity, size) = (velocity_at(at), size_at(at));
+			for index in 0..count * emitter.emit_count.unwrap_or(1) {
+				burst_births.push((births.len(), burst));
+				births.push(Birth { born: pt, spawned, cframe, velocity, stream: (1 << 40) + ((burst as u64) << 20) + index as u64, index: bursts_before[burst] + index as u64, size, follow: follow_of(at) });
+				if keeping {
+					birth_frames.push(at);
+				}
+			}
+		}
+		let burst_count = births.len();
+		let mut substeps_taken = 0u64;
+		let mut scanned: Option<(bool, bool)> = None;
+		// Rate: Studio's per-frame accumulator, in step across emitters (particle-emission rate,
+		// particle-moving stream: the particles sit where the emitter was at frames). Each frame's
+		// step spawns with the state of the frame before: an emitter enabled in a frame adds Rate times
+		// each later step's particle time and emits a particle at that frame for every whole one, the
+		// frame it is disabled in still counts, and a TimeScale set in a frame spawns at the old one
+		// for that step (particle-rate-edges: Rate 4 enabled at 0.37 s emits in the frame of its
+		// disabling at 1.62 s; frozen emitters still spawn in the freezing frame). A step counts up to
+		// 1/60 s in its own frame and the rest with the next frame (particle-rate-start: Rates 2-18
+		// from the first frame and from 0.3 s, 22 ms frames: Studio's particles a frame younger where a
+		// long frame crossed a whole one by less than its excess over 1/60 s; 155 of 166 ages, 109
+		// before). That rest is the frame's, not the emitter's: an emitter enabled in a long frame
+		// counts the frame's excess with the next one too (particle-rate-fast: Rates 4-65 enabled at 0.2
+		// s in three captures; their particles' ages fit a head start of the enabling frame's excess
+		// over 1/60 s, 0 / 5.1 / 7.0 ms there, 102 of 112 against 90 without it). The first frame's
+		// own step is not recorded, so emitters enabled in it (from the file, or by an action at 0)
+		// start without one: Studio's there fit head starts of 8, 0 and 21 ms in the three captures
+		if emitter.rate > 0.0 {
+			// births already dead at the moment drawn take no room under the cap: counted from 0, Rate
+			// 400 filled it with particles long gone by 10.2 s and the emitter stopped (map
+			// clips from 10 s: a map's Specks thinned to none, 4,718 particles to 1,464)
+			let monotonic = timeline.time_curve.valid_for(start) && timeline.time_curve.monotonic;
+			let scan_key = || (referent, emitter.seed, path_key(&emitter.path));
+			// Advance strictly forward from the previous moment's live-birth ring when valid,
+			// so already-scanned grid frames are never replayed.
+			let resume = if monotonic {
+				let scan = match kept.as_deref_mut() {
+					// (or the one a resolution made anew took up: [`Resolved::resume`])
+					Some(kept) => kept.rate.take().or_else(|| self.scans.lock().remove(&scan_key())),
+					None => self.scans.lock().remove(&scan_key()),
+				};
+				scan.filter(|scan| {
+					!scan.capped
+						&& scan.time <= time
+						&& scan.rate.to_bits() == emitter.rate.to_bits()
+						&& scan.longest.to_bits() == longest.to_bits()
+						&& scan.index <= self.frames.len()
+				})
+			} else {
+				None
+			};
+			let mut scan = resume.unwrap_or_else(|| RateScan::new(time, emitter.rate, longest));
+			// the bursts at or before a frame come before its Rate spawns
+			let through = |frame: f32| bursts_before[timeline.emits.partition_point(|emitted| emitted.at <= frame + 1e-6)];
+			let substeps = scan.step(&self.frames, timeline, start, now, cleared, longest, f64::from(emitter.rate), monotonic, |frame, pt, cur_s, stream| {
+				if births.len() < 4096 {
+					births.push(Birth {
+						born: pt,
+						spawned: cur_s,
+						cframe: frame_at(frame),
+						velocity: velocity_at(frame),
+						stream,
+						index: stream - 1 + through(frame),
+						size: size_at(frame),
+						follow: follow_of(frame),
+					});
+				}
+			});
+			let capped = scan.capped;
+			if monotonic {
+				for birth in &scan.live {
+					if births.len() >= 4096 {
+						break;
+					}
+					births.push(Birth {
+						born: birth.pt,
+						spawned: birth.cur_s,
+						cframe: frame_at(birth.frame),
+						velocity: velocity_at(birth.frame),
+						stream: birth.stream,
+						index: birth.stream - 1 + through(birth.frame),
+						size: size_at(birth.frame),
+						follow: follow_of(birth.frame),
+					});
+					if keeping {
+						birth_frames.push(birth.frame);
+					}
+				}
+			}
+			// a burst the scan has not reached comes after every Rate spawn so far
+			for (at_birth, burst) in burst_births.drain(..) {
+				births[at_birth].index += scan.burst_rates.get(burst).copied().unwrap_or(scan.stream);
+			}
+			if monotonic {
+				(scan.time, scan.rate, scan.longest) = (time, emitter.rate, longest);
+				match kept.as_deref_mut() {
+					Some(kept) => kept.rate = Some(scan),
+					None => {
+						self.scans.lock().insert(scan_key(), scan);
+					}
+				}
+			}
+			substeps_taken = substeps;
+			scanned = Some((monotonic, capped));
+		}
+		emitter.cframe = parent_now;
+		emitter.clocks = (now, spawn_now);
+		if let Some(kept) = kept {
+			// (it goes on from here next frame only where its history is worked out as it was: a part's place on its
+			// track or a frame that stands still, Rate's scan going on, a clock that never runs back)
+			let incremental = self.fast
+				&& emitter.mount.is_none()
+				&& !matches!(anchor, TrailAnchor::Dynamic { .. })
+				&& physics.is_none()
+				&& scanned.is_none_or(|(monotonic, capped)| monotonic && !capped)
+				&& timeline.time_curve.valid_for(start)
+				&& timeline.time_curve.monotonic;
+			kept.worked = Some(live_emitters::Worked {
+				props: live_emitters::signature(emitter),
+				parent,
+				fixed,
+				track,
+				anchor,
+				chain: live_emitters::place_chain(document, parent, track.map(|index| self.tracks[index].referent)),
+				size_index,
+				version: self.live.as_deref().map_or(0, |live| live.version(referent)),
+				cleared,
+				longest,
+				incremental,
+				bursts: burst_count,
+				burst_next: timeline.emits.partition_point(|emitted| emitted.at <= time + 1e-6),
+				frames: birth_frames.into(),
+				bursts_before,
+				stream: kept.rate.as_ref().map_or(0, |scan| scan.stream),
+			});
+		}
+		emitter.births = Some(std::sync::Arc::new(births.into()));
+		substeps_taken
+	}
+
+	/// Where a trail's two attachments are over time ([`Resolved::trail_anchor`]).
+	fn trail_anchors(&self, document: &Document, trail: &super::trails::Trail) -> (TrailAnchor, TrailAnchor) {
+		let track0 = self.track_of(document, trail.attachment0);
+		let track1 = self.track_of(document, trail.attachment1);
+		(self.trail_anchor(document, trail.attachment0, trail.cframe0, track0, self.time), self.trail_anchor(document, trail.attachment1, trail.cframe1, track1, self.time))
+	}
+
+	/// A trail's points at the moment drawn ([`Resolved::apply_history_timed`]), its attachments anchored so: its scan
+	/// (`kept`, where it holds) taken on through the frames not scanned yet, and what the next moment goes on from.
+	fn trail_history(&self, trail: &mut super::trails::Trail, anchor0: TrailAnchor, anchor1: TrailAnchor, kept: Option<TrailScan>, next_frame: Option<f32>) -> TrailScan {
+		let time = self.time;
+		let empty_timeline = Timeline::default();
+		let timeline = self.timelines.get(&trail.referent).unwrap_or(&empty_timeline);
+		let sample = |t: f32| -> TrailPoint {
+			let cframe0 = anchor0.sample(&self.tracks, t);
+			let cframe1 = anchor1.sample(&self.tracks, t);
+			TrailPoint {
+				time: t,
+				position0: Vec3::from(cframe0.translation),
+				position1: Vec3::from(cframe1.translation),
+				starts_strip: false,
+			}
+		};
+		let middle = |point: &TrailPoint| (point.position0 + point.position1) * 0.5;
+		let min_length = trail.min_length.max(1e-4);
+		// With MinLength over 0 the newest point follows the attachments, keeping the time it was made,
+		// until it is MinLength from the point before (or there is none): then it stays, and the next
+		// frame makes a new one where the attachments are, checked at once. So a point is as old as the
+		// frame after the one before it was left: a frame older than its place where MinLength is two
+		// frames of the motion, three where it is four, none where it is under a frame's. Far off the
+		// spacing grows as the effects' level of detail falls, MinLength / max(lod, 0.1) by the distance
+		// from the camera (trail-minlength, trail-lod: Studio's trails 40 to 2,365 studs off read so,
+		// rms 0.017-0.030 of their opacity along them where ror's points at their own frames read 0.044
+		// near and 0.40 far, the far ones' heads already half opaque and their tails cut short;
+		// `fixtures/draw-order.luau` "minlength" in a Roblox client: MinLength 2 and 4 at 60 studs 0.024-
+		// 0.034 against 0.055-0.11, MinLength 6 at 600 studs, spaced twice it, 0.027-0.031 against 0.12,
+		// MinLength 0.05 and 0 as before). MinLength 0 keeps a point each frame the attachments moved.
+		let dragged = trail.min_length > 0.0;
+		let viewer = &self.playback.viewer;
+		let trail_eye = self.playback.trail_eye.map(Vec3::from);
+		let spacing = |point: &TrailPoint, frame: f32| -> f32 {
+			let eye = if viewer.is_empty() {
+				trail_eye
+			} else {
+				let c = &viewer[viewer.partition_point(|key| key.at <= frame + 1e-4).saturating_sub(1)].cframe;
+				Some(Vec3::new(c[0], c[1], c[2]))
+			};
+			eye.map_or(min_length, |eye| min_length / crate::render::distance_lod(eye.distance(middle(point))).max(TRAIL_LOD_FLOOR))
+		};
+		let lifetime = trail.lifetime.max(0.0);
+		let (mut points, mut previous, mut fresh, mut pending, first, mut dropped_before, mut cut_for) = match kept {
+			Some(scan)
+				if scan.time <= time
+					&& scan.index <= self.frames.len()
+					&& scan.attachment0 == trail.attachment0
+					&& scan.attachment1 == trail.attachment1
+					&& scan.min_length.to_bits() == trail.min_length.to_bits()
+					&& scan.anchor0.bits_eq(&anchor0)
+					&& scan.anchor1.bits_eq(&anchor1)
+					// (the points it let go of are expired under this Lifetime too)
+					&& lifetime <= scan.cut_for =>
+			{
+				(scan.points, scan.previous, scan.fresh, scan.pending, scan.index, scan.dropped, scan.cut_for)
+			}
+			_ => (Vec::new(), f32::NEG_INFINITY, true, None, 0usize, 0.0f32, f32::INFINITY),
+		};
+		#[cfg(test)]
+		if first == 0 {
+			self.trail_full_scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		}
+		let mut idx = first;
+		while idx < self.frames.len() {
+			#[cfg(test)]
+			self.trail_frames_scanned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			let frame = self.frames[idx];
+			// Clear() drops what the trail left so far
+			if timeline.cleared_between(previous, frame) {
+				points.clear();
+				pending = None;
+				(dropped_before, cut_for) = (0.0, f32::INFINITY);
+			}
+			previous = frame;
+			if !timeline.enabled_at(frame) {
+				fresh = true;
+				// a disabled trail keeps the point that was following its attachments where it was
+				if let Some(point) = pending.take() {
+					points.push(point);
+				}
+				// Fast-skip contiguous disabled spans while keeping Clear() state exact.
+				let next_idx = match timeline.next_enabled_after(frame) {
+					Some(next_on) => idx + 1 + self.frames[idx + 1..].partition_point(|&f| f < next_on - 1e-6),
+					None => self.frames.len(),
+				};
+				if next_idx > idx + 1 {
+					let last_skipped = self.frames[next_idx - 1];
+					if timeline.cleared_between(previous, last_skipped) {
+						points.clear();
+						(dropped_before, cut_for) = (0.0, f32::INFINITY);
+					}
+					previous = last_skipped;
+				}
+				idx = next_idx;
+				continue;
+			}
+			idx += 1;
+			let mut point = sample(frame);
+			if dragged {
+				// the point following the attachments moves with them, or a new one starts there
+				let point = match pending.take() {
+					Some(following) => TrailPoint { position0: point.position0, position1: point.position1, ..following },
+					None => TrailPoint { starts_strip: fresh, ..point },
+				};
+				fresh = false;
+				if point.starts_strip || points.last().is_none_or(|last| middle(&point).distance(middle(last)) >= spacing(&point, frame)) {
+					points.push(point);
+				} else {
+					pending = Some(point);
+				}
+				continue;
+			}
+			// a new point once the attachments moved MinLength from the last one (their midpoint;
+			// trail-shape minlength: the circle's corners match)
+			if !fresh
+				&& let Some(last) = points.last()
+				&& middle(&point).distance(middle(last)) < min_length
+			{
+				continue;
+			}
+			point.starts_strip = fresh;
+			fresh = false;
+			points.push(point);
+		}
+		// (the history kept for the next frame: these, less what this moment drops below)
+		let scanned = points.len();
+		// the head follows the attachments while enabled, unless the very next grid frame disables or
+		// clears the trail (a pooled part parked offscreen on its disable frame must not pull the head
+		// partway to the park position at moments just before that frame)
+		let stopping = next_frame.is_some_and(|next| !timeline.enabled_at(next) || timeline.cleared_between(previous, next));
+		if let Some(mut following) = pending {
+			// the point following the attachments is the head, as old as when it was made
+			if timeline.enabled_at(time) && !stopping {
+				let now = sample(time);
+				following.position0 = now.position0;
+				following.position1 = now.position1;
+			}
+			points.push(following);
+		} else if timeline.enabled_at(time)
+			&& !stopping
+			&& let Some(last) = points.last()
+			&& last.time < time - 1e-6
+		{
+			let head = sample(time);
+			if middle(&head).distance(middle(last)) > 1e-4 {
+				points.push(head);
+			}
+		}
+		// points older than Lifetime are gone
+		let mut dropped = dropped_before;
+		let mut drop_count = 0usize;
+		// the last of the history's points dropped here, and the ribbon's length behind it: the history
+		// starts there from now on (TrailScan). Its own length to the point after it is not kept: that
+		// point may be the head, which moves
+		let mut kept_from = (0usize, dropped_before);
+		while points.len() - drop_count > 1 && time - points[drop_count].time > lifetime {
+			if drop_count < scanned {
+				kept_from = (drop_count, dropped);
+			}
+			let gone = &points[drop_count];
+			let next = &points[drop_count + 1];
+			if !next.starts_strip {
+				dropped += middle(gone).distance(middle(next));
+			}
+			drop_count += 1;
+		}
+		if kept_from.0 > 0 {
+			cut_for = cut_for.min(lifetime);
+		}
+		let scan = TrailScan {
+			time,
+			index: self.frames.len(),
+			attachment0: trail.attachment0,
+			attachment1: trail.attachment1,
+			anchor0,
+			anchor1,
+			min_length: trail.min_length,
+			previous,
+			fresh,
+			points: points[kept_from.0..scanned].to_vec(),
+			pending,
+			dropped: kept_from.1,
+			cut_for,
+		};
+		if drop_count > 0 {
+			points.drain(..drop_count);
+			points[0].starts_strip = true;
+		}
+		if points.len() == 1 && time - points[0].time > lifetime {
+			points.clear();
+		}
+		// MaxLength keeps the newest points within that many studs of the head, whole points
+		// (trail-shape maxlength: 3 studs of 0.267-stud steps leave 11 of them, 2.935 studs)
+		if trail.max_length > 0.0 {
+			let mut length = 0.0;
+			for index in (1..points.len()).rev() {
+				if points[index].starts_strip {
+					continue;
+				}
+				let step = middle(&points[index]).distance(middle(&points[index - 1]));
+				if length + step > trail.max_length + 1e-4 {
+					dropped += points[..index].windows(2).filter(|pair| !pair[1].starts_strip).map(|pair| middle(&pair[0]).distance(middle(&pair[1]))).sum::<f32>() + step;
+					points.drain(..index);
+					points[0].starts_strip = true;
+					break;
+				}
+				length += step;
+			}
+		}
+		trail.points = points;
+		trail.time = time;
+		trail.dropped_length = dropped;
+		scan
+	}
+
+	/// A beam's TextureSpeed scroll at the moment drawn ([`Resolved::apply_history_timed`]): its scan (`kept`, where it
+	/// holds) taken on through the frames not scanned yet, and the texture's offset now.
+	fn beam_scroll(&self, beam: &super::beams::Beam, kept: Option<BeamScan>) -> (BeamScan, f32) {
+		let time = self.time;
+		let empty_timeline = Timeline::default();
+		let timeline = self.timelines.get(&beam.referent).unwrap_or(&empty_timeline);
+		let speed_channel = self.channel(beam.referent, "TextureSpeed");
+		let speed = beam.texture_speed;
+		let speed_at = |t: f32| -> f32 { speed_channel.and_then(|channel| channel.at_f32(t)).unwrap_or(speed) };
+		let (mut offset, mut previous, first) = match kept {
+			Some(scan) if scan.time <= time && scan.index <= self.frames.len() && scan.speed.to_bits() == speed.to_bits() => (scan.offset, scan.previous, scan.index),
+			_ => (0.0f64, None, 0usize),
+		};
+		for &frame in &self.frames[first..] {
+			if !timeline.enabled_at(frame) {
+				offset = 0.0;
+				previous = None;
+				continue;
+			}
+			if let Some(prev) = previous
+				&& frame > prev
+			{
+				offset += (speed_at(frame) * (frame - prev)) as f64;
+			}
+			previous = Some(frame);
+		}
+		let scan = BeamScan { time, index: self.frames.len(), speed, offset, previous };
+		// Fractional trailing step from the last grid frame to `time` (not cached in BeamScan).
+		let mut final_offset = offset;
+		if !timeline.enabled_at(time) {
+			final_offset = 0.0;
+		} else if let Some(prev) = previous
+			&& time > prev
+		{
+			final_offset += (speed_at(time) * (time - prev)) as f64;
+		}
+		(scan, final_offset.rem_euclid(1.0) as f32)
+	}
+
 	/// [`Resolved::apply_history`], returning particle stepping time and evaluated emission substeps
 	/// for per-frame reporting.
 	pub fn apply_history_timed(&self, document: &Document, scene: &mut Scene) -> HistoryStats {
@@ -3698,483 +4418,48 @@ impl Resolved<'_> {
 		let time = self.time;
 		// the moment drawn, which the stars twinkle by (Environment::twinkle_at)
 		scene.time = time;
-		let empty_timeline = Timeline::default();
 		// the model is placed at the start, its lights with it
 		for light in &mut scene.lights {
 			light.placed = true;
 		}
 		let next_frame = self.grid.get(self.grid.partition_point(|&frame| frame <= time + 1e-6)).copied();
-		for trail in &mut scene.trails {
-			let timeline = self.timelines.get(&trail.referent).unwrap_or(&empty_timeline);
-			let track0 = self.track_of(document, trail.attachment0);
-			let track1 = self.track_of(document, trail.attachment1);
-			let anchor0 = self.trail_anchor(document, trail.attachment0, trail.cframe0, track0, time);
-			let anchor1 = self.trail_anchor(document, trail.attachment1, trail.cframe1, track1, time);
-			let sample = |t: f32| -> TrailPoint {
-				let cframe0 = anchor0.sample(&self.tracks, t);
-				let cframe1 = anchor1.sample(&self.tracks, t);
-				TrailPoint {
-					time: t,
-					position0: Vec3::from(cframe0.translation),
-					position1: Vec3::from(cframe1.translation),
-					starts_strip: false,
-				}
-			};
-			let middle = |point: &TrailPoint| (point.position0 + point.position1) * 0.5;
-			let min_length = trail.min_length.max(1e-4);
-			// With MinLength over 0 the newest point follows the attachments, keeping the time it was made,
-			// until it is MinLength from the point before (or there is none): then it stays, and the next
-			// frame makes a new one where the attachments are, checked at once. So a point is as old as the
-			// frame after the one before it was left: a frame older than its place where MinLength is two
-			// frames of the motion, three where it is four, none where it is under a frame's. Far off the
-			// spacing grows as the effects' level of detail falls, MinLength / max(lod, 0.1) by the distance
-			// from the camera (trail-minlength, trail-lod: Studio's trails 40 to 2,365 studs off read so,
-			// rms 0.017-0.030 of their opacity along them where ror's points at their own frames read 0.044
-			// near and 0.40 far, the far ones' heads already half opaque and their tails cut short;
-			// `fixtures/draw-order.luau` "minlength" in a Roblox client: MinLength 2 and 4 at 60 studs 0.024-
-			// 0.034 against 0.055-0.11, MinLength 6 at 600 studs, spaced twice it, 0.027-0.031 against 0.12,
-			// MinLength 0.05 and 0 as before). MinLength 0 keeps a point each frame the attachments moved.
-			let dragged = trail.min_length > 0.0;
-			let viewer = &self.playback.viewer;
-			let trail_eye = self.playback.trail_eye.map(Vec3::from);
-			let spacing = |point: &TrailPoint, frame: f32| -> f32 {
-				let eye = if viewer.is_empty() {
-					trail_eye
-				} else {
-					let c = &viewer[viewer.partition_point(|key| key.at <= frame + 1e-4).saturating_sub(1)].cframe;
-					Some(Vec3::new(c[0], c[1], c[2]))
-				};
-				eye.map_or(min_length, |eye| min_length / crate::render::distance_lod(eye.distance(middle(point))).max(TRAIL_LOD_FLOOR))
-			};
-			let lifetime = trail.lifetime.max(0.0);
-			let (mut points, mut previous, mut fresh, mut pending, first, mut dropped_before, mut cut_for) = {
-				let scans = self.trails.lock();
-				match scans.get(&trail.referent) {
-					Some(scan)
-						if scan.time <= time
-							&& scan.index <= self.frames.len()
-							&& scan.attachment0 == trail.attachment0
-							&& scan.attachment1 == trail.attachment1
-							&& scan.min_length.to_bits() == trail.min_length.to_bits()
-							&& scan.anchor0.bits_eq(&anchor0)
-							&& scan.anchor1.bits_eq(&anchor1)
-							// (the points it let go of are expired under this Lifetime too)
-							&& lifetime <= scan.cut_for =>
-					{
-						(scan.points.clone(), scan.previous, scan.fresh, scan.pending, scan.index, scan.dropped, scan.cut_for)
-					}
-					_ => (Vec::new(), f32::NEG_INFINITY, true, None, 0usize, 0.0f32, f32::INFINITY),
-				}
-			};
-			#[cfg(test)]
-			if first == 0 {
-				self.trail_full_scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-			}
-			let mut idx = first;
-			while idx < self.frames.len() {
-				#[cfg(test)]
-				self.trail_frames_scanned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-				let frame = self.frames[idx];
-				// Clear() drops what the trail left so far
-				if timeline.cleared_between(previous, frame) {
-					points.clear();
-					pending = None;
-					(dropped_before, cut_for) = (0.0, f32::INFINITY);
-				}
-				previous = frame;
-				if !timeline.enabled_at(frame) {
-					fresh = true;
-					// a disabled trail keeps the point that was following its attachments where it was
-					if let Some(point) = pending.take() {
-						points.push(point);
-					}
-					// Fast-skip contiguous disabled spans while keeping Clear() state exact.
-					let next_idx = match timeline.next_enabled_after(frame) {
-						Some(next_on) => idx + 1 + self.frames[idx + 1..].partition_point(|&f| f < next_on - 1e-6),
-						None => self.frames.len(),
-					};
-					if next_idx > idx + 1 {
-						let last_skipped = self.frames[next_idx - 1];
-						if timeline.cleared_between(previous, last_skipped) {
-							points.clear();
-							(dropped_before, cut_for) = (0.0, f32::INFINITY);
-						}
-						previous = last_skipped;
-					}
-					idx = next_idx;
-					continue;
-				}
-				idx += 1;
-				let mut point = sample(frame);
-				if dragged {
-					// the point following the attachments moves with them, or a new one starts there
-					let point = match pending.take() {
-						Some(following) => TrailPoint { position0: point.position0, position1: point.position1, ..following },
-						None => TrailPoint { starts_strip: fresh, ..point },
-					};
-					fresh = false;
-					if point.starts_strip || points.last().is_none_or(|last| middle(&point).distance(middle(last)) >= spacing(&point, frame)) {
-						points.push(point);
-					} else {
-						pending = Some(point);
-					}
-					continue;
-				}
-				// a new point once the attachments moved MinLength from the last one (their midpoint;
-				// trail-shape minlength: the circle's corners match)
-				if !fresh
-					&& let Some(last) = points.last()
-					&& middle(&point).distance(middle(last)) < min_length
-				{
-					continue;
-				}
-				point.starts_strip = fresh;
-				fresh = false;
-				points.push(point);
-			}
-			// (the history kept for the next frame: these, less what this moment drops below)
-			let scanned = points.len();
-			// the head follows the attachments while enabled, unless the very next grid frame disables or
-			// clears the trail (a pooled part parked offscreen on its disable frame must not pull the head
-			// partway to the park position at moments just before that frame)
-			let stopping = next_frame.is_some_and(|next| !timeline.enabled_at(next) || timeline.cleared_between(previous, next));
-			if let Some(mut following) = pending {
-				// the point following the attachments is the head, as old as when it was made
-				if timeline.enabled_at(time) && !stopping {
-					let now = sample(time);
-					following.position0 = now.position0;
-					following.position1 = now.position1;
-				}
-				points.push(following);
-			} else if timeline.enabled_at(time)
-				&& !stopping
-				&& let Some(last) = points.last()
-				&& last.time < time - 1e-6
-			{
-				let head = sample(time);
-				if middle(&head).distance(middle(last)) > 1e-4 {
-					points.push(head);
+		match self.live.as_deref() {
+			// a live scene's trails go on from the frame before ([`live_emitters`])
+			Some(live) if self.fast => self.live_trails(live, document, &mut scene.trails, next_frame),
+			_ => {
+				for trail in &mut scene.trails {
+					let (anchor0, anchor1) = self.trail_anchors(document, trail);
+					let kept = self.trails.lock().get(&trail.referent).cloned();
+					let scan = self.trail_history(trail, anchor0, anchor1, kept, next_frame);
+					self.trails.lock().insert(trail.referent, scan);
 				}
 			}
-			// points older than Lifetime are gone
-			let mut dropped = dropped_before;
-			let mut drop_count = 0usize;
-			// the last of the history's points dropped here, and the ribbon's length behind it: the history
-			// starts there from now on (TrailScan). Its own length to the point after it is not kept: that
-			// point may be the head, which moves
-			let mut kept_from = (0usize, dropped_before);
-			while points.len() - drop_count > 1 && time - points[drop_count].time > lifetime {
-				if drop_count < scanned {
-					kept_from = (drop_count, dropped);
-				}
-				let gone = &points[drop_count];
-				let next = &points[drop_count + 1];
-				if !next.starts_strip {
-					dropped += middle(gone).distance(middle(next));
-				}
-				drop_count += 1;
-			}
-			if kept_from.0 > 0 {
-				cut_for = cut_for.min(lifetime);
-			}
-			self.trails.lock().insert(
-				trail.referent,
-				TrailScan {
-					time,
-					index: self.frames.len(),
-					attachment0: trail.attachment0,
-					attachment1: trail.attachment1,
-					anchor0,
-					anchor1,
-					min_length: trail.min_length,
-					previous,
-					fresh,
-					points: points[kept_from.0..scanned].to_vec(),
-					pending,
-					dropped: kept_from.1,
-					cut_for,
-				},
-			);
-			if drop_count > 0 {
-				points.drain(..drop_count);
-				points[0].starts_strip = true;
-			}
-			if points.len() == 1 && time - points[0].time > lifetime {
-				points.clear();
-			}
-			// MaxLength keeps the newest points within that many studs of the head, whole points
-			// (trail-shape maxlength: 3 studs of 0.267-stud steps leave 11 of them, 2.935 studs)
-			if trail.max_length > 0.0 {
-				let mut length = 0.0;
-				for index in (1..points.len()).rev() {
-					if points[index].starts_strip {
-						continue;
-					}
-					let step = middle(&points[index]).distance(middle(&points[index - 1]));
-					if length + step > trail.max_length + 1e-4 {
-						dropped += points[..index].windows(2).filter(|pair| !pair[1].starts_strip).map(|pair| middle(&pair[0]).distance(middle(&pair[1]))).sum::<f32>() + step;
-						points.drain(..index);
-						points[0].starts_strip = true;
-						break;
-					}
-					length += step;
-				}
-			}
-			trail.points = points;
-			trail.time = time;
-			trail.dropped_length = dropped;
 		}
 		// each emitter's particles on every core: what one emits depends on no other
 		let particle_start = std::time::Instant::now();
 		let before_ms = (particle_start - history_start).as_secs_f64() * 1000.0;
 		let particle_substeps = std::sync::atomic::AtomicU64::new(0);
 		let play = |emitter: &mut super::particles::ParticleEmitter| {
-			let Some(referent) = emitter.referent else {
-				return;
-			};
-			// (only legacy effects' systems have a mount)
-			if emitter.mount.is_some()
-				&& let Some(shown) = self.forcefield_onset(document, referent, time)
-			{
-				for key in &mut emitter.transparency {
-					key.1 = 1.0 - shown * (1.0 - key.1);
-					key.2 *= shown;
-				}
+			let substeps = self.emitter_history(document, emitter, None);
+			if substeps > 0 {
+				particle_substeps.fetch_add(substeps, std::sync::atomic::Ordering::Relaxed);
 			}
-			let base_timeline = self.timelines.get(&referent).unwrap_or(&empty_timeline);
-			// a legacy effect's system follows its mount (an Explosion's stays where it went off)
-			let parent = emitter.mount.unwrap_or_else(|| document.dom.get_by_ref(referent).map(|instance| instance.parent()).unwrap_or_else(Ref::none));
-			// an emitter outside a part or an attachment stays at the world's origin whatever moves
-			// (vfx-model-emitter)
-			let orphan = emitter.mount.is_none() && document.dom.get_by_ref(parent).is_none_or(|instance| !props::is_a(instance, "BasePart") && !props::is_a(instance, "Attachment"));
-			let fixed = emitter.mount.is_some_and(|mount| mount.is_none()) || orphan;
-			let parent_now = if fixed {
-				emitter.cframe
-			} else {
-				let Some(frame) = rest_cframe(document, parent) else {
-					return;
-				};
-				// a legacy effect's system keeps its own frame on the mount (its offset along the effect's up
-				// axis, the turn a system emitting outwards takes): scene::legacy made it from the same rest
-				if emitter.mount.is_some() { emitter.cframe } else { frame }
-			};
-			let track = if fixed { None } else { self.track_of(document, parent) };
-			let inv = track.map(|index| self.tracks[index].pose(time).inverse());
-			let frame_at = |t: f32| match (track, inv) {
-				(Some(index), Some(inv)) => (self.tracks[index].pose(t) * inv) * parent_now,
-				_ => parent_now,
-			};
-			// LockedToPart particles stay behind once physics moves the part (Motion::physics_from)
-			let physics = track.and_then(|index| self.tracks[index].physics_from).filter(|&from| emitter.locked_to_part && time > from);
-			let follow_of = |born: f32| physics.map(|from| frame_at(born.max(from)));
-			// a part emitter spawns over the part's size at the time (an attack run: a burst at 0 from
-			// parts tweened from 0.001 to 20 studs leaves from their centre); a legacy effect's own size
-			let size_channel = if emitter.mount.is_none() { self.channel(parent, "Size") } else { None };
-			let size_at = |t: f32| -> Vec3 { size_channel.and_then(|channel| channel.at_vec3(t)).unwrap_or(emitter.size) };
-			let velocity_at = |t: f32| (Vec3::from(frame_at(t + 1.0 / 120.0).translation) - Vec3::from(frame_at(t - 1.0 / 120.0).translation)) * 60.0;
-			// out of the viewer's view the emitter's clock stands still: it neither emits nor ages
-			let watched_tl = self.watched_timeline(referent, base_timeline, emitter, track.zip(inv), parent_now, size_channel);
-			let timeline = watched_tl.as_deref().unwrap_or(base_timeline);
-			let start = -self.playback.prewarm;
-			let now = timeline.particle_time(start, time);
-			let spawn_now = timeline.spawn_time(start, time);
-			let cleared = timeline.last_clear(time).unwrap_or(f32::NEG_INFINITY);
-			let mut births = Vec::new();
-			// each particle's place among the emitter's spawns: the burst particles before a burst, and (once
-			// Rate's scan has passed it) the Rate spawns before it
-			let per_burst = emitter.emit_count.unwrap_or(1) as u64;
-			let mut bursts_before = Vec::with_capacity(timeline.emits.len() + 1);
-			bursts_before.push(0u64);
-			for emitted in &timeline.emits {
-				bursts_before.push(bursts_before[bursts_before.len() - 1] + emitted.count as u64 * per_burst);
-			}
-			let mut burst_births: Vec<(usize, usize)> = Vec::new();
-			for (burst, emitted) in timeline.emits.iter().enumerate() {
-				let (at, count) = (emitted.at, emitted.count);
-				if at > time + 1e-6 || at < cleared {
-					continue;
-				}
-				let age = (now - timeline.particle_time(start, at)).max(0.0);
-				let lived = (spawn_now - timeline.spawn_time(start, at)).max(0.0);
-				// where its part or attachment is at the burst's frame, whatever moved it between Emit calls
-				// in that frame: a Roblox client spawns an Emit's particles at its next particle step
-				// ([`Action::cframe`])
-				let cframe = frame_at(at);
-				let (velocity, size) = (velocity_at(at), size_at(at));
-				for index in 0..count * emitter.emit_count.unwrap_or(1) {
-					burst_births.push((births.len(), burst));
-					births.push(Birth { age, lived, cframe, velocity, stream: (1 << 40) + ((burst as u64) << 20) + index as u64, index: bursts_before[burst] + index as u64, size, follow: follow_of(at) });
-				}
-			}
-			// Rate: Studio's per-frame accumulator, in step across emitters (particle-emission rate,
-			// particle-moving stream: the particles sit where the emitter was at frames). Each frame's
-			// step spawns with the state of the frame before: an emitter enabled in a frame adds Rate times
-			// each later step's particle time and emits a particle at that frame for every whole one, the
-			// frame it is disabled in still counts, and a TimeScale set in a frame spawns at the old one
-			// for that step (particle-rate-edges: Rate 4 enabled at 0.37 s emits in the frame of its
-			// disabling at 1.62 s; frozen emitters still spawn in the freezing frame). A step counts up to
-			// 1/60 s in its own frame and the rest with the next frame (particle-rate-start: Rates 2-18
-			// from the first frame and from 0.3 s, 22 ms frames: Studio's particles a frame younger where a
-			// long frame crossed a whole one by less than its excess over 1/60 s; 155 of 166 ages, 109
-			// before). That rest is the frame's, not the emitter's: an emitter enabled in a long frame
-			// counts the frame's excess with the next one too (particle-rate-fast: Rates 4-65 enabled at 0.2
-			// s in three captures; their particles' ages fit a head start of the enabling frame's excess
-			// over 1/60 s, 0 / 5.1 / 7.0 ms there, 102 of 112 against 90 without it). The first frame's
-			// own step is not recorded, so emitters enabled in it (from the file, or by an action at 0)
-			// start without one: Studio's there fit head starts of 8, 0 and 21 ms in the three captures
-			if emitter.rate > 0.0 {
-				// births already dead at the moment drawn take no room under the cap: counted from 0, Rate
-				// 400 filled it with particles long gone by 10.2 s and the emitter stopped (map
-				// clips from 10 s: a map's Specks thinned to none, 4,718 particles to 1,464)
-				let longest = emitter.lifetime.0.max(emitter.lifetime.1);
-				let monotonic = timeline.time_curve.valid_for(start) && timeline.time_curve.monotonic;
-				let scan_key = (referent, emitter.seed, path_key(&emitter.path));
-				// Advance strictly forward from the previous moment's live-birth ring when valid,
-				// so already-scanned grid frames are never replayed.
-				let resume = if monotonic {
-					self.scans.lock().remove(&scan_key).filter(|scan| {
-						!scan.capped
-							&& scan.time <= time
-							&& scan.rate.to_bits() == emitter.rate.to_bits()
-							&& scan.longest.to_bits() == longest.to_bits()
-							&& scan.index <= self.frames.len()
-					})
-				} else {
-					None
-				};
-				let (mut accumulated, mut deferred, mut on, mut previous, mut stream, mut live, mut index, mut burst_rates) = match resume {
-					Some(scan) => (scan.accumulated, scan.deferred, scan.on, scan.previous, scan.stream, scan.live, scan.index, scan.burst_rates),
-					None => (0.0f64, 0.0f64, false, None, 0u64, std::collections::VecDeque::new(), 0usize, Vec::new()),
-				};
-				// the bursts at or before a frame come before its Rate spawns
-				let through = |frame: f32| bursts_before[timeline.emits.partition_point(|emitted| emitted.at <= frame + 1e-6)];
-				let rate = f64::from(emitter.rate);
-				while live.front().is_some_and(|birth| birth.frame < cleared || (now - birth.pt).max(0.0) > longest) {
-					live.pop_front();
-				}
-				let mut capped = false;
-				let mut previous_spawn = previous.map(|prev| timeline.spawn_time(start, prev));
-				let mut substeps = 0u64;
-				let frame_count = self.frames.len();
-				while index < frame_count {
-					let frame = self.frames[index];
-					while burst_rates.len() < timeline.emits.len() && timeline.emits[burst_rates.len()].at <= frame + 1e-6 {
-						burst_rates.push(stream);
-					}
-					let enabled = timeline.enabled_at(frame);
-					// Contiguous disabled span: neither `on` nor `enabled` produces births or mutates
-					// accumulator state; jump straight to the next enable event while keeping the exact
-					// `previous` frame needed for its `deferred` head start.
-					if !on && !enabled {
-						match timeline.next_enabled_after(frame) {
-							Some(next_on) => {
-								let next_idx = self.frames.partition_point(|&f| f < next_on - 1e-6).max(index + 1);
-								if next_idx >= frame_count {
-									previous = Some(self.frames[frame_count - 1]);
-									break;
-								}
-								previous = Some(self.frames[next_idx - 1]);
-								previous_spawn = None;
-								index = next_idx;
-								continue;
-							}
-							None => {
-								previous = Some(self.frames[frame_count - 1]);
-								break;
-							}
-						}
-					}
-					substeps += 1;
-					let mut frame_spawn = None;
-					if on && let Some(prev) = previous {
-						let prev_s = previous_spawn.unwrap_or_else(|| timeline.spawn_time(start, prev));
-						let cur_s = timeline.spawn_time(start, frame);
-						frame_spawn = Some(cur_s);
-						let (counted, rest) = emission_step(cur_s - prev_s, frame - prev);
-						accumulated += rate * (deferred + counted);
-						deferred = rest;
-						if accumulated > 1.0 + RATE_WHOLE {
-							let pt = timeline.particle_time(start, frame);
-							let age = (now - pt).max(0.0);
-							while accumulated > 1.0 + RATE_WHOLE {
-								accumulated -= 1.0;
-								stream += 1;
-								if frame >= cleared && age <= longest {
-									if monotonic && !capped {
-										if live.len() < 8192 {
-											live.push_back(RateBirth { frame, pt, cur_s, stream });
-										} else {
-											capped = true;
-										}
-									} else if !monotonic && births.len() < 4096 {
-										births.push(Birth {
-											age,
-											lived: (spawn_now - cur_s).max(0.0),
-											cframe: frame_at(frame),
-											velocity: velocity_at(frame),
-											stream,
-											index: stream - 1 + through(frame),
-											size: size_at(frame),
-											follow: follow_of(frame),
-										});
-									}
-								}
-							}
-						}
-					}
-					if enabled && !on {
-						accumulated = 0.0;
-						// the enabling frame's own excess over 1/60 s, counted with the next frame
-						deferred = match previous {
-							Some(prev) => {
-								let prev_s = previous_spawn.unwrap_or_else(|| timeline.spawn_time(start, prev));
-								let cur_s = frame_spawn.unwrap_or_else(|| timeline.spawn_time(start, frame));
-								frame_spawn = Some(cur_s);
-								emission_step(cur_s - prev_s, frame - prev).1
-							}
-							None => 0.0,
-						};
-					}
-					on = enabled;
-					previous = Some(frame);
-					previous_spawn = frame_spawn;
-					index += 1;
-				}
-				if monotonic {
-					for birth in &live {
-						if births.len() >= 4096 {
-							break;
-						}
-						let age = (now - birth.pt).max(0.0);
-						births.push(Birth {
-							age,
-							lived: (spawn_now - birth.cur_s).max(0.0),
-							cframe: frame_at(birth.frame),
-							velocity: velocity_at(birth.frame),
-							stream: birth.stream,
-							index: birth.stream - 1 + through(birth.frame),
-							size: size_at(birth.frame),
-							follow: follow_of(birth.frame),
-						});
-					}
-					self.scans.lock().insert(scan_key, RateScan { burst_rates: burst_rates.clone(), time, rate: emitter.rate, longest, index: frame_count, accumulated, deferred, on, previous, stream, live, capped });
-				}
-				// a burst the scan has not reached comes after every Rate spawn so far
-				for (at_birth, burst) in burst_births.drain(..) {
-					births[at_birth].index += burst_rates.get(burst).copied().unwrap_or(stream);
-				}
-				if substeps > 0 {
-					particle_substeps.fetch_add(substeps, std::sync::atomic::Ordering::Relaxed);
-				}
-			}
-			births.retain(|birth| birth.age >= 0.0);
-			emitter.cframe = parent_now;
-			emitter.births = Some(births);
 		};
-		if crate::par::spread(scene.particles.len(), crate::par::CLIP_EMITTERS) {
-			scene.particles.par_iter_mut().for_each(play);
-		} else {
-			scene.particles.iter_mut().for_each(play);
+		let mut emitters_kept = 0;
+		match self.live.as_deref() {
+			// a live scene's emitters go on from the frame before ([`live_emitters`])
+			Some(live) if self.fast => {
+				let (substeps, kept) = self.live_particles(live, document, &mut scene.particles);
+				particle_substeps.fetch_add(substeps, std::sync::atomic::Ordering::Relaxed);
+				emitters_kept = kept;
+			}
+			_ => {
+				if crate::par::spread(scene.particles.len(), crate::par::CLIP_EMITTERS) {
+					scene.particles.par_iter_mut().for_each(play);
+				} else {
+					scene.particles.iter_mut().for_each(play);
+				}
+			}
 		}
 		if self.playback.texture_streaming > 0.0 {
 			let firsts: Vec<Option<f32>> = scene
@@ -4189,42 +4474,17 @@ impl Resolved<'_> {
 		// beams: TextureSpeed scrolls the texture frame by frame, each frame by its step times the speed
 		// set in that frame, from the frame the beam is enabled in; a disabled beam starts again at 0
 		// (beam-scroll: within 0.003 of a repeat in every mode, late, toggle and tween)
-		for beam in &mut scene.beams {
-			let timeline = self.timelines.get(&beam.referent).unwrap_or(&empty_timeline);
-			let speed_channel = self.channel(beam.referent, "TextureSpeed");
-			let speed = beam.texture_speed;
-			let speed_at = |t: f32| -> f32 { speed_channel.and_then(|channel| channel.at_f32(t)).unwrap_or(speed) };
-			let (mut offset, mut previous, first) = {
-				let scans = self.beams.lock();
-				match scans.get(&beam.referent).copied() {
-					Some(scan) if scan.time <= time && scan.index <= self.frames.len() && scan.speed.to_bits() == speed.to_bits() => (scan.offset, scan.previous, scan.index),
-					_ => (0.0f64, None, 0usize),
+		match self.live.as_deref() {
+			// a live scene's beams go on from the frame before ([`live_emitters`])
+			Some(live) if self.fast => self.live_beams(live, &mut scene.beams),
+			_ => {
+				for beam in &mut scene.beams {
+					let kept = self.beams.lock().get(&beam.referent).copied();
+					let (scan, offset) = self.beam_scroll(beam, kept);
+					self.beams.lock().insert(beam.referent, scan);
+					beam.texture_offset = offset;
 				}
-			};
-			for &frame in &self.frames[first..] {
-				if !timeline.enabled_at(frame) {
-					offset = 0.0;
-					previous = None;
-					continue;
-				}
-				if let Some(prev) = previous
-					&& frame > prev
-				{
-					offset += (speed_at(frame) * (frame - prev)) as f64;
-				}
-				previous = Some(frame);
 			}
-			self.beams.lock().insert(beam.referent, BeamScan { time, index: self.frames.len(), speed, offset, previous });
-			// Fractional trailing step from the last grid frame to `time` (not cached in BeamScan).
-			let mut final_offset = offset;
-			if !timeline.enabled_at(time) {
-				final_offset = 0.0;
-			} else if let Some(prev) = previous
-				&& time > prev
-			{
-				final_offset += (speed_at(time) * (time - prev)) as f64;
-			}
-			beam.texture_offset = final_offset.rem_euclid(1.0) as f32;
 		}
 		// a client's own GUI over the game's, last of the GUIs (a recording of play: a client's view)
 		if !self.live.as_ref().is_some_and(|live| live.no_chrome)
@@ -4232,7 +4492,7 @@ impl Resolved<'_> {
 		{
 			scene.guis.push(super::guis::chrome(chrome));
 		}
-		HistoryStats { particle_ms, particle_substeps: particle_substeps.load(std::sync::atomic::Ordering::Relaxed), before_ms, after_ms: after_start.elapsed().as_secs_f64() * 1000.0 }
+		HistoryStats { particle_ms, particle_substeps: particle_substeps.load(std::sync::atomic::Ordering::Relaxed), before_ms, after_ms: after_start.elapsed().as_secs_f64() * 1000.0, emitters_kept }
 	}
 }
 
@@ -5382,7 +5642,7 @@ mod tests {
 			let mut scene = crate::scene::extract::extract(document);
 			resolved.apply_history(document, &mut scene);
 			undo.restore(document);
-			scene.particles.iter().map(|emitter| (emitter.path.rsplit('.').next().unwrap().to_string(), emitter.births.as_ref().map_or(0, Vec::len))).collect()
+			scene.particles.iter().map(|emitter| (emitter.path.rsplit('.').next().unwrap().to_string(), emitter.births.as_ref().map_or(0, |births| births.len()))).collect()
 		};
 		let effect_utils = births(&mut document, "attributes");
 		// Both: 0.3 s of Rate 30 from the call (9, a frame either way) and its burst of 3; Held 0.4 s
@@ -5416,8 +5676,9 @@ mod tests {
 			let resolved = playback.resolve(&document).unwrap();
 			let mut scene = crate::scene::extract::extract(&document);
 			resolved.apply_history(&document, &mut scene);
-			let births = |name: &str| scene.particles.iter().find(|emitter| emitter.path.ends_with(name)).and_then(|emitter| emitter.births.clone()).unwrap_or_default();
-			(births("Stream").len(), births("Burst").first().map_or(-1.0, |birth| birth.age))
+			let emitter = |name: &str| scene.particles.iter().find(|emitter| emitter.path.ends_with(name)).unwrap();
+			let births = |name: &str| emitter(name).births.clone().unwrap_or_default();
+			(births("Stream").len(), births("Burst").front().map_or(-1.0, |birth| emitter("Burst").age(birth)))
 		};
 		let (stream, burst) = drawn(Vec::new());
 		assert!((14..=16).contains(&stream) && (burst - 1.3).abs() < 0.02, "unwatched: {stream} particles, the burst {burst} s old");
@@ -5733,7 +5994,7 @@ mod tests {
 		undo.restore(&mut document);
 		let stream = scene.particles.iter().find(|emitter| emitter.path.ends_with(".Stream")).unwrap();
 		let stream_births = stream.births.as_ref().unwrap();
-		assert!(stream_births.iter().any(|birth| birth.age == 0.0), "Rate birth on admitted frame was dropped: {stream_births:?}");
+		assert!(stream_births.iter().any(|birth| stream.age(birth) == 0.0), "Rate birth on admitted frame was dropped: {stream_births:?}");
 
 		let burst_playback = Playback {
 			time: 0.5 - 5e-7,
@@ -5748,7 +6009,7 @@ mod tests {
 		let burst = scene.particles.iter().find(|emitter| emitter.path.ends_with(".Burst")).unwrap();
 		let burst_births = burst.births.as_ref().unwrap();
 		assert_eq!(burst_births.len(), 3, "Burst within 1e-6 tolerance was dropped: {burst_births:?}");
-		assert!(burst_births.iter().all(|birth| birth.age == 0.0));
+		assert!(burst_births.iter().all(|birth| burst.age(birth) == 0.0));
 	}
 
 	/// Rate emitters switched on in a frame of a 60-frames-a-second grid and frozen (TimeScale 0) 24
@@ -5804,7 +6065,7 @@ mod tests {
 			undo.restore(&mut document);
 			for (rate, ages) in &client {
 				let emitter = scene.particles.iter().find(|emitter| emitter.path.ends_with(&format!(".R{rate}"))).unwrap();
-				let mut drawn: Vec<u32> = emitter.births.as_ref().unwrap().iter().map(|birth| (birth.age * 60.0).round() as u32).collect();
+				let mut drawn: Vec<u32> = emitter.births.as_ref().unwrap().iter().map(|birth| (emitter.age(birth) * 60.0).round() as u32).collect();
 				drawn.sort_unstable();
 				drawn.dedup();
 				assert_eq!(&drawn, ages, "Rate {rate} switched on at frame {on}");
@@ -5858,7 +6119,7 @@ mod tests {
 		undo.restore(&mut document);
 		for (name, ages) in [("Ref", vec![1u32, 7, 13, 19, 25]), ("Back", vec![4]), ("Held", vec![4]), ("Out", vec![26, 26, 26])] {
 			let emitter = scene.particles.iter().find(|emitter| emitter.path.ends_with(&format!(".{name}"))).unwrap();
-			let mut drawn: Vec<u32> = emitter.births.as_ref().unwrap().iter().map(|birth| (birth.age * 60.0).round() as u32).collect();
+			let mut drawn: Vec<u32> = emitter.births.as_ref().unwrap().iter().map(|birth| (emitter.age(birth) * 60.0).round() as u32).collect();
 			drawn.sort_unstable();
 			assert_eq!(drawn, ages, "{name}");
 		}
@@ -5918,7 +6179,7 @@ mod tests {
 		let offset = |name: &str| scene.beams.iter().find(|beam| beam.path.ends_with(name)).unwrap().texture_offset;
 		assert!((offset("RefBeam") - 0.4167).abs() < 0.01 && (offset("OutBeam") - 0.1667).abs() < 0.01, "{} {}", offset("RefBeam"), offset("OutBeam"));
 		// the Fire's oldest particle: its twin's from frame 0, the one taken out's from 50
-		let oldest = |name: &str| scene.particles.iter().filter(|emitter| emitter.path.contains(name)).flat_map(|emitter| emitter.births.iter().flatten()).map(|birth| birth.age).fold(0.0f32, f32::max);
+		let oldest = |name: &str| scene.particles.iter().filter(|emitter| emitter.path.contains(name)).flat_map(|emitter| emitter.births.iter().flat_map(|births| births.iter()).map(move |birth| emitter.age(birth))).fold(0.0f32, f32::max);
 		assert!(oldest("RefFire") > frame(60), "twin: {}", oldest("RefFire"));
 		assert!(oldest("OutFire") <= frame(50) + 1e-3 && oldest("OutFire") > 0.0, "taken out: {}", oldest("OutFire"));
 	}
@@ -6022,7 +6283,7 @@ mod tests {
 			}
 		}
 		// the explosions' particles' ages: Once from frame 120, Again from 140 (gone at 130, out)
-		let ages = |scene: &Scene, name: &str| -> Vec<f32> { scene.particles.iter().filter(|emitter| emitter.path.contains(&format!("{name}#"))).flat_map(|emitter| emitter.births.iter().flatten()).map(|birth| birth.age).collect() };
+		let ages = |scene: &Scene, name: &str| -> Vec<f32> { scene.particles.iter().filter(|emitter| emitter.path.contains(&format!("{name}#"))).flat_map(|emitter| emitter.births.iter().flat_map(|births| births.iter()).map(move |birth| emitter.age(birth))).collect() };
 		let scene = scene_at(&mut document, 130);
 		assert!(ages(&scene, "Once").iter().any(|age| (age - frame(10)).abs() < 1e-3), "{:?}", ages(&scene, "Once"));
 		assert!(ages(&scene, "Again").is_empty(), "{:?}", ages(&scene, "Again"));
@@ -6092,6 +6353,46 @@ mod tests {
 	}
 
 	#[test]
+	fn a_live_view_mask_taken_on_through_new_turns_is_the_mask_made_anew() {
+		let base = Timeline {
+			time_scale: vec![(-0.1, 0.5), (0.3, 1.0), (1.2, 0.25), (2.5, 2.0)],
+			spawn_scale: vec![(0.35, 0.75), (2.0, 1.5)],
+			..Timeline::default()
+		};
+		let bare = Timeline::default();
+		// a view's turns as a live scene scans them: the first from the start of time, then where it changed
+		let view: Vec<(f32, f32)> = std::iter::once((f32::NEG_INFINITY, 1.0)).chain((1..40).map(|turn| (2.6 + turn as f32 * 0.137, (turn % 2) as f32))).collect();
+		let masked_by = |base: &Timeline, view: &[(f32, f32)], start: f32| {
+			Timeline { time_scale: masked(&base.time_scale, view), spawn_scale: masked(&base.spawn_scale, view), ..base.clone() }.with_curves(start)
+		};
+		for base in [&base, &bare] {
+			for start in [0.0f32, -0.05, -1.5] {
+				for split in [1, 2, 7, 39] {
+					let mut timeline = masked_by(base, &view[..split], start);
+					let mut at = split;
+					// taken on a few turns at a time, as frames come
+					for step in [1, 3, 5, 40] {
+						let to = (at + step).min(view.len());
+						if at == to {
+							break;
+						}
+						assert!(timeline.masked_extends(base, &view[at..to], start));
+						timeline.extend_masked(base, &view[at..to]);
+						at = to;
+						assert_eq!(format!("{timeline:?}"), format!("{:?}", masked_by(base, &view[..at], start)), "start {start}, split {split}, at {at}");
+					}
+				}
+			}
+		}
+		// turns not after every time it holds are masked anew
+		let timeline = masked_by(&base, &view[..1], 0.0);
+		assert!(!timeline.masked_extends(&base, &[(2.0, 0.0)], 0.0));
+		assert!(!timeline.masked_extends(&base, &[(3.0, 0.0), (3.0, 1.0)], 0.0));
+		assert!(!timeline.masked_extends(&base, &[(3.0, 0.0)], -0.05));
+		assert!(!timeline.masked_extends(&base, &[], 0.0));
+	}
+
+	#[test]
 	fn fast_curve_channel_and_incremental_scans_match_fresh_resolution() {
 		use crate::scene::build::{ModelBuilder, PartSpec};
 		use rbx_dom_weak::InstanceBuilder;
@@ -6118,7 +6419,7 @@ mod tests {
 			],
 			..Default::default()
 		};
-		let mut key_channel = Channel { referent: Ref::none(), property: "Transparency", alias: None, initial: Some(serde_json::json!(0.0)), events: Vec::new(), keyframes: Some(std::sync::Arc::new(tween.clone())), sorted_keyframes: Vec::new(), states: Vec::new(), done: 0 };
+		let mut key_channel = Channel { referent: Ref::none(), property: "Transparency", alias: None, initial: Some(serde_json::json!(0.0)), events: Vec::new(), keyframes: Some(std::sync::Arc::new(tween.clone())), sorted_keyframes: Vec::new(), states: Vec::new(), done: 0, tweens: false };
 		key_channel.finalize(&[]);
 		for step in -2..=24 {
 			let t = step as f32 * 0.05;
@@ -6671,26 +6972,26 @@ mod tests {
 		// Forward order vs reversed emitter order on separate fresh resolutions must yield the
 		// exact same births per emitter seed, AND the two systems' masks must actually differ
 		// (the smaller-reach system is culled to 0 births while the larger-reach system emits).
-		let eval = |reverse: bool| -> Vec<(u64, Option<Vec<super::Birth>>)> {
+		let eval = |reverse: bool| -> Vec<(u64, Option<super::Births>)> {
 			let resolved = playback.resolve(&doc).unwrap();
 			let mut scene = crate::scene::extract::extract(&doc);
 			if reverse {
 				scene.particles.reverse();
 			}
 			resolved.apply_history(&doc, &mut scene);
-			let mut out: Vec<(u64, Option<Vec<super::Birth>>)> = scene.particles.into_iter().map(|e| (e.seed, e.births)).collect();
+			let mut out: Vec<(u64, Option<super::Births>)> = scene.particles.into_iter().map(|e| (e.seed, e.births)).collect();
 			out.sort_by_key(|(seed, _)| *seed);
 			out
 		};
 		let forward = eval(false);
 		let reversed = eval(true);
 		assert_eq!(forward, reversed, "legacy Fire viewer mask must not depend on which sub-system evaluates first");
-		let counts: Vec<usize> = forward.iter().map(|(_, b)| b.as_ref().map_or(0, Vec::len)).collect();
+		let counts: Vec<usize> = forward.iter().map(|(_, b)| b.as_ref().map_or(0, |births| births.len())).collect();
 		assert!(counts.contains(&0) && counts.iter().any(|&n| n > 0), "Fire sub-systems must have different frustum masks (one culled, one emitting), got birth counts {counts:?}");
 
 		// Parallel evaluation on a shared Resolved across many runs must also match bit-for-bit.
 		let resolved = playback.resolve(&doc).unwrap();
-		let parallel: Vec<Vec<(u64, Option<Vec<super::Birth>>)>> = (0..16)
+		let parallel: Vec<Vec<(u64, Option<super::Births>)>> = (0..16)
 			.into_par_iter()
 			.map(|i| {
 				let mut scene = base_scene.clone();
@@ -6698,7 +6999,7 @@ mod tests {
 					scene.particles.reverse();
 				}
 				resolved.apply_history(&doc, &mut scene);
-				let mut out: Vec<(u64, Option<Vec<super::Birth>>)> = scene.particles.into_iter().map(|e| (e.seed, e.births)).collect();
+				let mut out: Vec<(u64, Option<super::Births>)> = scene.particles.into_iter().map(|e| (e.seed, e.births)).collect();
 				out.sort_by_key(|(seed, _)| *seed);
 				out
 			})

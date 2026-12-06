@@ -1,0 +1,581 @@
+//! A live scene's emitters, beams and trails from frame to frame ([`Resolved::live_particles`], [`Resolved::live_beams`],
+//! [`Resolved::live_trails`]). A beam's scroll goes on through the new frames where its switches and TextureSpeed stand
+//! still from before them on ([`BeamSlot`]); a trail's scan goes on from its slot, its attachments' anchors kept while
+//! nothing they are worked out from changed ([`TrailSlot`]).
+//!
+//! An emitter: Each keeps the births it drew and what
+//! its history was worked out from ([`Worked`]); where nothing of that changed but the frames, it goes on from there:
+//! the births that died leave, the new frames' births come, the ages move on. Anything else (its timeline, its place,
+//! its properties, a Clear, a scan that filled) works its history out again ([`Resolved::emitter_history`]). Either way
+//! what it draws is what working its history out at the moment gives, bit for bit (`ROR_LIVE_CHECK`;
+//! `live_history_matches_anew_across_moving_emitters_bursts_and_long_sessions`).
+//!
+//! It goes on only where its history is worked out the same way each frame: a part's place on its track or a frame
+//! that stands still ([`TrailAnchor::Tracked`], [`TrailAnchor::Static`]), a clock that never runs back, Rate's scan
+//! going on with room in its ring, no mount and no physics holding its particles back.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use glam::Vec3;
+use rbx_dom_weak::types::Ref;
+
+use super::{BeamScan, TrailScan, Birth, Births, ChannelState, Document, EmitterPlace, RateScan, Resolved, Timeline, TrailAnchor, affine_bits_eq, live, path_key, reach_terms};
+use crate::scene::beams::Beam;
+use crate::scene::trails::Trail;
+use crate::scene::particles::ParticleEmitter;
+
+/// A live scene's emitters, in the drawn scene's order ([`Resolved::live_particles`]).
+#[derive(Default)]
+pub(super) struct LiveEmitters {
+	slots: Vec<Slot>,
+	beams: Vec<BeamSlot>,
+	trails: Vec<TrailSlot>,
+}
+
+/// One trail's: its scan through the frames so far, and its attachments' anchors.
+struct TrailSlot {
+	referent: Ref,
+	scan: Option<TrailScan>,
+	anchors: Option<(TrailAnchor, TrailAnchor)>,
+}
+
+/// An anchor kept from the frame before for an attachment now at `cframe`: one on a track while nothing its place on the
+/// track is worked out from changed ([`live::Extra::places`]), a still one while it stands where it stood.
+fn anchor_holds(anchor: &TrailAnchor, cframe: &glam::Affine3A) -> bool {
+	match anchor {
+		TrailAnchor::Tracked { .. } => true,
+		TrailAnchor::Static { cframe: was } => affine_bits_eq(was, cframe),
+		TrailAnchor::Dynamic { .. } => false,
+	}
+}
+
+/// One beam's: its scan through the frames so far, and what its scroll stands on from some moment on ([`Steady`]).
+struct BeamSlot {
+	referent: Ref,
+	scan: Option<BeamScan>,
+	steady: Option<Steady>,
+}
+
+/// A beam's switch and TextureSpeed from some moment on (each from its last change, `enabled_from` and `speed_from`, as
+/// [`Timeline::enabled_at`] and [`super::Channel::at_f32`] read them there), for its TextureSpeed property and its speed
+/// channel then.
+#[derive(Clone, Copy)]
+struct Steady {
+	enabled_from: f32,
+	enabled: bool,
+	speed_from: f32,
+	speed: f32,
+	texture_speed: f32,
+	speed_index: Option<usize>,
+}
+
+/// One emitter's: what tells it apart from the others, the births it drew last and what they were worked out from.
+struct Slot {
+	referent: Option<Ref>,
+	seed: u64,
+	path: String,
+	births: Births,
+	kept: Kept,
+}
+
+/// What a kept emitter's history goes on from: its Rate's scan, its view and what it worked out last.
+#[derive(Default)]
+pub(super) struct Kept {
+	pub(super) rate: Option<RateScan>,
+	pub(super) view: Option<live::ViewScan>,
+	pub(super) worked: Option<Worked>,
+}
+
+/// What an emitter's history was worked out from, and how its births stand.
+pub(super) struct Worked {
+	/// The emitter's properties the history reads ([`signature`])
+	pub(super) props: Signature,
+	pub(super) parent: Ref,
+	/// Its place is its own frame, not its parent's ([`EmitterPlace::fixed`])
+	pub(super) fixed: bool,
+	pub(super) track: Option<usize>,
+	pub(super) anchor: TrailAnchor,
+	/// The instances its place is worked out from: its parent and those up to its moving target ([`place_chain`])
+	pub(super) chain: Vec<Ref>,
+	pub(super) size_index: Option<usize>,
+	/// The version of its timeline ([`live::Extra::version`])
+	pub(super) version: u64,
+	/// Its last Clear
+	pub(super) cleared: f32,
+	pub(super) longest: f32,
+	/// It can go on from here (module docs)
+	pub(super) incremental: bool,
+	/// How many of its births are bursts' (in front of Rate's)
+	pub(super) bursts: usize,
+	/// The first of its timeline's emits not drawn yet
+	pub(super) burst_next: usize,
+	/// Each birth's frame
+	pub(super) frames: VecDeque<f32>,
+	/// The burst particles before each burst
+	pub(super) bursts_before: Vec<u64>,
+	/// The Rate spawns so far
+	pub(super) stream: u64,
+}
+
+/// What an emitter's history reads of its properties, bit for bit ([`signature`]).
+pub(super) type Signature = [u32; 18];
+
+/// An emitter's properties its history reads: its particles' reach, its size and shape (its view), its lifetimes, Rate,
+/// a legacy system's emit count, whether its particles are locked to its part and whether it has a mount.
+pub(super) fn signature(emitter: &ParticleEmitter) -> Signature {
+	let (reach_a, reach_b, reach_c) = reach_terms(emitter);
+	[
+		reach_a.to_bits(),
+		reach_b.to_bits(),
+		reach_c.to_bits(),
+		emitter.size.x.to_bits(),
+		emitter.size.y.to_bits(),
+		emitter.size.z.to_bits(),
+		emitter.shape_partial.to_bits(),
+		emitter.lifetime.0.to_bits(),
+		emitter.lifetime.1.to_bits(),
+		emitter.rate.to_bits(),
+		u32::from(emitter.attachment),
+		emitter.shape,
+		emitter.emission_direction,
+		emitter.shape_style,
+		u32::from(emitter.locked_to_part),
+		emitter.emit_count.unwrap_or(u32::MAX),
+		u32::from(emitter.emit_count.is_some()),
+		u32::from(emitter.mount.is_some()),
+	]
+}
+
+/// The instances an emitter's place is worked out from ([`Worked::chain`]): its parent, and on up to its moving target
+/// (the attachments and parts between, whose frames and channels make its place on the track).
+pub(super) fn place_chain(document: &Document, parent: Ref, track: Option<Ref>) -> Vec<Ref> {
+	let mut chain = vec![parent];
+	if let Some(track) = track {
+		let mut at = parent;
+		while at != track && chain.len() < 32 {
+			match document.dom.get_by_ref(at) {
+				Some(instance) if instance.parent().is_some() => {
+					at = instance.parent();
+					chain.push(at);
+				}
+				_ => break,
+			}
+		}
+	}
+	chain
+}
+
+impl Slot {
+	fn new(emitter: &ParticleEmitter) -> Self {
+		Self { referent: emitter.referent, seed: emitter.seed, path: emitter.path.clone(), births: Births::default(), kept: Kept::default() }
+	}
+
+	fn is(&self, emitter: &ParticleEmitter) -> bool {
+		self.referent == emitter.referent && self.seed == emitter.seed && self.path == emitter.path
+	}
+}
+
+impl LiveEmitters {
+	/// Lines its slots up with the drawn scene's emitters: each emitter takes the slot it had, by its referent, seed and
+	/// path (a legacy effect's systems share a referent and a seed), or a new one. One that left the scene (its part
+	/// parented out of the world) leaves its Rate and view scans where a resolution keeps them, to go on from when it
+	/// comes back, as a resolution's emitter does ([`Resolved::emitter_history`]), not from the start.
+	fn align(&mut self, particles: &[ParticleEmitter], r: &Resolved<'_>, live: &live::Extra) {
+		if self.slots.len() == particles.len() && self.slots.iter().zip(particles).all(|(slot, emitter)| slot.is(emitter)) {
+			return;
+		}
+		let mut old: HashMap<(Option<Ref>, u64, String), Slot> = HashMap::with_capacity(self.slots.len());
+		for mut slot in self.slots.drain(..) {
+			let path = std::mem::take(&mut slot.path);
+			old.insert((slot.referent, slot.seed, path), slot);
+		}
+		self.slots = particles
+			.iter()
+			.map(|emitter| match old.remove(&(emitter.referent, emitter.seed, emitter.path.clone())) {
+				Some(mut slot) => {
+					slot.path.clone_from(&emitter.path);
+					slot
+				}
+				None => Slot::new(emitter),
+			})
+			.collect();
+		for ((referent, seed, path), slot) in old {
+			let Some(referent) = referent else { continue };
+			let key = (referent, seed, path_key(&path));
+			if let Some(rate) = slot.kept.rate {
+				r.scans.lock().insert(key, rate);
+			}
+			if let Some(view) = slot.kept.view {
+				live.views.lock().insert(key, view);
+			}
+		}
+	}
+
+	/// Its emitters' Rate scans and its beams' scans, for a resolution made anew ([`super::Scans`]).
+	pub(super) fn into_scans(self, scans: &mut HashMap<(Ref, u64, u64), RateScan>, beams: &mut HashMap<Ref, BeamScan>, trails: &mut HashMap<Ref, TrailScan>) {
+		for slot in self.slots {
+			if let (Some(referent), Some(rate)) = (slot.referent, slot.kept.rate) {
+				scans.insert((referent, slot.seed, path_key(&slot.path)), rate);
+			}
+		}
+		for slot in self.beams {
+			if let Some(scan) = slot.scan {
+				beams.insert(slot.referent, scan);
+			}
+		}
+		for slot in self.trails {
+			if let Some(scan) = slot.scan {
+				trails.insert(slot.referent, scan);
+			}
+		}
+	}
+
+	/// Lines its trails' slots up with the drawn scene's trails, by referent (one that left leaves its scan where a
+	/// resolution keeps it: [`LiveEmitters::align`]).
+	fn align_trails(&mut self, trails: &[Trail], r: &Resolved<'_>) {
+		if self.trails.len() == trails.len() && self.trails.iter().zip(trails).all(|(slot, trail)| slot.referent == trail.referent) {
+			return;
+		}
+		let mut old: HashMap<Ref, TrailSlot> = self.trails.drain(..).map(|slot| (slot.referent, slot)).collect();
+		self.trails = trails.iter().map(|trail| old.remove(&trail.referent).unwrap_or(TrailSlot { referent: trail.referent, scan: None, anchors: None })).collect();
+		for (referent, slot) in old {
+			if let Some(scan) = slot.scan {
+				r.trails.lock().insert(referent, scan);
+			}
+		}
+	}
+
+	/// Lines its beams' slots up with the drawn scene's beams, by referent (one that left leaves its scan where a
+	/// resolution keeps it: [`LiveEmitters::align`]).
+	fn align_beams(&mut self, beams: &[Beam], r: &Resolved<'_>) {
+		if self.beams.len() == beams.len() && self.beams.iter().zip(beams).all(|(slot, beam)| slot.referent == beam.referent) {
+			return;
+		}
+		let mut old: HashMap<Ref, BeamSlot> = self.beams.drain(..).map(|slot| (slot.referent, slot)).collect();
+		self.beams = beams.iter().map(|beam| old.remove(&beam.referent).unwrap_or(BeamSlot { referent: beam.referent, scan: None, steady: None })).collect();
+		for (referent, slot) in old {
+			if let Some(scan) = slot.scan {
+				r.beams.lock().insert(referent, scan);
+			}
+		}
+	}
+}
+
+impl Resolved<'_> {
+	/// [`Resolved::apply_history_timed`]'s emitters for a live scene's resolution: each goes on from the frame before
+	/// where it can (module docs), else its history is worked out again. The Rate substeps taken, and the emitters that
+	/// went on.
+	pub(super) fn live_particles(&self, live: &live::Extra, document: &Document, particles: &mut [ParticleEmitter]) -> (u64, u64) {
+		let mut emitters = live.emitters.lock();
+		emitters.align(particles, self, live);
+		let (mut substeps, mut kept) = (0, 0);
+		for (slot, emitter) in emitters.slots.iter_mut().zip(particles.iter_mut()) {
+			// the emitter drawn last frame has the slot's births; one read anew (something of it changed) has none
+			let read_anew = emitter.births.take().is_none_or(|births| !Arc::ptr_eq(&births, &slot.births));
+			substeps += match self.go_on(live, document, slot, emitter, read_anew) {
+				Some((taken, clocks)) => {
+					emitter.births = Some(slot.births.clone());
+					emitter.clocks = clocks;
+					kept += 1;
+					taken
+				}
+				None => {
+					slot.kept.worked = None;
+					let taken = self.emitter_history(document, emitter, Some(&mut slot.kept));
+					slot.births = emitter.births.clone().unwrap_or_default();
+					taken
+				}
+			};
+		}
+		(substeps, kept)
+	}
+
+	/// [`Resolved::apply_history_timed`]'s trails for a live scene's resolution: each scan goes on from its slot, its
+	/// attachments' anchors kept where they hold ([`anchor_holds`]).
+	pub(super) fn live_trails(&self, live: &live::Extra, document: &Document, trails: &mut [Trail], next_frame: Option<f32>) {
+		let mut emitters = live.emitters.lock();
+		emitters.align_trails(trails, self);
+		for (slot, trail) in emitters.trails.iter_mut().zip(trails.iter_mut()) {
+			let (anchor0, anchor1) = match slot.anchors {
+				Some((anchor0, anchor1)) if !live.places && live.place_refs.is_empty() && anchor_holds(&anchor0, &trail.cframe0) && anchor_holds(&anchor1, &trail.cframe1) => (anchor0, anchor1),
+				_ => {
+					self.trail_anchors(document, trail)
+				}
+			};
+			slot.anchors = Some((anchor0, anchor1));
+			// (or the one a resolution made anew took up: [`Resolved::resume`])
+			let kept = slot.scan.take().or_else(|| self.trails.lock().remove(&trail.referent));
+			slot.scan = Some(self.trail_history(trail, anchor0, anchor1, kept, next_frame));
+		}
+	}
+
+	/// [`Resolved::apply_history_timed`]'s beams for a live scene's resolution: each scroll goes on through the new frames
+	/// where its switches and speed stood still from before them on (module docs), else its scan is taken on as a
+	/// resolution's is ([`Resolved::beam_scroll`]).
+	pub(super) fn live_beams(&self, live: &live::Extra, beams: &mut [Beam]) {
+		let mut emitters = live.emitters.lock();
+		emitters.align_beams(beams, self);
+		let time = self.time;
+		for (slot, beam) in emitters.beams.iter_mut().zip(beams.iter_mut()) {
+			let changed = live.touched.contains(&beam.referent)
+				|| slot.steady.is_none_or(|steady| {
+					steady.texture_speed.to_bits() != beam.texture_speed.to_bits()
+						|| match steady.speed_index {
+							Some(index) => live.channels.contains(&index),
+							None => live.new_channels && self.channel_by_key.contains_key(&(beam.referent, "TextureSpeed")),
+						}
+				});
+			if changed {
+				slot.steady = self.beam_steady(beam);
+			}
+			if let (Some(steady), Some(scan)) = (slot.steady, slot.scan.as_mut())
+				&& scan.time <= time
+				&& scan.index <= self.frames.len()
+				&& scan.speed.to_bits() == beam.texture_speed.to_bits()
+			{
+				let frames = &self.frames[scan.index..];
+				let steady_at = |t: f32| steady.enabled_from <= t + 1e-6 && steady.speed_from <= t + 1e-6;
+				if frames.first().is_none_or(|&first| steady_at(first)) && steady_at(time) {
+					for &frame in frames {
+						if !steady.enabled {
+							scan.offset = 0.0;
+							scan.previous = None;
+							continue;
+						}
+						if let Some(prev) = scan.previous
+							&& frame > prev
+						{
+							scan.offset += (steady.speed * (frame - prev)) as f64;
+						}
+						scan.previous = Some(frame);
+					}
+					(scan.time, scan.index) = (time, self.frames.len());
+					let mut offset = scan.offset;
+					if !steady.enabled {
+						offset = 0.0;
+					} else if let Some(prev) = scan.previous
+						&& time > prev
+					{
+						offset += (steady.speed * (time - prev)) as f64;
+					}
+					beam.texture_offset = offset.rem_euclid(1.0) as f32;
+					continue;
+				}
+			}
+			// (or the one a resolution made anew took up: [`Resolved::resume`])
+			let kept = slot.scan.or_else(|| self.beams.lock().remove(&beam.referent));
+			let (scan, offset) = self.beam_scroll(beam, kept);
+			slot.scan = Some(scan);
+			beam.texture_offset = offset;
+		}
+	}
+
+	/// What a beam's scroll stands on from its switch's and its speed channel's last changes on ([`Steady`]); None
+	/// where its speed is tweened.
+	fn beam_steady(&self, beam: &Beam) -> Option<Steady> {
+		let (enabled_from, enabled) = match self.timelines.get(&beam.referent).and_then(|timeline| timeline.enabled.last()) {
+			Some(&(at, on)) => (at, on),
+			None => (f32::NEG_INFINITY, false),
+		};
+		let speed_index = self.channel_by_key.get(&(beam.referent, "TextureSpeed")).copied();
+		let (speed_from, speed) = match speed_index.map(|index| &self.channels[index]) {
+			None => (f32::NEG_INFINITY, beam.texture_speed),
+			Some(channel) if channel.keyframes.is_some() => return None,
+			Some(channel) => match channel.states.last() {
+				None => (f32::NEG_INFINITY, beam.texture_speed),
+				Some((at, ChannelState::Value { json, .. })) => (*at, json.as_ref().and_then(|value| value.as_f64()).map_or(beam.texture_speed, |value| value as f32)),
+				Some(_) => return None,
+			},
+		};
+		Some(Steady { enabled_from, enabled, speed_from, speed, texture_speed: beam.texture_speed, speed_index })
+	}
+
+	/// An emitter going on from the frame before (module docs): its births brought to the moment drawn, and the Rate
+	/// substeps taken, with its clocks at that moment; None where its history is to be worked out again.
+	fn go_on(&self, live: &live::Extra, document: &Document, slot: &mut Slot, emitter: &mut ParticleEmitter, read_anew: bool) -> Option<(u64, (f32, f32))> {
+		let referent = emitter.referent?;
+		let time = self.time;
+		let worked = slot.kept.worked.as_mut()?;
+		if !worked.incremental || live.touched.contains(&referent) || (read_anew && signature(emitter) != worked.props) {
+			return None;
+		}
+		// where it emits from now, as [`Resolved::emitter_place`] works it out (its parent's frame read again, not the
+		// one the scene read it with: an attachment's is worked out another way, an ulp apart), and set so as
+		// [`Resolved::emitter_history`] sets it
+		let parent_now = if live.places || (!live.place_refs.is_empty() && worked.chain.iter().any(|referent| live.place_refs.contains(referent))) {
+			let EmitterPlace { parent, parent_now, track, anchor, fixed } = self.emitter_place(document, emitter, referent)?;
+			let size_index = self.channel_by_key.get(&(parent, "Size")).copied();
+			if parent != worked.parent || fixed != worked.fixed || track != worked.track || !anchor.bits_eq(&worked.anchor) || size_index != worked.size_index {
+				return None;
+			}
+			parent_now
+		} else if worked.fixed || !read_anew {
+			// (one the walk kept holds the frame set last frame: the walk reads it again when anything that frame is
+			// worked out from changes, its attachment's chain up to the part or its Model's parts: extract::kept)
+			emitter.cframe
+		} else {
+			super::rest_cframe(document, worked.parent)?
+		};
+		// a frame that stands still: where it stood
+		if let TrailAnchor::Static { cframe } = worked.anchor
+			&& !affine_bits_eq(&cframe, &parent_now)
+		{
+			return None;
+		}
+		// (what working its history out again reads is the same either way: its own frame where it is fixed, else its
+		// parent's)
+		emitter.cframe = parent_now;
+		let emitter = &*emitter;
+		// (physics took its part over: its particles stay behind)
+		if emitter.locked_to_part
+			&& let Some(track) = worked.track
+			&& self.tracks[track].physics_from.is_some_and(|from| time > from)
+		{
+			return None;
+		}
+		let empty = Timeline::default();
+		let size_channel = worked.size_index.map(|index| &self.channels[index]);
+		let watched = if self.playback.viewer.is_empty() {
+			None
+		} else {
+			let view = slot.kept.view.as_mut()?;
+			Some(view.advance(self, live, || self.timelines.get(&referent).unwrap_or(&empty), emitter, &worked.anchor, size_channel, None, worked.version))
+		};
+		let timeline = match &watched {
+			Some(watched) => &**watched,
+			None => self.timelines.get(&referent).unwrap_or(&empty),
+		};
+		let start = -self.playback.prewarm;
+		if !timeline.time_curve.valid_for(start) || !timeline.time_curve.monotonic {
+			return None;
+		}
+		let now = timeline.particle_time(start, time);
+		let spawn_now = timeline.spawn_time(start, time);
+		let cleared = timeline.last_clear(time).unwrap_or(f32::NEG_INFINITY);
+		if cleared.to_bits() != worked.cleared.to_bits() {
+			return None;
+		}
+		let longest = worked.longest;
+		let mut substeps = 0;
+		let mut scan = None;
+		if emitter.rate > 0.0 {
+			let rate = slot.kept.rate.as_mut()?;
+			if rate.capped || rate.time > time || rate.rate.to_bits() != emitter.rate.to_bits() || rate.longest.to_bits() != longest.to_bits() || rate.index > self.frames.len() {
+				return None;
+			}
+			substeps = rate.step(&self.frames, timeline, start, now, cleared, longest, f64::from(emitter.rate), true, |_, _, _, _| {});
+			if rate.capped {
+				return None;
+			}
+			rate.time = time;
+			scan = Some(&*rate);
+		}
+		let anchor = worked.anchor;
+		let frame_at = |t: f32| anchor.sample(&self.tracks, t);
+		let velocity_at = |t: f32| (Vec3::from(frame_at(t + 1.0 / 120.0).translation) - Vec3::from(frame_at(t - 1.0 / 120.0).translation)) * 60.0;
+		let size_at = |t: f32| -> Vec3 { size_channel.and_then(|channel| channel.at_vec3(t)).unwrap_or(emitter.size) };
+		let births = Arc::make_mut(&mut slot.births);
+		let frames = &mut worked.frames;
+		debug_assert_eq!(births.len(), frames.len());
+		// the bursts gone (the oldest first: the clock never runs back)
+		while worked.bursts > 0 && births.front().is_some_and(|birth| (now - birth.born).max(0.0) > longest) {
+			births.pop_front();
+			frames.pop_front();
+			worked.bursts -= 1;
+		}
+		// the bursts come since
+		let emits = &timeline.emits;
+		let mut new_bursts = false;
+		while worked.burst_next < emits.len() && emits[worked.burst_next].at <= time + 1e-6 {
+			let burst = worked.burst_next;
+			worked.burst_next += 1;
+			let (at, count) = (emits[burst].at, emits[burst].count);
+			if at < cleared {
+				continue;
+			}
+			let pt = timeline.particle_time(start, at);
+			let age = (now - pt).max(0.0);
+			if age > longest {
+				continue;
+			}
+			let spawned = timeline.spawn_time(start, at);
+			let cframe = frame_at(at);
+			let (velocity, size) = (velocity_at(at), size_at(at));
+			for index in 0..count * emitter.emit_count.unwrap_or(1) {
+				let index_in = worked.bursts;
+				births.insert(index_in, Birth { born: pt, spawned, cframe, velocity, stream: (1 << 40) + ((burst as u64) << 20) + index as u64, index: worked.bursts_before[burst] + index as u64, size, follow: None });
+				frames.insert(index_in, at);
+				worked.bursts += 1;
+			}
+			new_bursts = true;
+		}
+		if let Some(scan) = scan {
+			let ring = worked.bursts;
+			// the Rate births its scan let go of, and those it took since, as far as the cap leaves room
+			let front = scan.live.front().map_or(u64::MAX, |birth| birth.stream);
+			let mut dead = 0;
+			while ring + dead < births.len() && births[ring + dead].stream < front {
+				dead += 1;
+			}
+			if dead > 0 {
+				births.drain(ring..ring + dead);
+				frames.drain(ring..ring + dead);
+			}
+			let want = if ring < 4096 { scan.live.len().min(4096 - ring) } else { 0 };
+			let have = births.len() - ring;
+			if have > want {
+				births.truncate(ring + want);
+				frames.truncate(ring + want);
+			}
+			let through = |frame: f32| worked.bursts_before[emits.partition_point(|emitted| emitted.at <= frame + 1e-6)];
+			for birth in scan.live.range(have.min(want)..want) {
+				births.push_back(Birth {
+					born: birth.pt,
+					spawned: birth.cur_s,
+					cframe: frame_at(birth.frame),
+					velocity: velocity_at(birth.frame),
+					stream: birth.stream,
+					index: birth.stream - 1 + through(birth.frame),
+					size: size_at(birth.frame),
+					follow: None,
+				});
+				frames.push_back(birth.frame);
+			}
+			// a burst's place comes after the Rate spawns before it, all so far where the scan has not passed it
+			if ring > 0 && (new_bursts || scan.stream != worked.stream) {
+				for birth in births.range_mut(..ring) {
+					let burst = ((birth.stream - (1 << 40)) >> 20) as usize;
+					let index = birth.stream & ((1 << 20) - 1);
+					birth.index = worked.bursts_before[burst] + index + scan.burst_rates.get(burst).copied().unwrap_or(scan.stream);
+				}
+			}
+			worked.stream = scan.stream;
+		}
+		// where the take's new keys may have moved its part: from then on
+		if let Some(track) = worked.track
+			&& let Some(&from) = live.track_from.get(&track)
+		{
+			for range in [0..worked.bursts, worked.bursts..births.len()] {
+				for index in range.rev() {
+					let frame = frames[index];
+					if frame + 1.0 / 120.0 < from {
+						break;
+					}
+					births[index].cframe = frame_at(frame);
+					births[index].velocity = velocity_at(frame);
+				}
+			}
+		}
+		// its part's size given new states
+		if let Some(index) = worked.size_index
+			&& live.channels.contains(&index)
+		{
+			for (birth, &frame) in births.iter_mut().zip(frames.iter()) {
+				birth.size = size_at(frame);
+			}
+		}
+		// (its births' ages are the time on its clocks since they were born: the clocks move on, the births stay)
+		Some((substeps, (now, spawn_now)))
+	}
+}
