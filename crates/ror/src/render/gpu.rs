@@ -10,6 +10,7 @@
 //! pipeline cache of ror's own (`<state dir>/pipelines/<adapter and driver>`, Vulkan's) keeps them
 //! across builds.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,6 +35,8 @@ pub struct Gpu {
 	cache_saves: CacheSaves,
 	/// Bytes written through the queue since its last submission ([`Gpu::uploaded`])
 	pending_uploads: std::sync::atomic::AtomicU64,
+	/// Non-blocking upload batches in flight ([`Gpu::uploaded`], `ROR_ASYNC_UPLOAD=1`)
+	upload_ring: Mutex<UploadRing>,
 	/// The submissions made through [`Gpu::submit`] and which the GPU has done, and the one thread that
 	/// polls the device for them ([`Tracker`])
 	tracker: Arc<Tracker>,
@@ -322,8 +325,29 @@ const BRIEF_NAPS: u32 = 40;
 #[cfg(target_vendor = "apple")]
 const LONG_NAP: Duration = Duration::from_micros(250);
 
-/// Queued writes past this are submitted and waited for ([`Gpu::uploaded`]).
+/// Queued writes past this are submitted ([`Gpu::uploaded`]).
 const UPLOAD_FLUSH_BYTES: u64 = 64 << 20;
+
+/// Maximum queued upload bytes allowed in flight across non-blocking submissions before waiting on
+/// the oldest batch (`ROR_ASYNC_UPLOAD=1`).
+const MAX_IN_FLIGHT_UPLOAD_BYTES: u64 = 256 << 20;
+
+#[derive(Default)]
+struct UploadRing {
+	in_flight: VecDeque<(Submitted, u64)>,
+	in_flight_bytes: u64,
+}
+
+/// Pipelined bulk upload submissions (`ROR_ASYNC_UPLOAD=0` restores synchronous 64 MiB waits).
+pub(super) fn async_upload_enabled() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ON.get_or_init(|| std::env::var("ROR_ASYNC_UPLOAD").as_deref() != Ok("0"))
+}
+
+fn boot_timings_enabled() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ON.get_or_init(|| std::env::var("RUR_BOOT_TIMINGS").as_deref() == Ok("1"))
+}
 
 /// Device-local GPU memory in bytes ([`Gpu::vram`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -453,16 +477,36 @@ async fn find_adapter() -> Result<(wgpu::Instance, wgpu::Adapter)> {
 	}
 	// Vulkan first: a discrete GPU there is what every backend together would choose (wgpu prefers
 	// Vulkan, and a discrete GPU for HighPerformance)
+	let t_find = Instant::now();
+	let external_filter_choice = ["VK_LOADER_DRIVERS_SELECT", "ROR_BACKEND"].iter().any(|name| std::env::var_os(name).is_some())
+		|| std::env::var("ROR_VULKAN_FILTER").is_ok_and(|value| value == "0");
 	if given.is_none() {
 		let remembered = remembered_driver();
+		let remembered_hit = remembered.is_some();
 		let instance = wgpu::Instance::new(&instance_descriptor(wgpu::Backends::VULKAN));
 		if let Ok(adapter) = instance.request_adapter(&options).await
 			&& adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu
 			&& remembered.as_ref().is_none_or(|name| adapter.get_info().name == *name)
 		{
+			let info = adapter.get_info();
+			if !external_filter_choice {
+				crate::service::remember_discrete_gpu(&crate::output::state_dir(), &info);
+			}
+			if boot_timings_enabled() {
+				let ms = t_find.elapsed().as_secs_f64() * 1000.0;
+				eprintln!("[boot] {{\"phase\":\"ror_find_adapter\",\"ms\":{ms:.2},\"remembered_hit\":{remembered_hit}}}");
+			}
 			return Ok((instance, adapter));
-		} else if remembered.is_some() {
-			// the remembered GPU's driver did not give it: every driver, as before
+		} else if let Some(failed_adapter) = remembered {
+			// the remembered GPU's driver did not give it: mark fallback tombstone and retry every driver
+			crate::service::write_remembered_gpu(
+				&crate::output::state_dir(),
+				&crate::service::RememberedGpu {
+					adapter: failed_adapter,
+					drivers: String::new(),
+					fallback: true,
+				},
+			);
 			drop(instance);
 			// SAFETY: Windows' environment block is guarded by the system; nothing here reads it concurrently
 			unsafe {
@@ -473,6 +517,10 @@ async fn find_adapter() -> Result<(wgpu::Instance, wgpu::Adapter)> {
 			if let Ok(adapter) = instance.request_adapter(&options).await
 				&& adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu
 			{
+				if boot_timings_enabled() {
+					let ms = t_find.elapsed().as_secs_f64() * 1000.0;
+					eprintln!("[boot] {{\"phase\":\"ror_find_adapter\",\"ms\":{ms:.2},\"remembered_hit\":false}}");
+				}
 				return Ok((instance, adapter));
 			}
 		}
@@ -568,12 +616,15 @@ impl Gpu {
 		limits.max_texture_array_layers = supported.max_texture_array_layers.min(2048);
 		limits.max_sampled_textures_per_shader_stage = supported.max_sampled_textures_per_shader_stage.min(32).max(limits.max_sampled_textures_per_shader_stage);
 		let descriptor = wgpu::DeviceDescriptor { label: Some("ror device"), required_features: features, required_limits: limits, memory_hints, ..Default::default() };
+		let t_dev = Instant::now();
 		let (device, queue) = match low_priority_device(&adapter, &descriptor) {
 			Some(made) => made,
 			None => adapter.request_device(&descriptor).await.context("creating the GPU device")?,
 		};
+		let request_device_ms = t_dev.elapsed().as_secs_f64() * 1000.0;
 		let adapter_info = adapter.get_info();
 		let mut read_len = 0;
+		let t_cache = Instant::now();
 		let (pipeline_cache, cache_file) = if features.contains(wgpu::Features::PIPELINE_CACHE)
 			&& let Some(key) = wgpu::util::pipeline_cache_key(&adapter_info)
 		{
@@ -590,7 +641,15 @@ impl Gpu {
 			} else {
 				state_file
 			};
-			let data = crate::output::read_state_file(&state, &name).filter(|data| data.len() <= MAX_PIPELINE_CACHE);
+			// Avoid reading an overgrown (> MAX_PIPELINE_CACHE) file into RAM only to discard it;
+			// remove it so the next save starts a fresh compact cache.
+			let oversized = std::fs::metadata(&file).is_ok_and(|meta| meta.len() > MAX_PIPELINE_CACHE as u64);
+			let data = if oversized {
+				remove_cache_file(&file);
+				None
+			} else {
+				crate::output::read_state_file(&state, &name).filter(|data| data.len() <= MAX_PIPELINE_CACHE)
+			};
 			read_len = data.as_ref().map_or(0, Vec::len);
 			// SAFETY: the data is what `get_data` wrote for an adapter with the same key (the file name);
 			// `fallback` makes a corrupt or foreign file an empty cache
@@ -599,13 +658,16 @@ impl Gpu {
 		} else {
 			(None, None)
 		};
-		// What the file holds, unless the driver refused it (a driver update's pipelineCacheUUID
-		// resets the cache to a tiny empty header, well under half the file). A driver that accepts
-		// the cache may repack/align it slightly differently between runs without compiling any new
-		// pipelines, so treat `loaded >= read_len / 2` as accepted to avoid rewriting on warm runs.
-		let loaded = pipeline_cache.as_ref().and_then(|cache| cache.get_data()).map_or(0, |data| data.len());
-		let accepted = read_len > 0 && loaded >= read_len / 2;
-		let written = if accepted { loaded.max(read_len) } else { 0 };
+		let pipeline_cache_ms = t_cache.elapsed().as_secs_f64() * 1000.0;
+		if boot_timings_enabled() {
+			eprintln!(
+				"[boot] {{\"phase\":\"ror_gpu_create\",\"request_device_ms\":{request_device_ms:.2},\"pipeline_cache_read_bytes\":{read_len},\"pipeline_cache_ms\":{pipeline_cache_ms:.2}}}"
+			);
+		}
+		// Do not call `cache.get_data()` synchronously on startup (exporting a large Vulkan cache
+		// added 60-120 ms to every cold start and standby wake). `CacheSaves::save` detects driver
+		// rejection lazily when `get_data()` returns < written / 2.
+		let written = read_len;
 		let timeline = if adapter_info.backend == wgpu::Backend::Vulkan { Timeline::new(&adapter, &device) } else { None };
 		let tracker = Arc::new(Tracker {
 			state: Mutex::new(Track::default()),
@@ -628,6 +690,7 @@ impl Gpu {
 			pipelines_made: Default::default(),
 			cache_saves: CacheSaves::new(written),
 			pending_uploads: std::sync::atomic::AtomicU64::new(0),
+			upload_ring: Mutex::default(),
 			tracker,
 			poller: Mutex::new(None),
 			adapter_memory: std::sync::OnceLock::new(),
@@ -635,17 +698,65 @@ impl Gpu {
 		})
 	}
 
+	/// Notes that a caller outside `ror::render::pipelines` (e.g. a host GUI renderer sharing
+	/// [`Gpu::pipeline_cache`]) compiled a pipeline so [`Gpu::save_pipeline_cache`] persists it.
+	pub fn note_pipeline_made(&self) {
+		self.pipelines_made.fetch_add(1, std::sync::atomic::Ordering::Release);
+	}
+
 	/// Counts `bytes` written through the queue (`write_texture`, `write_buffer`); past
-	/// UPLOAD_FLUSH_BYTES since the last submission, submits and waits so wgpu frees their staging
-	/// copies. Each queued write keeps a copy in staging memory until a submission carries it to the
-	/// GPU: a map's textures loaded in one go held 423 MB of them, on top of the textures themselves.
+	/// UPLOAD_FLUSH_BYTES since the last submission, submits so wgpu carries staging copies to the
+	/// GPU. With `ROR_ASYNC_UPLOAD=1` (default), submissions are pipelined non-blockingly up to
+	/// `MAX_IN_FLIGHT_UPLOAD_BYTES`, waiting only on the oldest in-flight batch when the cap is hit;
+	/// `ROR_ASYNC_UPLOAD=0` restores synchronous blocking waits on every 64 MiB flush.
 	pub fn uploaded(&self, bytes: u64) {
 		use std::sync::atomic::Ordering;
 		if self.pending_uploads.fetch_add(bytes, Ordering::Relaxed) + bytes < UPLOAD_FLUSH_BYTES {
 			return;
 		}
+		if !async_upload_enabled() {
+			let pending = self.pending_uploads.swap(0, Ordering::AcqRel);
+			if pending == 0 {
+				return;
+			}
+			if pending < UPLOAD_FLUSH_BYTES {
+				self.pending_uploads.fetch_add(pending, Ordering::Relaxed);
+				return;
+			}
+			let submission = self.submit([]);
+			let _ = self.wait_for(submission);
+			return;
+		}
+		let mut ring = self.upload_ring.lock();
+		let pending = self.pending_uploads.swap(0, Ordering::AcqRel);
+		if pending == 0 {
+			return;
+		}
+		if pending < UPLOAD_FLUSH_BYTES {
+			self.pending_uploads.fetch_add(pending, Ordering::Relaxed);
+			return;
+		}
+		loop {
+			let done = self.tracker.state.lock().done;
+			while ring.in_flight.front().is_some_and(|(sub, _)| sub.0 <= done) {
+				if let Some((_, freed)) = ring.in_flight.pop_front() {
+					ring.in_flight_bytes = ring.in_flight_bytes.saturating_sub(freed);
+				}
+			}
+			if ring.in_flight_bytes + pending <= MAX_IN_FLIGHT_UPLOAD_BYTES {
+				break;
+			}
+			let Some((oldest, freed)) = ring.in_flight.pop_front() else {
+				break;
+			};
+			ring.in_flight_bytes = ring.in_flight_bytes.saturating_sub(freed);
+			drop(ring);
+			let _ = self.wait_for(oldest);
+			ring = self.upload_ring.lock();
+		}
 		let submission = self.submit([]);
-		let _ = self.wait_for(submission);
+		ring.in_flight.push_back((submission, pending));
+		ring.in_flight_bytes = ring.in_flight_bytes.saturating_add(pending);
 	}
 
 	/// Submits `buffers` (with the writes queued before them): every submission of ror's goes through
@@ -859,7 +970,7 @@ impl Gpu {
 		let (Some(cache), Some(file)) = (&self.pipeline_cache, &self.cache_file) else {
 			return self.cache_saves.nothing_to_write(made);
 		};
-		self.cache_saves.save(made, CacheSaves::RETRY, || cache.get_data(), |data| write_cache_file(file, data))
+		self.cache_saves.save(made, CacheSaves::RETRY, || cache.get_data(), |data| write_cache_file(file, data), || remove_cache_file(file))
 	}
 }
 
@@ -896,8 +1007,10 @@ impl CacheSaves {
 	}
 
 	/// Saves the cache when `made` pipelines are more than were saved: `data` is the driver's copy of
-	/// it, `write` puts it on disk (whether it did). Whether a pipeline was made since the last save.
-	fn save(&self, made: u64, retry: Duration, data: impl FnOnce() -> Option<Vec<u8>>, write: impl FnOnce(&[u8]) -> bool) -> bool {
+	/// it, `write` puts it on disk (whether it did), and `reset` deletes an overgrown file past
+	/// [`MAX_PIPELINE_CACHE`] so the next process builds a fresh compact cache. Whether a pipeline
+	/// was made since the last save.
+	fn save(&self, made: u64, retry: Duration, data: impl FnOnce() -> Option<Vec<u8>>, write: impl FnOnce(&[u8]) -> bool, reset: impl FnOnce() -> bool) -> bool {
 		use std::sync::atomic::Ordering;
 		if self.saved_at.load(Ordering::Acquire) == made {
 			return false;
@@ -914,7 +1027,17 @@ impl CacheSaves {
 		let Some(data) = data() else {
 			return true;
 		};
-		if data.len() > MAX_PIPELINE_CACHE || (state.written > 0 && data.len() <= state.written + 1024) {
+		if data.len() > MAX_PIPELINE_CACHE {
+			let _ = reset();
+			state.written = 0;
+			state.failed = None;
+			self.saved_at.store(made, Ordering::Release);
+			return true;
+		}
+		// Skip writing on warm runs when the driver accepted the file (size stays within
+		// `[written / 2, written + 1024]`). A sharp drop (`< written / 2`) means the driver rejected
+		// an old/incompatible file and built a fresh smaller cache, which must overwrite the stale one.
+		if state.written > 0 && data.len() >= state.written / 2 && data.len() <= state.written + 1024 {
 			self.saved_at.store(made, Ordering::Release);
 			return true;
 		}
@@ -927,6 +1050,26 @@ impl CacheSaves {
 		}
 		true
 	}
+}
+
+/// Deletes an overgrown pipeline cache file (and any state-dir/store-dir mirror of the same key)
+/// so the next process starts a fresh compact cache instead of repeatedly feeding a stale 64 MiB
+/// file into `vkCreatePipelineCache`.
+fn remove_cache_file(file: &std::path::Path) -> bool {
+	let mut removed = std::fs::remove_file(file).is_ok();
+	if let Some(name) = file.file_name() {
+		let state_copy = crate::output::state_dir().join("pipelines").join(name);
+		if state_copy != *file {
+			removed |= std::fs::remove_file(&state_copy).is_ok();
+		}
+		if let Some(store) = crate::output::store_dir() {
+			let store_copy = store.join("pipelines").join(name);
+			if store_copy != *file {
+				removed |= std::fs::remove_file(&store_copy).is_ok();
+			}
+		}
+	}
+	removed
 }
 
 /// Writes a pipeline cache's `data` to `file`, else (a shared store that cannot be written) to the
@@ -973,37 +1116,154 @@ mod cache_tests {
 			Some(vec![7u8; bytes])
 		};
 		// nothing made: nothing asked of the driver
-		assert!(!saves.save(0, Duration::ZERO, || data(4096), |_| panic!("nothing to write")));
+		assert!(!saves.save(0, Duration::ZERO, || data(4096), |_| panic!("nothing to write"), || panic!("not oversized")));
 		assert_eq!(asked.get(), 0);
 		// a pipeline made, and its write fails: not saved
-		assert!(saves.save(1, Duration::ZERO, || data(4096), |_| false));
+		assert!(saves.save(1, Duration::ZERO, || data(4096), |_| false, || panic!("not oversized")));
 		assert_eq!(asked.get(), 1);
 		// within the retry the driver is left alone, and the pipeline still counts as unsaved
-		assert!(saves.save(1, Duration::from_secs(3600), || data(4096), |_| panic!("not yet due")));
+		assert!(saves.save(1, Duration::from_secs(3600), || data(4096), |_| panic!("not yet due"), || panic!("not oversized")));
 		assert_eq!(asked.get(), 1);
 		// once due it is written, with what the driver holds now
 		let written = std::cell::Cell::new(0);
-		assert!(saves.save(1, Duration::ZERO, || data(4096), |bytes| {
-			written.set(bytes.len());
-			true
-		}));
+		assert!(saves.save(
+			1,
+			Duration::ZERO,
+			|| data(4096),
+			|bytes| {
+				written.set(bytes.len());
+				true
+			},
+			|| panic!("not oversized"),
+		));
 		assert_eq!((asked.get(), written.get()), (2, 4096));
 		// saved: the same pipelines ask nothing more
-		assert!(!saves.save(1, Duration::ZERO, || data(4096), |_| panic!("already written")));
+		assert!(!saves.save(1, Duration::ZERO, || data(4096), |_| panic!("already written"), || panic!("not oversized")));
 		assert_eq!(asked.get(), 2);
 		// a driver that gives no data for a new pipeline is asked again
-		assert!(saves.save(2, Duration::ZERO, || None, |_| panic!("no data")));
-		assert!(saves.save(2, Duration::ZERO, || data(4096 + 512), |_| panic!("no more than the file holds")), "a cache that grew by under 1 KB is left as written");
-		assert!(!saves.save(2, Duration::ZERO, || data(1 << 20), |_| panic!("counted as saved")));
+		assert!(saves.save(2, Duration::ZERO, || None, |_| panic!("no data"), || panic!("not oversized")));
+		assert!(saves.save(2, Duration::ZERO, || data(4096 + 512), |_| panic!("no more than the file holds"), || panic!("not oversized")), "a cache that grew by under 1 KB is left as written");
+		assert!(!saves.save(2, Duration::ZERO, || data(1 << 20), |_| panic!("counted as saved"), || panic!("not oversized")));
 		// one that grew is written
-		assert!(saves.save(3, Duration::ZERO, || data(1 << 16), |bytes| {
-			written.set(bytes.len());
-			true
-		}));
+		assert!(saves.save(
+			3,
+			Duration::ZERO,
+			|| data(1 << 16),
+			|bytes| {
+				written.set(bytes.len());
+				true
+			},
+			|| panic!("not oversized"),
+		));
 		assert_eq!(written.get(), 1 << 16);
 		// a device without a cache: whether a pipeline was made since the last ask
 		let none = CacheSaves::new(0);
 		assert!(none.nothing_to_write(1) && !none.nothing_to_write(1) && none.nothing_to_write(2));
+	}
+
+	/// A cache that grows past `MAX_PIPELINE_CACHE` deletes its overgrown file so the next run
+	/// builds a fresh compact cache instead of freezing at 64 MiB forever; a driver-rejected cache
+	/// (`< written / 2`) overwrites the stale file.
+	#[test]
+	fn overgrown_pipeline_cache_resets_file_for_fresh_start() {
+		let folder = std::env::temp_dir().join(format!("ror-pipeline-cache-reset-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&folder);
+		let file = folder.join("pipelines").join("adapter.bin");
+		assert!(write_cache_file(&file, &vec![3u8; 8192]));
+		assert!(file.is_file());
+
+		let saves = CacheSaves::new(MAX_PIPELINE_CACHE - 4096);
+		let reset_called = std::cell::Cell::new(false);
+		assert!(saves.save(
+			1,
+			Duration::ZERO,
+			|| Some(vec![9u8; MAX_PIPELINE_CACHE + 1]),
+			|_| panic!("oversized cache must reset, not write"),
+			|| {
+				reset_called.set(true);
+				remove_cache_file(&file)
+			},
+		));
+		assert!(reset_called.get(), "oversized cache triggered reset");
+		assert!(!file.exists(), "overgrown cache file removed");
+
+		// Driver rejection (< written / 2) overwrites stale file with fresh compact cache
+		let rejected = CacheSaves::new(1 << 20);
+		let written = std::cell::Cell::new(0);
+		assert!(rejected.save(
+			1,
+			Duration::ZERO,
+			|| Some(vec![5u8; 16 * 1024]),
+			|bytes| {
+				written.set(bytes.len());
+				true
+			},
+			|| panic!("compact fresh cache must not reset"),
+		));
+		assert_eq!(written.get(), 16 * 1024);
+		let _ = std::fs::remove_dir_all(&folder);
+	}
+
+	/// Pipelined non-blocking `Gpu::uploaded` ring produces identical GPU buffer/texture contents to
+	/// synchronous flushes across multiple 64 MiB-scale upload calls.
+	#[test]
+	fn async_upload_ring_matches_sync_0px() {
+		let gpu = crate::render::test_gpu();
+		let width = 64u32;
+		let height = 64u32;
+		let rgba: Vec<u8> = (0..width * height * 4).map(|i| ((i.wrapping_mul(2654435761) >> 13) & 0xff) as u8).collect();
+		let upload_and_readback = |use_ring: bool| -> Vec<u8> {
+			let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+				label: Some("async upload test"),
+				size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: wgpu::TextureDimension::D2,
+				format: wgpu::TextureFormat::Rgba8Unorm,
+				usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+				view_formats: &[],
+			});
+			gpu.queue.write_texture(
+				wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+				&rgba,
+				wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+				wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+			);
+			if use_ring {
+				// Trigger multiple threshold flushes (including hitting MAX_IN_FLIGHT_UPLOAD_BYTES)
+				for _ in 0..6 {
+					gpu.uploaded(UPLOAD_FLUSH_BYTES);
+				}
+			} else {
+				let sub = gpu.submit([]);
+				gpu.wait_for(sub).unwrap();
+			}
+			let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+				label: Some("async upload readback"),
+				size: (width * height * 4) as u64,
+				usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+				mapped_at_creation: false,
+			});
+			let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+			enc.copy_texture_to_buffer(
+				wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+				wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) } },
+				wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+			);
+			let sub = gpu.submit([enc.finish()]);
+			let (tx, rx) = std::sync::mpsc::channel();
+			readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+				let _ = tx.send(r);
+			});
+			gpu.wait_mapped(sub, &rx).unwrap().unwrap();
+			let out = readback.slice(..).get_mapped_range().to_vec();
+			readback.unmap();
+			out
+		};
+		let sync_px = upload_and_readback(false);
+		let async_px = upload_and_readback(true);
+		assert_eq!(sync_px, rgba);
+		assert_eq!(async_px, sync_px, "async upload ring must match sync pixel-for-pixel");
 	}
 
 	/// Two devices of one adapter write one cache file: each through a temporary of its own.

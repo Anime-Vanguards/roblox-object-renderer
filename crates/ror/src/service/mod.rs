@@ -379,6 +379,8 @@ fn unix_now() -> u64 {
 pub(crate) struct RememberedGpu {
 	pub adapter: String,
 	pub drivers: String,
+	#[serde(default)]
+	pub fallback: bool,
 }
 
 /// Its file in a state dir (and the content store's, which a state dir without one starts from:
@@ -400,12 +402,34 @@ pub(crate) fn write_remembered_gpu(state_dir: &Path, gpu: &RememberedGpu) {
 /// The driver manifests of a vendor's Vulkan driver on Windows (NVIDIA's nv-vk64.json, AMD's
 /// amd-vulkan64.json, Intel's igvk64.json), as the loader's globs take them: a `*` only at the ends
 /// ("nv-vk*.json" matched nothing, "*nv-vk*" NVIDIA's alone).
-fn vendor_drivers(vendor: u32) -> Option<&'static str> {
+pub(crate) fn vendor_drivers(vendor: u32) -> Option<&'static str> {
 	match vendor {
 		0x10de => Some("*nv-vk*"),
 		0x1002 => Some("*amd-vulkan*"),
 		0x8086 => Some("*igvk*"),
 		_ => None,
+	}
+}
+
+/// Remembers a discrete Vulkan adapter for `state_dir` so future processes load only its driver
+/// manifest. Repairs legacy entries that recorded an empty `drivers` string without marking
+/// `fallback = true`, while respecting explicit filter-mismatch tombstones (`fallback = true`).
+pub(crate) fn remember_discrete_gpu(state_dir: &Path, adapter: &wgpu::AdapterInfo) {
+	if remembered_gpu(state_dir).is_some_and(|known| known.adapter == adapter.name && (!known.drivers.is_empty() || known.fallback)) {
+		return;
+	}
+	if adapter.backend == wgpu::Backend::Vulkan
+		&& adapter.device_type == wgpu::DeviceType::DiscreteGpu
+		&& let Some(drivers) = vendor_drivers(adapter.vendor)
+	{
+		write_remembered_gpu(
+			state_dir,
+			&RememberedGpu {
+				adapter: adapter.name.clone(),
+				drivers: drivers.into(),
+				fallback: false,
+			},
+		);
 	}
 }
 
@@ -420,16 +444,7 @@ fn remember_gpu(state_dir: &Path, adapter: &wgpu::AdapterInfo) {
 		}
 		return;
 	}
-	// a GPU whose driver alone did not give it stays started with every driver
-	if remembered_gpu(state_dir).is_some_and(|known| known.adapter == adapter.name) {
-		return;
-	}
-	if adapter.backend == wgpu::Backend::Vulkan
-		&& adapter.device_type == wgpu::DeviceType::DiscreteGpu
-		&& let Some(drivers) = vendor_drivers(adapter.vendor)
-	{
-		write_remembered_gpu(state_dir, &RememberedGpu { adapter: adapter.name.clone(), drivers: drivers.into() });
-	}
+	remember_discrete_gpu(state_dir, adapter);
 }
 
 pub fn serve(options: ServeOptions) -> Result<()> {
@@ -2629,6 +2644,58 @@ mod tests {
 		assert!(state.shutting_down.load(Ordering::SeqCst));
 		server.join().unwrap();
 		drop(state);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A poisoned legacy `gpu.json` with `"drivers": ""` (no `fallback: true` tombstone) is repaired
+	/// when a discrete Vulkan adapter starts, while an explicit `fallback: true` tombstone is kept.
+	#[test]
+	fn gpu_json_repairs_empty_drivers_field() {
+		let dir = std::env::temp_dir().join(format!("ror-gpu-json-repair-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let adapter = wgpu::AdapterInfo {
+			name: "Test Discrete GPU".into(),
+			vendor: 0x10de,
+			device: 0x2705,
+			device_type: wgpu::DeviceType::DiscreteGpu,
+			driver: "NVIDIA".into(),
+			driver_info: "560".into(),
+			backend: wgpu::Backend::Vulkan,
+		};
+		// Legacy poisoned file without `fallback`
+		std::fs::write(dir.join(REMEMBERED_GPU), r#"{"adapter":"Test Discrete GPU","drivers":""}"#).unwrap();
+		remember_discrete_gpu(&dir, &adapter);
+		let repaired = remembered_gpu(&dir).expect("repaired gpu.json");
+		assert_eq!(repaired.adapter, "Test Discrete GPU");
+		assert_eq!(repaired.drivers, "*nv-vk*");
+		assert!(!repaired.fallback);
+
+		// Explicit exit-code-3 fallback tombstone is preserved
+		write_remembered_gpu(
+			&dir,
+			&RememberedGpu {
+				adapter: adapter.name.clone(),
+				drivers: String::new(),
+				fallback: true,
+			},
+		);
+		remember_discrete_gpu(&dir, &adapter);
+		let kept = remembered_gpu(&dir).expect("tombstone preserved");
+		assert!(kept.drivers.is_empty());
+		assert!(kept.fallback);
+
+		// Software / non-Vulkan adapter writes nothing
+		let software_dir = dir.join("software");
+		std::fs::create_dir_all(&software_dir).unwrap();
+		let sw = wgpu::AdapterInfo {
+			device_type: wgpu::DeviceType::Cpu,
+			backend: wgpu::Backend::Dx12,
+			..adapter
+		};
+		remember_discrete_gpu(&software_dir, &sw);
+		assert!(remembered_gpu(&software_dir).is_none());
+
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

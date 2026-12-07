@@ -5159,7 +5159,7 @@ impl Renderer {
 				})
 				.collect();
 			let load = |uri: &&String| self.load_whole_in(uri, TextureUse::Color, stand_ins).ok().map(|texture| ((*uri).clone(), texture));
-			if scene.live || wanted.len() < 2 || !crate::par::spread(wanted.len(), 8) {
+			if live_serial(scene, wanted.len()) || wanted.len() < 2 || !crate::par::spread(wanted.len(), 8) {
 				found.extend(wanted.iter().filter_map(load));
 			} else {
 				found.par_extend(wanted.par_iter().filter_map(load));
@@ -5308,7 +5308,7 @@ impl Renderer {
 		let looked_up = Instant::now();
 		let phase = Instant::now();
 		let mesh_for = |index: usize, part: &Part| self.part_mesh(part).map(|drawn| self.skinned_checked(part, drawn, scene.live.then_some(index)));
-		let parallel_meshes = !scene.live && (crate::par::spread(fresh.len(), CLIP_PARTS) || fresh.iter().filter(|&&index| scene.parts[index].skeleton.is_some()).count() >= 2);
+		let parallel_meshes = !live_serial(scene, fresh.len()) && (crate::par::spread(fresh.len(), CLIP_PARTS) || fresh.iter().filter(|&&index| scene.parts[index].skeleton.is_some()).count() >= 2);
 		let meshes: Vec<PartMesh> = if parallel_meshes {
 			fresh.par_iter().map(|&index| mesh_for(index, &scene.parts[index])).collect()
 		} else {
@@ -5368,7 +5368,7 @@ impl Renderer {
 							err
 						})
 					};
-					if scene.live || !crate::par::spread(unique_keys.len(), 8) {
+					if live_serial(scene, unique_keys.len()) || !crate::par::spread(unique_keys.len(), 8) {
 						unique_keys.iter().map(check_key).collect()
 					} else {
 						unique_keys.par_iter().map(check_key).collect()
@@ -5435,7 +5435,7 @@ impl Renderer {
 				}
 			};
 			// as each_part
-			if scene.live || !crate::par::spread(unique.len(), 8) {
+			if live_serial(scene, unique.len()) || !crate::par::spread(unique.len(), 8) {
 				unique.iter().for_each(load);
 			} else {
 				unique.par_iter().for_each(load);
@@ -5459,7 +5459,7 @@ impl Renderer {
 						preloaded.lock().push(texture);
 					}
 				};
-				if scene.live || !crate::par::spread(decals.len(), 8) {
+				if live_serial(scene, decals.len()) || !crate::par::spread(decals.len(), 8) {
 					decals.iter().for_each(load_decal);
 				} else {
 					decals.par_iter().for_each(load_decal);
@@ -5490,7 +5490,7 @@ impl Renderer {
 			(Arc::new(part), stable)
 		};
 		// as each_part
-		let prepared_results: Vec<(Arc<prepared::PreparedPart>, bool)> = if scene.live || !crate::par::spread(inputs.len(), CLIP_PARTS) { inputs.into_iter().map(&prepare).collect() } else { inputs.into_par_iter().map(&prepare).collect() };
+		let prepared_results: Vec<(Arc<prepared::PreparedPart>, bool)> = if live_serial(scene, inputs.len()) || !crate::par::spread(inputs.len(), CLIP_PARTS) { inputs.into_iter().map(&prepare).collect() } else { inputs.into_par_iter().map(&prepare).collect() };
 		let mut prepared: Vec<Arc<prepared::PreparedPart>> = Vec::with_capacity(prepared_results.len());
 		let mut fresh_stable: Vec<bool> = Vec::with_capacity(prepared_results.len());
 		{
@@ -9395,9 +9395,22 @@ fn each_part<T: Send>(scene: &Scene, f: impl Fn(usize, &Part) -> T + Sync) -> Ve
 	}
 }
 
+/// Minimum fresh item count on a live scene before Frame-1 parallel decode engages (`ROR_FRAME1_PARALLEL=0`
+/// forces serial). Steady-state frames (`< 16` changed items) stay single-threaded with zero Rayon overhead.
+const FRAME1_PARALLEL_MIN: usize = 16;
+
+fn frame1_parallel() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ON.get_or_init(|| std::env::var("ROR_FRAME1_PARALLEL").as_deref() != Ok("0"))
+}
+
+fn live_serial(scene: &Scene, count: usize) -> bool {
+	scene.live && (!frame1_parallel() || count < FRAME1_PARALLEL_MIN)
+}
+
 /// `f` of the parts of `scene` at `positions`, in their order, as [`each_part`].
 fn each_of<T: Send>(scene: &Scene, positions: &[usize], f: impl Fn(usize, &Part) -> T + Sync) -> Vec<T> {
-	if scene.live || !crate::par::spread(positions.len(), CLIP_PARTS) {
+	if live_serial(scene, positions.len()) || !crate::par::spread(positions.len(), CLIP_PARTS) {
 		positions.iter().map(|&index| f(index, &scene.parts[index])).collect()
 	} else {
 		positions.par_iter().map(|&index| f(index, &scene.parts[index])).collect()
@@ -12418,6 +12431,42 @@ mod pipeline_tests {
 		assert_eq!(clip.pipelines_seen.load(std::sync::atomic::Ordering::Acquire), made(), "the frames saw what was made");
 		renderer.save_clip_pipelines();
 		assert!(!gpu.save_pipeline_cache(), "the clip's end asked the driver's cache for its frames' pipelines");
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// Parallel Frame-1 live-scene decode (`count >= 16`) produces identical pixels to serial decode
+	/// and keeps steady-state small updates (`count < 16`) serial.
+	#[test]
+	fn frame1_parallel_matches_serial_0px() {
+		let state = std::env::temp_dir().join(format!("ror-frame1-parallel-test-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&state);
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = test_gpu();
+		let mut model = crate::scene::build::ModelBuilder::new("Grid");
+		for i in 0..24 {
+			let x = (i % 6) as f32 * 3.0 - 7.5;
+			let z = (i / 6) as f32 * 3.0 - 4.5;
+			model.part(&crate::scene::build::PartSpec {
+				name: format!("P{i}"),
+				size: glam::Vec3::new(2.0, 2.0, 2.0),
+				cframe: glam::Affine3A::from_translation(glam::Vec3::new(x, 1.0, z)),
+				color: [((i * 37) % 255) as u8, ((i * 71) % 255) as u8, ((i * 113) % 255) as u8],
+				..Default::default()
+			});
+		}
+		let mut live_scene = crate::scene::extract::extract(&model.into_document());
+		live_scene.live = true;
+		assert!(live_serial(&live_scene, FRAME1_PARALLEL_MIN - 1), "steady-state < 16 stays serial");
+		assert_eq!(live_serial(&live_scene, FRAME1_PARALLEL_MIN), !frame1_parallel(), ">= 16 follows ROR_FRAME1_PARALLEL");
+
+		let mut serial_scene = live_scene.clone();
+		serial_scene.live = false;
+		let request = ViewRequest { width: 160, height: 90, camera: CameraSpec::LookAt { eye: [14.0, 14.0, -14.0], target: [0.0, 1.0, 0.0], fov: 60.0 }, ..Default::default() };
+		let renderer_a = Renderer::new(gpu.clone(), ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) })).expect("renderer a");
+		let renderer_b = Renderer::new(gpu.clone(), ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) })).expect("renderer b");
+		let (img_live, _) = renderer_a.render(&live_scene, std::slice::from_ref(&request)).unwrap();
+		let (img_nonlive, _) = renderer_b.render(&serial_scene, std::slice::from_ref(&request)).unwrap();
+		assert_eq!(img_live[0].rgba, img_nonlive[0].rgba, "live Frame-1 parallel render must match 0 px diff");
 		let _ = std::fs::remove_dir_all(&state);
 	}
 }

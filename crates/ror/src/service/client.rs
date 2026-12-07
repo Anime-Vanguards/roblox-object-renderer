@@ -635,12 +635,21 @@ fn start_from(state_dir: &Path, offline: bool, build: &str, exe: PathBuf, source
 	// the service said it is up: its record is believed without asking it how it is
 	let mut up = false;
 	while Instant::now() < deadline {
-		let ended = child.try_wait().ok().flatten().is_some();
-		// the remembered GPU was not what its drivers gave (the service said so in serve.log): every
-		// driver from now on, for this GPU
-		if filtered && ended {
+		let exit_status = child.try_wait().ok().flatten();
+		let ended = exit_status.is_some();
+		// the remembered GPU was not what its drivers gave (exit code 3 from service::remember_gpu):
+		// record an explicit fallback tombstone and retry with every driver; other early exits (crashes,
+		// kills) must not poison gpu.json
+		if filtered && exit_status.and_then(|status| status.code()) == Some(3) {
 			if let Some(gpu) = &gpu {
-				super::write_remembered_gpu(state_dir, &super::RememberedGpu { adapter: gpu.adapter.clone(), drivers: String::new() });
+				super::write_remembered_gpu(
+					state_dir,
+					&super::RememberedGpu {
+						adapter: gpu.adapter.clone(),
+						drivers: String::new(),
+						fallback: true,
+					},
+				);
 			}
 			return start(state_dir, offline, build, lock);
 		}
