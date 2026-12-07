@@ -5,14 +5,15 @@
 //!
 //! An emitter: Each keeps the births it drew and what
 //! its history was worked out from ([`Worked`]); where nothing of that changed but the frames, it goes on from there:
-//! the births that died leave, the new frames' births come, the ages move on. Anything else (its timeline, its place,
+//! the Rate births its scan let go of leave, the new frames' births come, the ages move on. Anything else (its timeline, its place,
 //! its properties, a Clear, a scan that filled) works its history out again ([`Resolved::emitter_history`]). Either way
 //! what it draws is what working its history out at the moment gives, bit for bit (`ROR_LIVE_CHECK`;
 //! `live_history_matches_anew_across_moving_emitters_bursts_and_long_sessions`).
 //!
-//! It goes on only where its history is worked out the same way each frame: a part's place on its track or a frame
-//! that stands still ([`TrailAnchor::Tracked`], [`TrailAnchor::Static`]), a clock that never runs back, Rate's scan
-//! going on with room in its ring, no mount and no physics holding its particles back.
+//! It goes on only where its history is worked out the same way each frame: a frame that stands still
+//! ([`TrailAnchor::Static`]; an emitter on a moving track is worked out again each frame, as before the fast forms:
+//! [`super::history_fast`]), a clock that never runs back, Rate's scan going on with room in its ring, no mount and no
+//! physics holding its particles back.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -478,13 +479,8 @@ impl Resolved<'_> {
 		let births = Arc::make_mut(&mut slot.births);
 		let frames = &mut worked.frames;
 		debug_assert_eq!(births.len(), frames.len());
-		// the bursts gone (the oldest first: the clock never runs back)
-		while worked.bursts > 0 && births.front().is_some_and(|birth| (now - birth.born).max(0.0) > longest) {
-			births.pop_front();
-			frames.pop_front();
-			worked.bursts -= 1;
-		}
-		// the bursts come since
+		// the bursts come since (those gone stay, as working its history out again keeps them: they take room under the
+		// cap on births)
 		let emits = &timeline.emits;
 		let mut new_bursts = false;
 		while worked.burst_next < emits.len() && emits[worked.burst_next].at <= time + 1e-6 {
@@ -495,10 +491,6 @@ impl Resolved<'_> {
 				continue;
 			}
 			let pt = timeline.particle_time(start, at);
-			let age = (now - pt).max(0.0);
-			if age > longest {
-				continue;
-			}
 			let spawned = timeline.spawn_time(start, at);
 			let cframe = frame_at(at);
 			let (velocity, size) = (velocity_at(at), size_at(at));

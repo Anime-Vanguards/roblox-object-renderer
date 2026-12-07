@@ -2262,7 +2262,8 @@ pub struct Resolved<'a> {
 	chrome: parking_lot::Mutex<Option<(ChromePlaces, std::sync::Arc<super::chrome::Track>)>>,
 	/// What a live scene keeps from frame to frame beside ([`live`])
 	live: Option<Box<live::Extra>>,
-	/// The history's fast forms ([`history_fast`]); off, it works out every moment as before them
+	/// The history's fast forms ([`history_fast`]), a live scene's only ([`Self::for_live`]); off, it works out every
+	/// moment as before them
 	fast: bool,
 	#[cfg(test)]
 	trail_full_scans: std::sync::atomic::AtomicUsize,
@@ -2292,14 +2293,15 @@ enum Mover {
 	Attachment(Ref, usize),
 }
 
-/// Whether the history's fast forms are on; `ROR_LIVE_HISTORY_FAST=0` puts back the forms before them exactly. On:
-/// - an emitter on a moving part frames its particles by its exact place on the track, as a trail's attachment is
-///   ([`TrailAnchor::Tracked`]: the track's pose at the moment times the emitter's frame on the part, read from the
-///   document, where it was the pose at the moment times the pose drawn's inverse times the emitter's frame drawn, which
-///   differed by a last bit from moment to moment), so what was worked out for it holds from frame to frame;
-/// - a particle older than any particle lives ([`crate::render::particles::LONGEST_LIFE`], or the emitter's longest
-///   Lifetime under it) is not handed to the draw, which drew none of them;
-/// - a live scene works out each emitter's history from the frame before ([`live_emitters::LiveEmitters`]).
+/// Whether a live scene's history takes its fast forms ([`Resolved::for_live`]); `ROR_LIVE_HISTORY_FAST=0` puts back the
+/// forms before them exactly. A scene drawn once (`ror render`, `ror video`) never takes them. On, a live scene works out
+/// each emitter's history from the frame before where it is worked out the same way each frame
+/// ([`live_emitters::LiveEmitters`]), and each trail's and beam's from theirs; what it hands the draw is what the forms
+/// before hand it, bit for bit. So an emitter on a moving part is worked out again each frame as before: its particles
+/// start at the track's pose at their frame times the pose's inverse at the moment drawn times the emitter's frame
+/// drawn, which differs by a last bit from moment to moment. (Its exact place on the track, as a trail's attachment's
+/// is, held from frame to frame but drew a few pixels a level apart in `ror video`.) Its births keep the particles it
+/// draws none of, as before: they take room under the 4,096 a Rate's births fill.
 pub(crate) fn history_fast() -> bool {
 	static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 	*FAST.get_or_init(|| !std::env::var("ROR_LIVE_HISTORY_FAST").is_ok_and(|value| value.trim() == "0"))
@@ -3221,7 +3223,7 @@ impl Playback {
 			views: Default::default(),
 			chrome: Default::default(),
 			live: None,
-			fast: history_fast(),
+			fast: false,
 			#[cfg(test)]
 			trail_full_scans: Default::default(),
 			#[cfg(test)]
@@ -3303,6 +3305,12 @@ impl Resolved<'_> {
 			live.emitters.into_inner().into_scans(&mut scans, &mut beams, &mut trails);
 		}
 		Scans { grid: self.frames, scans, trails, beams }
+	}
+
+	/// Marks this as a live scene's, whether it keeps its history from frame to frame or works it out anew at each
+	/// (a live scene's Anew and Check modes): it takes the history's fast forms where they are on ([`history_fast`]).
+	pub(crate) fn for_live(&mut self) {
+		self.fast = history_fast();
 	}
 
 	/// Takes up what an earlier moment's history kept, when this one's frames begin with the frames it covered (as
@@ -3845,24 +3853,14 @@ impl Resolved<'_> {
 		Some(x * x * (3.0 - 2.0 * x))
 	}
 
-	/// Where an emitter's particles start over time ([`history_fast`]): its parent's place on the track that moves it,
-	/// read from the document as a trail's attachment's is ([`Resolved::trail_anchor`]), where that holds; else the pose
-	/// at `t` times the pose's inverse at the moment drawn times the frame it emits from then (`parent_now`); that frame
-	/// where nothing moves it. A legacy effect's system frames itself on its mount, and keeps the second form.
-	fn emitter_anchor(&self, document: &Document, emitter: &super::particles::ParticleEmitter, parent: Ref, track: Option<usize>, parent_now: Affine3A, time: f32) -> TrailAnchor {
+	/// Where an emitter's particles start over time: the pose at `t` of the track that moves it times the pose's inverse at
+	/// the moment drawn times the frame it emits from then (`parent_now`), with every history form ([`history_fast`]);
+	/// that frame where nothing moves it.
+	fn emitter_anchor(&self, track: Option<usize>, parent_now: Affine3A, time: f32) -> TrailAnchor {
 		match track {
 			None => TrailAnchor::Static { cframe: parent_now },
-			Some(index) if self.fast && emitter.mount.is_none() => self.trail_anchor(document, parent, parent_now, Some(index), time),
 			Some(index) => TrailAnchor::Dynamic { track: index, inv: self.tracks[index].pose(time).inverse(), cframe: parent_now },
 		}
-	}
-
-	/// The age past which none of an emitter's particles is alive: its longest Lifetime, under the longest any particle
-	/// lives with the fast forms ([`history_fast`]: a particle `render::particles::particle` draws is younger than its
-	/// Lifetime, at most [`crate::render::particles::LONGEST_LIFE`]).
-	fn longest_life(&self, emitter: &super::particles::ParticleEmitter) -> f32 {
-		let longest = emitter.lifetime.0.max(emitter.lifetime.1);
-		if self.fast { longest.min(crate::render::particles::LONGEST_LIFE) } else { longest }
 	}
 
 	/// Exact anchor for one Trail attachment at `time`: when the attachment rides a moving track
@@ -3925,7 +3923,7 @@ impl Resolved<'_> {
 			if emitter.mount.is_some() { emitter.cframe } else { frame }
 		};
 		let track = if fixed { None } else { self.track_of(document, parent) };
-		let anchor = self.emitter_anchor(document, emitter, parent, track, parent_now, self.time);
+		let anchor = self.emitter_anchor(track, parent_now, self.time);
 		Some(EmitterPlace { parent, parent_now, track, anchor, fixed })
 	}
 
@@ -3978,7 +3976,7 @@ impl Resolved<'_> {
 		let now = timeline.particle_time(start, time);
 		let spawn_now = timeline.spawn_time(start, time);
 		let cleared = timeline.last_clear(time).unwrap_or(f32::NEG_INFINITY);
-		let longest = self.longest_life(emitter);
+		let longest = emitter.lifetime.0.max(emitter.lifetime.1);
 		let mut births = Vec::new();
 		// (each birth's frame, for a kept emitter: [`live_emitters::Worked::frames`])
 		let mut birth_frames: Vec<f32> = Vec::new();
@@ -3998,11 +3996,6 @@ impl Resolved<'_> {
 				continue;
 			}
 			let pt = timeline.particle_time(start, at);
-			let age = (now - pt).max(0.0);
-			// (gone: none of its particles is drawn)
-			if self.fast && age > longest {
-				continue;
-			}
 			let spawned = timeline.spawn_time(start, at);
 			// where its part or attachment is at the burst's frame, whatever moved it between Emit calls
 			// in that frame: a Roblox client spawns an Emit's particles at its next particle step
@@ -4117,8 +4110,8 @@ impl Resolved<'_> {
 		emitter.cframe = parent_now;
 		emitter.clocks = (now, spawn_now);
 		if let Some(kept) = kept {
-			// (it goes on from here next frame only where its history is worked out as it was: a part's place on its
-			// track or a frame that stands still, Rate's scan going on, a clock that never runs back)
+			// (it goes on from here next frame only where its history is worked out as it was: a frame that stands
+			// still, Rate's scan going on, a clock that never runs back)
 			let incremental = self.fast
 				&& emitter.mount.is_none()
 				&& !matches!(anchor, TrailAnchor::Dynamic { .. })

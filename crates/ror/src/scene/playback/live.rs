@@ -153,6 +153,7 @@ impl LiveState {
 	pub(crate) fn new(playback: &Playback, file: &Document, time: f32, no_chrome: bool, applied: &mut Document) -> Result<Self> {
 		let paths = Paths::new(file);
 		let mut resolved = playback.resolve_with(file, time, &paths)?;
+		resolved.for_live();
 		let _ = resolved.apply_state(applied)?;
 		resolved.live = Some(Box::new(Extra {
 			no_chrome,

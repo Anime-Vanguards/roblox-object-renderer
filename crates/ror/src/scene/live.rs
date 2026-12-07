@@ -523,6 +523,7 @@ impl Live {
 		let started = std::time::Instant::now();
 		let Self { document, playback, scans, reuse, grafts, documents_differed, .. } = self;
 		let mut resolved = playback.resolve_at(document, time)?;
+		resolved.for_live();
 		let resolved_at = started.elapsed();
 		if let Some(kept) = scans.take() {
 			resolved.resume(kept);
@@ -1147,7 +1148,7 @@ mod tests {
 	#[test]
 	fn live_history_matches_anew_across_moving_emitters_bursts_and_long_sessions() {
 		// (the forms before, `ROR_LIVE_HISTORY_FAST=0`, keep a moving emitter at the frame its kept walk last read, not
-		// where it is drawn anew: the gap the tracked emitter frame closes, so they're not held to this)
+		// where it is drawn anew, so they're not held to this)
 		if !crate::scene::playback::history_fast() {
 			return;
 		}
@@ -1175,8 +1176,10 @@ mod tests {
 				}
 			}
 			assert_eq!((kept.differed(), kept.documents_differed()), (0, 0), "seed {seed}");
-			// (the emitters went on from the frame before, not worked out again: the clears, switches and bursts only)
-			assert!(kept.emitters_kept * 10 >= kept.emitters_drawn * 8, "seed {seed}: {} of {} emitters went on", kept.emitters_kept, kept.emitters_drawn);
+			// (the still emitters went on from the frame before, not worked out again but for the clears, switches and
+			// bursts; the two on the moving rig are worked out again each frame, as before the fast forms: seed 3 kept 716 of
+			// 1,761)
+			assert!(kept.emitters_kept * 10 >= kept.emitters_drawn * 3, "seed {seed}: {} of {} emitters went on", kept.emitters_kept, kept.emitters_drawn);
 		}
 	}
 
