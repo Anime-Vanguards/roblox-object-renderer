@@ -3274,8 +3274,8 @@ impl Renderer {
 	/// Textures, meshes and sky maps stay: the next render of the same models finds them. What the
 	/// GPU still owes from dropped resources is collected too.
 	pub fn release_idle(&self) -> Released {
-		let kept = self.reuse.clear() + self.preparations.clear() + prepared::release_part_keys() + self.shadows.clear() + self.staging.release() + self.gui_uploads.trim(true);
 		let guis = self.gui_textures.shrink_to(0);
+		let kept = self.reuse.clear() + self.preparations.clear() + prepared::release_part_keys() + self.shadows.clear() + self.staging.release() + self.gui_uploads.trim(true);
 		self.effect_bindings.lock().clear();
 		let skins = self.skins.release_posed();
 		let assets = self.assets.release_memory() as u64;

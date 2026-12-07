@@ -309,10 +309,21 @@ impl Drop for GuiTexture {
 /// size. An animated GUI is a new image every frame, its size the same: 13 telegraphs made a ~25 MB
 /// staging buffer and 13 textures with their bind groups every frame, 1.1 ms of each frame's upload
 /// for the buffer alone.
+/// Whether GPU premultiply pools its `RENDER_ATTACHMENT` GUI textures and caches the single-cell bind group:
+/// unless `ROR_WORLD_GUI_POOL=0` or `ROR_WORLD_GUI_DIRECT=0`.
+fn world_gui_pool() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ON.get_or_init(|| rur::world_gui_direct() && std::env::var("ROR_WORLD_GUI_POOL").map_or(true, |value| value != "0"))
+}
+
 #[derive(Default)]
 pub struct GuiUploads {
 	staging: Mutex<StagingPair>,
 	textures: Mutex<Vec<Recycled>>,
+	/// Recycled `RENDER_ATTACHMENT` GUI textures from GPU premultiply ([`Renderer::encode_atlas_cells`]).
+	premul_textures: Mutex<Vec<Recycled>>,
+	/// Cached single-cell origin `(0, 0)` premultiply bind group for the current source atlas texture.
+	premul_atlas: Mutex<Option<(wgpu::Texture, wgpu::BindGroup)>>,
 }
 
 /// A GUI texture given back ([`GuiUploads`]): its size and levels, its view and bind group, when.
@@ -338,7 +349,8 @@ const GUI_UPLOADS_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs
 
 impl GuiUploads {
 	fn give_back(&self, texture: wgpu::Texture, view: wgpu::TextureView, group: wgpu::BindGroup) {
-		let mut textures = self.textures.lock();
+		let pool = if texture.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT) { &self.premul_textures } else { &self.textures };
+		let mut textures = pool.lock();
 		if textures.len() >= GUI_TEXTURES_KEPT {
 			textures.remove(0);
 		}
@@ -348,6 +360,13 @@ impl GuiUploads {
 	fn take(&self, width: u32, height: u32, levels: u32) -> Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)> {
 		let mut textures = self.textures.lock();
 		let index = textures.iter().rposition(|entry| entry.size == (width, height, levels))?;
+		let Recycled { texture, view, group, .. } = textures.remove(index);
+		Some((texture, view, group))
+	}
+
+	fn take_render_target(&self, width: u32, height: u32) -> Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)> {
+		let mut textures = self.premul_textures.lock();
+		let index = textures.iter().rposition(|entry| entry.size == (width, height, 1))?;
 		let Recycled { texture, view, group, .. } = textures.remove(index);
 		Some((texture, view, group))
 	}
@@ -364,14 +383,19 @@ impl GuiUploads {
 				staging.used = None;
 			}
 		}
-		self.textures.lock().retain(|entry| {
-			let keep = !all && entry.given.elapsed() <= GUI_UPLOADS_KEPT_FOR;
-			if !keep {
-				let (width, height, levels) = entry.size;
-				freed += (0..levels).map(|level| ((width >> level).max(1) as u64) * ((height >> level).max(1) as u64) * 4).sum::<u64>();
-			}
-			keep
-		});
+		for pool in [&self.textures, &self.premul_textures] {
+			pool.lock().retain(|entry| {
+				let keep = !all && entry.given.elapsed() <= GUI_UPLOADS_KEPT_FOR;
+				if !keep {
+					let (width, height, levels) = entry.size;
+					freed += (0..levels).map(|level| ((width >> level).max(1) as u64) * ((height >> level).max(1) as u64) * 4).sum::<u64>();
+				}
+				keep
+			});
+		}
+		if all {
+			*self.premul_atlas.lock() = None;
+		}
 		freed
 	}
 }
@@ -420,8 +444,9 @@ pub struct GuiPipelines {
 	overlay: std::sync::OnceLock<wgpu::RenderPipeline>,
 	composite_layout: wgpu::BindGroupLayout,
 	composite: std::sync::OnceLock<wgpu::RenderPipeline>,
-	/// An in-process rur's atlas made GUI texels (shaders/gui_premultiply.wgsl), with its texture's layout.
-	premultiply: std::sync::OnceLock<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
+	/// An in-process rur's atlas made GUI texels (shaders/gui_premultiply.wgsl), with its texture's layout and static
+	/// zero-origin uniform buffer for single-cell atlases.
+	premultiply: std::sync::OnceLock<(wgpu::BindGroupLayout, wgpu::RenderPipeline, wgpu::Buffer)>,
 }
 
 impl GuiPipelines {
@@ -604,7 +629,7 @@ impl GuiPipelines {
 		})
 	}
 
-	fn premultiply(&self) -> &(wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+	fn premultiply(&self) -> &(wgpu::BindGroupLayout, wgpu::RenderPipeline, wgpu::Buffer) {
 		self.maker.once(&self.premultiply, &"gui premultiply", || {
 			let device = &self.maker.device;
 			let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gui premultiply"), source: wgpu::ShaderSource::Wgsl(super::pipelines::shader_source("gui_premultiply.wgsl", GUI_PREMULTIPLY)) });
@@ -642,7 +667,12 @@ impl GuiPipelines {
 				multiview: None,
 				cache: self.maker.cache.as_ref(),
 			});
-			(layout, pipeline)
+			let zero_origin = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+				label: Some("gui premultiply origin zero"),
+				contents: bytemuck::bytes_of(&[0i32; 4]),
+				usage: wgpu::BufferUsages::UNIFORM,
+			});
+			(layout, pipeline, zero_origin)
 		})
 	}
 }
@@ -1542,46 +1572,92 @@ impl Renderer {
 			);
 		}
 		let stride = device.limits().min_uniform_buffer_offset_alignment.max(16) as usize;
-		let mut uniforms = vec![0u8; cells.len() * stride];
-		for (index, &(_, _, at)) in cells.iter().enumerate() {
-			let data: [i32; 4] = [at[0] as i32, at[1] as i32, 0, 0];
-			uniforms[index * stride..index * stride + 16].copy_from_slice(bytemuck::bytes_of(&data));
-		}
-		let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-			label: Some("gui premultiply cells"),
-			contents: &uniforms,
-			usage: wgpu::BufferUsages::UNIFORM,
-		});
-		let (layout, pipeline) = self.guis.premultiply();
-		let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
-		let premul_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-			label: Some("gui premultiply"),
-			layout,
-			entries: &[
-				wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas_view) },
-				wgpu::BindGroupEntry {
-					binding: 1,
-					resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-						buffer: &uniform_buf,
-						offset: 0,
-						size: std::num::NonZeroU64::new(16),
-					}),
-				},
-			],
-		});
+		let (layout, pipeline, zero_origin) = self.guis.premultiply();
+		let pool = world_gui_pool();
+		let single_zero = pool && cells.len() == 1 && cells[0].2 == [0, 0];
+		let premul_group = if single_zero {
+			let mut cached = self.gui_uploads.premul_atlas.lock();
+			if let Some((cached_atlas, group)) = cached.as_ref()
+				&& cached_atlas == atlas
+			{
+				group.clone()
+			} else {
+				let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+				let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+					label: Some("gui premultiply"),
+					layout,
+					entries: &[
+						wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas_view) },
+						wgpu::BindGroupEntry {
+							binding: 1,
+							resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+								buffer: zero_origin,
+								offset: 0,
+								size: std::num::NonZeroU64::new(16),
+							}),
+						},
+					],
+				});
+				*cached = Some((atlas.clone(), group.clone()));
+				group
+			}
+		} else {
+			let mut uniforms = vec![0u8; cells.len() * stride];
+			for (index, &(_, _, at)) in cells.iter().enumerate() {
+				let data: [i32; 4] = [at[0] as i32, at[1] as i32, 0, 0];
+				uniforms[index * stride..index * stride + 16].copy_from_slice(bytemuck::bytes_of(&data));
+			}
+			let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+				label: Some("gui premultiply cells"),
+				contents: &uniforms,
+				usage: wgpu::BufferUsages::UNIFORM,
+			});
+			let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+			device.create_bind_group(&wgpu::BindGroupDescriptor {
+				label: Some("gui premultiply"),
+				layout,
+				entries: &[
+					wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas_view) },
+					wgpu::BindGroupEntry {
+						binding: 1,
+						resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+							buffer: &uniform_buf,
+							offset: 0,
+							size: std::num::NonZeroU64::new(16),
+						}),
+					},
+				],
+			})
+		};
+		let recycle = pool.then(|| self.gui_uploads.clone());
 		let mut made = Vec::with_capacity(cells.len());
 		for (index, &(key, (width, height), _)) in cells.iter().enumerate() {
-			let raw = device.create_texture(&wgpu::TextureDescriptor {
-				label: Some("gui"),
-				size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-				mip_level_count: 1,
-				sample_count: 1,
-				dimension: wgpu::TextureDimension::D2,
-				format: wgpu::TextureFormat::Rgba8Unorm,
-				usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-				view_formats: &[],
-			});
-			let view = raw.create_view(&wgpu::TextureViewDescriptor::default());
+			let reused = pool.then(|| self.gui_uploads.take_render_target(width, height)).flatten();
+			let (raw, view, group) = match reused {
+				Some((raw, view, group)) => (raw, view, group),
+				None => {
+					let raw = device.create_texture(&wgpu::TextureDescriptor {
+						label: Some("gui"),
+						size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+						mip_level_count: 1,
+						sample_count: 1,
+						dimension: wgpu::TextureDimension::D2,
+						format: wgpu::TextureFormat::Rgba8Unorm,
+						usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+						view_formats: &[],
+					});
+					let view = raw.create_view(&wgpu::TextureViewDescriptor::default());
+					let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+						label: Some("gui"),
+						layout: &self.guis.layout,
+						entries: &[
+							wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+							wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.guis.sampler) },
+						],
+					});
+					(raw, view, group)
+				}
+			};
 			{
 				let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 					label: Some("gui premultiply"),
@@ -1596,19 +1672,11 @@ impl Renderer {
 					occlusion_query_set: None,
 				});
 				pass.set_pipeline(pipeline);
-				pass.set_bind_group(0, &premul_group, &[(index * stride) as u32]);
+				pass.set_bind_group(0, &premul_group, &[if single_zero { 0 } else { (index * stride) as u32 }]);
 				pass.draw(0..3, 0..1);
 			}
 			let texture = GpuTexture::whole(raw, view, width, height, [true, false, false], u64::from(width) * u64::from(height) * 4);
-			let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-				label: Some("gui"),
-				layout: &self.guis.layout,
-				entries: &[
-					wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&texture.view()) },
-					wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.guis.sampler) },
-				],
-			});
-			made.push(GuiTexture { texture, group, uv: texture_uv(key, width, height), recycle: None });
+			made.push(GuiTexture { texture, group, uv: texture_uv(key, width, height), recycle: recycle.clone() });
 		}
 		Ok(made)
 	}
@@ -1727,29 +1795,34 @@ impl Renderer {
 		// (an in-process rur's GUIs drawn in memory stay on the GPU: none of them is ever on disk; Roblox's own GUI's and
 		// those with local files still go through it)
 		let in_memory = rur::drawn_in_memory();
-		let from_disk: Vec<Option<GuiImage>> = missing
-			.par_iter()
-			.map(|(_, key, gui, _, snaps)| {
-				if revision == UNBUILT || (in_memory && snaps.is_empty() && !matches!(gui.kind, GuiKind::Chrome(_))) {
-					return None;
+		let mut left = if in_memory && missing.iter().all(|(_, _, gui, _, snaps)| snaps.is_empty() && !matches!(gui.kind, GuiKind::Chrome(_))) {
+			missing
+		} else {
+			let from_disk: Vec<Option<GuiImage>> = missing
+				.par_iter()
+				.map(|(_, key, gui, _, snaps)| {
+					if revision == UNBUILT || (in_memory && snaps.is_empty() && !matches!(gui.kind, GuiKind::Chrome(_))) {
+						return None;
+					}
+					let file = directory.join(key.file_name());
+					if let Some(image) = std::fs::read(&file).ok().and_then(|bytes| GuiImage::from_file(&bytes)) {
+						mark_used(&file);
+						return Some(image);
+					}
+					kept_elsewhere(&folder, &key.file_name(), &file)
+				})
+				.collect();
+			let mut left = Vec::new();
+			for ((frame, key, gui, content, snaps), image) in missing.into_iter().zip(from_disk) {
+				match image {
+					Some(image) => {
+						images.insert(key, (Arc::new(image), true));
+					}
+					None => left.push((frame, key, gui, content, snaps)),
 				}
-				let file = directory.join(key.file_name());
-				if let Some(image) = std::fs::read(&file).ok().and_then(|bytes| GuiImage::from_file(&bytes)) {
-					mark_used(&file);
-					return Some(image);
-				}
-				kept_elsewhere(&folder, &key.file_name(), &file)
-			})
-			.collect();
-		let mut left = Vec::new();
-		for ((frame, key, gui, content, snaps), image) in missing.into_iter().zip(from_disk) {
-			match image {
-				Some(image) => {
-					images.insert(key, (Arc::new(image), true));
-				}
-				None => left.push((frame, key, gui, content, snaps)),
 			}
-		}
+			left
+		};
 		if profile && !images.is_empty() {
 			eprintln!("profile: {} GUI images from disk {:.1} ms", images.len(), started.elapsed().as_secs_f64() * 1000.0);
 		}
@@ -1915,9 +1988,12 @@ impl Renderer {
 					rur::Request { content: laid_out(key, content), dom, canvas: key.canvas(), margin: key.margin(), z_index_behavior: gui.z_index_behavior, local_snaps: (*snaps).clone(), world: world_kind(gui) }
 				})
 				.collect();
-			match rur::render_with(&rur, &requests, first.scale(), first.glyph_scale(), &directory, offline, |atlas, offset, sizes, cells| {
+			match rur::render_with(&rur, &requests, first.scale(), first.glyph_scale(), &directory, offline, |encoder, atlas, offset, sizes, cells| {
 				let spec: Vec<(&GuiKey, (u32, u32), [u32; 2])> = sizes.iter().zip(cells).enumerate().map(|(i, (&size, &(x, y)))| (&members[offset + i].0, size, [x, y])).collect();
-				self.gui_textures_from_atlas(atlas, &spec)
+				match encoder {
+					Some(encoder) => self.encode_atlas_cells(encoder, atlas, &spec),
+					None => self.gui_textures_from_atlas(atlas, &spec),
+				}
 			}) {
 				Ok((pieces, report)) => {
 					let mut images = Vec::new();
@@ -2967,6 +3043,21 @@ mod tests {
 				assert_eq!(candidate.uv, texture_uv(key, *w, *h), "{label} cell at {at:?}");
 			}
 		}
+		// Single-cell origin (0, 0) from an oversized atlas reuses the cached bind group and recycles its output texture.
+		let single_key = GuiKey::new(999, [128.0, 128.0], 1.0, true);
+		let single_spec = [(&single_key, (128, 128), [0, 0])];
+		let first = renderer.gui_textures_from_atlas(atlas.as_ref(), &single_spec).expect("first single cell").pop().unwrap();
+		let first_tex = first.texture.held().expect("first held").texture.clone();
+		let first_rgba = read_rgba(&gpu, &first_tex);
+		drop(first);
+		let second = renderer.gui_textures_from_atlas(atlas.as_ref(), &single_spec).expect("second single cell").pop().unwrap();
+		let second_tex = second.texture.held().expect("second held").texture.clone();
+		assert_eq!(first_tex, second_tex, "dropped premultiply GuiTexture should be recycled for matching size");
+		assert_eq!(read_rgba(&gpu, &second_tex), first_rgba, "recycled single-cell output must match bit-for-bit");
+		drop(second);
+		renderer.release_idle();
+		assert!(renderer.gui_uploads.premul_textures.lock().is_empty(), "release_idle must clear recycled premultiply textures");
+		assert!(renderer.gui_uploads.premul_atlas.lock().is_none(), "release_idle must drop cached premultiply atlas bind group");
 		let _ = std::fs::remove_dir_all(&state);
 	}
 

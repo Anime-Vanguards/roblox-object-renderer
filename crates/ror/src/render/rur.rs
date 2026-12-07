@@ -160,9 +160,21 @@ pub fn locate() -> Option<PathBuf> {
 	locate_diagnosed().ok().flatten()
 }
 
+/// One world GUI handed directly from `ror` to an in-process `rur` without cloning its [`WeakDom`] into an
+/// intermediate atlas DOM ([`InProcess::render_guis_into`]).
+pub struct DirectGui<'a> {
+	pub dom: &'a WeakDom,
+	pub root: rbx_dom_weak::types::Ref,
+	pub canvas: [f32; 2],
+	pub margin: [u32; 2],
+	pub cell: [u32; 2],
+	pub z_index_behavior: u32,
+	pub world: Option<&'static str>,
+}
+
 /// How an in-process `rur` draws an atlas handed over directly as a [`WeakDom`] ([`InProcess::render_dom_texture`],
-/// [`InProcess::render_dom_into`]): its logical viewport in GUI pixels, device scale, optional glyph scale, empty
-/// project root, and offline mode.
+/// [`InProcess::render_dom_into`], [`InProcess::render_guis_into`]): its logical viewport in GUI pixels, device scale,
+/// optional glyph scale, empty project root, and offline mode.
 #[derive(Clone, Copy, Debug)]
 pub struct AtlasSpec<'a> {
 	pub width: f64,
@@ -210,6 +222,18 @@ pub trait InProcess: Send + Sync {
 	/// texture first. Returns `None` when not supported (falls back to [`InProcess::render_dom_texture`] or
 	/// [`InProcess::render_model_texture`]).
 	fn render_dom_into(&self, _dom: &WeakDom, _roots: &[rbx_dom_weak::types::Ref], _spec: &AtlasSpec<'_>, _consume: &mut dyn FnMut(&wgpu::Texture) -> Result<()>) -> Option<Result<serde_json::Value>> {
+		None
+	}
+	/// [`InProcess::render_dom_into`] taking each GUI's pruned [`WeakDom`] directly (zero `WeakDom` cloning) and
+	/// sharing `rur`'s open [`wgpu::CommandEncoder`] with `consume` (single queue submission, oversized frame target
+	/// allowed). Returns `None` when not supported (falls back to [`InProcess::render_dom_into`]).
+	fn render_guis_into(
+		&self,
+		_guis: &[DirectGui<'_>],
+		_spec: &AtlasSpec<'_>,
+		_pixel_size: (u32, u32),
+		_consume: &mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::Texture) -> Result<()>,
+	) -> Option<Result<serde_json::Value>> {
 		None
 	}
 }
@@ -366,7 +390,7 @@ pub fn image_size(canvas: [f32; 2], scale: f32, margin: [u32; 2]) -> (u32, u32) 
 
 /// The children of a GUI root that only shape a GuiObject: under a LayerCollector they do nothing,
 /// under the atlas's canvas Frame they would pad, scale, constrain or outline it.
-const ROOT_ONLY: [&str; 9] = ["UIPadding", "UIScale", "UIAspectRatioConstraint", "UISizeConstraint", "UITextSizeConstraint", "UICorner", "UIStroke", "UIGradient", "UIFlexItem"];
+pub const ROOT_ONLY: [&str; 9] = ["UIPadding", "UIScale", "UIAspectRatioConstraint", "UISizeConstraint", "UITextSizeConstraint", "UICorner", "UIStroke", "UIGradient", "UIFlexItem"];
 
 /// Empty space between atlas cells (device pixels).
 const GAP: u32 = 2;
@@ -465,7 +489,7 @@ pub(super) enum Rendered<T> {
 	Image(Image),
 }
 
-type DirectConsumer<'a, T> = &'a mut dyn FnMut(&wgpu::Texture, usize, &[(u32, u32)], &[(u32, u32)]) -> Result<Vec<T>>;
+type DirectConsumer<'a, T> = &'a mut dyn FnMut(Option<&mut wgpu::CommandEncoder>, &wgpu::Texture, usize, &[(u32, u32)], &[(u32, u32)]) -> Result<Vec<T>>;
 
 /// Draws `requests` at `scale` device pixels per GUI pixel in one rur render (or, when they do not
 /// fit one atlas, in several one after another); one image per request. With a `glyph_scale`, rur lays
@@ -487,7 +511,7 @@ pub fn render(rur: &Path, requests: &[Request], scale: f32, glyph_scale: Option<
 }
 
 /// [`render`], letting `consume` read each atlas's cells straight from an in-process `rur`'s borrowed frame target
-/// when [`InProcess::render_dom_into`] is supported.
+/// when [`InProcess::render_guis_into`] or [`InProcess::render_dom_into`] is supported.
 pub(super) fn render_with<T>(
 	rur: &Path,
 	requests: &[Request],
@@ -495,7 +519,7 @@ pub(super) fn render_with<T>(
 	glyph_scale: Option<f32>,
 	base: &Path,
 	offline: bool,
-	mut consume: impl FnMut(&wgpu::Texture, usize, &[(u32, u32)], &[(u32, u32)]) -> Result<Vec<T>>,
+	mut consume: impl FnMut(Option<&mut wgpu::CommandEncoder>, &wgpu::Texture, usize, &[(u32, u32)], &[(u32, u32)]) -> Result<Vec<T>>,
 ) -> Result<(Vec<Rendered<T>>, Report)> {
 	let mut consumer: Option<DirectConsumer<'_, T>> = Some(&mut consume);
 	render_with_offset(rur, requests, 0, scale, glyph_scale, base, offline, &mut consumer)
@@ -857,7 +881,7 @@ fn empty_project() -> Result<PathBuf> {
 	static MADE: Mutex<Option<PathBuf>> = Mutex::new(None);
 	let empty = plain(&crate::output::state_dir().join("guis").join("project"));
 	let mut made = MADE.lock();
-	if made.as_ref() != Some(&empty) || !empty.is_dir() {
+	if made.as_ref() != Some(&empty) {
 		std::fs::create_dir_all(&empty)?;
 		*made = Some(empty.clone());
 	}
@@ -896,6 +920,50 @@ fn render_atlas_in_memory_with<T>(
 		Err(error) => return Some(Err(error)),
 	};
 	let direct = world_gui_direct();
+	if direct {
+		let spec = AtlasSpec { width: logical_width, height: logical_height, scale, glyph_scale, roots: &empty, offline };
+		if let Some(consume) = consume.as_deref_mut()
+			&& requests.iter().all(|request| request.dom.is_some())
+		{
+			let guis: Vec<DirectGui<'_>> = requests
+				.iter()
+				.zip(cells)
+				.map(|(request, &(x, y))| {
+					let held = request.dom.as_ref().expect("checked above");
+					DirectGui {
+						dom: held.dom.as_ref(),
+						root: held.root,
+						canvas: request.canvas,
+						margin: request.margin,
+						cell: [x, y],
+						z_index_behavior: request.z_index_behavior,
+						world: request.world,
+					}
+				})
+				.collect();
+			let built = started.elapsed();
+			let mut direct_textures: Option<Vec<T>> = None;
+			let mut cb = |encoder: &mut wgpu::CommandEncoder, atlas_tex: &wgpu::Texture| -> Result<()> {
+				if atlas_tex.width() < width || atlas_tex.height() < height {
+					bail!("rur drew the GUI atlas at {}x{}, expected at least {width}x{height}", atlas_tex.width(), atlas_tex.height());
+				}
+				let made = consume(Some(encoder), atlas_tex, offset, sizes, cells)?;
+				anyhow::ensure!(made.len() == requests.len(), "direct GPU consumer returned {} textures for {} requests", made.len(), requests.len());
+				direct_textures = Some(made);
+				Ok(())
+			};
+			if let Some(drawn) = drawer.render_guis_into(&guis, &spec, (width, height), &mut cb) {
+				return Some(drawn.and_then(|result| {
+					let size = (result["width"].as_u64(), result["height"].as_u64());
+					let summary = direct::drawn_summary(&result, started.elapsed().as_secs_f64())
+						.filter(|_| size == (Some(u64::from(width)), Some(u64::from(height))))
+						.with_context(|| format!("{} drew no transparent image of the expected size", drawer.name()))?;
+					let textures = direct_textures.with_context(|| format!("{} returned without handing over its frame target", drawer.name()))?;
+					Ok(InMemory::Direct { summary, textures, built })
+				}));
+			}
+		}
+	}
 	let (dom, roots) = match atlas_dom(requests, cells, (width, height), scale, &HashMap::new(), direct) {
 		Ok(built) => built,
 		Err(error) => return Some(Err(error)),
@@ -906,10 +974,10 @@ fn render_atlas_in_memory_with<T>(
 		if let Some(consume) = consume.as_deref_mut() {
 			let mut direct_textures: Option<Vec<T>> = None;
 			let mut cb = |atlas_tex: &wgpu::Texture| -> Result<()> {
-				if (atlas_tex.width(), atlas_tex.height()) != (width, height) {
-					bail!("rur drew the GUI atlas at {}x{}, expected {width}x{height}", atlas_tex.width(), atlas_tex.height());
+				if atlas_tex.width() < width || atlas_tex.height() < height {
+					bail!("rur drew the GUI atlas at {}x{}, expected at least {width}x{height}", atlas_tex.width(), atlas_tex.height());
 				}
-				let made = consume(atlas_tex, offset, sizes, cells)?;
+				let made = consume(None, atlas_tex, offset, sizes, cells)?;
 				anyhow::ensure!(made.len() == requests.len(), "direct GPU consumer returned {} textures for {} requests", made.len(), requests.len());
 				direct_textures = Some(made);
 				Ok(())
