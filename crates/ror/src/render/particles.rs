@@ -2853,8 +2853,8 @@ pub(super) fn quads_at(emitter: &ParticleEmitter, particles: &[Particle], camera
 }
 
 /// How far a warp vector of length 1 moves where a particle reads its texture, in its quads (`particle-layers` warp, the
-/// arrow as its own warp: 0.12 / 0.12 of its pixels within 8/255 of Studio 0.749's without the warp, 1.00 / 0.99 with
-/// this reach; warp-flipbook, BaseWarpStrength 3 in a Grid2x2 frame: 0.01 / 0.12 → 0.96 / 1.00).
+/// arrow as its own warp: 0.12 / 0.12 of its pixels within 8/255 of Studio 0.749's without the warp, 0.99 / 0.98 with
+/// this reach; warp-flipbook, BaseWarpStrength 3 in a Grid2x2 frame: 0.01 / 0.12 → 0.97 / 1.00).
 const WARP_REACH: f32 = 0.1;
 
 /// A particle's layers over its quad, as its corners carry them to particle.wgsl `layered_texel`: where each corner
