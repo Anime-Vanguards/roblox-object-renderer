@@ -115,8 +115,9 @@ pub(crate) struct LiveSceneEdits {
 /// scene equality checks (`ROR_LIVE_CHECK`, unit tests) remain completely unaffected.
 /// Cloning a [`Scene`] drops the delta (`Self(None)`) so only direct `&Scene` borrows from
 /// `KeptWalk` can take the `LiveSceneEdits` fast path.
+#[doc(hidden)]
 #[derive(Default)]
-pub(crate) struct SceneLiveEdits(pub(crate) Option<LiveSceneEdits>);
+pub struct SceneLiveEdits(pub(crate) Option<LiveSceneEdits>);
 
 impl Clone for SceneLiveEdits {
 	fn clone(&self) -> Self {
@@ -182,7 +183,8 @@ pub struct Scene {
 	/// maps all draw; notes/render.md "SurfaceAppearance").
 	pub play: bool,
 	/// Incremental per-frame part edit list populated by [`extract::kept::KeptWalk`] for O(dirty) live GPU updates.
-	pub(crate) live_edits: SceneLiveEdits,
+	#[doc(hidden)]
+	pub live_edits: SceneLiveEdits,
 }
 
 impl Scene {
