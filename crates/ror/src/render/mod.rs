@@ -8075,8 +8075,7 @@ impl Renderer {
 			if combined.is_empty() {
 				(None, Vec::new(), Vec::new())
 			} else if let (Some((_, mega_vb, mega_ib, cube_slice, _, _)), true) = (&gpu_driven, indirect::gpu_occlude_enabled()) {
-				let occ_height = ((crate::cost::cull::BUFFER_WIDTH as f32 / aspect.max(0.01)).round() as usize).clamp(16, 4096);
-				if let Some(synced_occs) = indirect_scene.sync_occluders(&self.gpu, scene, prepared, &self.megabuffer, *cube_slice, crate::cost::cull::BUFFER_WIDTH as usize * occ_height) {
+				if let Some(synced_occs) = indirect_scene.sync_occluders(&self.gpu, scene, prepared, &self.megabuffer, *cube_slice) {
 					let effect_boxes: Vec<indirect::EffectBox> = combined
 						.iter()
 						.map(|&(_, (mn, mx))| indirect::EffectBox { box_min: [mn.x, mn.y, mn.z, 0.0], box_max: [mx.x, mx.y, mx.z, 0.0] })

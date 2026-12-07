@@ -30,9 +30,6 @@ use crate::scene::{Geometry, Part, Scene};
 const CULL_WGSL: &str = include_str!("../../shaders/cull_indirect.wgsl");
 const OCCLUDE_WGSL: &str = include_str!("../../shaders/effect_occlude.wgsl");
 
-// Matches `VERTEX_STRIDE_FLOATS = 13u` in `effect_occlude.wgsl`.
-const _: () = assert!(std::mem::size_of::<super::geometry::Vertex>() == 52);
-
 /// Number of indirect draw buckets produced by `cull_indirect.wgsl`.
 pub const NUM_BUCKETS: usize = 24;
 /// Maximum draws handled by the single-level 256x256 workgroup scan in `cull_indirect.wgsl`.
@@ -46,10 +43,6 @@ pub const INDIRECT_NON_INDEXED_STRIDE: u64 = 16;
 pub const GATE_STRIDE: u64 = 20;
 /// Bit flag in `EffectGateIn::occ_slot_flags` selecting indexed indirect output.
 pub const GATE_INDEXED_FLAG: u32 = 0x8000_0000;
-/// Maximum triangle fills stored by `effect_occlude.wgsl` (`MAX_FILLS`).
-const MAX_OCCLUDE_FILLS: usize = 131_072;
-/// Size in bytes of one `GpuFill` in `effect_occlude.wgsl` (4 x vec4 = 64 bytes).
-const OCCLUDE_FILL_STRIDE: u64 = 64;
 /// Maximum clean gap coalesced into a single `queue.write_buffer` upload.
 const COALESCE_GAP: usize = 8;
 
@@ -195,13 +188,12 @@ pub struct CullPipelines {
 pub struct OccludePipelines {
 	pub group0_layout: wgpu::BindGroupLayout,
 	pub cull_layout: wgpu::BindGroupLayout,
-	pub raster_layout: wgpu::BindGroupLayout,
+	pub test_layout: wgpu::BindGroupLayout,
 	pub gate_layout: wgpu::BindGroupLayout,
 	pub cs_init: wgpu::ComputePipeline,
 	pub cs_mark_effects: wgpu::ComputePipeline,
 	pub cs_cull: wgpu::ComputePipeline,
-	pub cs_build_fills: wgpu::ComputePipeline,
-	pub cs_raster_tiles: wgpu::ComputePipeline,
+	pub depth_render: wgpu::RenderPipeline,
 	pub cs_test: wgpu::ComputePipeline,
 	pub cs_gate: wgpu::ComputePipeline,
 }
@@ -266,14 +258,13 @@ impl IndirectPipelines {
 		self.maker.once(&self.occlude, &"effect occlude", || {
 			let device = &self.maker.device;
 			let cs = wgpu::ShaderStages::COMPUTE;
+			let cs_vs = wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::VERTEX;
 			let group0_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 				label: Some("effect occlude group0"),
 				entries: &[
-					uniform_entry(0, cs),
-					storage_entry(1, cs, true),
+					uniform_entry(0, cs_vs),
+					storage_entry(1, cs_vs, true),
 					storage_entry(2, cs, true),
-					storage_entry(3, cs, true),
-					storage_entry(4, cs, true),
 				],
 			});
 			let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -282,17 +273,22 @@ impl IndirectPipelines {
 					storage_entry(0, cs, false),
 					storage_entry(1, cs, false),
 					storage_entry(2, cs, false),
-					storage_entry(4, cs, false),
 				],
 			});
-			let raster_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-				label: Some("effect occlude raster group1"),
+			let test_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+				label: Some("effect occlude test group1"),
 				entries: &[
-					storage_entry(1, cs, false),
-					storage_entry(2, cs, false),
-					storage_entry(3, cs, false),
+					wgpu::BindGroupLayoutEntry {
+						binding: 3,
+						visibility: cs,
+						ty: wgpu::BindingType::Texture {
+							sample_type: wgpu::TextureSampleType::Depth,
+							view_dimension: wgpu::TextureViewDimension::D2,
+							multisampled: false,
+						},
+						count: None,
+					},
 					storage_entry(4, cs, false),
-					storage_entry(5, cs, false),
 				],
 			});
 			let gate_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -311,15 +307,56 @@ impl IndirectPipelines {
 				bind_group_layouts: &[&group0_layout, &cull_layout],
 				push_constant_ranges: &[],
 			});
-			let raster_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-				label: Some("effect occlude raster"),
-				bind_group_layouts: &[&group0_layout, &raster_layout],
+			let depth_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+				label: Some("effect occlude depth"),
+				bind_group_layouts: &[&group0_layout],
+				push_constant_ranges: &[],
+			});
+			let test_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+				label: Some("effect occlude test"),
+				bind_group_layouts: &[&group0_layout, &test_layout],
 				push_constant_ranges: &[],
 			});
 			let gate_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
 				label: Some("effect occlude gate"),
 				bind_group_layouts: &[&group0_layout, &gate_layout],
 				push_constant_ranges: &[],
+			});
+			const POS_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
+			let vb_layout = wgpu::VertexBufferLayout {
+				array_stride: std::mem::size_of::<super::geometry::Vertex>() as u64,
+				step_mode: wgpu::VertexStepMode::Vertex,
+				attributes: &POS_ATTR,
+			};
+			let depth_render = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+				label: Some("vs_occlude_depth"),
+				layout: Some(&depth_pl),
+				vertex: wgpu::VertexState {
+					module: &module,
+					entry_point: Some("vs_occlude_depth"),
+					compilation_options: Default::default(),
+					buffers: &[vb_layout],
+				},
+				primitive: wgpu::PrimitiveState {
+					topology: wgpu::PrimitiveTopology::TriangleList,
+					strip_index_format: None,
+					front_face: wgpu::FrontFace::Ccw,
+					cull_mode: Some(wgpu::Face::Back),
+					unclipped_depth: false,
+					polygon_mode: wgpu::PolygonMode::Fill,
+					conservative: false,
+				},
+				depth_stencil: Some(wgpu::DepthStencilState {
+					format: wgpu::TextureFormat::Depth32Float,
+					depth_write_enabled: true,
+					depth_compare: wgpu::CompareFunction::Greater,
+					stencil: wgpu::StencilState::default(),
+					bias: wgpu::DepthBiasState::default(),
+				}),
+				multisample: wgpu::MultisampleState::default(),
+				fragment: None,
+				multiview: None,
+				cache: self.maker.cache.as_ref(),
 			});
 			let make = |pl: &wgpu::PipelineLayout, entry: &str| {
 				device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -334,14 +371,13 @@ impl IndirectPipelines {
 			OccludePipelines {
 				group0_layout,
 				cull_layout,
-				raster_layout,
+				test_layout,
 				gate_layout,
 				cs_init: make(&cull_pl, "cs_init_occlude"),
 				cs_mark_effects: make(&cull_pl, "cs_mark_effects"),
 				cs_cull: make(&cull_pl, "cs_cull_occluders"),
-				cs_build_fills: make(&raster_pl, "cs_build_fills"),
-				cs_raster_tiles: make(&raster_pl, "cs_raster_tiles"),
-				cs_test: make(&raster_pl, "cs_test_effects"),
+				depth_render,
+				cs_test: make(&test_pl, "cs_test_effects"),
 				cs_gate: make(&gate_pl, "cs_gate_effects"),
 			}
 		})
@@ -452,18 +488,16 @@ struct IndirectSceneInner {
 	cull_u_buf: Option<wgpu::Buffer>,
 	cull_bg: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)>,
 
-	// Persistent GPU occluder & exact-parity compute rasterizer buffers (keyed by monotone PreparedPart::id).
+	// Persistent GPU occluder & hardware 256xH Depth32Float occlusion resources (keyed by monotone PreparedPart::id).
 	last_occ_prepared_ptr: usize,
 	occ_part_ids: Vec<u64>,
 	occ_cache: HashMap<u64, GpuOccluder, FastHash>,
 	occ_data: Vec<GpuOccluder>,
 	occ_buf: Option<wgpu::Buffer>,
-	occ_visible_buf: Option<wgpu::Buffer>,
-	occ_dispatch_buf: Option<wgpu::Buffer>,
-	occ_fill_count_buf: Option<wgpu::Buffer>,
-	occ_fills_buf: Option<wgpu::Buffer>,
-	occ_depth_buf: Option<wgpu::Buffer>,
-	occ_depth_cap: usize,
+	occ_draw_indirect_buf: Option<wgpu::Buffer>,
+	occ_draw_count_buf: Option<wgpu::Buffer>,
+	occ_meta_buf: Option<wgpu::Buffer>,
+	occ_depth_view: Option<((u32, u32), wgpu::TextureView)>,
 	occ_cap: usize,
 
 	// Cached occlusion pass buffers & bind groups (zero per-frame allocations).
@@ -480,9 +514,9 @@ struct IndirectSceneInner {
 	gate_cap_ind_cap: usize,
 	gate_cap_vb: Option<wgpu::Buffer>,
 	gate_cap_vb_cap: usize,
-	occ_bg0: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)>,
-	occ_bg_cull: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)>,
-	occ_bg_raster: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)>,
+	occ_bg0: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)>,
+	occ_bg_cull: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+	occ_bg_test: Option<((u32, u32), wgpu::Buffer, wgpu::BindGroup)>,
 	occ_bg_gate: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)>,
 
 	// Reusable scratch for coalesced dirty-range uploads.
@@ -518,14 +552,12 @@ pub struct SyncedIndirect {
 	pub side: Arc<SideLists>,
 }
 
-/// Persistent GPU buffers for exact-parity compute effect occlusion.
+/// Persistent GPU buffers for hardware-rasterized 256xH effect occlusion.
 pub struct SyncedOccluders {
 	pub occ_buf: wgpu::Buffer,
-	pub visible_buf: wgpu::Buffer,
-	pub dispatch_buf: wgpu::Buffer,
-	pub fill_count_buf: wgpu::Buffer,
-	pub fills_buf: wgpu::Buffer,
-	pub depth_buf: wgpu::Buffer,
+	pub draw_indirect_buf: wgpu::Buffer,
+	pub draw_count_buf: wgpu::Buffer,
+	pub meta_buf: wgpu::Buffer,
 	pub count: u32,
 }
 
@@ -757,7 +789,7 @@ impl IndirectScene {
 			dims_counts: [width, height, occs.count, effect_boxes.len() as u32],
 			extra_counts: [gates.len() as u32, 0, 0, 0],
 		};
-		let (vis_buf, bg0, bg_cull, bg_raster, gate_bundle) = {
+		let (vis_buf, depth_view, bg0, bg_cull, bg_test, gate_bundle) = {
 			let mut st = self.inner.lock();
 			let u_buf = st.occ_u_buf.get_or_insert_with(|| {
 				gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -798,7 +830,25 @@ impl IndirectScene {
 			}
 			let vis_buf = st.occ_vis_buf.as_ref().unwrap().clone();
 
-			let bg0_hit = st.occ_bg0.as_ref().is_some_and(|(o, vb, ib, b, _)| *o == occs.occ_buf && *vb == *mega_vb && *ib == *mega_ib && *b == boxes_buf);
+			let dims = (width, height);
+			if st.occ_depth_view.as_ref().is_none_or(|(d, _)| *d != dims) {
+				let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+					label: Some("gpu occlude depth"),
+					size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+					mip_level_count: 1,
+					sample_count: 1,
+					dimension: wgpu::TextureDimension::D2,
+					format: wgpu::TextureFormat::Depth32Float,
+					usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+					view_formats: &[],
+				});
+				let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+				st.occ_depth_view = Some((dims, view));
+				st.occ_bg_test = None;
+			}
+			let depth_view = st.occ_depth_view.as_ref().unwrap().1.clone();
+
+			let bg0_hit = st.occ_bg0.as_ref().is_some_and(|(o, b, _)| *o == occs.occ_buf && *b == boxes_buf);
 			if !bg0_hit {
 				let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
 					label: Some("effect occlude group0"),
@@ -806,47 +856,41 @@ impl IndirectScene {
 					entries: &[
 						wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
 						wgpu::BindGroupEntry { binding: 1, resource: occs.occ_buf.as_entire_binding() },
-						wgpu::BindGroupEntry { binding: 2, resource: mega_vb.as_entire_binding() },
-						wgpu::BindGroupEntry { binding: 3, resource: mega_ib.as_entire_binding() },
-						wgpu::BindGroupEntry { binding: 4, resource: boxes_buf.as_entire_binding() },
+						wgpu::BindGroupEntry { binding: 2, resource: boxes_buf.as_entire_binding() },
 					],
 				});
-				st.occ_bg0 = Some((occs.occ_buf.clone(), mega_vb.clone(), mega_ib.clone(), boxes_buf, bg));
+				st.occ_bg0 = Some((occs.occ_buf.clone(), boxes_buf, bg));
 			}
-			let bg0 = st.occ_bg0.as_ref().unwrap().4.clone();
+			let bg0 = st.occ_bg0.as_ref().unwrap().2.clone();
 
-			let cull_hit = st.occ_bg_cull.as_ref().is_some_and(|(v, m, d, _)| *v == occs.visible_buf && *m == occs.fill_count_buf && *d == occs.depth_buf);
+			let cull_hit = st.occ_bg_cull.as_ref().is_some_and(|(d, _)| *d == occs.draw_indirect_buf);
 			if !cull_hit {
 				let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
 					label: Some("effect occlude cull group1"),
 					layout: &pipelines.cull_layout,
 					entries: &[
-						wgpu::BindGroupEntry { binding: 0, resource: occs.dispatch_buf.as_entire_binding() },
-						wgpu::BindGroupEntry { binding: 1, resource: occs.visible_buf.as_entire_binding() },
-						wgpu::BindGroupEntry { binding: 2, resource: occs.fill_count_buf.as_entire_binding() },
-						wgpu::BindGroupEntry { binding: 4, resource: occs.depth_buf.as_entire_binding() },
+						wgpu::BindGroupEntry { binding: 0, resource: occs.draw_count_buf.as_entire_binding() },
+						wgpu::BindGroupEntry { binding: 1, resource: occs.draw_indirect_buf.as_entire_binding() },
+						wgpu::BindGroupEntry { binding: 2, resource: occs.meta_buf.as_entire_binding() },
 					],
 				});
-				st.occ_bg_cull = Some((occs.visible_buf.clone(), occs.fill_count_buf.clone(), occs.depth_buf.clone(), bg));
+				st.occ_bg_cull = Some((occs.draw_indirect_buf.clone(), bg));
 			}
-			let bg_cull = st.occ_bg_cull.as_ref().unwrap().3.clone();
+			let bg_cull = st.occ_bg_cull.as_ref().unwrap().1.clone();
 
-			let raster_hit = st.occ_bg_raster.as_ref().is_some_and(|(v, m, d, ev, _)| *v == occs.visible_buf && *m == occs.fill_count_buf && *d == occs.depth_buf && *ev == vis_buf);
-			if !raster_hit {
+			let test_hit = st.occ_bg_test.as_ref().is_some_and(|(d, ev, _)| *d == dims && *ev == vis_buf);
+			if !test_hit {
 				let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-					label: Some("effect occlude raster group1"),
-					layout: &pipelines.raster_layout,
+					label: Some("effect occlude test group1"),
+					layout: &pipelines.test_layout,
 					entries: &[
-						wgpu::BindGroupEntry { binding: 1, resource: occs.visible_buf.as_entire_binding() },
-						wgpu::BindGroupEntry { binding: 2, resource: occs.fill_count_buf.as_entire_binding() },
-						wgpu::BindGroupEntry { binding: 3, resource: occs.fills_buf.as_entire_binding() },
-						wgpu::BindGroupEntry { binding: 4, resource: occs.depth_buf.as_entire_binding() },
-						wgpu::BindGroupEntry { binding: 5, resource: vis_buf.as_entire_binding() },
+						wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&depth_view) },
+						wgpu::BindGroupEntry { binding: 4, resource: vis_buf.as_entire_binding() },
 					],
 				});
-				st.occ_bg_raster = Some((occs.visible_buf.clone(), occs.fill_count_buf.clone(), occs.depth_buf.clone(), vis_buf.clone(), bg));
+				st.occ_bg_test = Some((dims, vis_buf.clone(), bg));
 			}
-			let bg_raster = st.occ_bg_raster.as_ref().unwrap().4.clone();
+			let bg_test = st.occ_bg_test.as_ref().unwrap().2.clone();
 
 			let gate_bundle = if !gates.is_empty() {
 				let g_need = gates.len();
@@ -927,32 +971,59 @@ impl IndirectScene {
 				None
 			};
 
-			(vis_buf, bg0, bg_cull, bg_raster, gate_bundle)
+			(vis_buf, depth_view, bg0, bg_cull, bg_test, gate_bundle)
 		};
 
-		let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-			label: Some("effect occlude"),
-			timestamp_writes: profile.compute_pass("effect occlude"),
-		});
-		pass.set_bind_group(0, &bg0, &[]);
-		pass.set_bind_group(1, &bg_cull, &[]);
-		pass.set_pipeline(&pipelines.cs_init);
-		pass.dispatch_workgroups((width * height).div_ceil(256), 1, 1);
-		pass.set_pipeline(&pipelines.cs_mark_effects);
-		pass.dispatch_workgroups((effect_boxes.len() as u32).div_ceil(64), 1, 1);
-		pass.set_pipeline(&pipelines.cs_cull);
-		pass.dispatch_workgroups(occs.count.div_ceil(64), 1, 1);
-		pass.set_bind_group(1, &bg_raster, &[]);
-		pass.set_pipeline(&pipelines.cs_build_fills);
-		pass.dispatch_workgroups_indirect(&occs.dispatch_buf, 0);
-		pass.set_pipeline(&pipelines.cs_raster_tiles);
-		pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
-		pass.set_pipeline(&pipelines.cs_test);
-		pass.dispatch_workgroups((effect_boxes.len() as u32).div_ceil(64), 1, 1);
-		if let Some((bg_gate, _)) = &gate_bundle {
-			pass.set_bind_group(1, bg_gate, &[]);
-			pass.set_pipeline(&pipelines.cs_gate);
-			pass.dispatch_workgroups((gates.len() as u32).div_ceil(64), 1, 1);
+		{
+			let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+				label: Some("effect occlude cull"),
+				timestamp_writes: profile.compute_pass("effect occlude"),
+			});
+			pass.set_bind_group(0, &bg0, &[]);
+			pass.set_bind_group(1, &bg_cull, &[]);
+			pass.set_pipeline(&pipelines.cs_init);
+			pass.dispatch_workgroups(1, 1, 1);
+			pass.set_pipeline(&pipelines.cs_mark_effects);
+			pass.dispatch_workgroups((effect_boxes.len() as u32).div_ceil(64), 1, 1);
+			pass.set_pipeline(&pipelines.cs_cull);
+			pass.dispatch_workgroups(occs.count.div_ceil(64), 1, 1);
+		}
+		{
+			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+				label: Some("effect occlude depth"),
+				color_attachments: &[],
+				depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+					view: &depth_view,
+					depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+					stencil_ops: None,
+				}),
+				timestamp_writes: profile.pass("effect occlude"),
+				occlusion_query_set: None,
+			});
+			pass.set_pipeline(&pipelines.depth_render);
+			pass.set_bind_group(0, &bg0, &[]);
+			pass.set_vertex_buffer(0, mega_vb.slice(..));
+			pass.set_index_buffer(mega_ib.slice(..), wgpu::IndexFormat::Uint32);
+			pass.multi_draw_indexed_indirect_count(&occs.draw_indirect_buf, 0, &occs.draw_count_buf, 0, occs.count);
+		}
+		{
+			let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+				label: Some("effect occlude test"),
+				timestamp_writes: profile.compute_pass("effect occlude"),
+			});
+			pass.set_bind_group(0, &bg0, &[]);
+			pass.set_bind_group(1, &bg_test, &[]);
+			pass.set_pipeline(&pipelines.cs_test);
+			let n_eff = effect_boxes.len() as u32;
+			if n_eff > 0 {
+				let gx = n_eff.min(65_535);
+				pass.dispatch_workgroups(gx, n_eff.div_ceil(gx), 1);
+			}
+			if let Some((bg_gate, _)) = &gate_bundle {
+				pass.set_bind_group(1, bg_gate, &[]);
+				pass.set_pipeline(&pipelines.cs_gate);
+				pass.dispatch_workgroups((gates.len() as u32).div_ceil(64), 1, 1);
+			}
 		}
 		(vis_buf, gate_bundle.map(|(_, g)| g))
 	}
@@ -1550,7 +1621,6 @@ impl IndirectScene {
 		prepared: &Prepared,
 		megabuffer: &GeometryMegabuffer,
 		cube_slice: MeshSlice,
-		depth_pixels: usize,
 	) -> Option<SyncedOccluders> {
 		let part_count = scene.parts.len();
 		if part_count == 0 {
@@ -1640,24 +1710,24 @@ impl IndirectScene {
 					usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
 					mapped_at_creation: false,
 				}));
-				st.occ_visible_buf = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
-					label: Some("gpu occluder visible list"),
-					size: (cap * 4) as u64,
-					usage: wgpu::BufferUsages::STORAGE,
+				st.occ_draw_indirect_buf = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+					label: Some("gpu occluder draw indirect"),
+					size: cap as u64 * INDIRECT_INDEXED_STRIDE,
+					usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
 					mapped_at_creation: false,
 				}));
-				if st.occ_dispatch_buf.is_none() {
-					st.occ_dispatch_buf = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
-						label: Some("gpu occluder dispatch args"),
-						size: 12,
+				if st.occ_draw_count_buf.is_none() {
+					st.occ_draw_count_buf = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+						label: Some("gpu occluder draw count"),
+						size: 4,
 						usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
 						mapped_at_creation: false,
 					}));
 				}
-				if st.occ_fills_buf.is_none() {
-					st.occ_fills_buf = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
-						label: Some("gpu occluder fills"),
-						size: MAX_OCCLUDE_FILLS as u64 * OCCLUDE_FILL_STRIDE,
+				if st.occ_meta_buf.is_none() {
+					st.occ_meta_buf = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+						label: Some("gpu occluder meta"),
+						size: 32,
 						usage: wgpu::BufferUsages::STORAGE,
 						mapped_at_creation: false,
 					}));
@@ -1676,30 +1746,11 @@ impl IndirectScene {
 		if count == 0 {
 			return None;
 		}
-		let needed_depth = depth_pixels.max(256 * 144);
-		if st.occ_depth_buf.is_none() || st.occ_fill_count_buf.is_none() || needed_depth > st.occ_depth_cap {
-			let cap = needed_depth.next_power_of_two();
-			st.occ_depth_buf = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
-				label: Some("gpu occlude linear depth"),
-				size: (cap * 4) as u64,
-				usage: wgpu::BufferUsages::STORAGE,
-				mapped_at_creation: false,
-			}));
-			st.occ_fill_count_buf = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
-				label: Some("gpu occluder meta and reads"),
-				size: ((8 + cap.div_ceil(32)) * 4) as u64,
-				usage: wgpu::BufferUsages::STORAGE,
-				mapped_at_creation: false,
-			}));
-			st.occ_depth_cap = cap;
-		}
 		Some(SyncedOccluders {
 			occ_buf: st.occ_buf.as_ref()?.clone(),
-			visible_buf: st.occ_visible_buf.as_ref()?.clone(),
-			dispatch_buf: st.occ_dispatch_buf.as_ref()?.clone(),
-			fill_count_buf: st.occ_fill_count_buf.as_ref()?.clone(),
-			fills_buf: st.occ_fills_buf.as_ref()?.clone(),
-			depth_buf: st.occ_depth_buf.as_ref()?.clone(),
+			draw_indirect_buf: st.occ_draw_indirect_buf.as_ref()?.clone(),
+			draw_count_buf: st.occ_draw_count_buf.as_ref()?.clone(),
+			meta_buf: st.occ_meta_buf.as_ref()?.clone(),
 			count,
 		})
 	}
@@ -1819,36 +1870,42 @@ pub fn encode_effect_occlusion_and_gate(
 	let boxes_buf = lease.buffer("occlude effect boxes", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(effect_boxes));
 	let vis_buf = lease.empty_buffer("occlude effect visible", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, (effect_boxes.len().max(1) * 4) as u64);
 
+	let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+		label: Some("gpu occlude depth"),
+		size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+		mip_level_count: 1,
+		sample_count: 1,
+		dimension: wgpu::TextureDimension::D2,
+		format: wgpu::TextureFormat::Depth32Float,
+		usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+		view_formats: &[],
+	});
+	let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
 	let bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
 		label: Some("effect occlude group0"),
 		layout: &pipelines.group0_layout,
 		entries: &[
 			wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
 			wgpu::BindGroupEntry { binding: 1, resource: occs.occ_buf.as_entire_binding() },
-			wgpu::BindGroupEntry { binding: 2, resource: mega_vb.as_entire_binding() },
-			wgpu::BindGroupEntry { binding: 3, resource: mega_ib.as_entire_binding() },
-			wgpu::BindGroupEntry { binding: 4, resource: boxes_buf.as_entire_binding() },
+			wgpu::BindGroupEntry { binding: 2, resource: boxes_buf.as_entire_binding() },
 		],
 	});
 	let bg_cull = device.create_bind_group(&wgpu::BindGroupDescriptor {
 		label: Some("effect occlude cull group1"),
 		layout: &pipelines.cull_layout,
 		entries: &[
-			wgpu::BindGroupEntry { binding: 0, resource: occs.dispatch_buf.as_entire_binding() },
-			wgpu::BindGroupEntry { binding: 1, resource: occs.visible_buf.as_entire_binding() },
-			wgpu::BindGroupEntry { binding: 2, resource: occs.fill_count_buf.as_entire_binding() },
-			wgpu::BindGroupEntry { binding: 4, resource: occs.depth_buf.as_entire_binding() },
+			wgpu::BindGroupEntry { binding: 0, resource: occs.draw_count_buf.as_entire_binding() },
+			wgpu::BindGroupEntry { binding: 1, resource: occs.draw_indirect_buf.as_entire_binding() },
+			wgpu::BindGroupEntry { binding: 2, resource: occs.meta_buf.as_entire_binding() },
 		],
 	});
-	let bg_raster = device.create_bind_group(&wgpu::BindGroupDescriptor {
-		label: Some("effect occlude raster group1"),
-		layout: &pipelines.raster_layout,
+	let bg_test = device.create_bind_group(&wgpu::BindGroupDescriptor {
+		label: Some("effect occlude test group1"),
+		layout: &pipelines.test_layout,
 		entries: &[
-			wgpu::BindGroupEntry { binding: 1, resource: occs.visible_buf.as_entire_binding() },
-			wgpu::BindGroupEntry { binding: 2, resource: occs.fill_count_buf.as_entire_binding() },
-			wgpu::BindGroupEntry { binding: 3, resource: occs.fills_buf.as_entire_binding() },
-			wgpu::BindGroupEntry { binding: 4, resource: occs.depth_buf.as_entire_binding() },
-			wgpu::BindGroupEntry { binding: 5, resource: vis_buf.as_entire_binding() },
+			wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&depth_view) },
+			wgpu::BindGroupEntry { binding: 4, resource: vis_buf.as_entire_binding() },
 		],
 	});
 
@@ -1877,29 +1934,56 @@ pub fn encode_effect_occlusion_and_gate(
 		None
 	};
 
-	let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-		label: Some("effect occlude"),
-		timestamp_writes: profile.compute_pass("effect occlude"),
-	});
-	pass.set_bind_group(0, &bg0, &[]);
-	pass.set_bind_group(1, &bg_cull, &[]);
-	pass.set_pipeline(&pipelines.cs_init);
-	pass.dispatch_workgroups((width * height).div_ceil(256), 1, 1);
-	pass.set_pipeline(&pipelines.cs_mark_effects);
-	pass.dispatch_workgroups((effect_boxes.len() as u32).div_ceil(64), 1, 1);
-	pass.set_pipeline(&pipelines.cs_cull);
-	pass.dispatch_workgroups(occs.count.div_ceil(64), 1, 1);
-	pass.set_bind_group(1, &bg_raster, &[]);
-	pass.set_pipeline(&pipelines.cs_build_fills);
-	pass.dispatch_workgroups_indirect(&occs.dispatch_buf, 0);
-	pass.set_pipeline(&pipelines.cs_raster_tiles);
-	pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
-	pass.set_pipeline(&pipelines.cs_test);
-	pass.dispatch_workgroups((effect_boxes.len() as u32).div_ceil(64), 1, 1);
-	if let Some((bg_gate, _)) = &gate_bundle {
-		pass.set_bind_group(1, bg_gate, &[]);
-		pass.set_pipeline(&pipelines.cs_gate);
-		pass.dispatch_workgroups((gates.len() as u32).div_ceil(64), 1, 1);
+	{
+		let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+			label: Some("effect occlude cull"),
+			timestamp_writes: profile.compute_pass("effect occlude"),
+		});
+		pass.set_bind_group(0, &bg0, &[]);
+		pass.set_bind_group(1, &bg_cull, &[]);
+		pass.set_pipeline(&pipelines.cs_init);
+		pass.dispatch_workgroups(1, 1, 1);
+		pass.set_pipeline(&pipelines.cs_mark_effects);
+		pass.dispatch_workgroups((effect_boxes.len() as u32).div_ceil(64), 1, 1);
+		pass.set_pipeline(&pipelines.cs_cull);
+		pass.dispatch_workgroups(occs.count.div_ceil(64), 1, 1);
+	}
+	{
+		let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+			label: Some("effect occlude depth"),
+			color_attachments: &[],
+			depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+				view: &depth_view,
+				depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+				stencil_ops: None,
+			}),
+			timestamp_writes: profile.pass("effect occlude"),
+			occlusion_query_set: None,
+		});
+		pass.set_pipeline(&pipelines.depth_render);
+		pass.set_bind_group(0, &bg0, &[]);
+		pass.set_vertex_buffer(0, mega_vb.slice(..));
+		pass.set_index_buffer(mega_ib.slice(..), wgpu::IndexFormat::Uint32);
+		pass.multi_draw_indexed_indirect_count(&occs.draw_indirect_buf, 0, &occs.draw_count_buf, 0, occs.count);
+	}
+	{
+		let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+			label: Some("effect occlude test"),
+			timestamp_writes: profile.compute_pass("effect occlude"),
+		});
+		pass.set_bind_group(0, &bg0, &[]);
+		pass.set_bind_group(1, &bg_test, &[]);
+		pass.set_pipeline(&pipelines.cs_test);
+		let n_eff = effect_boxes.len() as u32;
+		if n_eff > 0 {
+			let gx = n_eff.min(65_535);
+			pass.dispatch_workgroups(gx, n_eff.div_ceil(gx), 1);
+		}
+		if let Some((bg_gate, _)) = &gate_bundle {
+			pass.set_bind_group(1, bg_gate, &[]);
+			pass.set_pipeline(&pipelines.cs_gate);
+			pass.dispatch_workgroups((gates.len() as u32).div_ceil(64), 1, 1);
+		}
 	}
 
 	(vis_buf, gate_bundle.map(|(_, g)| g))
@@ -2142,11 +2226,9 @@ mod tests {
 		let effect_boxes: Vec<EffectBox> = probes.iter().map(|&(mn, mx)| EffectBox { box_min: [mn.x, mn.y, mn.z, 0.0], box_max: [mx.x, mx.y, mx.z, 0.0] }).collect();
 		let occs = SyncedOccluders {
 			occ_buf: gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&gpu_occs), usage: wgpu::BufferUsages::STORAGE }),
-			visible_buf: gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 64, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }),
-			dispatch_buf: gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 12, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT, mapped_at_creation: false }),
-			fill_count_buf: gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (8 + (256 * 256) / 32) * 4, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }),
-			fills_buf: gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: MAX_OCCLUDE_FILLS as u64 * OCCLUDE_FILL_STRIDE, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }),
-			depth_buf: gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256 * 256 * 4, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }),
+			draw_indirect_buf: gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 64 * INDIRECT_INDEXED_STRIDE, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT, mapped_at_creation: false }),
+			draw_count_buf: gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT, mapped_at_creation: false }),
+			meta_buf: gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 32, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }),
 			count: gpu_occs.len() as u32,
 		};
 		let reuse = super::super::reuse::Reuse::for_adapter(gpu.adapter_info.device_type);
