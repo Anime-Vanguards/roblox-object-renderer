@@ -15,13 +15,13 @@
 //! static casters' depth and its moving ones.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use glam::{Mat4, Vec3};
+use glam::{Affine3A, Mat4, Vec3, Vec4};
 use parking_lot::Mutex;
 
-use super::prepared::PreparedGeometry;
-use super::resources::GpuTexture;
+use super::prepared::{PreparedGeometry, PreparedPart};
+use super::resources::{GpuMesh, GpuTexture};
 use super::{DrawItem, ShadowLight, SunCascade, SunPlace, culling};
 
 #[derive(Default)]
@@ -31,10 +31,77 @@ pub(super) struct KeptShadows {
 	split: bool,
 }
 
+/// Shadow-relevant signature of a [`PreparedPart`]: two parts with the same signature cast identical depth in every
+/// sun cascade and local-light face, even if colour, material, reflectance, decals, or non-cutout transparency changed.
+#[derive(Clone)]
+enum ShadowSig {
+	/// No non-decal draw of the part casts a sun or local-light shadow.
+	None,
+	/// One non-cutout, non-skinned shadow draw whose depth depends solely on its mesh, index range, local draw slot,
+	/// casting/sidedness flags, and exact world matrix.
+	Single {
+		mesh: Weak<GpuMesh>,
+		indices: (u32, u32),
+		draw_local: u32,
+		flags: u8,
+		model: [[u32; 4]; 4],
+	},
+	/// Any cutout, skinned, multi-run, or multi-shadow-draw part: conservatively tracked by `PreparedPart::id`.
+	Id(u64),
+}
+
+impl ShadowSig {
+	fn of(part: &PreparedPart) -> Self {
+		let mut found: Option<(u32, &DrawItem)> = None;
+		for (local, draw) in part.draws.iter().enumerate() {
+			if draw.decal || !(draw.casts_shadow || draw.casts_light_shadow) {
+				continue;
+			}
+			if found.is_some() {
+				return Self::Id(part.id);
+			}
+			found = Some((local as u32, draw));
+		}
+		let Some((draw_local, draw)) = found else {
+			return Self::None;
+		};
+		if draw.shadow_cutout || draw.runs.is_some() || draw.mesh.bind.is_some() {
+			return Self::Id(part.id);
+		}
+		let Some(inst) = part.instances.get(draw.instance as usize) else {
+			return Self::Id(part.id);
+		};
+		let flags = u8::from(draw.double_sided) | (u8::from(draw.casts_shadow) << 1) | (u8::from(draw.casts_light_shadow) << 2);
+		Self::Single {
+			mesh: Arc::downgrade(&draw.mesh),
+			indices: (draw.indices.start, draw.indices.end),
+			draw_local,
+			flags,
+			model: inst.model.map(|col| col.map(f32::to_bits)),
+		}
+	}
+
+	fn same(&self, prev: &Self) -> bool {
+		match (self, prev) {
+			(Self::None, Self::None) => true,
+			(
+				Self::Single { mesh: a_m, indices: a_i, draw_local: a_d, flags: a_f, model: a_mat },
+				Self::Single { mesh: b_m, indices: b_i, draw_local: b_d, flags: b_f, model: b_mat },
+			) => a_i == b_i && a_d == b_d && a_f == b_f && a_mat == b_mat && b_m.strong_count() > 0 && Weak::ptr_eq(a_m, b_m),
+			(Self::Id(a), Self::Id(b)) => a == b,
+			_ => false,
+		}
+	}
+}
+
 #[derive(Default)]
 struct State {
 	/// The parts the maps below were drawn from, by id, in their frame's order
 	parts: Vec<u64>,
+	/// Effective shadow ids (retained across shadow-identical part changes so `KeptLight::casters` stays valid)
+	shadow_ids: Vec<u64>,
+	/// Shadow-relevant signature of each part in `parts`
+	shadow_sigs: Vec<ShadowSig>,
 	/// Each of those parts' frames unchanged (by its place among them)
 	ages: Vec<u32>,
 	/// Their draws' parts (by draw): the lights' faces kept apart name their casters by draw while it holds
@@ -107,6 +174,8 @@ pub(super) struct Frame<'a> {
 	/// The shadow casters' draws this frame (the shadows' command buffer is finished beside the frame's when there are
 	/// many: render::Renderer::render_view)
 	shadow_draws: std::sync::atomic::AtomicUsize,
+	/// Each part's effective shadow id (matching `gone` and `KeptLight::casters`)
+	shadow_ids: Vec<u64>,
 	/// Each part's frames unchanged
 	ages: Vec<u32>,
 	split: bool,
@@ -161,34 +230,59 @@ impl KeptShadows {
 			state.sun = None;
 		}
 		let ids: Vec<u64> = geometry.parts.iter().map(|part| part.id).collect();
+		let mut shadow_ids = vec![0u64; ids.len()];
 		let mut gone = HashSet::new();
 		let mut fresh_parts = vec![false; ids.len()];
 		let mut ages = vec![0; ids.len()];
 		let kept = state.lights.is_some() || state.sun.is_some();
 		if state.parts.len() == ids.len() {
+			let State { parts, shadow_ids: prev_shadow_ids, shadow_sigs, ages: prev_ages, .. } = &mut *state;
 			// a part by its place (as a clip's next frame lays its parts out: prepared::LastFrame::patched); one moved
 			// to another place counts as gone from the one and fresh at the other
-			for (place, (&id, &then)) in ids.iter().zip(&state.parts).enumerate() {
+			for (place, (&id, &then)) in ids.iter().zip(parts.iter()).enumerate() {
 				if id == then {
-					ages[place] = state.ages.get(place).map_or(0, |age| age.saturating_add(1));
-				} else if kept {
-					fresh_parts[place] = true;
-					gone.insert(then);
+					ages[place] = prev_ages.get(place).map_or(0, |age| age.saturating_add(1));
+					shadow_ids[place] = prev_shadow_ids[place];
+				} else {
+					let sig = ShadowSig::of(&geometry.parts[place]);
+					if sig.same(&shadow_sigs[place]) {
+						ages[place] = prev_ages.get(place).map_or(0, |age| age.saturating_add(1));
+						shadow_ids[place] = prev_shadow_ids[place];
+					} else {
+						if kept {
+							fresh_parts[place] = true;
+							gone.insert(prev_shadow_ids[place]);
+						}
+						shadow_ids[place] = id;
+					}
+					shadow_sigs[place] = sig;
 				}
 			}
 		} else {
-			// (a part kept keeps its age wherever it lies now)
-			let then: std::collections::HashMap<u64, u32> = state.parts.iter().copied().zip(state.ages.iter().copied().chain(std::iter::repeat(0))).collect();
-			for (place, id) in ids.iter().enumerate() {
-				match then.get(id) {
-					Some(age) => ages[place] = age.saturating_add(1),
-					None => fresh_parts[place] = kept,
+			// (a part kept keeps its age and shadow id wherever it lies now)
+			let then: std::collections::HashMap<u64, (u64, u32)> = state
+				.parts
+				.iter()
+				.copied()
+				.zip(state.shadow_ids.iter().copied().zip(state.ages.iter().copied().chain(std::iter::repeat(0))))
+				.collect();
+			for (place, &id) in ids.iter().enumerate() {
+				match then.get(&id) {
+					Some(&(sid, age)) => {
+						shadow_ids[place] = sid;
+						ages[place] = age.saturating_add(1);
+					}
+					None => {
+						shadow_ids[place] = id;
+						fresh_parts[place] = kept;
+					}
 				}
 			}
 			if kept {
-				let now: HashSet<u64> = ids.iter().copied().collect();
-				gone.extend(state.parts.iter().copied().filter(|id| !now.contains(id)));
+				let now: HashSet<u64> = shadow_ids.iter().copied().collect();
+				gone.extend(state.shadow_ids.iter().copied().filter(|id| !now.contains(id)));
 			}
+			state.shadow_sigs = geometry.parts.iter().map(|part| ShadowSig::of(part)).collect();
 		}
 		let stable = state.parts.len() == ids.len() && state.draw_parts == geometry.draw_parts;
 		if !stable {
@@ -199,6 +293,7 @@ impl KeptShadows {
 		let positional = state.parts.len() == ids.len();
 		let fresh_parts = fresh_parts.iter().enumerate().filter(|&(_, &fresh)| fresh).map(|(place, _)| place as u32).collect();
 		state.parts = ids;
+		state.shadow_ids.clone_from(&shadow_ids);
 		Frame {
 			kept: self,
 			gone,
@@ -207,6 +302,7 @@ impl KeptShadows {
 			positional,
 			fresh_parts,
 			shadow_draws: Default::default(),
+			shadow_ids,
 			ages,
 			split: self.split,
 			lights: Mutex::new(None),
@@ -268,9 +364,9 @@ fn layered(device: &wgpu::Device, label: &str, size: u32, layers: u32, format: w
 }
 
 impl Frame<'_> {
-	/// The ids of the parts whose draws `draws` (of `geometry`) are.
-	pub fn ids<'a>(geometry: &PreparedGeometry, draws: impl Iterator<Item = &'a DrawItem>) -> HashSet<u64> {
-		draws.map(|draw| geometry.parts[geometry.draw_parts[draw_index(&geometry.draws, draw)] as usize].id).collect()
+	/// The effective shadow ids of the parts whose draws `draws` (of `geometry`) are.
+	pub fn ids<'a>(&self, geometry: &PreparedGeometry, draws: impl Iterator<Item = &'a DrawItem>) -> HashSet<u64> {
+		draws.map(|draw| self.shadow_ids[geometry.draw_parts[draw_index(&geometry.draws, draw)] as usize]).collect()
 	}
 
 	/// The local lights' maps for `lights` (the frame's shadowed lights in their order) at `size` texels in `layers`
@@ -311,8 +407,8 @@ impl Frame<'_> {
 	}
 
 	/// What drew light `index` again: its casters (`casters`, of `geometry`) and its faces' that hold one.
-	pub fn drew_light<'a>(using: &mut LightsUse, index: usize, light: &ShadowLight, geometry: &PreparedGeometry, casters: impl Iterator<Item = &'a DrawItem> + Clone) {
-		using.drew[index] = Some(KeptLight { light: light_bits(light), casters: Self::ids(geometry, casters.clone()), cuts: cuts(casters), drawn: [false; 6] });
+	pub fn drew_light<'a>(&self, using: &mut LightsUse, index: usize, light: &ShadowLight, geometry: &PreparedGeometry, casters: impl Iterator<Item = &'a DrawItem> + Clone) {
+		using.drew[index] = Some(KeptLight { light: light_bits(light), casters: self.ids(geometry, casters.clone()), cuts: cuts(casters), drawn: [false; 6] });
 	}
 
 	/// The lights' maps as this frame leaves them (kept once it is submitted: [`Frame::commit`]); `drawn` by face.
@@ -770,7 +866,7 @@ impl SplitLight {
 	/// The faces' changes for a frame whose parts at `fresh` (by draw) changed, `ages` each draw's part's frames
 	/// unchanged; `face_of` says which faces a draw is a caster of now with the texels it can cover (None: not a
 	/// caster of the light). Updates the faces' casters to this frame's.
-	pub fn update(&mut self, fresh: &[usize], draw_parts: &[u32], ages: &[u32], geometry: &PreparedGeometry, mut face_of: impl FnMut(&DrawItem) -> Option<[Option<Rect>; 6]>) -> [FaceChange; 6] {
+	pub fn update(&mut self, fresh: &[usize], draw_parts: &[u32], ages: &[u32], geometry: &PreparedGeometry, mut face_of: impl FnMut(usize, &DrawItem) -> Option<[Option<Rect>; 6]>) -> [FaceChange; 6] {
 		let mut changes: [FaceChange; 6] = Default::default();
 		let was_drawn: [bool; 6] = std::array::from_fn(|face| self.faces[face].drawn());
 		for &draw in fresh {
@@ -795,7 +891,7 @@ impl SplitLight {
 			}
 			// fresh: this frame's
 			let item = &geometry.draws[draw];
-			if let Some(rects) = face_of(item) {
+			if let Some(rects) = face_of(draw, item) {
 				let mut mask = 0u8;
 				for (face, rect) in rects.iter().enumerate() {
 					if let Some(rect) = rect {
@@ -952,8 +1048,9 @@ impl super::Renderer {
 			let face_count = if aimed { 1 } else { 6 };
 			let frustums: Vec<culling::Frustum> = face_matrices[..face_count].iter().map(|matrix| culling::Frustum::new(*matrix)).collect();
 			let farthest = face_matrices[..face_count].iter().map(|matrix| farthest_kept(matrix, origin)).fold(0.0f32, f32::max);
+			let farthest_sq = (farthest as f64) * (farthest as f64);
 			// a caster of the light's faces as render_light_shadow_maps takes them, with the texels it can cover in each
-			let face_of = |draw: &DrawItem| -> Option<[Option<Rect>; 6]> {
+			let face_of = |draw_idx: usize, draw: &DrawItem| -> Option<[Option<Rect>; 6]> {
 				if !(draw.casts_light_shadow && !draw.decal && draw.bound.0.distance(origin) <= reach + draw.bound.1 * 2.0) {
 					return None;
 				}
@@ -963,15 +1060,52 @@ impl super::Renderer {
 				if radius > 0.0 && middle.distance(origin) + farthest < radius {
 					return None;
 				}
-				let mut rects = [None; 6];
-				let mut any = false;
+				let mut face_active = [false; 6];
+				let mut any_active = false;
 				for (face, frustum) in frustums.iter().enumerate() {
 					if draw.in_frustum(frustum) && super::light_face_holds(origin, aimed, super::LIGHT_FACE_AXES[face], cone, draw) {
-						rects[face] = Some(Rect::of(draw, &face_matrices[face], size, shadow.near));
-						any = true;
+						face_active[face] = true;
+						any_active = true;
 					}
 				}
-				any.then_some(rects)
+				if !any_active {
+					return None;
+				}
+				// for large meshes or meshes enclosing the light, refine per spatial triangle cluster so distant shells,
+				// off-center domes, or rings drop out cleanly and partial overlaps bound only the nearby triangles
+				if !draw.mesh.shadow_clusters.is_empty()
+					&& draw.bounded()
+					&& draw.mesh.bind.is_none()
+					&& (draw.drawn_bounds.contains(origin) || draw.bound.1 > reach * 0.5)
+					&& let Some(world) = draw_world(geometry, draw_idx, draw)
+				{
+					let mut rects = [None; 6];
+					let mut any = false;
+					for &(cmin, cmax) in draw.mesh.shadow_clusters.iter() {
+						let cb = culling::OrientedBounds::new((cmin, cmax), world);
+						if (cb.distance_squared_to(origin) as f64) > farthest_sq {
+							continue;
+						}
+						for (face, frustum) in frustums.iter().enumerate() {
+							if !face_active[face] || !frustum.intersects_oriented(cb) {
+								continue;
+							}
+							let rect = Rect::within(cb.corners(), &face_matrices[face], size, shadow.near);
+							if !rect.is_empty() {
+								rects[face] = Some(rects[face].map_or(rect, |prev: Rect| prev.union(rect)));
+								any = true;
+							}
+						}
+					}
+					return any.then_some(rects);
+				}
+				let mut rects = [None; 6];
+				for face in 0..frustums.len() {
+					if face_active[face] {
+						rects[face] = Some(Rect::of(draw, &face_matrices[face], size, shadow.near));
+					}
+				}
+				Some(rects)
 			};
 			let (light, changes) = match using.held[light_index].take() {
 				Some(mut held) => {
@@ -982,7 +1116,7 @@ impl super::Renderer {
 					counts[0] += 1;
 					let mut faces: [Face; 6] = Default::default();
 					for (index, draw) in geometry.draws.iter().enumerate() {
-						let Some(rects) = face_of(draw) else { continue };
+						let Some(rects) = face_of(index, draw) else { continue };
 						let settled = ages[geometry.draw_parts[index] as usize] >= STATIC_AFTER;
 						for (face, rect) in rects.iter().enumerate() {
 							if let Some(rect) = rect {
@@ -1294,6 +1428,22 @@ fn farthest_kept(matrix: &Mat4, origin: Vec3) -> f32 {
 	farthest * 1.001 + 1e-3
 }
 
+/// Exact world transform of `draw_idx` when it is its part's main non-decal draw.
+fn draw_world(geometry: &PreparedGeometry, draw_idx: usize, draw: &DrawItem) -> Option<Affine3A> {
+	let part = geometry.parts.get(*geometry.draw_parts.get(draw_idx)? as usize)?;
+	let (local_inst, local_draw) = part.main?;
+	let main_draw = part.draws.get(local_draw)?;
+	if !Arc::ptr_eq(&main_draw.mesh, &draw.mesh) || main_draw.indices != draw.indices || main_draw.decal {
+		return None;
+	}
+	let inst = part.instances.get(local_inst as usize)?;
+	let mat = Mat4::from_cols_array_2d(&inst.model);
+	if mat.row(3) != Vec4::W {
+		return None;
+	}
+	Some(Affine3A::from_mat4(mat))
+}
+
 /// The members' draws in order.
 fn sorted(members: &[Member]) -> std::vec::IntoIter<u32> {
 	let mut draws: Vec<u32> = members.iter().map(|member| member.draw).collect();
@@ -1556,6 +1706,109 @@ mod tests {
 		assert!(kept_faces > 0, "faces took static casters");
 		// (all but the first frame and the one a part joins draw only what changed)
 		assert!(kept_frames >= 50 && part_faces > 0, "the lights kept what they drew: {kept_frames} frames, {part_faces} faces drawn in part");
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A caster whose colour or material changes while its mesh, transform, and cast settings stay put (and a moving
+	/// non-shadow-casting part) leaves kept local-light and sun shadows untouched, matching a fresh render bit for bit;
+	/// once the caster actually moves, shadows update and still match bit for bit.
+	#[test]
+	fn color_only_change_keeps_local_and_sun_shadows() {
+		let state = std::env::temp_dir().join(format!("ror-kept-color-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let views = [ViewRequest { width: 192, height: 192, camera: CameraSpec::LookAt { eye: [0.0, 40.0, 0.01], target: [0.0, 0.0, 0.0], fov: 80.0 }, background: Background::Color([0.0; 3]), bloom: false, ..Default::default() }];
+		let make_scene = |frame: usize| {
+			let mut model = ModelBuilder::new("ColorOnlyShadow");
+			model.part(&PartSpec { name: "Floor".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)), size: Vec3::new(100.0, 1.0, 100.0), color: [255; 3], material: 272, ..Default::default() });
+			let lamp = model.part(&PartSpec { name: "Lamp".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 10.0, 0.0)), size: Vec3::ONE, transparency: 1.0, cast_shadow: false, ..Default::default() });
+			model.child(lamp, rbx_dom_weak::InstanceBuilder::new("PointLight").with_property("Shadows", true).with_property("Range", 50.0f32).with_property("Brightness", 4.0f32));
+			let caster_x = if frame >= 12 { 10.0 } else { 6.0 };
+			let r = ((frame * 29) % 255) as u8;
+			let g = ((frame * 53 + 80) % 255) as u8;
+			let material = if frame.is_multiple_of(2) { 272 } else { 256 };
+			model.part(&PartSpec { name: "ColorAnimCaster".into(), cframe: Affine3A::from_translation(Vec3::new(caster_x, 2.0, 4.0)), size: Vec3::new(3.0, 4.0, 3.0), color: [r, g, 200], material, ..Default::default() });
+			model.part(&PartSpec { name: "MovingNonCaster".into(), cframe: Affine3A::from_translation(Vec3::new(-8.0 + frame as f32 * 0.5, 2.0, -4.0)), size: Vec3::splat(2.0), color: [200, 100, 50], material: 272, cast_shadow: false, ..Default::default() });
+			let mut scene = crate::scene::extract::extract(&model.into_document());
+			let environment = &mut scene.environment;
+			(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale, environment.brightness) = (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0, 0.4);
+			(environment.clock_time, environment.global_shadows, environment.sun_shadow_maps) = (15.0, true, true);
+			scene
+		};
+		let split = ClipKept::live();
+		let whole = ClipKept { shadows: KeptShadows::new(false), ..ClipKept::live() };
+		for frame in 0..15 {
+			let scene = make_scene(frame);
+			let (from_split, _) = renderer.render_kept(&scene, &views, &split).unwrap();
+			let (from_whole, _) = renderer.render_kept(&scene, &views, &whole).unwrap();
+			let (fresh, _) = renderer.render(&scene, &views).unwrap();
+			let diff = |other: &[u8]| from_split[0].rgba.chunks(4).zip(other.chunks(4)).filter(|(a, b)| a != b).count();
+			assert_eq!(diff(&from_whole[0].rgba), 0, "frame {frame}: split differs from whole");
+			assert_eq!(diff(&fresh[0].rgba), 0, "frame {frame}: split differs from fresh");
+			let counts = split.shadows.state.lock().lights.as_ref().expect("kept lights").counts;
+			if (1..12).contains(&frame) {
+				assert_eq!(counts[0], 0, "frame {frame}: color-only change redrew whole light");
+				// after static promotion completes (frame 8), zero partial faces and zero shadow draws
+				if frame >= 10 {
+					assert_eq!((counts[1], counts[2]), (0, 0), "frame {frame}: color-only change redrew faces/draws {counts:?}");
+				}
+			} else if frame == 12 {
+				assert!(counts[1] > 0, "frame {frame}: moving the caster must redraw affected faces");
+			}
+		}
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A large cylinder enclosing an off-center light (where the box-centered hollow ball is smaller than the light's
+	/// distance plus reach) still redraws zero faces as it turns every frame because every spatial triangle cluster
+	/// lies past the light's farthest kept point, matching a fresh render bit for bit.
+	#[test]
+	fn moving_off_center_shell_around_light_redraws_no_faces() {
+		let state = std::env::temp_dir().join(format!("ror-kept-cluster-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let views = [ViewRequest { width: 192, height: 192, camera: CameraSpec::LookAt { eye: [100.0, 45.0, 0.01], target: [100.0, 0.0, 0.0], fov: 80.0 }, background: Background::Color([0.0; 3]), bloom: false, ..Default::default() }];
+		let make_scene = |turn: f32| {
+			let mut model = ModelBuilder::new("OffCenterShell");
+			model.part(&PartSpec { name: "Floor".into(), cframe: Affine3A::from_translation(Vec3::new(100.0, -0.5, 0.0)), size: Vec3::new(60.0, 1.0, 60.0), color: [255; 3], material: 272, ..Default::default() });
+			model.part(&PartSpec { name: "Pillar".into(), cframe: Affine3A::from_translation(Vec3::new(106.0, 2.0, 3.0)), size: Vec3::new(2.0, 4.0, 2.0), color: [220; 3], material: 272, ..Default::default() });
+			let lamp = model.part(&PartSpec { name: "OffCenterLamp".into(), cframe: Affine3A::from_translation(Vec3::new(100.0, 4.0, 0.0)), size: Vec3::ONE, transparency: 1.0, cast_shadow: false, ..Default::default() });
+			model.child(lamp, rbx_dom_weak::InstanceBuilder::new("PointLight").with_property("Shadows", true).with_property("Range", 28.0f32).with_property("Brightness", 4.0f32));
+			// Cylinder along X: length 400 (x in [-200, 200]), radius 80 around y/z -> box-centered hollow radius ~80,
+			// so hollow fails at offset 100 + farthest ~48.5 = 148.5 > 80, while every wall/cap cluster is >= 78 away.
+			model.part(&PartSpec {
+				name: "CylinderShell".into(),
+				shape: Some(2),
+				cframe: Affine3A::from_rotation_translation(Quat::from_rotation_x(turn), Vec3::new(0.0, 4.0, 0.0)),
+				size: Vec3::new(400.0, 160.0, 160.0),
+				color: [180; 3],
+				material: 272,
+				..Default::default()
+			});
+			let mut scene = crate::scene::extract::extract(&model.into_document());
+			let environment = &mut scene.environment;
+			(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale, environment.brightness) = (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0, 0.4);
+			(environment.clock_time, environment.global_shadows, environment.sun_shadow_maps) = (15.0, true, true);
+			scene
+		};
+		let kept = ClipKept::live();
+		for frame in 0..14 {
+			let scene = make_scene(frame as f32 * 0.35);
+			let (from_kept, _) = renderer.render_kept(&scene, &views, &kept).unwrap();
+			let (fresh, _) = renderer.render(&scene, &views).unwrap();
+			let diff = from_kept[0].rgba.chunks(4).zip(fresh[0].rgba.chunks(4)).filter(|(a, b)| a != b).count();
+			assert_eq!(diff, 0, "frame {frame}: off-center cylinder shell differs from fresh render");
+			let counts = kept.shadows.state.lock().lights.as_ref().expect("kept lights").counts;
+			if frame >= 10 {
+				assert_eq!((counts[0], counts[1], counts[2]), (0, 0, 0), "frame {frame}: distant rotating shell redrew faces {counts:?}");
+			}
+		}
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}

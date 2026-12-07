@@ -56,6 +56,13 @@ impl Bounds {
 		(self.center, self.extent)
 	}
 
+	/// Whether `point` lies inside or on the box's faces.
+	#[inline]
+	pub fn contains(&self, point: Vec3) -> bool {
+		let delta = (point - self.center).abs();
+		delta.x <= self.extent.x && delta.y <= self.extent.y && delta.z <= self.extent.z
+	}
+
 	/// The box's eight corners.
 	pub fn corners(&self) -> [Vec3; 8] {
 		std::array::from_fn(|index| {
@@ -71,6 +78,75 @@ impl Bounds {
 		let half = Vec2::new(projection.row(0).truncate().abs().dot(self.extent), projection.row(1).truncate().abs().dot(self.extent));
 		(center - half, center + half)
 	}
+}
+
+/// An orthonormal oriented bounding box enclosing `world * [low, high]` without axis-realignment bloat,
+/// using a Gram-Schmidt basis derived from `world`'s columns (falling back to world axes on degenerate transforms).
+#[derive(Clone, Copy)]
+pub(super) struct OrientedBounds {
+	center: Vec3,
+	axes: [Vec3; 3],
+	extent: Vec3,
+}
+
+impl OrientedBounds {
+	pub fn new((low, high): (Vec3, Vec3), world: Affine3A) -> Self {
+		let center = world.transform_point3((low + high) * 0.5);
+		let half = (high - low) * 0.5;
+		let cx = Vec3::from(world.matrix3.x_axis);
+		let cy = Vec3::from(world.matrix3.y_axis);
+		let cz = Vec3::from(world.matrix3.z_axis);
+		let ax = cx * half.x;
+		let ay = cy * half.y;
+		let az = cz * half.z;
+		let axes = orthonormal_basis(cx, cy, cz);
+		let mut extent = Vec3::new(
+			ax.dot(axes[0]).abs() + ay.dot(axes[0]).abs() + az.dot(axes[0]).abs(),
+			ax.dot(axes[1]).abs() + ay.dot(axes[1]).abs() + az.dot(axes[1]).abs(),
+			ax.dot(axes[2]).abs() + ay.dot(axes[2]).abs() + az.dot(axes[2]).abs(),
+		);
+		let margin = 1e-4 + (center.abs().max_element() + extent.max_element()) * 1e-5;
+		extent += Vec3::splat(margin);
+		Self { center, axes, extent }
+	}
+
+	/// Squared Euclidean distance from `point` to the nearest point of the oriented box (0 when inside or non-finite).
+	#[inline]
+	pub fn distance_squared_to(&self, point: Vec3) -> f32 {
+		if !self.center.is_finite() || !self.extent.is_finite() || !point.is_finite() {
+			return 0.0;
+		}
+		let rel = point - self.center;
+		let local = Vec3::new(rel.dot(self.axes[0]).abs(), rel.dot(self.axes[1]).abs(), rel.dot(self.axes[2]).abs());
+		let outside = (local - self.extent).max(Vec3::ZERO);
+		outside.length_squared()
+	}
+
+	/// The oriented box's eight corners (bit 0 = axis 0, bit 1 = axis 1, bit 2 = axis 2).
+	pub fn corners(&self) -> [Vec3; 8] {
+		let sx = self.axes[0] * self.extent.x;
+		let sy = self.axes[1] * self.extent.y;
+		let sz = self.axes[2] * self.extent.z;
+		std::array::from_fn(|index| {
+			self.center
+				+ if index & 1 == 0 { -sx } else { sx }
+				+ if index & 2 == 0 { -sy } else { sy }
+				+ if index & 4 == 0 { -sz } else { sz }
+		})
+	}
+}
+
+fn orthonormal_basis(cx: Vec3, cy: Vec3, cz: Vec3) -> [Vec3; 3] {
+	let Some(u0) = cx.try_normalize() else {
+		return [Vec3::X, Vec3::Y, Vec3::Z];
+	};
+	let Some(u1) = (cy - u0 * cy.dot(u0)).try_normalize() else {
+		let Some(u1) = (cz - u0 * cz.dot(u0)).try_normalize() else {
+			return [Vec3::X, Vec3::Y, Vec3::Z];
+		};
+		return [u0, u1, u0.cross(u1)];
+	};
+	[u0, u1, u0.cross(u1)]
 }
 
 /// A mesh's hollow ([`super::geometry::CpuMesh::hollow`]) as `world` places it: a ball about where its middle goes
@@ -112,6 +188,16 @@ impl Frustum {
 			normal.dot(bounds.center) + plane.w + normal.abs().dot(bounds.extent) < 0.0
 		})
 	}
+
+	pub fn intersects_oriented(&self, bounds: OrientedBounds) -> bool {
+		!self.planes.iter().any(|plane| {
+			let normal = plane.truncate();
+			let support = normal.dot(bounds.axes[0]).abs() * bounds.extent.x
+				+ normal.dot(bounds.axes[1]).abs() * bounds.extent.y
+				+ normal.dot(bounds.axes[2]).abs() * bounds.extent.z;
+			normal.dot(bounds.center) + plane.w + support < 0.0
+		})
+	}
 }
 
 #[cfg(test)]
@@ -149,6 +235,36 @@ mod tests {
 		}
 		let (_, even) = hollow_in(hollow, Affine3A::from_scale_rotation_translation(Vec3::splat(400.0), glam::Quat::from_rotation_y(0.7), Vec3::new(5.0, 4.0, -3.0)));
 		assert!(even > hollow.1 * 400.0 * 0.998 && even < hollow.1 * 400.0, "{even} of {}", hollow.1 * 400.0);
+	}
+
+	/// An oriented cluster box ([`OrientedBounds`]) encloses every transformed point of `[low, high]` under arbitrary
+	/// rotations, non-uniform scales, and shears, and its distance bound never exceeds the true point distance.
+	#[test]
+	fn oriented_bounds_conservatively_bounds_transformed_points() {
+		let mut seed = 0x57ab_1234u32;
+		let mut next = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed as f32 / u32::MAX as f32
+		};
+		for case in 0..300 {
+			let turn = glam::Mat3::from_quat(glam::Quat::from_euler(glam::EulerRot::XYZ, next() * 6.3, next() * 6.3, next() * 6.3));
+			let shear = glam::Mat3::from_cols(Vec3::X, Vec3::new(next() * 0.6 - 0.3, 1.0, 0.0), Vec3::new(next() * 0.6 - 0.3, next() * 0.6 - 0.3, 1.0));
+			let scale = glam::Mat3::from_diagonal(Vec3::new(0.1 + next() * 50.0, 0.1 + next() * 50.0, 0.1 + next() * 50.0));
+			let world = Affine3A::from_mat3_translation(turn * shear * scale, Vec3::new(next(), next(), next()) * 2000.0 - 1000.0);
+			let low = Vec3::new(next() - 1.0, next() - 1.0, next() - 1.0);
+			let high = low + Vec3::new(0.05 + next(), 0.05 + next(), 0.05 + next());
+			let obb = OrientedBounds::new((low, high), world);
+			let probe = obb.center + (Vec3::new(next(), next(), next()) * 2.0 - 1.0) * 150.0;
+			let d_obb = obb.distance_squared_to(probe).sqrt();
+			for i in 0..8 {
+				let local = Vec3::new(if i & 1 == 0 { low.x } else { high.x }, if i & 2 == 0 { low.y } else { high.y }, if i & 4 == 0 { low.z } else { high.z });
+				let pt = world.transform_point3(local);
+				let d_pt = pt.distance(probe);
+				assert!(d_obb <= d_pt + 1e-3, "case {case}: OBB distance {d_obb} exceeded true distance {d_pt}");
+			}
+		}
 	}
 
 	#[test]

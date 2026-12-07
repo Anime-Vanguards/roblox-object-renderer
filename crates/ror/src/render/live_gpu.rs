@@ -1875,6 +1875,7 @@ impl Renderer {
 								bounds: bind.bounds,
 								drawn: drawn.unwrap_or(bind.drawn),
 								hollow: (Vec3::ZERO, 0.0),
+								shadow_clusters: Arc::from([]),
 								bind: Some(bind.vertex_buffer.clone()),
 								decal_faces: None,
 								vertex_alpha: bind.vertex_alpha,

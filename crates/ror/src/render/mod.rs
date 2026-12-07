@@ -6519,8 +6519,8 @@ impl Renderer {
 				.filter(|draw| draw.casts_light_shadow && !draw.decal && draw.bound.0.distance(origin) <= reach + draw.bound.1 * 2.0)
 				.collect();
 			let cutouts = self.shadow_cutouts(groups, casters.iter().copied());
-			if let Some(using) = using.as_mut() {
-				kept_shadows::Frame::drew_light(using, light_index, shadow, prepared.casters(), casters.iter().copied());
+			if let (Some(frame), Some(using)) = (kept, using.as_mut()) {
+				frame.drew_light(using, light_index, shadow, prepared.casters(), casters.iter().copied());
 			}
 			let mut cut_single: Vec<(&DrawItem, &wgpu::BindGroup)> = Vec::new();
 			let mut cut_double: Vec<(&DrawItem, &wgpu::BindGroup)> = Vec::new();

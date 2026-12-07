@@ -69,6 +69,9 @@ pub struct GpuMesh {
 	/// The largest ball about its box's middle that none of its triangles enters (mesh space; radius 0: none):
 	/// [`super::geometry::CpuMesh::hollow`]. A posed skinned copy has none.
 	pub hollow: (Vec3, f32),
+	/// Spatial leaf boxes enclosing every triangle of the mesh ([`super::geometry::CpuMesh::shadow_clusters`]).
+	/// Empty for tiny meshes or posed skinned copies.
+	pub shadow_clusters: Arc<[(Vec3, Vec3)]>,
 	/// A posed skinned copy's bind mesh vertices (the same layout and order): its decals project from
 	/// them (`vs_decal_bind`).
 	pub bind: Option<wgpu::Buffer>,
@@ -212,6 +215,7 @@ impl GpuMesh {
 			bounds: mesh.bounds,
 			drawn: mesh.bounds,
 			hollow: mesh.hollow(),
+			shadow_clusters: mesh.shadow_clusters(),
 			bind: None,
 			decal_faces: DecalFaces::of(mesh),
 			vertex_alpha: mesh.vertices.iter().any(|vertex| vertex.color[3] < 255),

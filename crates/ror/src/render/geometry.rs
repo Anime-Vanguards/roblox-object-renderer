@@ -89,7 +89,14 @@ fn bounds_of(vertices: &[Vertex], indices: &[u32]) -> (Vec3, Vec3) {
 }
 
 /// Meshes with more triangles than this (all their levels together) are not searched for a hollow ([`CpuMesh::hollow`])
+/// or split into shadow clusters ([`CpuMesh::shadow_clusters`])
 const HOLLOW_MOST_TRIANGLES: usize = 65_536;
+/// Meshes with fewer triangles than this keep their single box rather than spatial clusters.
+const SHADOW_CLUSTER_MIN_TRIANGLES: usize = 25;
+/// Stop splitting a shadow cluster once it holds at most this many triangles.
+const SHADOW_CLUSTER_LEAF_TRIANGLES: usize = 4;
+/// Maximum split depth for [`CpuMesh::shadow_clusters`] (at most 2^6 = 64 leaf boxes).
+const SHADOW_CLUSTER_MAX_DEPTH: u8 = 6;
 
 impl CpuMesh {
 	/// The largest ball about the middle of its box that none of its triangles (of any level) enters: that middle and
@@ -121,6 +128,151 @@ impl CpuMesh {
 		let radius = nearest as f32;
 		(middle, if radius.is_finite() { radius } else { 0.0 })
 	}
+
+	/// Spatial leaf boxes (mesh space) whose union encloses every triangle across all levels of detail.
+	/// Empty for tiny meshes, meshes over [`HOLLOW_MOST_TRIANGLES`] triangles, or meshes with invalid/non-finite
+	/// vertices. Used by kept local-light shadows to skip distant clusters and bound large casters tightly.
+	pub fn shadow_clusters(&self) -> std::sync::Arc<[(Vec3, Vec3)]> {
+		let triangles = self.indices.len() / 3;
+		if !(SHADOW_CLUSTER_MIN_TRIANGLES..=HOLLOW_MOST_TRIANGLES).contains(&triangles) || !self.bounds.0.is_finite() || !self.bounds.1.is_finite() {
+			return std::sync::Arc::from([]);
+		}
+		let mut boxes: Vec<TriBox> = Vec::with_capacity(triangles);
+		for triangle in self.indices.chunks_exact(3) {
+			let mut low = Vec3::splat(f32::INFINITY);
+			let mut high = Vec3::splat(f32::NEG_INFINITY);
+			for &index in triangle {
+				let Some(vertex) = self.vertices.get(index as usize) else {
+					return std::sync::Arc::from([]);
+				};
+				let position = Vec3::from(vertex.position);
+				if !position.is_finite() {
+					return std::sync::Arc::from([]);
+				}
+				low = low.min(position);
+				high = high.max(position);
+			}
+			boxes.push(TriBox { low, high, mid: (low + high) * 0.5 });
+		}
+		let mut out = Vec::with_capacity(1 << SHADOW_CLUSTER_MAX_DEPTH);
+		split_shadow_clusters(&mut boxes, SHADOW_CLUSTER_MAX_DEPTH, &mut out);
+		if out.len() <= 1 {
+			return std::sync::Arc::from([]);
+		}
+		std::sync::Arc::from(out)
+	}
+}
+
+#[derive(Clone, Copy)]
+struct TriBox {
+	low: Vec3,
+	high: Vec3,
+	mid: Vec3,
+}
+
+fn split_shadow_clusters(tris: &mut [TriBox], depth: u8, out: &mut Vec<(Vec3, Vec3)>) {
+	let mut low = Vec3::splat(f32::INFINITY);
+	let mut high = Vec3::splat(f32::NEG_INFINITY);
+	let mut mid_low = Vec3::splat(f32::INFINITY);
+	let mut mid_high = Vec3::splat(f32::NEG_INFINITY);
+	for tri in tris.iter() {
+		low = low.min(tri.low);
+		high = high.max(tri.high);
+		mid_low = mid_low.min(tri.mid);
+		mid_high = mid_high.max(tri.mid);
+	}
+	let span = mid_high - mid_low;
+	if depth == 0 || tris.len() <= SHADOW_CLUSTER_LEAF_TRIANGLES || span.max_element() <= 0.0 {
+		out.push((low, high));
+		return;
+	}
+	const BINS: usize = 8;
+	let box_area = |lo: Vec3, hi: Vec3| -> f32 {
+		let d = (hi - lo).max(Vec3::ZERO);
+		d.x * d.y + d.y * d.z + d.z * d.x
+	};
+	let mut best_cost = f32::INFINITY;
+	let mut best_axis = 0usize;
+	let mut best_split = 0usize;
+	for axis in 0..3 {
+		if span[axis] <= 0.0 {
+			continue;
+		}
+		let inv_span = BINS as f32 / span[axis];
+		let origin = mid_low[axis];
+		let mut counts = [0u32; BINS];
+		let mut b_low = [Vec3::splat(f32::INFINITY); BINS];
+		let mut b_high = [Vec3::splat(f32::NEG_INFINITY); BINS];
+		for tri in tris.iter() {
+			let bin = (((tri.mid[axis] - origin) * inv_span) as usize).min(BINS - 1);
+			counts[bin] += 1;
+			b_low[bin] = b_low[bin].min(tri.low);
+			b_high[bin] = b_high[bin].max(tri.high);
+		}
+		let mut left_area = [0.0f32; BINS - 1];
+		let mut left_count = [0u32; BINS - 1];
+		let (mut acc_lo, mut acc_hi, mut acc_n) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
+		for i in 0..BINS - 1 {
+			if counts[i] > 0 {
+				acc_lo = acc_lo.min(b_low[i]);
+				acc_hi = acc_hi.max(b_high[i]);
+				acc_n += counts[i];
+			}
+			left_count[i] = acc_n;
+			left_area[i] = if acc_n > 0 { box_area(acc_lo, acc_hi) } else { 0.0 };
+		}
+		let (mut acc_lo, mut acc_hi, mut acc_n) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
+		for i in (1..BINS).rev() {
+			if counts[i] > 0 {
+				acc_lo = acc_lo.min(b_low[i]);
+				acc_hi = acc_hi.max(b_high[i]);
+				acc_n += counts[i];
+			}
+			let ln = left_count[i - 1];
+			if ln > 0 && acc_n > 0 {
+				let cost = ln as f32 * left_area[i - 1] + acc_n as f32 * box_area(acc_lo, acc_hi);
+				if cost < best_cost {
+					best_cost = cost;
+					best_axis = axis;
+					best_split = i - 1;
+				}
+			}
+		}
+	}
+	let split_at = if best_cost.is_finite() {
+		let inv_span = BINS as f32 / span[best_axis];
+		let origin = mid_low[best_axis];
+		let mut left = 0usize;
+		let mut right = tris.len();
+		while left < right {
+			let bin = (((tris[left].mid[best_axis] - origin) * inv_span) as usize).min(BINS - 1);
+			if bin <= best_split {
+				left += 1;
+			} else {
+				right -= 1;
+				tris.swap(left, right);
+			}
+		}
+		left
+	} else {
+		let axis = if span.x >= span.y && span.x >= span.z {
+			0
+		} else if span.y >= span.z {
+			1
+		} else {
+			2
+		};
+		let half = tris.len() / 2;
+		tris.select_nth_unstable_by(half, |a, b| a.mid[axis].total_cmp(&b.mid[axis]));
+		half
+	};
+	if split_at == 0 || split_at == tris.len() {
+		out.push((low, high));
+		return;
+	}
+	let (left, right) = tris.split_at_mut(split_at);
+	split_shadow_clusters(left, depth - 1, out);
+	split_shadow_clusters(right, depth - 1, out);
 }
 
 /// The distance from `point` to the nearest point of the triangle `a b c`: to its plane where `point` lies over its
@@ -661,5 +813,26 @@ mod tests {
 		mesh.normals[0] = [0.6, -0.8, 0.0];
 		let drawn = from_mesh(&mesh);
 		assert_eq!((drawn.vertices[0].normal, drawn.vertices[1].normal), ([76.0 / 127.0, -102.0 / 127.0, 0.0], [0.0, 0.0, -1.0]));
+	}
+
+	/// Every triangle vertex of a clustered mesh lies inside at least one cluster box ([`CpuMesh::shadow_clusters`]),
+	/// tiny meshes return no clusters, and non-finite vertices fall back to empty.
+	#[test]
+	fn shadow_clusters_enclose_every_triangle() {
+		assert!(block().shadow_clusters().is_empty());
+		for (name, mesh) in [("ball", sphere(8)), ("cylinder", cylinder(6))] {
+			let clusters = mesh.shadow_clusters();
+			assert!(clusters.len() >= 2 && clusters.len() <= 64, "{name}: {} clusters", clusters.len());
+			for triangle in mesh.indices.chunks_exact(3) {
+				let corners = [triangle[0], triangle[1], triangle[2]].map(|index| Vec3::from(mesh.vertices[index as usize].position));
+				let covered = clusters.iter().any(|&(low, high)| {
+					corners.iter().all(|c| c.x >= low.x && c.y >= low.y && c.z >= low.z && c.x <= high.x && c.y <= high.y && c.z <= high.z)
+				});
+				assert!(covered, "{name}: triangle {corners:?} not enclosed by any cluster");
+			}
+		}
+		let mut bad = sphere(6);
+		bad.vertices[0].position[0] = f32::NAN;
+		assert!(bad.shadow_clusters().is_empty());
 	}
 }
