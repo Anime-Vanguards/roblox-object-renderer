@@ -113,7 +113,7 @@ pub struct DecalFaces {
 const DECAL_RUNS: usize = 16;
 
 impl DecalFaces {
-	fn of(mesh: &CpuMesh) -> Option<Arc<Self>> {
+	pub(super) fn of(mesh: &CpuMesh) -> Option<Arc<Self>> {
 		let range = mesh.lods.first()?.clone();
 		let indices = mesh.indices.get(range.start as usize..range.end as usize)?;
 		if !indices.len().is_multiple_of(3) || indices.iter().any(|&index| index as usize >= mesh.vertices.len()) {
@@ -194,6 +194,23 @@ impl DecalFaces {
 
 impl GpuMesh {
 	pub fn upload(gpu: &Gpu, label: &str, mesh: &CpuMesh) -> Self {
+		let hollow = mesh.hollow();
+		let shadow_clusters = mesh.shadow_clusters();
+		let decal_faces = DecalFaces::of(mesh);
+		let vertex_alpha = mesh.vertices.iter().any(|vertex| vertex.color[3] < 255);
+		Self::upload_prewarmed(gpu, label, mesh, hollow, shadow_clusters, decal_faces, vertex_alpha)
+	}
+
+	/// Uploads `mesh` using CPU-derived metadata already computed ahead of GPU creation.
+	pub(super) fn upload_prewarmed(
+		gpu: &Gpu,
+		label: &str,
+		mesh: &CpuMesh,
+		hollow: (Vec3, f32),
+		shadow_clusters: Arc<[(Vec3, Vec3)]>,
+		decal_faces: Option<Arc<DecalFaces>>,
+		vertex_alpha: bool,
+	) -> Self {
 		let vertex_buffer = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
 			label: Some(label),
 			contents: bytemuck::cast_slice(&mesh.vertices),
@@ -214,11 +231,11 @@ impl GpuMesh {
 			high_quality: mesh.high_quality,
 			bounds: mesh.bounds,
 			drawn: mesh.bounds,
-			hollow: mesh.hollow(),
-			shadow_clusters: mesh.shadow_clusters(),
+			hollow,
+			shadow_clusters,
 			bind: None,
-			decal_faces: DecalFaces::of(mesh),
-			vertex_alpha: mesh.vertices.iter().any(|vertex| vertex.color[3] < 255),
+			decal_faces,
+			vertex_alpha,
 			own_tangents: mesh.own_tangents,
 			bytes,
 			proof: StampProof::Remote,
@@ -846,6 +863,19 @@ impl<K: Eq + Hash + Clone, V: Weighed> Cache<K, V> {
 				}
 			}
 		}
+	}
+
+	/// Inserts a pre-verified cached value directly (e.g. from [`super::prewarm::CpuPrewarm`]) if
+	/// `key` is not already present in the shared cache.
+	pub(super) fn insert_cached(&self, key: K, value: V) {
+		let tick = self.tick.fetch_add(1, Ordering::Relaxed);
+		let mut entries = self.entries.lock();
+		if entries.contains_key(&key) {
+			return;
+		}
+		let cell = Arc::new(OnceLock::new());
+		let _ = cell.set(CellState::Cached(Arc::new(value)));
+		entries.insert(key, Entry { cell, last_used: tick, created: std::time::Instant::now() });
 	}
 
 	/// The loaded value for `key`, without loading it (callers that load many at once).

@@ -358,6 +358,21 @@ pub struct Vram {
 	pub budget: u64,
 }
 
+/// Canonical path of the persisted pipeline cache file for `name` under `state` or the shared store.
+fn pipeline_cache_file(state: &std::path::Path, name: &str) -> PathBuf {
+	let state_file = state.join(name);
+	// Keep one canonical pipeline cache file: in the shared content store when enabled (and
+	// no state-local override already exists), else in the state dir, so cold/growth saves
+	// write the cache once rather than twice.
+	if state_file.is_file() {
+		state_file
+	} else if let Some(store) = crate::output::store_dir() {
+		store.join(name)
+	} else {
+		state_file
+	}
+}
+
 /// A pipeline cache file past this is started again (it keeps every shader version it has seen).
 const MAX_PIPELINE_CACHE: usize = 64 << 20;
 
@@ -431,6 +446,11 @@ impl GpuAdapter {
 	pub fn find() -> Result<Self> {
 		let (instance, adapter) = pollster::block_on(find_adapter())?;
 		Ok(Self { instance, adapter })
+	}
+
+	/// Whether this adapter supports block-compressed (BC) textures, read without creating a device.
+	pub fn supports_bc(&self) -> bool {
+		self.adapter.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
 	}
 }
 
@@ -591,18 +611,45 @@ impl Gpu {
 		Self::with_memory_hints(memory_hints())
 	}
 
+	/// Reads the persisted driver pipeline cache bytes for `found` from disk without creating a GPU
+	/// device (zero VRAM allocations). Returns `None` when the cache is disabled, unsupported,
+	/// missing, or oversized (`> MAX_PIPELINE_CACHE`).
+	pub fn read_pipeline_cache(found: &GpuAdapter) -> Option<Vec<u8>> {
+		if std::env::var("ROR_PIPELINE_CACHE").is_ok_and(|value| value == "0") || std::env::var_os("ROR_SHADER_DIR").is_some_and(|value| !value.is_empty()) {
+			return None;
+		}
+		if !found.adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
+			return None;
+		}
+		let adapter_info = found.adapter.get_info();
+		let key = wgpu::util::pipeline_cache_key(&adapter_info)?;
+		let name = format!("pipelines/{key}");
+		let state = crate::output::state_dir();
+		let file = pipeline_cache_file(&state, &name);
+		if std::fs::metadata(&file).is_ok_and(|meta| meta.len() > MAX_PIPELINE_CACHE as u64) {
+			return None;
+		}
+		crate::output::read_state_file(&state, &name).filter(|data| data.len() <= MAX_PIPELINE_CACHE)
+	}
+
 	/// A device on `found` as [`Gpu::new`] makes it.
 	pub fn on_adapter(found: &GpuAdapter) -> Result<Self> {
-		pollster::block_on(Self::create(found.instance.clone(), found.adapter.clone(), memory_hints()))
+		pollster::block_on(Self::create(found.instance.clone(), found.adapter.clone(), memory_hints(), None))
+	}
+
+	/// Like [`Gpu::on_adapter`], reusing pipeline cache bytes already read into memory (e.g. via
+	/// [`Gpu::read_pipeline_cache`] during standby warmup) instead of reading the cache file on wake.
+	pub fn on_adapter_with_cache(found: &GpuAdapter, preloaded_cache: Option<&[u8]>) -> Result<Self> {
+		pollster::block_on(Self::create(found.instance.clone(), found.adapter.clone(), memory_hints(), preloaded_cache))
 	}
 
 	/// A device whose allocator sizes its memory blocks by `memory_hints` (`MemoryUsage`: small blocks, for a process that renders small images and stays up between them).
 	pub fn with_memory_hints(memory_hints: wgpu::MemoryHints) -> Result<Self> {
 		let found = GpuAdapter::find()?;
-		pollster::block_on(Self::create(found.instance, found.adapter, memory_hints))
+		pollster::block_on(Self::create(found.instance, found.adapter, memory_hints, None))
 	}
 
-	async fn create(instance: wgpu::Instance, adapter: wgpu::Adapter, memory_hints: wgpu::MemoryHints) -> Result<Self> {
+	async fn create(instance: wgpu::Instance, adapter: wgpu::Adapter, memory_hints: wgpu::MemoryHints, preloaded_cache: Option<&[u8]>) -> Result<Self> {
 		let mut wanted = wgpu::Features::TEXTURE_COMPRESSION_BC
 			| wgpu::Features::TIMESTAMP_QUERY
 			| wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
@@ -657,30 +704,27 @@ impl Gpu {
 		{
 			let name = format!("pipelines/{key}");
 			let state = crate::output::state_dir();
-			let state_file = state.join(&name);
-			// Keep one canonical pipeline cache file: in the shared content store when enabled (and
-			// no state-local override already exists), else in the state dir, so cold/growth saves
-			// write the cache once rather than twice.
-			let file = if state_file.is_file() {
-				state_file
-			} else if let Some(store) = crate::output::store_dir() {
-				store.join(&name)
+			let file = pipeline_cache_file(&state, &name);
+			let preloaded = preloaded_cache.filter(|data| data.len() <= MAX_PIPELINE_CACHE);
+			let owned_data;
+			let data: Option<&[u8]> = if let Some(bytes) = preloaded {
+				Some(bytes)
 			} else {
-				state_file
+				// Avoid reading an overgrown (> MAX_PIPELINE_CACHE) file into RAM only to discard it;
+				// remove it so the next save starts a fresh compact cache.
+				let oversized = std::fs::metadata(&file).is_ok_and(|meta| meta.len() > MAX_PIPELINE_CACHE as u64);
+				owned_data = if oversized {
+					remove_cache_file(&file);
+					None
+				} else {
+					crate::output::read_state_file(&state, &name).filter(|data| data.len() <= MAX_PIPELINE_CACHE)
+				};
+				owned_data.as_deref()
 			};
-			// Avoid reading an overgrown (> MAX_PIPELINE_CACHE) file into RAM only to discard it;
-			// remove it so the next save starts a fresh compact cache.
-			let oversized = std::fs::metadata(&file).is_ok_and(|meta| meta.len() > MAX_PIPELINE_CACHE as u64);
-			let data = if oversized {
-				remove_cache_file(&file);
-				None
-			} else {
-				crate::output::read_state_file(&state, &name).filter(|data| data.len() <= MAX_PIPELINE_CACHE)
-			};
-			read_len = data.as_ref().map_or(0, Vec::len);
+			read_len = data.map_or(0, <[u8]>::len);
 			// SAFETY: the data is what `get_data` wrote for an adapter with the same key (the file name);
 			// `fallback` makes a corrupt or foreign file an empty cache
-			let cache = unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("ror pipelines"), data: data.as_deref(), fallback: true }) };
+			let cache = unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("ror pipelines"), data, fallback: true }) };
 			(Some(cache), Some(file))
 		} else {
 			(None, None)

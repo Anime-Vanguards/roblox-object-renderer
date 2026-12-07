@@ -421,6 +421,34 @@ pub(super) fn open(path: &Path, label: &str) -> Option<GpuTexture> {
 	Some(GpuTexture::on_disk(source, header.width, header.height, [flag(FLAG_ALPHA), flag(FLAG_DXT5NM), flag(FLAG_NORMAL_RG)], header.bytes))
 }
 
+/// Opens a remote downloaded asset's persisted `.tex` file without touching the GPU, warming the OS
+/// page cache sequentially through a tiny scratch buffer so wake-time uploads copy from RAM without
+/// reopening files or adding to process private working set.
+pub(super) fn open_prewarmed_remote(uri: &str, usage: TextureUse, bc: bool, config: &ror_assets::AssetConfig) -> Option<GpuTexture> {
+	if config.refresh || !cacheable(uri) {
+		return None;
+	}
+	let state_dir = &config.state_dir;
+	let store_root = config.store.as_deref();
+	let dir = directory_for(state_dir);
+	let name = asset_name(uri, usage, bc, config);
+	let own = dir.join(&name);
+	let texture = open(&own, uri).or_else(|| take_kept_for(state_dir, store_root, &name, &own, uri))?;
+	mark_used_in(&dir);
+	if let Some(source) = texture.source() {
+		use std::io::Seek;
+		let mut file = source.file.lock();
+		let mut scratch = [0u8; 64 << 10];
+		while let Ok(read) = file.read(&mut scratch) {
+			if read == 0 {
+				break;
+			}
+		}
+		let _ = file.seek(std::io::SeekFrom::Start(0));
+	}
+	Some(texture)
+}
+
 impl super::Renderer {
 	/// The texture of a texture cache key: a composite's, a transcode layer's (an image asset's, else
 	/// its upload), a local image file's (kept on disk by content hash so unchanged files skip decode

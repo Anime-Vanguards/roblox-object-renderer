@@ -187,6 +187,8 @@ pub mod particles;
 mod pipelines;
 mod post;
 mod prepared;
+pub mod prewarm;
+pub use prewarm::{CpuPrewarm, CpuPrewarmStats};
 mod profile;
 mod readback;
 mod renderdoc;
@@ -1683,6 +1685,178 @@ struct SkyFaceImages {
 	verified: bool,
 }
 
+type EnvCacheKey = (String, String, Option<(Vec3, Vec3)>, Option<crate::scene::environment::Atmosphere>, (Vec3, Vec3), Vec3);
+
+/// Computes `(sky_key, env_key, tint, atmosphere, glare_light, glare_tint)` identically for both
+/// live [`Renderer::environment`] lookups and zero-VRAM [`prewarm::CpuPrewarm`].
+fn environment_cache_key(scene: &Scene, sky_snaps: &[Option<(std::path::PathBuf, ror_assets::FileSnapshot)>; 6]) -> EnvCacheKey {
+	let sky = scene.environment.sky.clone().unwrap_or_default();
+	let lighting = &scene.environment;
+	let atmosphere = lighting.drawn_atmosphere().filter(|atmosphere| atmosphere.haze > 0.0);
+	let glare_light = environment::glare_light(lighting.clock_time, lighting.geographic_latitude, lighting.environment_diffuse_scale);
+	let glare_tint = environment::glare_tint(lighting.color_shift_top, lighting.environment_diffuse_scale);
+	let atmosphere_key = atmosphere.map(|atmosphere| {
+		let glare = (atmosphere.glare > 0.0).then(|| format!("{:.4?}|{:.4}|{:.4?}", glare_light, lighting.brightness, glare_tint));
+		format!("{:.4}|{:.4?}|{:.4?}|{:.4}|{glare:?}", atmosphere.haze, atmosphere.color, atmosphere.decay, atmosphere.glare)
+	});
+	let tint = environment::sky_tint(lighting.clock_time, lighting.environment_diffuse_scale);
+	let tint_key = tint.map(|tint| format!("{tint:.4?}"));
+	let skybox: [String; 6] = std::array::from_fn(|index| match &sky_snaps[index] {
+		Some((_, snap)) => snap.stamp.stamp_uri(&sky.skybox[index]),
+		None => content_key(&sky.skybox[index]),
+	});
+	let sky_key = format!("{skybox:?}|{:?}", sky.skybox_orientation);
+	let key = format!("{sky_key}|{atmosphere_key:?}|{tint_key:?}");
+	(sky_key, key, tint, atmosphere, glare_light, glare_tint)
+}
+
+/// Decodes one skybox image on CPU into radiance, sky-light level, and optional BC1 blocks.
+fn decode_sky_face(assets: &ror_assets::Assets, uri: &str, snap: Option<&(std::path::PathBuf, ror_assets::FileSnapshot)>) -> Result<SkyFaceImages> {
+	let (fetched, verified) = match snap {
+		Some((path, snap)) => {
+			run_test_read_hook(path);
+			assets.fetch_local_with_snapshot(uri, path, *snap).map_err(|error| anyhow!("{error}"))?
+		}
+		None => (assets.fetch(uri).map_err(|error| anyhow!("{error}"))?, !names_local_file(uri)),
+	};
+	let image = ror_image::decode(&fetched.bytes).map_err(|error| anyhow!("{uri}: {error}"))?;
+	let blocks = (image.format == ror_image::PixelFormat::Bc1 && image.layers <= 1 && image.depth <= 1 && image.width % 4 == 0 && image.height % 4 == 0).then(|| image.levels.clone());
+	let mut image = ror_image::to_rgba8(&image);
+	let level = image.levels.first().context("sky face without pixels")?;
+	let radiance = |texel: Vec3| linear(texel) * SKY_RADIANCE;
+	let table: Box<[f32; 256]> = Box::new(std::array::from_fn(|value| radiance(Vec3::splat(value as f32 / 255.0)).x));
+	let mip = (0..image.levels.len()).find(|&level| {
+		let (width, height, _) = image.level_size(level);
+		width <= SKY_LIGHT_TEXELS && height <= SKY_LIGHT_TEXELS
+	});
+	let square_power = image.width == image.height && image.width.is_power_of_two() && image.width >= SKY_LIGHT_TEXELS;
+	let light = match mip {
+		Some(mip) if mip > 0 => {
+			let (width, height, _) = image.level_size(mip);
+			let pixels = image.levels[mip].chunks_exact(4).map(|px| radiance(Vec3::new(px[0] as f32, px[1] as f32, px[2] as f32) / 255.0)).collect();
+			environment::SkyFace { width, height, pixels: environment::SkyPixels::Radiance(pixels) }
+		}
+		_ if !square_power => {
+			let (width, height, stored) = environment::own_level(image.width, image.height, level, SKY_LIGHT_TEXELS);
+			environment::SkyFace { width, height, pixels: environment::SkyPixels::Radiance(stored.into_iter().map(radiance).collect()) }
+		}
+		_ => {
+			let side = SKY_LIGHT_TEXELS;
+			let mut pixels = Vec::with_capacity((side * side) as usize);
+			for y in 0..side {
+				for x in 0..side {
+					let (x0, x1) = (x * image.width / side, ((x + 1) * image.width / side).max(x * image.width / side + 1).min(image.width));
+					let (y0, y1) = (y * image.height / side, ((y + 1) * image.height / side).max(y * image.height / side + 1).min(image.height));
+					let mut sum = Vec3::ZERO;
+					for py in y0.min(image.height - 1)..y1 {
+						for px in x0.min(image.width - 1)..x1 {
+							let at = ((py * image.width + px) * 4) as usize;
+							sum += radiance(Vec3::new(level[at] as f32, level[at + 1] as f32, level[at + 2] as f32) / 255.0);
+						}
+					}
+					let count = ((x1 - x0.min(image.width - 1)) * (y1 - y0.min(image.height - 1))).max(1) as f32;
+					pixels.push(sum / count);
+				}
+			}
+			environment::SkyFace { width: side, height: side, pixels: environment::SkyPixels::Radiance(pixels) }
+		}
+	};
+	let (width, height) = (image.width, image.height);
+	let rgba = std::mem::take(&mut image.levels[0]);
+	let face = environment::SkyFace { width, height, pixels: environment::SkyPixels::Texels { rgba, radiance: table } };
+	Ok(SkyFaceImages { radiance: face, light, blocks, width, height, verified })
+}
+
+/// Box-filters six skybox RGBA8 faces down to mip levels starting at `<= SKY_IMAGE_TEXELS`.
+fn build_sky_rgba_mips(images: &[&[u8]], width: u32, height: u32) -> (u32, u32, Vec<Vec<Vec<u8>>>) {
+	let mut below: Vec<Vec<Vec<u8>>> = Vec::new();
+	fn level_faces<'a>(images: &[&'a [u8]], below: &'a [Vec<Vec<u8>>], level: usize) -> Vec<&'a [u8]> {
+		if level == 0 { images.to_vec() } else { below[level - 1].iter().map(Vec::as_slice).collect() }
+	}
+	let mut level_size = (width, height);
+	while level_size.0 > 1 || level_size.1 > 1 {
+		let (wide, high) = level_size;
+		let next = ((wide / 2).max(1), (high / 2).max(1));
+		let previous = level_faces(images, &below, below.len());
+		let halved: Vec<Vec<u8>> = previous
+			.par_iter()
+			.map(|face| {
+				let mut out = vec![0u8; (next.0 * next.1 * 4) as usize];
+				for y in 0..next.1 {
+					for x in 0..next.0 {
+						for channel in 0..4 {
+							let at = |dx: u32, dy: u32| face[((((y * 2 + dy).min(high - 1)) * wide + (x * 2 + dx).min(wide - 1)) * 4 + channel) as usize] as u32;
+							out[((y * next.0 + x) * 4 + channel) as usize] = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8;
+						}
+					}
+				}
+				out
+			})
+			.collect();
+		below.push(halved);
+		level_size = next;
+	}
+	let count = below.len() + 1;
+	let first = (0..count).find(|&level| (width.max(height) >> level) <= SKY_IMAGE_TEXELS).unwrap_or(0);
+	let mut owned: Vec<Vec<Vec<u8>>> = Vec::with_capacity(count - first);
+	if first == 0 {
+		owned.push(images.iter().map(|face| face.to_vec()).collect());
+		owned.extend(below);
+	} else {
+		owned.extend(below.into_iter().skip(first - 1));
+	}
+	(((width >> first).max(1)), ((height >> first).max(1)), owned)
+}
+
+/// Converts a cubemap (with optional haze alpha cube) to packed `Rgba16Float` half-precision words.
+fn cube_to_halves(cube: &CubeImage, alpha: Option<&CubeImage>) -> Vec<u16> {
+	let mut halves = Vec::with_capacity(cube.faces.iter().map(|face| face.len() * 4).sum());
+	for (face, texels) in cube.faces.iter().enumerate() {
+		for (index, c) in texels.iter().enumerate() {
+			halves.extend([half(c.x), half(c.y), half(c.z), half(alpha.map_or(1.0, |alpha| alpha.faces[face][index].x))]);
+		}
+	}
+	halves
+}
+
+/// One mip level of a prefiltered specular cubemap: `(side_texels, packed_rgba16f_halves)`.
+pub(super) type SpecularLevel = (u32, Vec<u16>);
+/// A full prefiltered specular cubemap chain: `(base_side_texels, mip_levels)`.
+pub(super) type SpecularChain = (u32, Vec<SpecularLevel>);
+
+/// Prefilters `source` into `levels` specular mip levels packed as `Rgba16Float` words.
+fn build_specular_chain(source: &CubeImage, haze: Option<&environment::AtmosphereSky>, levels: u32) -> SpecularChain {
+	let mut base = source.clone();
+	while base.size > 128 {
+		base = base.downsample();
+	}
+	let (chain, shares) = match haze {
+		Some(hazed) => {
+			let [chain, shares] = environment::prefilter_specular_all([&base, &hazed.haze_cube(base.size)], levels);
+			(chain, Some(shares))
+		}
+		None => (environment::prefilter_specular(&base, levels), None),
+	};
+	let packed = chain
+		.iter()
+		.enumerate()
+		.map(|(level, image)| (image.size, cube_to_halves(image, shares.as_ref().map(|shares| &shares[level]))))
+		.collect();
+	(base.size, packed)
+}
+
+struct EnvironmentUpload<'a> {
+	sky_size: u32,
+	sky_halves: &'a [u16],
+	chain_size: u32,
+	specular_levels: &'a [SpecularLevel],
+	faded_chain: Option<(u32, &'a [SpecularLevel])>,
+	images: Option<SkyImages>,
+	sh: [Vec3; 9],
+	cube_light: [Vec3; 6],
+	haze: Option<[Vec3; 6]>,
+}
+
 /// The skybox's six images for the sky pass (shaders/sky.wgsl `skybox`): a 2D array in Bk, Dn, Ft,
 /// Lf, Rt, Up order with mips, its size in bytes, and what the pass does with them as the cube had.
 struct SkyImages {
@@ -1961,6 +2135,8 @@ pub struct RendererInner {
 	cutout_bindless: Option<megabuffer::BindlessTable>,
 	/// Lazily compiled compute & render pipelines for GPU culling, effect occlusion, and particle/beam expansion
 	indirect_pipelines: Arc<indirect::IndirectPipelines>,
+	/// Optional CPU-only prewarmed resources consumed once on wake (`ROR_CPU_PREWARM=0` leaves empty)
+	prewarm: prewarm::CpuPrewarm,
 }
 
 impl std::ops::Deref for Renderer {
@@ -2917,6 +3093,14 @@ pub(crate) fn test_gpu() -> Arc<Gpu> {
 
 impl Renderer {
 	pub fn new(gpu: Arc<Gpu>, assets: ror_assets::Assets) -> Result<Self> {
+		Self::new_with_prewarm(gpu, assets, None)
+	}
+
+	/// Creates a renderer on `gpu`, optionally consuming zero-VRAM CPU resources prepared ahead of
+	/// device creation by [`CpuPrewarm::build`]. Passing `None` (or setting `ROR_CPU_PREWARM=0`) is
+	/// identical to [`Renderer::new`].
+	pub fn new_with_prewarm(gpu: Arc<Gpu>, assets: ror_assets::Assets, prewarm: Option<CpuPrewarm>) -> Result<Self> {
+		let mut prewarm = if prewarm::enabled() { prewarm.unwrap_or_else(CpuPrewarm::empty) } else { CpuPrewarm::empty() };
 		let device = &gpu.device;
 		let (pipelines, post, beams, particles, guis, indirect_pipelines) = DevicePipelines::take(&gpu);
 		let white = GpuTexture::solid(&gpu, "white", [255, 255, 255, 255], TextureUse::Color);
@@ -2969,10 +3153,12 @@ impl Renderer {
 		});
 		// Studio's own split-sum table when the install has it (notes/render.md "Sky"), else the same
 		// integral computed
-		let studio_lut = assets.fetch("rbxasset://textures/brdfLUT.dds").ok().and_then(|fetched| environment::studio_brdf_lut(&fetched.bytes));
-		let (lut_size, lut) = studio_lut.unwrap_or_else(|| {
-			let size = 128;
-			(size, environment::brdf_lut(size).iter().flat_map(|[a, b]| [half(*a), half(*b)]).collect())
+		let (lut_size, lut) = prewarm.brdf_lut.take().unwrap_or_else(|| {
+			let studio_lut = assets.fetch("rbxasset://textures/brdfLUT.dds").ok().and_then(|fetched| environment::studio_brdf_lut(&fetched.bytes));
+			studio_lut.unwrap_or_else(|| {
+				let size = 128;
+				(size, environment::brdf_lut(size).iter().flat_map(|[a, b]| [half(*a), half(*b)]).collect())
+			})
 		});
 		let brdf_texture = device.create_texture_with_data(
 			&gpu.queue,
@@ -3073,11 +3259,17 @@ impl Renderer {
 				view_formats: &[],
 			})
 			.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-		let wang_index = assets
-			.fetch(WANG_INDEX)
-			.ok()
-			.and_then(|fetched| ror_image::decode(&fetched.bytes).ok())
-			.and_then(|image| GpuTexture::upload(&gpu, WANG_INDEX, &ror_image::to_rgba8(&image), TextureUse::Data).ok());
+		let wang_index = prewarm
+			.wang_index
+			.take()
+			.or_else(|| {
+				assets
+					.fetch(WANG_INDEX)
+					.ok()
+					.and_then(|fetched| ror_image::decode(&fetched.bytes).ok())
+					.map(|image| ror_image::to_rgba8(&image))
+			})
+			.and_then(|image| GpuTexture::upload(&gpu, WANG_INDEX, &image, TextureUse::Data).ok());
 		let defaults = Defaults {
 			no_bloom,
 			no_sky_images,
@@ -3175,6 +3367,18 @@ impl Renderer {
 		let shadow_finish_join = std::env::var("ROR_SHADOW_FINISH_JOIN").is_ok_and(|value| value == "1");
 		let two_samples = gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
 			&& [HDR_FORMAT, DEPTH_FORMAT].iter().all(|format| gpu.adapter.get_texture_format_features(*format).flags.sample_count_supported(2));
+		let textures_cache = Cache::new(cache_budget("TEXTURE", 384));
+		let packs_cache = Cache::new(cache_budget("PACK", 64));
+		for (key, pack) in prewarm.packs.get_mut().drain() {
+			packs_cache.insert_cached(key, pack);
+		}
+		if prewarm.supports_bc == gpu.supports_bc() {
+			for (key, tex) in prewarm.textures.get_mut().drain() {
+				textures_cache.insert_cached(key, tex);
+			}
+		} else {
+			prewarm.textures.get_mut().clear();
+		}
 		Ok(Self {
 			gpu,
 			assets,
@@ -3188,8 +3392,8 @@ impl Renderer {
 				// 234 MB; the disk cache gives the rest back in a few seconds
 				meshes: Cache::new(cache_budget("MESH", 256)),
 				cost_meshes: Cache::new(64 << 20),
-				textures: Cache::new(cache_budget("TEXTURE", 384)),
-				packs: Cache::new(64 << 20),
+				textures: textures_cache,
+				packs: packs_cache,
 				// a sky's maps take ~4 MB over its images (in `skies`, once per sky); a clip whose Lighting
 				// changes makes them every frame, so few are kept
 				environments: Cache::new(cache_budget("ENVIRONMENT", 64)),
@@ -3227,8 +3431,151 @@ impl Renderer {
 				bindless,
 				cutout_bindless,
 				indirect_pipelines,
+				prewarm,
 			}),
 		})
+	}
+
+	/// Pre-compiles the pipelines a live view draws with on up to eight worker threads in parallel,
+	/// eliminating serial first-frame shader translation and driver cache lookups on the main draw
+	/// thread. Kill switch: `ROR_PARALLEL_PREWARM=0`.
+	pub fn prewarm_live_pipelines(&self, samples: u32) {
+		if std::env::var("ROR_PARALLEL_PREWARM").is_ok_and(|value| value == "0") {
+			return;
+		}
+		let samples = if samples == 2 && !self.two_samples { 4 } else { samples };
+		let keys = [
+			Key::Shadow,
+			Key::LightShadow,
+			Key::SunDepth,
+			Key::SunDepthFront,
+			Key::SunMoments,
+			Key::SunMomentsArray,
+			Key::SunBlur,
+			Key::SurfaceShadowRows,
+			Key::SurfaceShadowCols,
+			Key::AoResolve,
+			Key::AoFirstSample,
+			Key::AoHalf,
+			Key::Ao,
+			Key::AoBlur,
+			Key::AoUp,
+			Key::BloomExtract,
+			Key::BloomDown,
+			Key::BloomUp,
+			Key::Resolve,
+			Key::SceneDepth(false),
+			Key::SceneDepth(true),
+			Key::SceneDepthCoverage(false),
+			Key::SceneDepthCoverage(true),
+			Key::AoPrepassSamples(false),
+			Key::AoPrepassSamples(true),
+			Key::AoPrepassCoverageSamples(false),
+			Key::AoPrepassCoverageSamples(true),
+			Key::Opaque(samples, false),
+			Key::Opaque(samples, true),
+			Key::Transparent(samples, false),
+			Key::Transparent(samples, true),
+			Key::Coverage(samples, false),
+			Key::Coverage(samples, true),
+			Key::Decal(samples, false),
+			Key::Sky(samples),
+		];
+		let gpu_driven = self.gpu.supports_gpu_driven();
+		let point_compute = self.gpu.supports_point_moments_storage();
+		let mut jobs: Vec<Box<dyn FnOnce() + Send + Sync + '_>> = Vec::with_capacity(keys.len() + 24);
+		for key in keys {
+			jobs.push(Box::new(move || {
+				let _ = self.pipelines.get(key);
+			}));
+		}
+		jobs.push(Box::new(move || {
+			let _ = self.pipelines.kept_light_depth(&self.gpu.device);
+		}));
+		jobs.push(Box::new(move || {
+			let _ = self.pipelines.point_shadow(&self.gpu.device);
+		}));
+		jobs.push(Box::new(move || {
+			if point_compute {
+				let _ = self.pipelines.point_shadow_moments(&self.gpu.device);
+			} else {
+				let _ = self.pipelines.point_shadow_blur(&self.gpu.device);
+			}
+		}));
+		jobs.push(Box::new(move || {
+			let _ = self.pipelines.shadow_cutout(&self.gpu.device);
+		}));
+		jobs.push(Box::new(move || {
+			let _ = self.pipelines.ao_history(&self.gpu.device);
+		}));
+		jobs.push(Box::new(move || {
+			let _ = self.id_pipelines();
+		}));
+		jobs.push(Box::new(move || {
+			let _ = self.voxel_field.get_or_init(|| {
+				let _making = pipelines::making(&self.gpu.pipelines_made, &"voxel field");
+				voxel_field::Baker::new(&self.gpu.device, self.gpu.pipeline_cache.as_ref())
+			});
+		}));
+		jobs.push(Box::new(move || {
+			let _ = self.particles.pipeline(samples, false, false);
+			let _ = self.particles.pipeline(samples, true, false);
+			let _ = self.particles.target_cap(samples);
+			let _ = self.particles.target_cap_quad(samples);
+		}));
+		jobs.push(Box::new(move || {
+			let _ = self.beams.pipeline(samples);
+		}));
+		jobs.push(Box::new(move || {
+			self.post.prewarm_live();
+		}));
+		jobs.push(Box::new(move || {
+			self.guis.prewarm_live(samples);
+		}));
+		if gpu_driven {
+			for double_sided in [false, true] {
+				jobs.push(Box::new(move || {
+					let _ = self.pipelines.opaque_bindless(samples, double_sided);
+				}));
+				jobs.push(Box::new(move || {
+					let _ = self.pipelines.coverage_bindless(samples, double_sided);
+				}));
+				jobs.push(Box::new(move || {
+					let _ = self.pipelines.ao_prepass_coverage_bindless(true, double_sided);
+				}));
+				jobs.push(Box::new(move || {
+					let _ = self.pipelines.scene_depth_cutout_bindless(true, double_sided);
+				}));
+				jobs.push(Box::new(move || {
+					let _ = self.pipelines.shadow_cutout_bindless(double_sided);
+				}));
+			}
+			jobs.push(Box::new(move || {
+				let _ = self.indirect_pipelines.cull();
+			}));
+			jobs.push(Box::new(move || {
+				let _ = self.indirect_pipelines.occlude();
+			}));
+		}
+		let threads = crate::worker_threads().min(8).min(jobs.len());
+		let queue = Mutex::new(jobs.into_iter());
+		let run = || loop {
+			let next = queue.lock().next();
+			match next {
+				Some(job) => job(),
+				None => break,
+			}
+		};
+		if threads < 2 {
+			run();
+			return;
+		}
+		std::thread::scope(|scope| {
+			for _ in 1..threads {
+				scope.spawn(run);
+			}
+			run();
+		});
 	}
 
 	/// Builds (once) the per-part id and Highlight mask pipelines on first use so renders with no
@@ -4126,8 +4473,22 @@ impl Renderer {
 			None => content_key(uri),
 		};
 		let mut fresh_cpu: Option<(geometry::CpuMesh, u32)> = None;
-		let loaded = self.meshes.get_or_load_checked(&format!("mesh:{stamped}"), self.assets.is_offline_view(), || {
+		let cache_key = format!("mesh:{stamped}");
+		let loaded = self.meshes.get_or_load_checked(&cache_key, self.assets.is_offline_view(), || {
 			use resources::{LoadError, LoadOutcome, StampProof};
+			if local_snap.is_none()
+				&& let Some(pre) = self.prewarm.take_mesh(&cache_key)
+			{
+				if let Err(err) = self.gpu_room((std::mem::size_of_val(pre.cpu.vertices.as_slice()) + std::mem::size_of_val(pre.cpu.indices.as_slice())) as u64) {
+					return Err(LoadError::Uncached(err));
+				}
+				let mut uploaded = GpuMesh::upload_prewarmed(&self.gpu, uri, &pre.cpu, pre.hollow, pre.shadow_clusters, pre.decal_faces, pre.vertex_alpha);
+				uploaded.proof = StampProof::Remote;
+				if self.gpu.supports_gpu_driven() {
+					fresh_cpu = Some((pre.cpu, pre.lod0_distinct));
+				}
+				return Ok(LoadOutcome { value: uploaded, keep: true, offline_fallback: false });
+			}
 			let (fetched, proof, keep) = match &local_snap {
 				Some((path, snap)) => {
 					run_test_read_hook(path);
@@ -4190,6 +4551,19 @@ impl Renderer {
 		let mut fresh_cpu: Option<geometry::CpuMesh> = None;
 		let loaded = self.meshes.get_or_load_checked(&key, self.assets.is_offline_view(), || {
 			use resources::{LoadError, LoadOutcome, StampProof};
+			if local_snap.is_none()
+				&& let Some(pre) = self.prewarm.take_mesh(&key)
+			{
+				if let Err(err) = self.gpu_room((std::mem::size_of_val(pre.cpu.vertices.as_slice()) + std::mem::size_of_val(pre.cpu.indices.as_slice())) as u64) {
+					return Err(LoadError::Uncached(err));
+				}
+				let mut uploaded = GpuMesh::upload_prewarmed(&self.gpu, "union", &pre.cpu, pre.hollow, pre.shadow_clusters, pre.decal_faces, pre.vertex_alpha);
+				uploaded.proof = StampProof::Remote;
+				if self.gpu.supports_gpu_driven() {
+					fresh_cpu = Some(pre.cpu);
+				}
+				return Ok(LoadOutcome { value: uploaded, keep: true, offline_fallback: false });
+			}
 			let (bytes, proof, keep) = match (data, asset, &local_snap) {
 				(Some(data), _, _) => (data.as_ref().clone(), StampProof::Remote, true),
 				(None, Some(asset), Some((path, snap))) => {
@@ -4421,20 +4795,7 @@ impl Renderer {
 	fn environment(&self, scene: &Scene, missing: &mut Vec<String>, untrusted: &mut usize) -> Arc<EnvironmentMaps> {
 		let sky = scene.environment.sky.clone().unwrap_or_default();
 		let optional = scene.environment.default_sky_unused();
-		// the Atmosphere's haze and glare change the sky drawn and reflected (atmosphere-light), so they
-		// and, with a glare, where it sits, its share by the hour and Brightness key the maps too
 		let lighting = &scene.environment;
-		let atmosphere = lighting.drawn_atmosphere().filter(|atmosphere| atmosphere.haze > 0.0);
-		let glare_light = environment::glare_light(lighting.clock_time, lighting.geographic_latitude, lighting.environment_diffuse_scale);
-		let glare_tint = environment::glare_tint(lighting.color_shift_top, lighting.environment_diffuse_scale);
-		let atmosphere_key = atmosphere.map(|atmosphere| {
-			let glare = (atmosphere.glare > 0.0).then(|| format!("{:.4?}|{:.4}|{:.4?}", glare_light, lighting.brightness, glare_tint));
-			format!("{:.4}|{:.4?}|{:.4?}|{:.4}|{glare:?}", atmosphere.haze, atmosphere.color, atmosphere.decay, atmosphere.glare)
-		});
-		// the time of day tints the skybox and its light (sky-time, sky-night), at night by the sky's
-		// light too (light-night-sky2)
-		let tint = environment::sky_tint(lighting.clock_time, lighting.environment_diffuse_scale);
-		let tint_key = tint.map(|tint| format!("{tint:.4?}"));
 		let sky_snaps: [Option<(std::path::PathBuf, ror_assets::FileSnapshot)>; 6] = std::array::from_fn(|index| local_snapshot_for(&sky.skybox[index]));
 		let mut untrusted_sky = std::collections::HashSet::new();
 		for (path, snap) in sky_snaps.iter().flatten() {
@@ -4443,14 +4804,16 @@ impl Renderer {
 			}
 		}
 		*untrusted += untrusted_sky.len();
-		let skybox: [String; 6] = std::array::from_fn(|index| match &sky_snaps[index] {
-			Some((_, snap)) => snap.stamp.stamp_uri(&sky.skybox[index]),
-			None => content_key(&sky.skybox[index]),
-		});
-		let sky_key = format!("{skybox:?}|{:?}", sky.skybox_orientation);
-		let key = format!("{sky_key}|{atmosphere_key:?}|{tint_key:?}");
+		let (sky_key, key, tint, atmosphere, glare_light, glare_tint) = environment_cache_key(scene, &sky_snaps);
 		if let Some(maps) = self.environments.get(&key) {
 			return maps;
+		}
+		if let Some(pre) = self.prewarm.take_environment(&key) {
+			let maps = self.upload_prewarmed_environment(pre);
+			self.environments.insert_cached(key.clone(), maps);
+			if let Some(cached) = self.environments.get(&key) {
+				return cached;
+			}
 		}
 		// Made on a thread of its own, its parallel work on a pool of its own. A rayon worker waiting
 		// for another pool (or for its own pool's par_iter) runs its pool's queued work meanwhile: a
@@ -4636,109 +4999,19 @@ impl Renderer {
 	/// A skybox image as radiance, the same at the sky light's resolution, and its texels as stored
 	/// for the sky pass.
 	fn sky_face(&self, uri: &str, snap: Option<&(std::path::PathBuf, ror_assets::FileSnapshot)>) -> Result<SkyFaceImages> {
-		// the uploaded image, not its transcode (lobby-sky: a place's skybox within 2 of 255 on
-		// 98.8-99.9 % of pixels from its PNGs, 76-84 % from their KTX2 transcodes)
-		let (fetched, verified) = match snap {
-			Some((path, snap)) => {
-				run_test_read_hook(path);
-				self.assets.fetch_local_with_snapshot(uri, path, *snap).map_err(|error| anyhow!("{error}"))?
-			}
-			None => (self.assets.fetch(uri).map_err(|error| anyhow!("{error}"))?, !names_local_file(uri)),
-		};
-		let image = ror_image::decode(&fetched.bytes).map_err(|error| anyhow!("{uri}: {error}"))?;
-		let blocks = (image.format == ror_image::PixelFormat::Bc1 && image.layers <= 1 && image.depth <= 1 && image.width % 4 == 0 && image.height % 4 == 0).then(|| image.levels.clone());
-		let mut image = ror_image::to_rgba8(&image);
-		let level = image.levels.first().context("sky face without pixels")?;
-		// Studio shows sky texels as radiance 1.9375 · texel² (sky-faces: mean error 0.6 of 255): each
-		// 8-bit value's, read so as the cube is made (environment::SkyPixels)
-		let radiance = |texel: Vec3| linear(texel) * SKY_RADIANCE;
-		let table: Box<[f32; 256]> = Box::new(std::array::from_fn(|value| radiance(Vec3::splat(value as f32 / 255.0)).x));
-		// the sky light reads the image's own mip of SKY_LIGHT_TEXELS texels a side (the default
-		// sky's stored 4 x 4 BC1 mips: Studio's ambient cube within 1 %, the full image box-filtered
-		// in linear light 2-5 % off, redder), else the texels averaged in linear light
-		// (lobby-sky-light: a white ball under a place's PNG skybox within 1-3 of 255, 3-4 below
-		// it averaged before the square)
-		let mip = (0..image.levels.len()).find(|&level| {
-			let (width, height, _) = image.level_size(level);
-			width <= SKY_LIGHT_TEXELS && height <= SKY_LIGHT_TEXELS
-		});
-		// an image that is not a square power of two its own first level at most SKY_LIGHT_TEXELS a side, as a Roblox
-		// client makes it (environment::own_level, own_level_ambient)
-		let square_power = image.width == image.height && image.width.is_power_of_two() && image.width >= SKY_LIGHT_TEXELS;
-		let light = match mip {
-			Some(mip) if mip > 0 => {
-				let (width, height, _) = image.level_size(mip);
-				let pixels = image.levels[mip].chunks_exact(4).map(|px| radiance(Vec3::new(px[0] as f32, px[1] as f32, px[2] as f32) / 255.0)).collect();
-				environment::SkyFace { width, height, pixels: environment::SkyPixels::Radiance(pixels) }
-			}
-			_ if !square_power => {
-				let (width, height, stored) = environment::own_level(image.width, image.height, level, SKY_LIGHT_TEXELS);
-				environment::SkyFace { width, height, pixels: environment::SkyPixels::Radiance(stored.into_iter().map(radiance).collect()) }
-			}
-			_ => {
-				let side = SKY_LIGHT_TEXELS;
-				let mut pixels = Vec::with_capacity((side * side) as usize);
-				for y in 0..side {
-					for x in 0..side {
-						let (x0, x1) = (x * image.width / side, ((x + 1) * image.width / side).max(x * image.width / side + 1).min(image.width));
-						let (y0, y1) = (y * image.height / side, ((y + 1) * image.height / side).max(y * image.height / side + 1).min(image.height));
-						let mut sum = Vec3::ZERO;
-						for py in y0.min(image.height - 1)..y1 {
-							for px in x0.min(image.width - 1)..x1 {
-								let at = ((py * image.width + px) * 4) as usize;
-								sum += radiance(Vec3::new(level[at] as f32, level[at + 1] as f32, level[at + 2] as f32) / 255.0);
-							}
-						}
-						let count = ((x1 - x0.min(image.width - 1)) * (y1 - y0.min(image.height - 1))).max(1) as f32;
-						pixels.push(sum / count);
-					}
-				}
-				environment::SkyFace { width: side, height: side, pixels: environment::SkyPixels::Radiance(pixels) }
-			}
-		};
-		let (width, height) = (image.width, image.height);
-		let rgba = std::mem::take(&mut image.levels[0]);
-		let face = environment::SkyFace { width, height, pixels: environment::SkyPixels::Texels { rgba, radiance: table } };
-		Ok(SkyFaceImages { radiance: face, light, blocks, width, height, verified })
+		decode_sky_face(&self.assets, uri, snap)
 	}
 
 	/// The skybox's six images as stored (all `width` x `height`) in a 2D array with mips box-filtered
 	/// on the stored values, from the first level of at most SKY_IMAGE_TEXELS a side, for the sky pass;
 	/// returns the array and its size in bytes.
 	fn upload_sky_images(&self, images: &[&[u8]], width: u32, height: u32) -> (wgpu::TextureView, u64) {
+		let (width, height, levels) = build_sky_rgba_mips(images, width, height);
+		self.upload_sky_rgba_levels(&levels, width, height)
+	}
+
+	fn upload_sky_rgba_levels(&self, levels: &[Vec<Vec<u8>>], width: u32, height: u32) -> (wgpu::TextureView, u64) {
 		let device = &self.gpu.device;
-		// the levels below the images themselves, each halved from the one above
-		let mut below: Vec<Vec<Vec<u8>>> = Vec::new();
-		fn level_faces<'a>(images: &[&'a [u8]], below: &'a [Vec<Vec<u8>>], level: usize) -> Vec<&'a [u8]> {
-			if level == 0 { images.to_vec() } else { below[level - 1].iter().map(Vec::as_slice).collect() }
-		}
-		let mut level_size = (width, height);
-		while level_size.0 > 1 || level_size.1 > 1 {
-			let (wide, high) = level_size;
-			let next = ((wide / 2).max(1), (high / 2).max(1));
-			let previous = level_faces(images, &below, below.len());
-			let halved: Vec<Vec<u8>> = previous
-				.par_iter()
-				.map(|face| {
-					let mut out = vec![0u8; (next.0 * next.1 * 4) as usize];
-					for y in 0..next.1 {
-						for x in 0..next.0 {
-							for channel in 0..4 {
-								let at = |dx: u32, dy: u32| face[((((y * 2 + dy).min(high - 1)) * wide + (x * 2 + dx).min(wide - 1)) * 4 + channel) as usize] as u32;
-								out[((y * next.0 + x) * 4 + channel) as usize] = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8;
-							}
-						}
-					}
-					out
-				})
-				.collect();
-			below.push(halved);
-			level_size = next;
-		}
-		let count = below.len() + 1;
-		let first = (0..count).find(|&level| (width.max(height) >> level) <= SKY_IMAGE_TEXELS).unwrap_or(0);
-		let levels: Vec<Vec<&[u8]>> = (first..count).map(|level| level_faces(images, &below, level)).collect();
-		let (width, height) = ((width >> first).max(1), (height >> first).max(1));
 		let texture = device.create_texture(&wgpu::TextureDescriptor {
 			label: Some("sky images"),
 			size: wgpu::Extent3d { width, height, depth_or_array_layers: 6 },
@@ -4808,21 +5081,57 @@ impl Renderer {
 	/// `faded`, when it differs from `reflected` (the skybox unturned), gets a chain of its own that
 	/// distant surfaces fade into.
 	fn upload_environment(&self, cube: &CubeImage, reflected: &CubeImage, faded: Option<&CubeImage>, images: Option<SkyImages>, skybox: &CubeImage, light: SkyLight) -> EnvironmentMaps {
+		let sky_halves = cube_to_halves(cube, None);
+		let levels = 6;
+		let haze_sky = light.haze.as_ref().map(|(_, hazed)| hazed);
+		let (chain_size, specular_levels) = build_specular_chain(reflected, haze_sky, levels);
+		let faded_chain = faded.map(|faded| build_specular_chain(faded, haze_sky, levels));
+		let mut small = skybox.clone();
+		while small.size > 32 {
+			small = small.downsample();
+		}
+		self.upload_environment_halves(EnvironmentUpload {
+			sky_size: cube.size,
+			sky_halves: &sky_halves,
+			chain_size,
+			specular_levels: &specular_levels,
+			faded_chain: faded_chain.as_ref().map(|(s, l)| (*s, l.as_slice())),
+			images,
+			sh: small.sh9(),
+			cube_light: light.cube,
+			haze: light.haze.map(|(haze, _)| haze),
+		})
+	}
+
+	fn upload_prewarmed_environment(&self, pre: prewarm::PrewarmedEnvironment) -> EnvironmentMaps {
+		let images = pre.images.map(|img| {
+			let (view, bytes) = match img {
+				prewarm::PrewarmedSkyImages::Blocks { blocks, size } => self.upload_sky_blocks(&blocks, size),
+				prewarm::PrewarmedSkyImages::Rgba { levels, width, height } => self.upload_sky_rgba_levels(&levels, width, height),
+			};
+			SkyImages { view, bytes, rotation: pre.rotation, tint: pre.tint, atmosphere: pre.atmosphere }
+		});
+		self.upload_environment_halves(EnvironmentUpload {
+			sky_size: pre.sky_size,
+			sky_halves: &pre.sky_halves,
+			chain_size: pre.specular_size,
+			specular_levels: &pre.specular_levels,
+			faded_chain: pre.faded.as_ref().map(|(s, l)| (*s, l.as_slice())),
+			images,
+			sh: pre.sh,
+			cube_light: pre.cube,
+			haze: pre.haze,
+		})
+	}
+
+	fn upload_environment_halves(&self, data: EnvironmentUpload<'_>) -> EnvironmentMaps {
+		let EnvironmentUpload { sky_size, sky_halves, chain_size, specular_levels, faded_chain, images, sh, cube_light, haze } = data;
 		let device = &self.gpu.device;
-		let to_halves = |cube: &CubeImage, alpha: Option<&CubeImage>| -> Vec<u16> {
-			let mut halves = Vec::with_capacity(cube.faces.iter().map(|face| face.len() * 4).sum());
-			for (face, texels) in cube.faces.iter().enumerate() {
-				for (index, c) in texels.iter().enumerate() {
-					halves.extend([half(c.x), half(c.y), half(c.z), half(alpha.map_or(1.0, |alpha| alpha.faces[face][index].x))]);
-				}
-			}
-			halves
-		};
 		let sky_texture = device.create_texture_with_data(
 			&self.gpu.queue,
 			&wgpu::TextureDescriptor {
 				label: Some("sky"),
-				size: wgpu::Extent3d { width: cube.size, height: cube.size, depth_or_array_layers: 6 },
+				size: wgpu::Extent3d { width: sky_size, height: sky_size, depth_or_array_layers: 6 },
 				mip_level_count: 1,
 				sample_count: 1,
 				dimension: wgpu::TextureDimension::D2,
@@ -4831,48 +5140,31 @@ impl Renderer {
 				view_formats: &[],
 			},
 			wgpu::util::TextureDataOrder::LayerMajor,
-			bytemuck::cast_slice(&to_halves(cube, None)),
+			bytemuck::cast_slice(sky_halves),
 		);
-		let levels = 6;
-		// a specular chain (128 texels a side at most) and its size, the haze's share in its alpha
-		let chain_texture = |source: &CubeImage| -> (wgpu::Texture, u32) {
-			let mut base = source.clone();
-			while base.size > 128 {
-				base = base.downsample();
-			}
-			let (chain, shares) = match &light.haze {
-				Some((_, hazed)) => {
-					let [chain, shares] = environment::prefilter_specular_all([&base, &hazed.haze_cube(base.size)], levels);
-					(chain, Some(shares))
-				}
-				None => (environment::prefilter_specular(&base, levels), None),
-			};
+		let upload_chain = |base_size: u32, chain: &[(u32, Vec<u16>)]| -> wgpu::Texture {
 			let texture = device.create_texture(&wgpu::TextureDescriptor {
 				label: Some("specular"),
-				size: wgpu::Extent3d { width: base.size, height: base.size, depth_or_array_layers: 6 },
-				mip_level_count: levels,
+				size: wgpu::Extent3d { width: base_size, height: base_size, depth_or_array_layers: 6 },
+				mip_level_count: chain.len() as u32,
 				sample_count: 1,
 				dimension: wgpu::TextureDimension::D2,
 				format: wgpu::TextureFormat::Rgba16Float,
 				usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
 				view_formats: &[],
 			});
-			for (level, image) in chain.iter().enumerate() {
+			for (level, (size, halves)) in chain.iter().enumerate() {
 				self.gpu.queue.write_texture(
 					wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: level as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-					bytemuck::cast_slice(&to_halves(image, shares.as_ref().map(|shares| &shares[level]))),
-					wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(image.size * 8), rows_per_image: Some(image.size) },
-					wgpu::Extent3d { width: image.size, height: image.size, depth_or_array_layers: 6 },
+					bytemuck::cast_slice(halves),
+					wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(*size * 8), rows_per_image: Some(*size) },
+					wgpu::Extent3d { width: *size, height: *size, depth_or_array_layers: 6 },
 				);
 			}
-			(texture, base.size)
+			texture
 		};
-		let (specular_texture, chain_size) = chain_texture(reflected);
-		let faded_texture = faded.map(|faded| chain_texture(faded).0);
-		let mut small = skybox.clone();
-		while small.size > 32 {
-			small = small.downsample();
-		}
+		let specular_texture = upload_chain(chain_size, specular_levels);
+		let faded_texture = faded_chain.map(|(size, chain)| upload_chain(size, chain));
 		let cube_view = |texture: &wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() });
 		let image_bytes = images.as_ref().map_or(0, |images| images.bytes);
 		let chain_bytes = (chain_size * chain_size * 6 * 8 * 4 / 3) as u64 * if faded_texture.is_some() { 2 } else { 1 };
@@ -4882,11 +5174,11 @@ impl Renderer {
 			images,
 			faded: faded_texture.as_ref().map_or_else(|| specular.clone(), cube_view),
 			specular,
-			specular_levels: levels,
-			sh: small.sh9(),
-			cube: light.cube,
-			haze: light.haze.map(|(haze, _)| haze),
-			bytes: (cube.size * cube.size * 6 * 8) as u64 + chain_bytes + image_bytes,
+			specular_levels: specular_levels.len() as u32,
+			sh,
+			cube: cube_light,
+			haze,
+			bytes: (sky_size * sky_size * 6 * 8) as u64 + chain_bytes + image_bytes,
 		}
 	}
 
@@ -5858,9 +6150,14 @@ impl Renderer {
 		if let Some(grid) = self.preparations.grid(&key) {
 			return Some(grid);
 		}
-		let (previous, drawn) = self.preparations.take_grid_state(lightgrid::filler_count(scene)).unzip();
-		let moving = previous.is_some();
-		let mut state = lightgrid::build_from(scene, previous, moving || clip, sun)?;
+		let (moving, drawn, mut state) = if let Some(prewarmed) = self.prewarm.take_light_grid(&key) {
+			(false, None, prewarmed)
+		} else {
+			let (previous, drawn) = self.preparations.take_grid_state(lightgrid::filler_count(scene)).unzip();
+			let moving = previous.is_some();
+			let state = lightgrid::build_from(scene, previous, moving || clip, sun)?;
+			(moving, drawn, state)
+		};
 		let dims = [state.dims[0] as u32, state.dims[1] as u32, state.dims[2] as u32];
 		let size = Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32) * lightgrid::VOXEL;
 		let carried = state.sun.as_ref().and(sun);

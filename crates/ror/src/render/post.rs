@@ -235,6 +235,18 @@ impl PostPipelines {
 		}
 	}
 
+	/// Pre-compiles the blur pipelines commonly needed on the first live frame.
+	pub(super) fn prewarm_live(&self) {
+		let _ = self.pipeline(Pass::BlurDown);
+		let _ = self.pipeline(Pass::BlurOut);
+		if self.compute {
+			let _ = self.compute_pipeline(ComputePass::BlurH);
+			let _ = self.compute_pipeline(ComputePass::BlurV);
+		} else {
+			let _ = self.pipeline(Pass::Blur);
+		}
+	}
+
 	fn pipeline(&self, pass: Pass) -> &wgpu::RenderPipeline {
 		self.maker.once(&self.pipelines[pass as usize], &pass, || {
 			let device = &self.maker.device;

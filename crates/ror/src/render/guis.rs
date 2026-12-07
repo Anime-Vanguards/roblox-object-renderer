@@ -574,6 +574,12 @@ impl GuiPipelines {
 		})
 	}
 
+	pub(super) fn prewarm_live(&self, samples: u32) {
+		let _ = self.scene(samples);
+		let _ = self.overlay();
+		let _ = self.premultiply();
+	}
+
 	fn scene(&self, samples: u32) -> &wgpu::RenderPipeline {
 		// (a sample count the pipelines are not made for draws with the first's)
 		let index = SAMPLE_COUNTS.iter().position(|&count| count == samples).unwrap_or(0);
