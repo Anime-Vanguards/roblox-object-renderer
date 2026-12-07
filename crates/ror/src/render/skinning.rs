@@ -139,6 +139,12 @@ impl SkinSource {
 		self.used.len()
 	}
 
+	/// Exclusive upper vertex index covering every LOD0 `used` vertex (`0..upload_vertex_end()`),
+	/// so live GPU uploads skip trailing unused LOD vertices.
+	pub(super) fn upload_vertex_end(&self) -> usize {
+		self.used.last().map_or(0, |&max| max as usize + 1).min(self.vertices.len())
+	}
+
 	pub(super) fn bind_vertices(&self) -> &[Vertex] {
 		&self.vertices
 	}

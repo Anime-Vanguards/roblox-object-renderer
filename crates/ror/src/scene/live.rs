@@ -318,9 +318,15 @@ impl Live {
 	/// Adds a typed streaming take directly into the live document and playback without `.rbxm` or JSON
 	/// serialization/deserialization ([`super::typed_delta::TypedDeltaFrame`]).
 	pub fn push_typed(&mut self, mut frame: super::typed_delta::TypedDeltaFrame) -> Result<()> {
+		self.push_typed_reuse(&mut frame)
+	}
+
+	/// Like [`Live::push_typed`], borrowing `frame` mutably so callers can reuse `TypedDeltaFrame`
+	/// vector capacities across frames with zero per-frame allocations.
+	pub fn push_typed_reuse(&mut self, frame: &mut super::typed_delta::TypedDeltaFrame) -> Result<()> {
 		let screen = self.screen;
 		if !frame.instances.is_empty() || !frame.file_roots.is_empty() || !frame.refs.is_empty() {
-			let (tops, refs) = self.records.apply_instances(&mut self.document, &mut frame, screen)?;
+			let (tops, refs) = self.records.apply_instances(&mut self.document, frame, screen)?;
 			if !tops.is_empty() {
 				self.grafted.extend(tops);
 				self.grafts += 1;
@@ -334,7 +340,7 @@ impl Live {
 		}
 		let actions_before = self.playback.actions.len();
 		if !frame.actions.is_empty() {
-			self.records.convert_actions(&frame, screen, &mut self.playback.actions);
+			self.records.convert_actions(frame, screen, &mut self.playback.actions);
 			for action in &self.playback.actions[actions_before..] {
 				self.dirty_since_draw = true;
 				self.max_event_at = self.max_event_at.max(action.at);
@@ -344,15 +350,12 @@ impl Live {
 			if !screen && self.records.referent(entry.record_id).is_none() {
 				continue;
 			}
-			let keys = self.records.motion_keys(&frame, entry);
 			let physics_from = entry.physics_from.map(|v| v as f32);
 			if let Some(index) = self.records.motion_index(entry.record_id) {
 				self.dirty_since_draw = true;
-				for key in &keys {
-					self.max_event_at = self.max_event_at.max(key.at);
-				}
 				let kept = &mut self.playback.motion[index];
-				kept.keys.extend(keys);
+				let max_at = self.records.extend_motion_keys(frame, entry, &mut kept.keys);
+				self.max_event_at = self.max_event_at.max(max_at);
 				kept.physics_from = physics_from;
 				self.touched_motion.push(index);
 				continue;
@@ -364,18 +367,19 @@ impl Live {
 				continue;
 			}
 			self.dirty_since_draw = true;
-			for key in &keys {
-				self.max_event_at = self.max_event_at.max(key.at);
-			}
 			let index = match self.motion.get(path) {
 				Some(&index) => {
 					let kept = &mut self.playback.motion[index];
-					kept.keys.extend(keys);
+					let max_at = self.records.extend_motion_keys(frame, entry, &mut kept.keys);
+					self.max_event_at = self.max_event_at.max(max_at);
 					kept.physics_from = physics_from;
 					self.touched_motion.push(index);
 					index
 				}
 				None => {
+					let mut keys = Vec::with_capacity(entry.keys_len as usize);
+					let max_at = self.records.extend_motion_keys(frame, entry, &mut keys);
+					self.max_event_at = self.max_event_at.max(max_at);
 					let index = self.playback.motion.len();
 					let target = path.to_string();
 					self.motion.insert(target.clone(), index);
@@ -389,7 +393,7 @@ impl Live {
 			frames.extend(frame.frames.iter().map(|&t| t as f32));
 		}
 		if !frame.camera.is_empty() {
-			for key in super::typed_delta::RecordTable::camera_keys(&frame) {
+			for key in super::typed_delta::RecordTable::camera_keys(frame) {
 				self.playback.viewer.push(ViewerKey { at: key.at, cframe: key.cframe, fov: key.fov, aspect: self.aspect });
 				self.camera.push(key);
 			}
@@ -539,7 +543,8 @@ impl Live {
 	/// document at the frame's state goes there.
 	fn scene_kept(&mut self, compare: Option<&mut Option<Document>>) -> Result<()> {
 		let time = self.time();
-		let profile = std::env::var_os("ROR_PROFILE").is_some();
+		static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+		let profile = *PROFILE.get_or_init(|| std::env::var_os("ROR_PROFILE").is_some());
 		let started = std::time::Instant::now();
 		let grafted = std::mem::take(&mut self.grafted);
 		let file_refs = std::mem::take(&mut self.file_refs);
@@ -628,7 +633,8 @@ impl Live {
 	/// against it.
 	fn scene_anew(&mut self, compare: Option<&Document>) -> Result<Scene> {
 		let time = self.time();
-		let profile = std::env::var_os("ROR_PROFILE").is_some();
+		static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+		let profile = *PROFILE.get_or_init(|| std::env::var_os("ROR_PROFILE").is_some());
 		let started = std::time::Instant::now();
 		let Self { document, playback, scans, reuse, grafts, documents_differed, history_fast, .. } = self;
 		let mut resolved = playback.resolve_at(document, time)?;

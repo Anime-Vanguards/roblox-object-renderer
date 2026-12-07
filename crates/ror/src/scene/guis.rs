@@ -1217,14 +1217,364 @@ fn analyze_gui_2d(dom: &WeakDom, root: Ref, allow_solid_fill: bool, allow_scale_
 	(None, scale_invariant)
 }
 
+/// Incremental in-place property patch state for a plain direct-DOM world GUI (`SurfaceGui` or
+/// `BillboardGui` with no `ViewportFrame`s, no local files, no nested `LayerCollector`/3D nodes,
+/// and `solid.is_none()`). Lets `KeptWalk` patch changed descendant properties directly in `GuiDom`
+/// and recompute the exact FNV-1a `base_content_hash` from the earliest dirty DFS node without
+/// cloning `WeakDom` or running `replace()`.
+pub(crate) struct GuiPatchCache {
+	/// Maps each original document descendant `Ref` to `(cloned_ref_in_gui_dom, dfs_order_index)`.
+	pub doc_to_order: std::collections::HashMap<Ref, (Ref, usize), foldhash::fast::RandomState>,
+	/// Cloned `Ref`s in canonical DFS order.
+	order: Vec<Ref>,
+	/// DFS ordinals (1-based) for internal `Variant::Ref` / `ContentType::Object` hashing.
+	ordinals: std::collections::HashMap<Ref, u32, foldhash::fast::RandomState>,
+	/// Running FNV-1a hash state immediately BEFORE hashing `order[i]`.
+	prefix_hashes: Vec<u64>,
+	allow_solid_fill: bool,
+	allow_scale_invariant: bool,
+}
+
+#[inline]
+fn is_patch_unsafe_variant(val: &Variant) -> bool {
+	matches!(val, Variant::Ref(_) | Variant::Content(_) | Variant::ContentId(_) | Variant::Font(_))
+}
+
+#[inline]
+fn prop_affects_analyze_2d(name: &str) -> bool {
+	matches!(
+		name,
+		"Visible"
+			| "BackgroundTransparency"
+			| "BackgroundColor3"
+			| "Size"
+			| "Position"
+			| "AnchorPoint"
+			| "Rotation"
+			| "BorderSizePixel"
+			| "Style"
+			| "AutomaticSize"
+			| "SizeConstraint"
+			| "ScaleType"
+	)
+}
+
+#[inline]
+fn hash_f32_gui(h: u64, v: f32) -> u64 {
+	let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
+	fnv1a_extend(h, &bits.to_le_bytes())
+}
+
+#[inline]
+fn hash_f64_gui(h: u64, v: f64) -> u64 {
+	let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
+	fnv1a_extend(h, &bits.to_le_bytes())
+}
+
+#[inline]
+fn hash_str_gui(h: u64, s: &str) -> u64 {
+	let h = fnv1a_extend(h, &(s.len() as u32).to_le_bytes());
+	fnv1a_extend(h, s.as_bytes())
+}
+
+/// Canonical per-instance FNV-1a step shared by [`hash_gui_dom_and_local_files`] and
+/// [`GuiPatchCache::patch_props`] so incremental hashes are guaranteed bit-identical.
+#[allow(clippy::too_many_arguments)]
+fn hash_gui_node<'a>(
+	mut h: u64,
+	inst: &'a Instance,
+	ordinals: &std::collections::HashMap<Ref, u32, foldhash::fast::RandomState>,
+	props_buf: &mut Vec<(&'a str, &'a Variant)>,
+	fmt_buf: &mut String,
+	mut local_files: Option<&mut Vec<PathBuf>>,
+) -> u64 {
+	use std::fmt::Write as _;
+
+	h = hash_str_gui(h, inst.class.as_str());
+	h = hash_str_gui(h, inst.name.as_str());
+	h = fnv1a_extend(h, &(inst.children().len() as u32).to_le_bytes());
+	props_buf.clear();
+	props_buf.extend(inst.properties.iter().map(|(k, v)| (k.as_str(), v)));
+	props_buf.sort_unstable_by(|a, b| a.0.cmp(b.0));
+	h = fnv1a_extend(h, &(props_buf.len() as u32).to_le_bytes());
+	for &(k, val) in props_buf.iter() {
+		h = hash_str_gui(h, k);
+		match val {
+			Variant::Bool(b) => {
+				h = fnv1a_extend(h, &[1, u8::from(*b)]);
+			}
+			Variant::Int32(n) => {
+				h = fnv1a_extend(h, &[2]);
+				h = fnv1a_extend(h, &n.to_le_bytes());
+			}
+			Variant::Int64(n) => {
+				h = fnv1a_extend(h, &[3]);
+				h = fnv1a_extend(h, &n.to_le_bytes());
+			}
+			Variant::Float32(v) => {
+				h = fnv1a_extend(h, &[4]);
+				h = hash_f32_gui(h, *v);
+			}
+			Variant::Float64(v) => {
+				h = fnv1a_extend(h, &[5]);
+				h = hash_f64_gui(h, *v);
+			}
+			Variant::String(s) => {
+				h = fnv1a_extend(h, &[6]);
+				h = hash_str_gui(h, s.as_str());
+			}
+			Variant::ContentId(c) => {
+				h = fnv1a_extend(h, &[7]);
+				h = hash_str_gui(h, c.as_str());
+				if let Some(files) = local_files.as_deref_mut()
+					&& let Some(path) = local_file_from_uri(c.as_str())
+				{
+					files.push(path);
+				}
+			}
+			Variant::Content(c) => {
+				h = fnv1a_extend(h, &[8]);
+				match c.value() {
+					ContentType::None => h = fnv1a_extend(h, &[0]),
+					ContentType::Uri(u) => {
+						h = fnv1a_extend(h, &[1]);
+						h = hash_str_gui(h, u);
+						if let Some(files) = local_files.as_deref_mut()
+							&& let Some(path) = local_file_from_uri(u)
+						{
+							files.push(path);
+						}
+					}
+					ContentType::Object(r) => {
+						h = fnv1a_extend(h, &[2]);
+						let ord = ordinals.get(r).copied().unwrap_or(0);
+						h = fnv1a_extend(h, &ord.to_le_bytes());
+					}
+					other => {
+						fmt_buf.clear();
+						let _ = write!(fmt_buf, "{other:?}");
+						h = fnv1a_extend(h, &[3]);
+						h = hash_str_gui(h, fmt_buf);
+					}
+				}
+			}
+			Variant::Enum(e) => {
+				h = fnv1a_extend(h, &[9]);
+				h = fnv1a_extend(h, &e.to_u32().to_le_bytes());
+			}
+			Variant::UDim(u) => {
+				h = fnv1a_extend(h, &[10]);
+				h = hash_f32_gui(h, u.scale);
+				h = fnv1a_extend(h, &u.offset.to_le_bytes());
+			}
+			Variant::UDim2(u) => {
+				h = fnv1a_extend(h, &[11]);
+				h = hash_f32_gui(h, u.x.scale);
+				h = fnv1a_extend(h, &u.x.offset.to_le_bytes());
+				h = hash_f32_gui(h, u.y.scale);
+				h = fnv1a_extend(h, &u.y.offset.to_le_bytes());
+			}
+			Variant::Vector2(v) => {
+				h = fnv1a_extend(h, &[12]);
+				h = hash_f32_gui(h, v.x);
+				h = hash_f32_gui(h, v.y);
+			}
+			Variant::Vector3(v) => {
+				h = fnv1a_extend(h, &[13]);
+				h = hash_f32_gui(h, v.x);
+				h = hash_f32_gui(h, v.y);
+				h = hash_f32_gui(h, v.z);
+			}
+			Variant::Color3(c) => {
+				h = fnv1a_extend(h, &[14]);
+				h = hash_f32_gui(h, c.r);
+				h = hash_f32_gui(h, c.g);
+				h = hash_f32_gui(h, c.b);
+			}
+			Variant::Color3uint8(c) => {
+				h = fnv1a_extend(h, &[15, c.r, c.g, c.b]);
+			}
+			Variant::Rect(r) => {
+				h = fnv1a_extend(h, &[16]);
+				h = hash_f32_gui(h, r.min.x);
+				h = hash_f32_gui(h, r.min.y);
+				h = hash_f32_gui(h, r.max.x);
+				h = hash_f32_gui(h, r.max.y);
+			}
+			Variant::Font(f) => {
+				h = fnv1a_extend(h, &[17]);
+				h = hash_str_gui(h, &f.family);
+				h = fnv1a_extend(h, &(f.weight.as_u16()).to_le_bytes());
+				h = fnv1a_extend(h, &[f.style as u8]);
+				if let Some(cached) = &f.cached_face_id {
+					h = fnv1a_extend(h, &[1]);
+					h = hash_str_gui(h, cached);
+				} else {
+					h = fnv1a_extend(h, &[0]);
+				}
+				if let Some(files) = local_files.as_deref_mut() {
+					for uri in std::iter::once(f.family.as_str()).chain(f.cached_face_id.as_deref()) {
+						if let Some(path) = local_file_from_uri(uri) {
+							collect_font_json_files(&path, files);
+							files.push(path);
+						}
+					}
+				}
+			}
+			Variant::ColorSequence(seq) => {
+				h = fnv1a_extend(h, &[18]);
+				h = fnv1a_extend(h, &(seq.keypoints.len() as u32).to_le_bytes());
+				for kp in &seq.keypoints {
+					h = hash_f32_gui(h, kp.time);
+					h = hash_f32_gui(h, kp.color.r);
+					h = hash_f32_gui(h, kp.color.g);
+					h = hash_f32_gui(h, kp.color.b);
+				}
+			}
+			Variant::NumberSequence(seq) => {
+				h = fnv1a_extend(h, &[19]);
+				h = fnv1a_extend(h, &(seq.keypoints.len() as u32).to_le_bytes());
+				for kp in &seq.keypoints {
+					h = hash_f32_gui(h, kp.time);
+					h = hash_f32_gui(h, kp.value);
+					h = hash_f32_gui(h, kp.envelope);
+				}
+			}
+			Variant::NumberRange(r) => {
+				h = fnv1a_extend(h, &[20]);
+				h = hash_f32_gui(h, r.min);
+				h = hash_f32_gui(h, r.max);
+			}
+			Variant::Ref(r) => {
+				h = fnv1a_extend(h, &[21]);
+				let ord = ordinals.get(r).copied().unwrap_or(0);
+				h = fnv1a_extend(h, &ord.to_le_bytes());
+			}
+			Variant::BrickColor(bc) => {
+				h = fnv1a_extend(h, &[22]);
+				h = fnv1a_extend(h, &(*bc as u16).to_le_bytes());
+			}
+			Variant::BinaryString(b) => {
+				let bytes: &[u8] = b.as_ref();
+				h = fnv1a_extend(h, &[23]);
+				h = fnv1a_extend(h, &(bytes.len() as u32).to_le_bytes());
+				h = fnv1a_extend(h, bytes);
+			}
+			other => {
+				fmt_buf.clear();
+				let _ = write!(fmt_buf, "{other:?}");
+				h = fnv1a_extend(h, &[255]);
+				h = hash_str_gui(h, fmt_buf);
+			}
+		}
+	}
+	h
+}
+
+impl GuiPatchCache {
+	/// Patches changed descendant properties directly in `gui`'s `GuiDom` (in place when uniquely
+	/// owned) and incrementally recomputes `base_content_hash`/`content_hash` from the earliest
+	/// modified DFS node. Returns `false` if any property requires a full GUI re-extract.
+	pub(crate) fn patch_props(&mut self, document: &Document, gui: &mut Gui, props: &[(Ref, rbx_dom_weak::Ustr)]) -> bool {
+		if !gui.viewports.is_empty() || gui.solid.is_some() || !gui.local_files.is_empty() {
+			return false;
+		}
+		let Some(gui_dom) = gui.dom.as_mut() else {
+			return false;
+		};
+		// Validate all properties before mutating so fallback leaves no half-patched state.
+		let mut min_dirty = usize::MAX;
+		let mut need_analyze = false;
+		for &(doc_ref, name) in props {
+			if name.as_str() == "Name" {
+				return false;
+			}
+			let Some(&(clone_ref, ord_idx)) = self.doc_to_order.get(&doc_ref) else {
+				return false;
+			};
+			if ord_idx == 0 {
+				return false;
+			}
+			let Some(src_inst) = document.dom.get_by_ref(doc_ref) else {
+				return false;
+			};
+			let Some(dst_inst) = gui_dom.dom.get_by_ref(clone_ref) else {
+				return false;
+			};
+			if src_inst.properties.get(&name).is_some_and(is_patch_unsafe_variant)
+				|| dst_inst.properties.get(&name).is_some_and(is_patch_unsafe_variant)
+			{
+				return false;
+			}
+			if prop_affects_analyze_2d(name.as_str()) {
+				need_analyze = true;
+			}
+			min_dirty = min_dirty.min(ord_idx);
+		}
+		if min_dirty == usize::MAX {
+			return true;
+		}
+		let Some(dom) = Arc::get_mut(&mut gui_dom.dom) else {
+			return false;
+		};
+		let mut any_changed = false;
+		for &(doc_ref, name) in props {
+			let &(clone_ref, _) = self.doc_to_order.get(&doc_ref).expect("validated above");
+			let src_val = document.dom.get_by_ref(doc_ref).and_then(|inst| inst.properties.get(&name));
+			let dst_inst = dom.get_by_ref_mut(clone_ref).expect("validated above");
+			if dst_inst.properties.get(&name) != src_val {
+				any_changed = true;
+				match src_val {
+					Some(val) => {
+						dst_inst.properties.insert(name, val.clone());
+					}
+					None => {
+						dst_inst.properties.remove(&name);
+					}
+				}
+			}
+		}
+		if !any_changed {
+			return true;
+		}
+		if need_analyze {
+			let (solid, scale_invariant) = analyze_gui_2d(dom, gui_dom.root, self.allow_solid_fill, self.allow_scale_invariant);
+			if solid.is_some() {
+				return false;
+			}
+			gui.scale_invariant = scale_invariant;
+		}
+		let mut h = self.prefix_hashes[min_dirty];
+		let mut props_buf: Vec<(&str, &Variant)> = Vec::with_capacity(32);
+		let mut fmt_buf = String::new();
+		for idx in min_dirty..self.order.len() {
+			self.prefix_hashes[idx] = h;
+			if let Some(inst) = dom.get_by_ref(self.order[idx]) {
+				h = hash_gui_node(h, inst, &self.ordinals, &mut props_buf, &mut fmt_buf, None);
+			}
+		}
+		gui.base_content_hash = h;
+		gui.content_hash = h;
+		true
+	}
+}
+
 /// Fast canonical 64-bit FNV-1a hash of a pruned GUI [`WeakDom`] subtree rooted at `root`,
 /// simultaneously collecting all referenced local file paths (avoiding a separate DOM traversal).
 /// Independent of arbitrary `Ref` IDs (internal `Ref` targets are hashed by DFS ordinal),
 /// matching identical GUI trees deterministically without running `rbx_binary::to_writer` LZ4
 /// compression.
 fn hash_gui_dom_and_local_files(dom: &WeakDom, root: Ref) -> (u64, Vec<PathBuf>) {
-	use std::fmt::Write as _;
+	let (h, local_files, _, _, _) = hash_gui_dom_full(dom, root, false);
+	(h, local_files)
+}
 
+#[allow(clippy::type_complexity)]
+fn hash_gui_dom_full(
+	dom: &WeakDom,
+	root: Ref,
+	keep_prefix: bool,
+) -> (u64, Vec<PathBuf>, Vec<Ref>, std::collections::HashMap<Ref, u32, foldhash::fast::RandomState>, Vec<u64>) {
 	// First assign stable DFS ordinals so internal Ref properties hash identically across clones.
 	let mut order: Vec<Ref> = Vec::with_capacity(64);
 	let mut ordinals: std::collections::HashMap<Ref, u32, foldhash::fast::RandomState> = std::collections::HashMap::with_capacity_and_hasher(64, Default::default());
@@ -1247,201 +1597,22 @@ fn hash_gui_dom_and_local_files(dom: &WeakDom, root: Ref) -> (u64, Vec<PathBuf>)
 	let mut props_buf: Vec<(&str, &Variant)> = Vec::with_capacity(32);
 	let mut fmt_buf = String::new();
 	let mut local_files: Vec<PathBuf> = Vec::new();
-	let hash_f32 = |h: u64, v: f32| -> u64 {
-		let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
-		fnv1a_extend(h, &bits.to_le_bytes())
-	};
-	let hash_f64 = |h: u64, v: f64| -> u64 {
-		let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
-		fnv1a_extend(h, &bits.to_le_bytes())
-	};
-	let hash_str = |h: u64, s: &str| -> u64 {
-		let h = fnv1a_extend(h, &(s.len() as u32).to_le_bytes());
-		fnv1a_extend(h, s.as_bytes())
-	};
+	let mut prefix_hashes = if keep_prefix { Vec::with_capacity(order.len()) } else { Vec::new() };
 
-	for id in order {
+	for &id in &order {
+		if keep_prefix {
+			prefix_hashes.push(h);
+		}
 		let Some(inst) = dom.get_by_ref(id) else {
 			continue;
 		};
-		h = hash_str(h, inst.class.as_str());
-		h = hash_str(h, inst.name.as_str());
-		h = fnv1a_extend(h, &(inst.children().len() as u32).to_le_bytes());
-		props_buf.clear();
-		props_buf.extend(inst.properties.iter().map(|(k, v)| (k.as_str(), v)));
-		props_buf.sort_unstable_by(|a, b| a.0.cmp(b.0));
-		h = fnv1a_extend(h, &(props_buf.len() as u32).to_le_bytes());
-		for &(k, val) in &props_buf {
-			h = hash_str(h, k);
-			match val {
-				Variant::Bool(b) => {
-					h = fnv1a_extend(h, &[1, u8::from(*b)]);
-				}
-				Variant::Int32(n) => {
-					h = fnv1a_extend(h, &[2]);
-					h = fnv1a_extend(h, &n.to_le_bytes());
-				}
-				Variant::Int64(n) => {
-					h = fnv1a_extend(h, &[3]);
-					h = fnv1a_extend(h, &n.to_le_bytes());
-				}
-				Variant::Float32(v) => {
-					h = fnv1a_extend(h, &[4]);
-					h = hash_f32(h, *v);
-				}
-				Variant::Float64(v) => {
-					h = fnv1a_extend(h, &[5]);
-					h = hash_f64(h, *v);
-				}
-				Variant::String(s) => {
-					h = fnv1a_extend(h, &[6]);
-					h = hash_str(h, s.as_str());
-				}
-				Variant::ContentId(c) => {
-					h = fnv1a_extend(h, &[7]);
-					h = hash_str(h, c.as_str());
-					if let Some(path) = local_file_from_uri(c.as_str()) {
-						local_files.push(path);
-					}
-				}
-				Variant::Content(c) => {
-					h = fnv1a_extend(h, &[8]);
-					match c.value() {
-						ContentType::None => h = fnv1a_extend(h, &[0]),
-						ContentType::Uri(u) => {
-							h = fnv1a_extend(h, &[1]);
-							h = hash_str(h, u);
-							if let Some(path) = local_file_from_uri(u) {
-								local_files.push(path);
-							}
-						}
-						ContentType::Object(r) => {
-							h = fnv1a_extend(h, &[2]);
-							let ord = ordinals.get(r).copied().unwrap_or(0);
-							h = fnv1a_extend(h, &ord.to_le_bytes());
-						}
-						other => {
-							fmt_buf.clear();
-							let _ = write!(&mut fmt_buf, "{other:?}");
-							h = fnv1a_extend(h, &[3]);
-							h = hash_str(h, &fmt_buf);
-						}
-					}
-				}
-				Variant::Enum(e) => {
-					h = fnv1a_extend(h, &[9]);
-					h = fnv1a_extend(h, &e.to_u32().to_le_bytes());
-				}
-				Variant::UDim(u) => {
-					h = fnv1a_extend(h, &[10]);
-					h = hash_f32(h, u.scale);
-					h = fnv1a_extend(h, &u.offset.to_le_bytes());
-				}
-				Variant::UDim2(u) => {
-					h = fnv1a_extend(h, &[11]);
-					h = hash_f32(h, u.x.scale);
-					h = fnv1a_extend(h, &u.x.offset.to_le_bytes());
-					h = hash_f32(h, u.y.scale);
-					h = fnv1a_extend(h, &u.y.offset.to_le_bytes());
-				}
-				Variant::Vector2(v) => {
-					h = fnv1a_extend(h, &[12]);
-					h = hash_f32(h, v.x);
-					h = hash_f32(h, v.y);
-				}
-				Variant::Vector3(v) => {
-					h = fnv1a_extend(h, &[13]);
-					h = hash_f32(h, v.x);
-					h = hash_f32(h, v.y);
-					h = hash_f32(h, v.z);
-				}
-				Variant::Color3(c) => {
-					h = fnv1a_extend(h, &[14]);
-					h = hash_f32(h, c.r);
-					h = hash_f32(h, c.g);
-					h = hash_f32(h, c.b);
-				}
-				Variant::Color3uint8(c) => {
-					h = fnv1a_extend(h, &[15, c.r, c.g, c.b]);
-				}
-				Variant::Rect(r) => {
-					h = fnv1a_extend(h, &[16]);
-					h = hash_f32(h, r.min.x);
-					h = hash_f32(h, r.min.y);
-					h = hash_f32(h, r.max.x);
-					h = hash_f32(h, r.max.y);
-				}
-				Variant::Font(f) => {
-					h = fnv1a_extend(h, &[17]);
-					h = hash_str(h, &f.family);
-					h = fnv1a_extend(h, &(f.weight.as_u16()).to_le_bytes());
-					h = fnv1a_extend(h, &[f.style as u8]);
-					if let Some(cached) = &f.cached_face_id {
-						h = fnv1a_extend(h, &[1]);
-						h = hash_str(h, cached);
-					} else {
-						h = fnv1a_extend(h, &[0]);
-					}
-					for uri in std::iter::once(f.family.as_str()).chain(f.cached_face_id.as_deref()) {
-						if let Some(path) = local_file_from_uri(uri) {
-							collect_font_json_files(&path, &mut local_files);
-							local_files.push(path);
-						}
-					}
-				}
-				Variant::ColorSequence(seq) => {
-					h = fnv1a_extend(h, &[18]);
-					h = fnv1a_extend(h, &(seq.keypoints.len() as u32).to_le_bytes());
-					for kp in &seq.keypoints {
-						h = hash_f32(h, kp.time);
-						h = hash_f32(h, kp.color.r);
-						h = hash_f32(h, kp.color.g);
-						h = hash_f32(h, kp.color.b);
-					}
-				}
-				Variant::NumberSequence(seq) => {
-					h = fnv1a_extend(h, &[19]);
-					h = fnv1a_extend(h, &(seq.keypoints.len() as u32).to_le_bytes());
-					for kp in &seq.keypoints {
-						h = hash_f32(h, kp.time);
-						h = hash_f32(h, kp.value);
-						h = hash_f32(h, kp.envelope);
-					}
-				}
-				Variant::NumberRange(r) => {
-					h = fnv1a_extend(h, &[20]);
-					h = hash_f32(h, r.min);
-					h = hash_f32(h, r.max);
-				}
-				Variant::Ref(r) => {
-					h = fnv1a_extend(h, &[21]);
-					let ord = ordinals.get(r).copied().unwrap_or(0);
-					h = fnv1a_extend(h, &ord.to_le_bytes());
-				}
-				Variant::BrickColor(bc) => {
-					h = fnv1a_extend(h, &[22]);
-					h = fnv1a_extend(h, &(*bc as u16).to_le_bytes());
-				}
-				Variant::BinaryString(b) => {
-					let bytes: &[u8] = b.as_ref();
-					h = fnv1a_extend(h, &[23]);
-					h = fnv1a_extend(h, &(bytes.len() as u32).to_le_bytes());
-					h = fnv1a_extend(h, bytes);
-				}
-				other => {
-					fmt_buf.clear();
-					let _ = write!(&mut fmt_buf, "{other:?}");
-					h = fnv1a_extend(h, &[255]);
-					h = hash_str(h, &fmt_buf);
-				}
-			}
-		}
+		h = hash_gui_node(h, inst, &ordinals, &mut props_buf, &mut fmt_buf, Some(&mut local_files));
 	}
 	if local_files.len() > 1 {
 		local_files.sort();
 		local_files.dedup();
 	}
-	(h, local_files)
+	(h, local_files, order, ordinals, prefix_hashes)
 }
 
 struct GuiContent {
@@ -1451,6 +1622,7 @@ struct GuiContent {
 	local_files: Vec<PathBuf>,
 	solid: Option<[u8; 4]>,
 	scale_invariant: bool,
+	patch: Option<GuiPatchCache>,
 }
 
 /// The GUI's subtree as a binary model of its own (references to instances outside it cleared) and
@@ -1458,21 +1630,40 @@ struct GuiContent {
 /// draws a ViewportFrame's background alone (render::guis draws the world), and a world that moves
 /// would otherwise make a new image (a new rur call) every frame. When `direct_dom_only` is true,
 /// skips `rbx_binary::to_writer` LZ4 serialization and hashes the pruned [`WeakDom`] directly.
-fn content(document: &Document, referent: Ref, allow_solid_fill: bool, allow_scale_invariant: bool, direct_dom_only: bool) -> Result<GuiContent, rbx_binary::EncodeError> {
-	let (dom, clone) = subtree_gui_only(document, referent);
+fn content(
+	document: &Document,
+	referent: Ref,
+	allow_solid_fill: bool,
+	allow_scale_invariant: bool,
+	direct_dom_only: bool,
+	build_patch: bool,
+) -> Result<GuiContent, rbx_binary::EncodeError> {
+	let (dom, clone, doc_map, patch_safe_tree) = subtree_gui_only_mapped(document, referent, build_patch);
 	let (solid, scale_invariant) = analyze_gui_2d(&dom, clone, allow_solid_fill, allow_scale_invariant);
-	let (bytes, base_hash, local_files) = if direct_dom_only {
-		let (hash, local_files) = hash_gui_dom_and_local_files(&dom, clone);
-		(Vec::new(), hash, local_files)
+	let want_patch = build_patch && direct_dom_only && solid.is_none() && patch_safe_tree;
+	let (bytes, base_hash, local_files, patch) = if direct_dom_only {
+		let (hash, local_files, order, ordinals, prefix_hashes) = hash_gui_dom_full(&dom, clone, want_patch);
+		let patch = if want_patch && local_files.is_empty() {
+			let mut doc_to_order = std::collections::HashMap::with_capacity_and_hasher(doc_map.len(), Default::default());
+			for (doc_ref, clone_ref) in doc_map {
+				if let Some(&ord) = ordinals.get(&clone_ref) {
+					doc_to_order.insert(doc_ref, (clone_ref, (ord - 1) as usize));
+				}
+			}
+			Some(GuiPatchCache { doc_to_order, order, ordinals, prefix_hashes, allow_solid_fill, allow_scale_invariant })
+		} else {
+			None
+		};
+		(Vec::new(), hash, local_files, patch)
 	} else {
 		let local_files = collect_local_files(&dom, clone);
 		let mut bytes = Vec::new();
 		rbx_binary::to_writer(&mut bytes, &dom, &[clone])?;
 		let hash = fnv1a(&bytes);
-		(bytes, hash, local_files)
+		(bytes, hash, local_files, None)
 	};
 	let gui_dom = solid.is_none().then(|| GuiDom { dom: Arc::new(dom), root: clone });
-	Ok(GuiContent { bytes, base_hash, dom: gui_dom, local_files, solid, scale_invariant })
+	Ok(GuiContent { bytes, base_hash, dom: gui_dom, local_files, solid, scale_invariant, patch })
 }
 
 /// A world GUI in the form a kept scene holds it, for comparing a kept scene with one read anew: a SurfaceGui or
@@ -1491,20 +1682,58 @@ pub(crate) fn kept_world_form(gui: &mut Gui) {
 
 /// Copies a GUI subtree directly without ViewportFrame worlds and with ViewportFrames rewritten to
 /// plain Frames (omitting [`VIEWPORT_ONLY`] properties), matching [`subtree`] + [`encode`] without
-/// cloning and immediately destroying potentially large 3D worlds on every frame.
-fn subtree_gui_only(document: &Document, referent: Ref) -> (WeakDom, Ref) {
+/// cloning and immediately destroying potentially large 3D worlds on every frame. Also returns the
+/// `doc_ref -> clone_ref` map and whether every descendant is pure 2D (no nested `LayerCollector`,
+/// `ViewportFrame`, `BasePart`, `Model`, `Light`, `Bone`, `Decal`, `Texture`, `DataModelMesh`, or
+/// `SurfaceAppearance`) so incremental GUI property patching is 100% sound.
+#[allow(clippy::type_complexity)]
+fn subtree_gui_only_mapped(
+	document: &Document,
+	referent: Ref,
+	check_patch_safe: bool,
+) -> (WeakDom, Ref, std::collections::HashMap<Ref, Ref, foldhash::fast::RandomState>, bool) {
 	let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
 	let mut map: std::collections::HashMap<Ref, Ref, foldhash::fast::RandomState> = std::collections::HashMap::with_capacity_and_hasher(64, Default::default());
+	let mut patch_safe = check_patch_safe;
+	if patch_safe {
+		// Ensure no ancestor above the GUI root is another LayerCollector or Lighting/MaterialService.
+		let mut anc = document.dom.get_by_ref(referent).map_or(Ref::none(), |i| i.parent());
+		while let Some(inst) = document.dom.get_by_ref(anc) {
+			if props::class_is_a(inst.class.as_str(), "LayerCollector")
+				|| Some(anc) == document.lighting
+				|| Some(anc) == document.material_service
+			{
+				patch_safe = false;
+				break;
+			}
+			anc = inst.parent();
+		}
+	}
 	fn copy(
 		src: &WeakDom,
 		dst: &mut WeakDom,
 		id: Ref,
 		parent: Ref,
+		is_root: bool,
 		map: &mut std::collections::HashMap<Ref, Ref, foldhash::fast::RandomState>,
+		patch_safe: &mut bool,
 	) -> Option<Ref> {
 		let inst = src.get_by_ref(id)?;
-		let viewport = inst.class == "ViewportFrame";
-		let mut builder = InstanceBuilder::new(if viewport { "Frame" } else { inst.class.as_str() }).with_name(inst.name.as_str());
+		let class = inst.class.as_str();
+		let viewport = class == "ViewportFrame";
+		if *patch_safe
+			&& !is_root
+			&& (viewport
+				|| props::class_is_a(class, "LayerCollector")
+				|| props::is_a(inst, "BasePart")
+				|| props::is_a(inst, "Model")
+				|| props::is_a(inst, "Light")
+				|| props::is_a(inst, "DataModelMesh")
+				|| matches!(class, "Bone" | "Attachment" | "Decal" | "Texture" | "SurfaceAppearance" | "Humanoid" | "Clouds" | "Highlight" | "Beam" | "Trail" | "ParticleEmitter"))
+		{
+			*patch_safe = false;
+		}
+		let mut builder = InstanceBuilder::new(if viewport { "Frame" } else { class }).with_name(inst.name.as_str());
 		for (&k, v) in &inst.properties {
 			if viewport && VIEWPORT_ONLY.contains(&k.as_str()) {
 				continue;
@@ -1517,12 +1746,12 @@ fn subtree_gui_only(document: &Document, referent: Ref) -> (WeakDom, Ref) {
 			if viewport && src.get_by_ref(child).is_some_and(|c| !is_gui(c)) {
 				continue;
 			}
-			copy(src, dst, child, cloned, map);
+			copy(src, dst, child, cloned, false, map, patch_safe);
 		}
 		Some(cloned)
 	}
 	let root = dom.root_ref();
-	let clone = copy(&document.dom, &mut dom, referent, root, &mut map).expect("GUI referent exists in document");
+	let clone = copy(&document.dom, &mut dom, referent, root, true, &mut map, &mut patch_safe).expect("GUI referent exists in document");
 	let mut stack = vec![clone];
 	while let Some(id) = stack.pop() {
 		let Some(inst) = dom.get_by_ref_mut(id) else {
@@ -1535,7 +1764,7 @@ fn subtree_gui_only(document: &Document, referent: Ref) -> (WeakDom, Ref) {
 		}
 		stack.extend_from_slice(inst.children());
 	}
-	(dom, clone)
+	(dom, clone, map, patch_safe)
 }
 
 /// A copy of the GUI's subtree in a model of its own, and the copy's referent.
@@ -1948,16 +2177,36 @@ pub(super) fn world_gui_kind(document: &Document, instance: &Instance) -> Option
 /// A SurfaceGui, BillboardGui or ScreenGui as drawn, or `None` when Studio draws nothing for it
 /// (recording why in `skipped`).
 pub fn read(document: &Document, referent: Ref, instance: &Instance, warnings: &mut Vec<String>, skipped: &mut Vec<SkippedGui>) -> Option<Gui> {
-	read_inner(document, referent, instance, warnings, skipped, false)
+	read_inner(document, referent, instance, warnings, skipped, false, false).map(|(gui, _)| gui)
 }
 
 /// Like [`read`], skipping `.rbxm` LZ4 serialization for world GUIs (`SurfaceGui` / `BillboardGui`)
 /// with no `ViewportFrame`s when an in-process `rur` draws them directly from [`GuiDom`].
 pub(crate) fn read_direct(document: &Document, referent: Ref, instance: &Instance, warnings: &mut Vec<String>, skipped: &mut Vec<SkippedGui>) -> Option<Gui> {
-	read_inner(document, referent, instance, warnings, skipped, true)
+	read_inner(document, referent, instance, warnings, skipped, true, false).map(|(gui, _)| gui)
 }
 
-fn read_inner(document: &Document, referent: Ref, instance: &Instance, warnings: &mut Vec<String>, skipped: &mut Vec<SkippedGui>, direct_world: bool) -> Option<Gui> {
+/// Like [`read_direct`], also returning an incremental [`GuiPatchCache`] for pure 2D world GUIs
+/// so subsequent descendant property changes patch `GuiDom` and `base_content_hash` in place.
+pub(crate) fn read_direct_with_patch(
+	document: &Document,
+	referent: Ref,
+	instance: &Instance,
+	warnings: &mut Vec<String>,
+	skipped: &mut Vec<SkippedGui>,
+) -> Option<(Gui, Option<GuiPatchCache>)> {
+	read_inner(document, referent, instance, warnings, skipped, true, true)
+}
+
+fn read_inner(
+	document: &Document,
+	referent: Ref,
+	instance: &Instance,
+	warnings: &mut Vec<String>,
+	skipped: &mut Vec<SkippedGui>,
+	direct_world: bool,
+	build_patch: bool,
+) -> Option<(Gui, Option<GuiPatchCache>)> {
 	let path = document.path_of(referent);
 	if !props::bool(instance, "Enabled", true) {
 		skipped.push(SkippedGui { path, reason: "disabled".into() });
@@ -2049,7 +2298,8 @@ fn read_inner(document: &Document, referent: Ref, instance: &Instance, warnings:
 	let viewports = viewports(document, referent, matches!(kind, GuiKind::Surface(_)), z_index_behavior == 0, warnings);
 	let allow_scale_invariant = viewports.is_empty() && clips && matches!(&kind, GuiKind::Billboard(bb) if bb.size[1] == 0.0 && bb.size[3] == 0.0);
 	let direct_dom_only = direct_world && viewports.is_empty() && matches!(kind, GuiKind::Surface(_) | GuiKind::Billboard(_));
-	let GuiContent { bytes: content, base_hash: base_content_hash, dom, local_files, solid, scale_invariant } = match content(document, referent, allow_solid_fill, allow_scale_invariant, direct_dom_only) {
+	let GuiContent { bytes: content, base_hash: base_content_hash, dom, local_files, solid, scale_invariant, patch } =
+		match content(document, referent, allow_solid_fill, allow_scale_invariant, direct_dom_only, build_patch) {
 		Ok(result) => result,
 		Err(error) => {
 			warnings.push(format!("{path}: could not serialise the GUI (not drawn): {error}"));
@@ -2058,24 +2308,27 @@ fn read_inner(document: &Document, referent: Ref, instance: &Instance, warnings:
 		}
 	};
 	let (content_hash, _) = stamp_gui_hash(base_content_hash, &local_files);
-	Some(Gui {
-		viewports,
-		path,
-		kind,
-		base_content_hash,
-		content_hash,
-		local_files,
-		content: Arc::new(content),
-		dom,
-		light_influence: props::f32(instance, "LightInfluence", 0.0).clamp(0.0, 1.0),
-		brightness: props::f32(instance, "Brightness", 1.0).max(0.0),
-		always_on_top: props::bool(instance, "AlwaysOnTop", false),
-		max_distance: props::f32(instance, "MaxDistance", 0.0),
-		clips,
-		z_index_behavior,
-		solid,
-		scale_invariant,
-	})
+	Some((
+		Gui {
+			viewports,
+			path,
+			kind,
+			base_content_hash,
+			content_hash,
+			local_files,
+			content: Arc::new(content),
+			dom,
+			light_influence: props::f32(instance, "LightInfluence", 0.0).clamp(0.0, 1.0),
+			brightness: props::f32(instance, "Brightness", 1.0).max(0.0),
+			always_on_top: props::bool(instance, "AlwaysOnTop", false),
+			max_distance: props::f32(instance, "MaxDistance", 0.0),
+			clips,
+			z_index_behavior,
+			solid,
+			scale_invariant,
+		},
+		patch,
+	))
 }
 
 #[cfg(test)]

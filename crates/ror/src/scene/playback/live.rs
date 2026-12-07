@@ -153,6 +153,7 @@ pub(crate) struct Changes {
 #[derive(Clone, Copy)]
 struct MoverCache {
 	rest: Option<Affine3A>,
+	rest_inv: Option<Affine3A>,
 	is_self: bool,
 	att_parent_track: Option<usize>,
 	has_override: bool,
@@ -450,7 +451,7 @@ impl LiveState {
 					let has_override = r.channel_by_key.contains_key(&(referent, "CFrame"))
 						|| self.alias_of.contains_key(&(referent, "CFrame"))
 						|| self.ref_by_key.contains_key(&(referent, "CFrame"));
-					MoverCache { rest, is_self, att_parent_track: None, has_override }
+					MoverCache { rest, rest_inv: None, is_self, att_parent_track: None, has_override }
 				}
 				Mover::Model(referent, track) => {
 					self.track_movers[track].push(index);
@@ -459,7 +460,7 @@ impl LiveState {
 					let has_override = r.channel_by_key.contains_key(&(referent, "WorldPivotData"))
 						|| self.alias_of.contains_key(&(referent, "WorldPivotData"))
 						|| self.ref_by_key.contains_key(&(referent, "WorldPivotData"));
-					MoverCache { rest, is_self, att_parent_track: None, has_override }
+					MoverCache { rest, rest_inv: None, is_self, att_parent_track: None, has_override }
 				}
 				Mover::Attachment(referent, track) => {
 					self.track_movers[track].push(index);
@@ -467,7 +468,7 @@ impl LiveState {
 					let has_override = r.channel_by_key.contains_key(&(referent, "CFrame"))
 						|| self.alias_of.contains_key(&(referent, "CFrame"))
 						|| self.ref_by_key.contains_key(&(referent, "CFrame"));
-					MoverCache { rest: None, is_self: false, att_parent_track: None, has_override }
+					MoverCache { rest: None, rest_inv: None, is_self: false, att_parent_track: None, has_override }
 				}
 			};
 			self.mover_cache.push(entry);
@@ -489,7 +490,9 @@ impl LiveState {
 			.unwrap_or_else(|| file.dom.get_by_ref(referent).map_or(Ref::none(), |instance| instance.parent()));
 		let raw_pt = self.resolved.track_of(file, parent);
 		if let Some(mc) = self.mover_cache.get_mut(mover_idx) {
-			mc.rest = crate::scene::beams::parent_frame(file, parent);
+			let rest = crate::scene::beams::parent_frame(file, parent);
+			mc.rest = rest;
+			mc.rest_inv = if raw_pt.is_none() { rest.map(|r| r.inverse()) } else { None };
 			mc.att_parent_track = raw_pt;
 		}
 		let new_pt = raw_pt.filter(|&pt| pt != own_track);
@@ -1137,7 +1140,7 @@ impl LiveState {
 							let has_override = r.channel_by_key.contains_key(&(referent, "CFrame"))
 								|| self.alias_of.contains_key(&(referent, "CFrame"))
 								|| self.ref_by_key.contains_key(&(referent, "CFrame"));
-							MoverCache { rest, is_self, att_parent_track: None, has_override }
+							MoverCache { rest, rest_inv: None, is_self, att_parent_track: None, has_override }
 						}
 						Mover::Model(referent, track) => {
 							self.track_movers[track].push(mover_idx);
@@ -1146,7 +1149,7 @@ impl LiveState {
 							let has_override = r.channel_by_key.contains_key(&(referent, "WorldPivotData"))
 								|| self.alias_of.contains_key(&(referent, "WorldPivotData"))
 								|| self.ref_by_key.contains_key(&(referent, "WorldPivotData"));
-							MoverCache { rest, is_self, att_parent_track: None, has_override }
+							MoverCache { rest, rest_inv: None, is_self, att_parent_track: None, has_override }
 						}
 						Mover::Attachment(referent, track) => {
 							self.track_movers[track].push(mover_idx);
@@ -1154,7 +1157,7 @@ impl LiveState {
 							let has_override = r.channel_by_key.contains_key(&(referent, "CFrame"))
 								|| self.alias_of.contains_key(&(referent, "CFrame"))
 								|| self.ref_by_key.contains_key(&(referent, "CFrame"));
-							MoverCache { rest: None, is_self: false, att_parent_track: None, has_override }
+							MoverCache { rest: None, rest_inv: None, is_self: false, att_parent_track: None, has_override }
 						}
 					};
 					self.mover_cache.push(entry);
@@ -1286,12 +1289,12 @@ impl LiveState {
 						(referent, "WorldPivotData", pivot_ustr, Variant::OptionalCFrame(Some(crate::scene::build::cframe(pivot))), false)
 					}
 					Mover::Attachment(referent, track) => {
-						let parent_now = match (mc.rest, mc.att_parent_track) {
-							(Some(rest), Some(moving)) => delta_of(delta_cache, moving) * rest,
-							(Some(rest), None) => rest,
+						let parent_inv = match (mc.rest, mc.att_parent_track) {
+							(Some(rest), Some(moving)) => (delta_of(delta_cache, moving) * rest).inverse(),
+							(Some(_), None) => mc.rest_inv.expect("precomputed for static parent"),
 							_ => Affine3A::IDENTITY,
 						};
-						let local = parent_now.inverse() * r.tracks[track].pose(time);
+						let local = parent_inv * r.tracks[track].pose(time);
 						(referent, "CFrame", cframe_ustr, Variant::from(crate::scene::build::cframe(local)), false)
 					}
 				};
@@ -1301,15 +1304,29 @@ impl LiveState {
 					if applied.dom.get_by_ref(referent).is_some_and(|instance| instance.properties.get(&prop_ustr) != Some(&val)) {
 						applied.keep_seed(referent);
 						if let Some(instance) = applied.dom.get_by_ref_mut(referent) {
-							instance.properties.insert(prop_ustr, val);
+							if let Some(slot) = instance.properties.get_mut(&prop_ustr) {
+								*slot = val;
+							} else {
+								instance.properties.insert(prop_ustr, val);
+							}
 						}
 						changes.props.push((referent, prop_ustr));
 					}
-				} else if let Some(instance) = applied.dom.get_by_ref_mut(referent)
-					&& instance.properties.get(&prop_ustr) != Some(&val)
-				{
-					instance.properties.insert(prop_ustr, val);
-					changes.props.push((referent, prop_ustr));
+				} else if let Some(instance) = applied.dom.get_by_ref_mut(referent) {
+					let changed = match instance.properties.get_mut(&prop_ustr) {
+						Some(slot) if *slot == val => false,
+						Some(slot) => {
+							*slot = val;
+							true
+						}
+						None => {
+							instance.properties.insert(prop_ustr, val);
+							true
+						}
+					};
+					if changed {
+						changes.props.push((referent, prop_ustr));
+					}
 				}
 			};
 			if grown.movers {
@@ -1461,13 +1478,19 @@ impl LiveState {
 		};
 		let name = rbx_dom_weak::ustr(property);
 		let moved = mover.is_some();
-		let mut value: Option<Variant> = mover.or_else(|| file_instance.properties.get(&name).cloned());
+		let mut value: Option<Variant> = None;
+		let mut value_set = false;
+		if let Some(m) = mover {
+			value = Some(m);
+			value_set = true;
+		}
 		if let Some(&index) = r.channel_by_key.get(&(referent, property)) {
 			let channel = &r.channels[index];
 			// (what the document holds there then: the mover's value, else the file's or its class's default)
-			let existing = if moved { value.clone() } else { props::get(file_instance, property).cloned() };
-			if let Some(converted) = channel_value(applied, channel, time, existing.as_ref())? {
+			let existing = if moved { value.as_ref() } else { props::get(file_instance, property) };
+			if let Some(converted) = channel_value(applied, channel, time, existing)? {
 				value = Some(converted);
+				value_set = true;
 			}
 		} else if let Some(&index) = self.alias_of.get(&(referent, property)) {
 			let channel = &r.channels[index];
@@ -1475,14 +1498,23 @@ impl LiveState {
 				&& let Some(converted) = alias_value(applied, channel, time, old)?
 			{
 				value = Some(converted);
+				value_set = true;
 			}
 		}
 		if let Some(&index) = self.ref_by_key.get(&(referent, property)) {
 			let events = &r.refs[index].2;
-			let pos = events.partition_point(|(at, _)| *at <= time + 1e-6);
+			let pos = if events.last().is_some_and(|(at, _)| *at <= time + 1e-6) {
+				events.len()
+			} else {
+				events.partition_point(|(at, _)| *at <= time + 1e-6)
+			};
 			if pos > 0 {
 				value = Some(Variant::Ref(events[pos - 1].1));
+				value_set = true;
 			}
+		}
+		if !value_set {
+			value = file_instance.properties.get(&name).cloned();
 		}
 		let Some(instance) = applied.dom.get_by_ref(referent) else {
 			return Ok(());
@@ -1497,7 +1529,11 @@ impl LiveState {
 		if let Some(instance) = applied.dom.get_by_ref_mut(referent) {
 			match value {
 				Some(value) => {
-					instance.properties.insert(name, value);
+					if let Some(slot) = instance.properties.get_mut(&name) {
+						*slot = value;
+					} else {
+						instance.properties.insert(name, value);
+					}
 				}
 				None => {
 					instance.properties.remove(&name);
@@ -1547,7 +1583,11 @@ impl LiveState {
 /// nothing then), converted as [`Resolved::apply_state`] converts it.
 fn channel_value(document: &Document, channel: &Channel, time: f32, existing: Option<&Variant>) -> Result<Option<Variant>> {
 	if channel.keyframes.is_none() {
-		let index = channel.states.partition_point(|(at, _)| *at <= time + 1e-6);
+		let index = if channel.states.last().is_some_and(|(at, _)| *at <= time + 1e-6) {
+			channel.states.len()
+		} else {
+			channel.states.partition_point(|(at, _)| *at <= time + 1e-6)
+		};
 		if index == 0 {
 			return Ok(None);
 		}
@@ -1577,7 +1617,11 @@ fn channel_value(document: &Document, channel: &Channel, time: f32, existing: Op
 /// What a channel sets its content ID name (its alias) to at `time`, where the instance holds `old` there.
 fn alias_value(document: &Document, channel: &Channel, time: f32, old: &Variant) -> Result<Option<Variant>> {
 	if channel.keyframes.is_none() {
-		let index = channel.states.partition_point(|(at, _)| *at <= time + 1e-6);
+		let index = if channel.states.last().is_some_and(|(at, _)| *at <= time + 1e-6) {
+			channel.states.len()
+		} else {
+			channel.states.partition_point(|(at, _)| *at <= time + 1e-6)
+		};
 		if index == 0 {
 			return Ok(None);
 		}
@@ -1714,7 +1758,7 @@ fn extend(channel: &mut Channel, grid: &[f32], fast: bool) {
 		channel.finalize(grid);
 		return;
 	}
-	let initial = channel.initial.clone();
+	let initial = channel.initial.as_ref();
 	let mut value: Option<serde_json::Value> = match channel.states.last() {
 		Some((_, ChannelState::Value { json, .. })) => json.clone(),
 		_ => None,
@@ -1728,8 +1772,10 @@ fn extend(channel: &mut Channel, grid: &[f32], fast: bool) {
 		}
 		for (_, event) in &channel.events[first..next] {
 			if let Event::Set(set) = event {
-				let current = value.clone().or_else(|| initial.clone());
-				value = super::resolved_value(set, current.as_ref(), initial.as_ref()).or(value);
+				let current = value.as_ref().or(initial);
+				if let Some(resolved) = super::resolved_value(set, current, initial) {
+					value = Some(resolved);
+				}
 			}
 		}
 		let same = matches!(channel.states.last(), Some((_, ChannelState::Value { json, .. })) if *json == value);
@@ -1815,7 +1861,24 @@ impl ViewScan {
 
 	/// Scans the view on through the frames not scanned yet, from where a track's new keys may have moved the emitter
 	/// or from the first frame where it was worked out for another `key` ([`view_key`]; None: the caller knows it is the
-	/// same), and the timeline masked by it (`base`'s at `version`, masked again only when either changed).
+	/// same), and returns a borrowed reference to the masked timeline (`base`'s at `version`, masked again only when
+	/// either changed) with zero `Arc` refcount churn.
+	#[allow(clippy::too_many_arguments)]
+	pub(super) fn advance_ref<'a, 'b>(
+		&'a mut self,
+		r: &Resolved<'_>,
+		live: &Extra,
+		base: impl FnOnce() -> &'b Timeline,
+		emitter: &crate::scene::particles::ParticleEmitter,
+		anchor: &TrailAnchor,
+		size_channel: Option<&Channel>,
+		key: Option<Vec<u32>>,
+		version: u64,
+	) -> &'a Timeline {
+		self.advance_arc(r, live, base, emitter, anchor, size_channel, key, version).as_ref()
+	}
+
+	/// Like [`ViewScan::advance_ref`], returning a cloned `Arc<Timeline>`.
 	#[allow(clippy::too_many_arguments)]
 	pub(super) fn advance<'b>(
 		&mut self,
@@ -1828,6 +1891,21 @@ impl ViewScan {
 		key: Option<Vec<u32>>,
 		version: u64,
 	) -> Arc<Timeline> {
+		self.advance_arc(r, live, base, emitter, anchor, size_channel, key, version).clone()
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn advance_arc<'a, 'b>(
+		&'a mut self,
+		r: &Resolved<'_>,
+		live: &Extra,
+		base: impl FnOnce() -> &'b Timeline,
+		emitter: &crate::scene::particles::ParticleEmitter,
+		anchor: &TrailAnchor,
+		size_channel: Option<&Channel>,
+		key: Option<Vec<u32>>,
+		version: u64,
+	) -> &'a Arc<Timeline> {
 		let viewer = &r.playback.viewer;
 		let prepared_viewer = &live.prepared_viewer;
 		let scan = self;
@@ -2025,12 +2103,12 @@ impl ViewScan {
 			}
 		}
 		scan.frames = r.grid.len();
-		if let Some((masked, at_version, at_len)) = &scan.masked
+		if let Some((_, at_version, at_len)) = &scan.masked
 			&& *at_version == version
 			&& *at_len == scan.view.len()
 			&& view_before == scan.view.len()
 		{
-			return masked.clone();
+			return &scan.masked.as_ref().expect("checked above").0;
 		}
 		let base = base();
 		// the view went on: its new turns taken onto the timeline masked last, when they come after every time it holds
@@ -2044,7 +2122,7 @@ impl ViewScan {
 			if masked.masked_extends(base, &turns, start) {
 				Arc::make_mut(masked).extend_masked(base, &turns);
 				*at_len = scan.view.len();
-				return masked.clone();
+				return &scan.masked.as_ref().expect("checked above").0;
 			}
 		}
 		let view: Vec<(f32, f32)> = scan.view.iter().map(|&(from, seen, _)| (from, seen)).collect();
@@ -2060,7 +2138,7 @@ impl ViewScan {
 			}
 			.with_curves(-r.playback.prewarm),
 		);
-		scan.masked = Some((masked_timeline.clone(), version, scan.view.len()));
-		masked_timeline
+		scan.masked = Some((masked_timeline, version, scan.view.len()));
+		&scan.masked.as_ref().expect("populated above").0
 	}
 }

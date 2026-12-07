@@ -489,7 +489,9 @@ pub struct GpuScene {
 }
 
 /// Maximum clean gap (in slots) coalesced into one `queue.write_buffer` call.
-const COALESCE_GAP_SLOTS: usize = 192;
+/// Each `InstanceData` is 384 bytes, so a gap of 8 slots caps wasted staging copy at ~3 KB per range
+/// instead of merging scattered moving parts across the entire 1.4+ MB scene buffer.
+const COALESCE_GAP_SLOTS: usize = 8;
 
 impl GpuScene {
 	pub fn new() -> Self {

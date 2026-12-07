@@ -81,6 +81,61 @@ pub const SHADOW_ONLY: &str = "RorShadowOnly";
 /// ([`Environment::sun_shadow_maps`]): a hint to this renderer alone, which the Roblox engine does not know.
 pub const NO_SUN_SHADOW_MAPS: &str = "RorNoSunShadowMaps";
 
+/// Per-part incremental edit recorded by [`extract::kept::KeptWalk`] so [`crate::render::live_gpu::LiveGpuCache`]
+/// can update GPU scene data in O(dirty) without holding strong `Arc<Part>` clones (letting `KeptWalk`
+/// mutate `Part` and `Skeleton` in place with zero heap allocations).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LivePartEdit {
+	pub cframe: bool,
+	pub tiling: bool,
+	pub transparency: bool,
+	pub skeleton: bool,
+	pub full: bool,
+	pub old_transparency: Option<f32>,
+	pub lightgrid_dirty: bool,
+	pub local_filler_dirty: bool,
+	pub new_uid: u64,
+}
+
+/// Frame-level incremental part delta attached to a `KeptWalk`-owned [`Scene`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiveSceneEdits {
+	pub walk_id: u64,
+	pub generation: u64,
+	pub resized: bool,
+	pub removed_filler: bool,
+	pub removed_local_filler: bool,
+	pub parts: Vec<(usize, LivePartEdit)>,
+	/// Populated on frame 0 (`generation == 0`) and on any `resized` frame so `LiveGpuCache`
+	/// matches unchanged parts by stable `u64` UID without retaining strong `Arc<Part>` clones.
+	pub part_uids: Vec<u64>,
+}
+
+/// Wrapper around `Option<LiveSceneEdits>` that is transparent to `PartialEq` and `Debug` so
+/// scene equality checks (`ROR_LIVE_CHECK`, unit tests) remain completely unaffected.
+/// Cloning a [`Scene`] drops the delta (`Self(None)`) so only direct `&Scene` borrows from
+/// `KeptWalk` can take the `LiveSceneEdits` fast path.
+#[derive(Default)]
+pub(crate) struct SceneLiveEdits(pub(crate) Option<LiveSceneEdits>);
+
+impl Clone for SceneLiveEdits {
+	fn clone(&self) -> Self {
+		Self(None)
+	}
+}
+
+impl PartialEq for SceneLiveEdits {
+	fn eq(&self, _other: &Self) -> bool {
+		true
+	}
+}
+
+impl std::fmt::Debug for SceneLiveEdits {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("..")
+	}
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
 	pub parts: Vec<Arc<Part>>,
@@ -126,6 +181,8 @@ pub struct Scene {
 	/// (measured in a playtest 2026-10-16: refused, unauthorized and missing Color, Normal and Metalness
 	/// maps all draw; notes/render.md "SurfaceAppearance").
 	pub play: bool,
+	/// Incremental per-frame part edit list populated by [`extract::kept::KeptWalk`] for O(dirty) live GPU updates.
+	pub(crate) live_edits: SceneLiveEdits,
 }
 
 impl Scene {

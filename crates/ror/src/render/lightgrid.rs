@@ -74,12 +74,12 @@ enum Shape {
 	CornerWedge,
 }
 
-pub(super) fn is_filler(part: &Part) -> bool {
+pub(crate) fn is_filler(part: &Part) -> bool {
 	fill(part).is_some()
 }
 
 /// Whether `part` contributes to [`LocalFillers`] (local lights' voxel field).
-pub(super) fn is_local_filler(part: &Part) -> bool {
+pub(crate) fn is_local_filler(part: &Part) -> bool {
 	part.cast_shadow
 		&& part.transparency < 1.0
 		&& part.cframe.is_finite()

@@ -851,7 +851,16 @@ fn frame_times(frames: Option<&[f32]>, end: f32, prewarm: f32) -> Vec<f32> {
 /// The time an event happens: the first frame at or after it (events between frames wait for the
 /// next one, as a script's do). `frames` is sorted in ascending time order.
 fn quantize(frames: &[f32], time: f32) -> f32 {
-	let index = frames.partition_point(|&frame| frame < time - 1e-5);
+	let target = time - 1e-5;
+	if let Some(&last) = frames.last() {
+		if last < target {
+			return time;
+		}
+		if frames.len() >= 2 && frames[frames.len() - 2] < target {
+			return last;
+		}
+	}
+	let index = frames.partition_point(|&frame| frame < target);
 	frames.get(index).copied().unwrap_or(time)
 }
 
@@ -1591,6 +1600,11 @@ impl ScaleCurve {
 	}
 
 	fn at(&self, t: f32) -> f32 {
+		if let Some(&(previous, scale, total)) = self.knots.last()
+			&& previous < t
+		{
+			return total + (t - previous).max(0.0) * scale;
+		}
 		let index = self.knots.partition_point(|&(time, _, _)| time < t);
 		if index == 0 {
 			(t - self.start).max(0.0) * self.initial_scale
@@ -1681,6 +1695,11 @@ impl Timeline {
 	}
 
 	fn enabled_at(&self, t: f32) -> bool {
+		if let Some(&(last_t, on)) = self.enabled.last()
+			&& last_t <= t + 1e-6
+		{
+			return on;
+		}
 		let index = self.enabled.partition_point(|(time, _)| *time <= t + 1e-6);
 		index > 0 && self.enabled[index - 1].1
 	}
@@ -1771,12 +1790,20 @@ impl Timeline {
 	}
 
 	fn last_clear(&self, t: f32) -> Option<f32> {
+		if let Some(&last) = self.clears.last()
+			&& last <= t + 1e-6
+		{
+			return Some(last);
+		}
 		let index = self.clears.partition_point(|&time| time <= t + 1e-6);
 		(index > 0).then(|| self.clears[index - 1])
 	}
 
 	fn cleared_between(&self, previous: f32, frame: f32) -> bool {
-		if self.clears.is_empty() {
+		let Some(&last) = self.clears.last() else {
+			return false;
+		};
+		if last <= previous {
 			return false;
 		}
 		let index = self.clears.partition_point(|&clear| clear <= previous);

@@ -446,15 +446,11 @@ impl Resolved<'_> {
 		}
 		let empty = Timeline::default();
 		let size_channel = worked.size_index.map(|index| &self.channels[index]);
-		let watched = if self.playback.viewer.is_empty() {
-			None
+		let timeline: &Timeline = if self.playback.viewer.is_empty() {
+			self.timelines.get(&referent).unwrap_or(&empty)
 		} else {
 			let view = slot.kept.view.as_mut()?;
-			Some(view.advance(self, live, || self.timelines.get(&referent).unwrap_or(&empty), emitter, &anchor, size_channel, None, worked.version))
-		};
-		let timeline = match &watched {
-			Some(watched) => &**watched,
-			None => self.timelines.get(&referent).unwrap_or(&empty),
+			view.advance_ref(self, live, || self.timelines.get(&referent).unwrap_or(&empty), emitter, &anchor, size_channel, None, worked.version)
 		};
 		let start = -self.playback.prewarm;
 		if !timeline.time_curve.valid_for(start) || !timeline.time_curve.monotonic {

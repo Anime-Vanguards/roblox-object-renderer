@@ -33,6 +33,7 @@
 //! parts, when a joint is set or moved ([`Joints::hold`]).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rbx_dom_weak::Instance;
 use rbx_dom_weak::types::{Ref, Variant};
@@ -43,8 +44,27 @@ use super::super::guis::{self, Gui, GuiKind, Occluder};
 use super::super::load::Document;
 use super::super::particles::{NumberKeys, ParticleEmitter};
 use super::super::playback::Changes;
-use super::super::{Light, MaterialVariant, Part, Scene, props};
+use super::super::{Light, LivePartEdit, LiveSceneEdits, MaterialVariant, Part, Scene, SceneLiveEdits, props};
 use super::{FastMap, FastSet, MAX_HIGHLIGHTS, UNFITTED, adorned_parts, environment, read_highlight, read_material_service, walk_one, without_material_service};
+
+fn next_walk_id() -> u64 {
+	static NEXT: AtomicU64 = AtomicU64::new(1);
+	NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn next_part_uid() -> u64 {
+	static NEXT: AtomicU64 = AtomicU64::new(1);
+	NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[inline]
+fn affine_bits_eq(a: glam::Affine3A, b: glam::Affine3A) -> bool {
+	let cols_eq = |u: glam::Vec3A, v: glam::Vec3A| u.x.to_bits() == v.x.to_bits() && u.y.to_bits() == v.y.to_bits() && u.z.to_bits() == v.z.to_bits();
+	cols_eq(a.matrix3.x_axis, b.matrix3.x_axis)
+		&& cols_eq(a.matrix3.y_axis, b.matrix3.y_axis)
+		&& cols_eq(a.matrix3.z_axis, b.matrix3.z_axis)
+		&& cols_eq(a.translation, b.translation)
+}
 
 /// The lists a step adds to, by their index in [`Slot::counts`]: the scene's, and the name tags' occluders.
 const PARTS: usize = 0;
@@ -96,6 +116,8 @@ struct Entries {
 	unfitted: Vec<String>,
 	/// Its part when an invisible Glass part, which a Highlight still draws
 	glass: Option<Part>,
+	/// Incremental property-patch state when this slot extracted a pure 2D direct-DOM world GUI.
+	gui_patch: Option<guis::GuiPatchCache>,
 	part: bool,
 	highlight: Option<bool>,
 	skinned: bool,
@@ -140,6 +162,7 @@ struct FastMarks {
 	visual_only: FastSet<Ref>,
 	skeleton_only: FastSet<Ref>,
 	gui_frame_only: FastSet<Ref>,
+	gui_prop_only: FastMap<Ref, Vec<(Ref, rbx_dom_weak::Ustr)>>,
 	beam_only: FastSet<Ref>,
 	trail_only: FastSet<Ref>,
 	emitter_frame_only: FastSet<Ref>,
@@ -153,6 +176,7 @@ impl FastMarks {
 		self.visual_only.clear();
 		self.skeleton_only.clear();
 		self.gui_frame_only.clear();
+		self.gui_prop_only.clear();
 		self.beam_only.clear();
 		self.trail_only.clear();
 		self.emitter_frame_only.clear();
@@ -189,6 +213,20 @@ pub(crate) struct KeptWalk {
 	/// Cached O(1) mapping from a leaf `Bone` (no children, no readers on chain, in slots, not in env)
 	/// to its plain skinned enclosing `MeshPart`, cleared on tree/reader/skinned-slot changes.
 	bone_host: FastMap<Ref, Ref>,
+	/// Incremental property-patch caches for pure 2D direct-DOM world GUIs, keyed by GUI root `Ref`.
+	gui_patches: FastMap<Ref, guis::GuiPatchCache>,
+	/// Reverse index from pure-2D world-GUI descendant `Ref` to its enclosing GUI root `Ref`.
+	gui_descendant_owner: FastMap<Ref, Ref>,
+	/// Stable walk ID, monotonic update generation, and per-part UIDs parallel to `scene.parts`
+	/// for O(dirty) zero-clone live GPU scene synchronization.
+	walk_id: u64,
+	generation: u64,
+	part_uids: Vec<u64>,
+	frame_edits: Vec<(usize, LivePartEdit)>,
+	frame_edit_index: FastMap<usize, usize>,
+	frame_resized: bool,
+	frame_removed_filler: bool,
+	frame_removed_local_filler: bool,
 	glass: FastMap<Ref, Part>,
 	unfitted: FastMap<Ref, Vec<String>>,
 	/// The slots each instance's change marks besides those its place in the tree does (module docs): referents of
@@ -241,6 +279,16 @@ impl KeptWalk {
 			model_framed: FastMap::default(),
 			model_framed_parent_of: FastMap::default(),
 			bone_host: FastMap::default(),
+			gui_patches: FastMap::default(),
+			gui_descendant_owner: FastMap::default(),
+			walk_id: next_walk_id(),
+			generation: 0,
+			part_uids: Vec::new(),
+			frame_edits: Vec::new(),
+			frame_edit_index: FastMap::default(),
+			frame_resized: false,
+			frame_removed_filler: false,
+			frame_removed_local_filler: false,
 			glass: FastMap::default(),
 			unfitted: FastMap::default(),
 			readers: FastMap::default(),
@@ -276,7 +324,61 @@ impl KeptWalk {
 		walk.stepped = block.len();
 		walk.insert(document, 0, block);
 		walk.finish(document);
+		walk.scene.live_edits = SceneLiveEdits(Some(LiveSceneEdits {
+			walk_id: walk.walk_id,
+			generation: walk.generation,
+			resized: true,
+			removed_filler: false,
+			removed_local_filler: false,
+			parts: Vec::new(),
+			part_uids: walk.part_uids.clone(),
+		}));
 		walk
+	}
+
+	fn record_part_edit(&mut self, part_idx: usize, edit: LivePartEdit) {
+		self.frame_removed_filler |= edit.lightgrid_dirty;
+		self.frame_removed_local_filler |= edit.local_filler_dirty;
+		if let Some(&pos) = self.frame_edit_index.get(&part_idx) {
+			let dst = &mut self.frame_edits[pos].1;
+			dst.cframe |= edit.cframe;
+			dst.tiling |= edit.tiling;
+			dst.transparency |= edit.transparency;
+			dst.skeleton |= edit.skeleton;
+			dst.full |= edit.full;
+			if dst.old_transparency.is_none() {
+				dst.old_transparency = edit.old_transparency;
+			}
+			dst.lightgrid_dirty |= edit.lightgrid_dirty;
+			dst.local_filler_dirty |= edit.local_filler_dirty;
+			dst.new_uid = edit.new_uid;
+		} else {
+			let pos = self.frame_edits.len();
+			self.frame_edit_index.insert(part_idx, pos);
+			self.frame_edits.push((part_idx, edit));
+		}
+	}
+
+	fn clear_gui_patch(&mut self, gui_root: Ref) {
+		if let Some(old) = self.gui_patches.remove(&gui_root) {
+			for &doc_ref in old.doc_to_order.keys() {
+				if doc_ref != gui_root && self.gui_descendant_owner.get(&doc_ref) == Some(&gui_root) {
+					self.gui_descendant_owner.remove(&doc_ref);
+				}
+			}
+		}
+	}
+
+	fn set_gui_patch(&mut self, gui_root: Ref, patch: Option<guis::GuiPatchCache>) {
+		self.clear_gui_patch(gui_root);
+		if let Some(patch) = patch {
+			for &doc_ref in patch.doc_to_order.keys() {
+				if doc_ref != gui_root {
+					self.gui_descendant_owner.insert(doc_ref, gui_root);
+				}
+			}
+			self.gui_patches.insert(gui_root, patch);
+		}
 	}
 
 	/// Detaches `NameTag.occluders` once per frame before mutating `self.occluders` so `Arc::make_mut`
@@ -307,10 +409,25 @@ impl KeptWalk {
 	pub(crate) fn update(&mut self, document: &Document, changes: &Changes) {
 		self.stepped = 0;
 		self.moved = 0;
+		self.frame_edits.clear();
+		self.frame_edit_index.clear();
+		self.frame_resized = false;
+		self.frame_removed_filler = false;
+		self.frame_removed_local_filler = false;
 		// the Roblox GUI history adds over the GUIs, and the ForceFields' fades
 		self.scene.guis.truncate((self.bases[GUIS] + self.totals[GUIS]) as usize + self.starter_guis);
 		self.unfade();
 		if changes.props.is_empty() && changes.parents.is_empty() && changes.orders.is_empty() && changes.came.is_empty() {
+			self.generation += 1;
+			self.scene.live_edits = SceneLiveEdits(Some(LiveSceneEdits {
+				walk_id: self.walk_id,
+				generation: self.generation,
+				resized: false,
+				removed_filler: false,
+				removed_local_filler: false,
+				parts: Vec::new(),
+				part_uids: Vec::new(),
+			}));
 			return;
 		}
 		let mut marks = std::mem::take(&mut self.scratch_marks);
@@ -330,6 +447,18 @@ impl KeptWalk {
 				&& let Some(&host) = self.bone_host.get(&referent)
 			{
 				marks.skeleton_only.insert(host);
+				continue;
+			}
+			// O(1) incremental property patch for pure-2D direct-DOM world GUI descendants (avoids
+			// cloning WeakDom, re-hashing unchanged nodes, and falsely re-extracting the parent BasePart).
+			if !refs_or_tree_changed
+				&& name_str != "Name"
+				&& self.without_screen
+				&& let Some(&gui_root) = self.gui_descendant_owner.get(&referent)
+				&& self.index(referent).is_none()
+				&& !self.readers.contains_key(&referent)
+			{
+				marks.gui_prop_only.entry(gui_root).or_default().push((referent, name));
 				continue;
 			}
 			let Some(inst) = document.dom.get_by_ref(referent) else {
@@ -503,6 +632,25 @@ impl KeptWalk {
 				}
 			}
 		}
+		// Incremental in-place 2D property patch for pure-2D direct-DOM world GUIs (no WeakDom clone or replace).
+		if !marks.gui_prop_only.is_empty() {
+			self.settle(self.slots.len());
+			let gui_prop_list: Vec<(Ref, Vec<(Ref, rbx_dom_weak::Ustr)>)> = marks.gui_prop_only.drain().collect();
+			for (gui_root, props) in gui_prop_list {
+				if marks.marked.contains(&gui_root) || fresh.contains(&gui_root) {
+					continue;
+				}
+				let Some(index) = self.index(gui_root) else {
+					marks.marked.insert(gui_root);
+					continue;
+				};
+				if !self.update_gui_props(document, index, gui_root, &props) {
+					marks.marked.insert(gui_root);
+				} else {
+					self.stepped += 1;
+				}
+			}
+		}
 		// O(1) in-place update for Beams whose attachments moved or scalar visual props changed
 		if !marks.beam_only.is_empty() {
 			self.settle(self.slots.len());
@@ -606,6 +754,17 @@ impl KeptWalk {
 		}
 		self.stepped += fresh.len();
 		self.finish(document);
+		self.generation += 1;
+		let edits = std::mem::take(&mut self.frame_edits);
+		self.scene.live_edits = SceneLiveEdits(Some(LiveSceneEdits {
+			walk_id: self.walk_id,
+			generation: self.generation,
+			resized: self.frame_resized,
+			removed_filler: self.frame_removed_filler,
+			removed_local_filler: self.frame_removed_local_filler,
+			parts: edits,
+			part_uids: if self.frame_resized { self.part_uids.clone() } else { Vec::new() },
+		}));
 	}
 
 	/// Fast path for a `BasePart.CFrame` change: queues the part itself into `cframe_only` (while still marking
@@ -779,7 +938,21 @@ impl KeptWalk {
 		if instance.class == "Beam"
 			&& matches!(
 				name,
-				"Brightness" | "Width0" | "Width1" | "CurveSize0" | "CurveSize1" | "TextureSpeed" | "TextureLength" | "ZOffset" | "LightEmission" | "LightInfluence" | "Segments" | "FaceCamera"
+				"Brightness"
+					| "Width0"
+					| "Width1"
+					| "CurveSize0"
+					| "CurveSize1"
+					| "Texture"
+					| "TextureContent"
+					| "TextureMode"
+					| "TextureSpeed"
+					| "TextureLength"
+					| "ZOffset"
+					| "LightEmission"
+					| "LightInfluence"
+					| "Segments"
+					| "FaceCamera"
 			)
 		{
 			let slot_idx = self.index(referent);
@@ -906,9 +1079,30 @@ impl KeptWalk {
 		let offsets = self.offsets[index];
 		if self.slots[index].part {
 			let part_idx = (self.bases[PARTS] + offsets[PARTS]) as usize;
-			let part = Arc::make_mut(&mut self.scene.parts[part_idx]);
-			part.cframe = cframe;
-			part.seed = document.loaded_seed(referent).unwrap_or_else(|| super::super::part_seed(glam::Vec3::from(cframe.translation), part.size));
+			let existing = &self.scene.parts[part_idx];
+			let new_seed = document.loaded_seed(referent).unwrap_or_else(|| super::super::part_seed(glam::Vec3::from(cframe.translation), existing.size));
+			if !affine_bits_eq(existing.cframe, cframe) || existing.seed != new_seed {
+				let cframe_changed = !affine_bits_eq(existing.cframe, cframe);
+				let lightgrid_dirty = cframe_changed && crate::render::lightgrid::is_filler(existing);
+				let local_filler_dirty = cframe_changed && crate::render::lightgrid::is_local_filler(existing);
+				let seed_changed = existing.seed != new_seed;
+				let part = Arc::make_mut(&mut self.scene.parts[part_idx]);
+				part.cframe = cframe;
+				part.seed = new_seed;
+				let uid = next_part_uid();
+				self.part_uids[part_idx] = uid;
+				self.record_part_edit(
+					part_idx,
+					LivePartEdit {
+						cframe: !seed_changed,
+						full: seed_changed,
+						lightgrid_dirty,
+						local_filler_dirty,
+						new_uid: uid,
+						..Default::default()
+					},
+				);
+			}
 		}
 		if self.slots[index].counts[OCCLUDERS] == 1 {
 			let occ_idx = (self.bases[OCCLUDERS] + offsets[OCCLUDERS]) as usize;
@@ -957,6 +1151,31 @@ impl KeptWalk {
 		if decal_i != expected {
 			return false;
 		}
+		let mut changed = false;
+		let mut check_di = 0usize;
+		for &child_ref in instance.children() {
+			let Some(child) = document.dom.get_by_ref(child_ref) else {
+				continue;
+			};
+			if matches!(child.class.as_str(), "Decal" | "Texture") {
+				if props::content(child, &["TextureContent", "Texture"]).is_none() {
+					continue;
+				}
+				if let Some(tiling) = &existing.decals[check_di].tiling
+					&& (tiling.studs_per_tile_u.to_bits() != props::f32(child, "StudsPerTileU", 2.0).to_bits()
+						|| tiling.studs_per_tile_v.to_bits() != props::f32(child, "StudsPerTileV", 2.0).to_bits()
+						|| tiling.offset_studs_u.to_bits() != props::f32(child, "OffsetStudsU", 0.0).to_bits()
+						|| tiling.offset_studs_v.to_bits() != props::f32(child, "OffsetStudsV", 0.0).to_bits())
+				{
+					changed = true;
+					break;
+				}
+				check_di += 1;
+			}
+		}
+		if !changed {
+			return true;
+		}
 		let part = Arc::make_mut(&mut self.scene.parts[part_idx]);
 		let mut di = 0usize;
 		for &child_ref in instance.children() {
@@ -976,6 +1195,9 @@ impl KeptWalk {
 				di += 1;
 			}
 		}
+		let uid = next_part_uid();
+		self.part_uids[part_idx] = uid;
+		self.record_part_edit(part_idx, LivePartEdit { tiling: true, new_uid: uid, ..Default::default() });
 		true
 	}
 
@@ -1002,14 +1224,40 @@ impl KeptWalk {
 		}
 		let new_color = props::color(instance, "Color", glam::Vec3::splat(163.0 / 255.0));
 		let new_reflectance = props::f32(instance, "Reflectance", 0.0);
+		let color_changed = existing.color != new_color;
+		let refl_changed = existing.reflectance.to_bits() != new_reflectance.to_bits();
+		let trans_changed = existing.transparency.to_bits() != new_transparency.to_bits();
+		if !color_changed && !refl_changed && !trans_changed {
+			return true;
+		}
+		let old_transparency = existing.transparency;
+		let old_filler = crate::render::lightgrid::is_filler(existing);
+		let old_local_filler = crate::render::lightgrid::is_local_filler(existing);
 		let old_eligible = part_highlight_eligible(existing);
 		let part = Arc::make_mut(&mut self.scene.parts[part_idx]);
 		part.color = new_color;
 		part.transparency = new_transparency;
 		part.reflectance = new_reflectance;
+		let lightgrid_dirty = trans_changed && (old_filler || crate::render::lightgrid::is_filler(part));
+		let local_filler_dirty = trans_changed && (old_local_filler || crate::render::lightgrid::is_local_filler(part));
 		if old_eligible != part_highlight_eligible(part) {
 			self.highlights_dirty = true;
 		}
+		let is_full = color_changed || refl_changed;
+		let uid = next_part_uid();
+		self.part_uids[part_idx] = uid;
+		self.record_part_edit(
+			part_idx,
+			LivePartEdit {
+				transparency: !is_full && trans_changed,
+				full: is_full,
+				old_transparency: Some(old_transparency),
+				lightgrid_dirty,
+				local_filler_dirty,
+				new_uid: uid,
+				..Default::default()
+			},
+		);
 		true
 	}
 
@@ -1026,17 +1274,35 @@ impl KeptWalk {
 		}
 		let joints = self.joints.get_or_insert_with(|| Joints::new(document));
 		if self.scene.parts[part_idx].skeleton.as_ref().is_some_and(|s| s.face.is_none()) {
-			let mut next_skel = (**self.scene.parts[part_idx].skeleton.as_ref().expect("checked")).clone();
-			if super::super::bones::update_skeleton_in_place(document, joints, referent, &mut next_skel) {
-				let part = Arc::make_mut(&mut self.scene.parts[part_idx]);
-				part.skeleton = Some(Arc::new(next_skel));
-				return true;
+			let part = Arc::make_mut(&mut self.scene.parts[part_idx]);
+			if let Some(skel_arc) = part.skeleton.as_mut() {
+				let skel = Arc::make_mut(skel_arc);
+				if super::super::bones::update_skeleton_in_place(document, joints, referent, skel) {
+					let uid = next_part_uid();
+					self.part_uids[part_idx] = uid;
+					self.record_part_edit(part_idx, LivePartEdit { skeleton: true, new_uid: uid, ..Default::default() });
+					return true;
+				}
 			}
 		}
 		let skeletons = context.skeletons.get_or_insert_with(|| Skeletons::with_joints(joints));
 		let new_skel = skeletons.for_part(document, referent);
+		let had_skel = self.scene.parts[part_idx].skeleton.is_some();
+		let has_skel = new_skel.is_some();
 		let part = Arc::make_mut(&mut self.scene.parts[part_idx]);
 		part.skeleton = new_skel;
+		let is_full = !had_skel || !has_skel;
+		let uid = next_part_uid();
+		self.part_uids[part_idx] = uid;
+		self.record_part_edit(
+			part_idx,
+			LivePartEdit {
+				skeleton: !is_full,
+				full: is_full,
+				new_uid: uid,
+				..Default::default()
+			},
+		);
 		true
 	}
 
@@ -1082,6 +1348,21 @@ impl KeptWalk {
 		true
 	}
 
+	/// Patches changed 2D properties of a pure-2D direct-DOM world GUI in place (zero `WeakDom`
+	/// clone, incremental FNV-1a hash from the earliest modified DFS node). Returns `false` to
+	/// fall back to full `step()` + `replace()`.
+	fn update_gui_props(&mut self, document: &Document, index: usize, referent: Ref, props: &[(Ref, rbx_dom_weak::Ustr)]) -> bool {
+		let slot = self.slots[index];
+		if slot.counts[GUIS] != 1 || slot.counts[WARNINGS] != 0 || slot.counts[SKIPPED] != 0 || slot.counts[OCCLUDERS] != 0 {
+			return false;
+		}
+		let gui_idx = (self.bases[GUIS] + self.offsets[index][GUIS]) as usize;
+		let Some(patch) = self.gui_patches.get_mut(&referent) else {
+			return false;
+		};
+		patch.patch_props(document, &mut self.scene.guis[gui_idx], props)
+	}
+
 	/// Updates a `Beam`'s attachment CFrames and scalar visual properties in place without re-reading
 	/// `path_of`, `Color`/`Transparency` sequences, `Texture`, or running `overwrite()`.
 	fn update_beam(&mut self, document: &Document, index: usize, referent: Ref) -> bool {
@@ -1114,7 +1395,9 @@ impl KeptWalk {
 		beam.brightness = props::f32(instance, "Brightness", 1.0);
 		beam.light_emission = props::f32(instance, "LightEmission", 0.0);
 		beam.light_influence = props::f32(instance, "LightInfluence", 0.0);
+		beam.texture = props::content(instance, &["TextureContent", "Texture"]);
 		beam.texture_length = props::f32(instance, "TextureLength", 1.0);
+		beam.texture_mode = props::enum_value(instance, "TextureMode", 0);
 		beam.texture_speed = props::f32(instance, "TextureSpeed", 1.0);
 		beam.width0 = props::f32(instance, "Width0", 1.0);
 		beam.width1 = props::f32(instance, "Width1", 1.0);
@@ -1244,8 +1527,9 @@ impl KeptWalk {
 			&& !crate::render::rur::world_guis_through_disk()
 		{
 			let mut entries = Entries::default();
-			if let Some(gui) = guis::read_direct(document, referent, instance, &mut entries.warnings, &mut entries.skipped) {
+			if let Some((gui, patch)) = guis::read_direct_with_patch(document, referent, instance, &mut entries.warnings, &mut entries.skipped) {
 				entries.guis.push(gui);
+				entries.gui_patch = patch;
 			}
 			step_occluders(document, referent, instance, &mut entries.occluders);
 			if update_reads {
@@ -1599,7 +1883,8 @@ impl KeptWalk {
 		let offsets = self.offsets_at(index);
 		let mut lists = Entries::default();
 		let mut slots = Vec::with_capacity(block.len());
-		for (referent, depth, entries) in block {
+		for (referent, depth, mut entries) in block {
+			let gui_patch = entries.gui_patch.take();
 			let id = match self.free.pop() {
 				Some(id) => id,
 				None => {
@@ -1630,6 +1915,9 @@ impl KeptWalk {
 			let in_env = in_environment(document, referent);
 			slots.push(Slot { referent, depth, id, counts, part: entries.part, highlight: entries.highlight, skinned: entries.skinned, in_env });
 			self.keep_aside(referent, &entries);
+			if gui_patch.is_some() {
+				self.set_gui_patch(referent, gui_patch);
+			}
 			if entries.particles.iter().chain(&lists.particles).next().is_some() || !entries.beams.is_empty() || !entries.trails.is_empty() {
 				self.lineage_stale = true;
 			}
@@ -1700,6 +1988,13 @@ impl KeptWalk {
 			self.glass.remove(&slot.referent);
 			self.unfitted.remove(&slot.referent);
 			self.faded.remove(&slot.referent);
+			if let Some(old) = self.gui_patches.remove(&slot.referent) {
+				for &doc_ref in old.doc_to_order.keys() {
+					if doc_ref != slot.referent && self.gui_descendant_owner.get(&doc_ref) == Some(&slot.referent) {
+						self.gui_descendant_owner.remove(&doc_ref);
+					}
+				}
+			}
 		}
 		self.offsets.drain(index..end);
 		self.valid = self.valid.min(index);
@@ -1709,14 +2004,18 @@ impl KeptWalk {
 	}
 
 	/// Puts a slot's new entries in place of its old ones.
-	fn replace(&mut self, index: usize, entries: Entries) {
+	fn replace(&mut self, index: usize, mut entries: Entries) {
 		let offsets = self.offsets_at(index);
 		let old_slot = self.slots[index];
 		let old = old_slot.counts;
 		let counts = entries.counts();
 		let referent = old_slot.referent;
+		let gui_patch = entries.gui_patch.take();
 		let had_glass = self.glass.contains_key(&referent);
 		self.keep_aside(referent, &entries);
+		if gui_patch.is_some() || self.gui_patches.contains_key(&referent) {
+			self.set_gui_patch(referent, gui_patch);
+		}
 		let had_highlight = old_slot.highlight.is_some();
 		let has_highlight = entries.highlight.is_some();
 		if had_highlight != has_highlight {
@@ -1746,7 +2045,8 @@ impl KeptWalk {
 		if old_bone_host_ok != new_bone_host_ok {
 			self.bone_host.clear();
 		}
-		let start = |list: usize| (self.bases[list] + offsets[list]) as usize;
+		let bases = self.bases;
+		let start = |list: usize| (bases[list] + offsets[list]) as usize;
 		if old[PARTICLES] > 0 || old[BEAMS] > 0 || old[TRAILS] > 0 || counts[PARTICLES] > 0 || counts[BEAMS] > 0 || counts[TRAILS] > 0 {
 			let p_old = &self.scene.particles[start(PARTICLES)..start(PARTICLES) + old[PARTICLES] as usize];
 			let b_old = &self.scene.beams[start(BEAMS)..start(BEAMS) + old[BEAMS] as usize];
@@ -1779,9 +2079,60 @@ impl KeptWalk {
 				*slot = value;
 			}
 		}
-		let start = |list: usize| (self.bases[list] + offsets[list]) as usize;
+		let bases = self.bases;
+		let start = |list: usize| (bases[list] + offsets[list]) as usize;
 		if counts[PARTS] > 0 {
-			write_slice(&mut self.scene.parts, start(PARTS), entries.parts);
+			let start_p = start(PARTS);
+			for (offset, new_part) in entries.parts.into_iter().enumerate() {
+				let p_idx = start_p + offset;
+				let old_part = &self.scene.parts[p_idx];
+				let lightgrid_dirty = (crate::render::lightgrid::is_filler(old_part) || crate::render::lightgrid::is_filler(&new_part))
+					&& !crate::render::live_gpu::part_lightgrid_same(old_part, &new_part);
+				let local_filler_dirty = (crate::render::lightgrid::is_local_filler(old_part) || crate::render::lightgrid::is_local_filler(&new_part))
+					&& !crate::render::live_gpu::part_local_filler_same(old_part, &new_part);
+				let diff = crate::render::live_gpu::classify_part_diff(old_part, &new_part);
+				let old_transparency = Some(old_part.transparency);
+				self.scene.parts[p_idx] = new_part;
+				if diff != crate::render::live_gpu::PartDiff::Same || lightgrid_dirty || local_filler_dirty {
+					let uid = next_part_uid();
+					self.part_uids[p_idx] = uid;
+					let edit = match diff {
+						crate::render::live_gpu::PartDiff::Same => LivePartEdit {
+							lightgrid_dirty,
+							local_filler_dirty,
+							new_uid: uid,
+							..Default::default()
+						},
+						crate::render::live_gpu::PartDiff::Fast { cframe, tiling, transparency } => LivePartEdit {
+							cframe,
+							tiling,
+							transparency,
+							old_transparency,
+							lightgrid_dirty,
+							local_filler_dirty,
+							new_uid: uid,
+							..Default::default()
+						},
+						crate::render::live_gpu::PartDiff::SkinnedPose { cframe } => LivePartEdit {
+							cframe,
+							skeleton: true,
+							lightgrid_dirty,
+							local_filler_dirty,
+							new_uid: uid,
+							..Default::default()
+						},
+						crate::render::live_gpu::PartDiff::Full => LivePartEdit {
+							full: true,
+							old_transparency,
+							lightgrid_dirty,
+							local_filler_dirty,
+							new_uid: uid,
+							..Default::default()
+						},
+					};
+					self.record_part_edit(p_idx, edit);
+				}
+			}
 		}
 		if counts[LIGHTS] > 0 {
 			write_slice(&mut self.scene.lights, start(LIGHTS), entries.lights);
@@ -1853,9 +2204,25 @@ impl KeptWalk {
 		} else {
 			Vec::new()
 		};
+		let parts_range = range(PARTS);
+		let new_parts_len = entries.parts.len();
+		if !parts_range.is_empty() || new_parts_len > 0 {
+			if !self.frame_removed_filler || !self.frame_removed_local_filler {
+				for old_part in &self.scene.parts[parts_range.clone()] {
+					if !self.frame_removed_filler && crate::render::lightgrid::is_filler(old_part) {
+						self.frame_removed_filler = true;
+					}
+					if !self.frame_removed_local_filler && crate::render::lightgrid::is_local_filler(old_part) {
+						self.frame_removed_local_filler = true;
+					}
+				}
+			}
+			self.part_uids.splice(parts_range.clone(), (0..new_parts_len).map(|_| next_part_uid()));
+			self.frame_resized = true;
+		}
 		let scene = &mut self.scene;
 		Entries {
-			parts: scene.parts.splice(range(PARTS), entries.parts).collect(),
+			parts: scene.parts.splice(parts_range, entries.parts).collect(),
 			lights: scene.lights.splice(range(LIGHTS), entries.lights).collect(),
 			beams: scene.beams.splice(range(BEAMS), entries.beams).collect(),
 			particles: scene.particles.splice(range(PARTICLES), entries.particles).collect(),
@@ -1880,7 +2247,20 @@ impl KeptWalk {
 		scene.skipped_guis.truncate((self.bases[SKIPPED] + self.totals[SKIPPED]) as usize);
 		if rebuild_highlights {
 			self.highlights_dirty = false;
+			let prev_len = scene.parts.len();
+			if prev_len > base_parts {
+				for old_part in &scene.parts[base_parts..] {
+					if crate::render::lightgrid::is_filler(old_part) {
+						self.frame_removed_filler = true;
+					}
+					if crate::render::lightgrid::is_local_filler(old_part) {
+						self.frame_removed_local_filler = true;
+					}
+				}
+				self.frame_resized = true;
+			}
 			scene.parts.truncate(base_parts);
+			self.part_uids.truncate(base_parts);
 			scene.kept_glass.clear();
 			let highlights: Vec<(Ref, bool)> = if self.highlight_count == 0 {
 				Vec::new()
@@ -1905,6 +2285,8 @@ impl KeptWalk {
 							part_indices.insert(adorned, scene.parts.len());
 							scene.kept_glass.push(scene.parts.len());
 							scene.parts.push(Arc::new(part.clone()));
+							self.part_uids.push(next_part_uid());
+							self.frame_resized = true;
 						}
 					}
 				}

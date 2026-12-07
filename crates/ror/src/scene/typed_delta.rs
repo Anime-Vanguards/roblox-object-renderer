@@ -452,17 +452,30 @@ impl RecordTable {
 
 	/// Converts one [`TypedDeltaMotion`] entry's key slice into `playback::MotionKey`s.
 	pub fn motion_keys(&self, frame: &TypedDeltaFrame, entry: &TypedDeltaMotion) -> Vec<MotionKey> {
+		let mut out = Vec::with_capacity(entry.keys_len as usize);
+		self.extend_motion_keys(frame, entry, &mut out);
+		out
+	}
+
+	/// Appends one [`TypedDeltaMotion`] entry's keys directly into `dst` without an intermediate `Vec`,
+	/// returning the maximum key timestamp appended (or `f32::NEG_INFINITY` if empty).
+	pub fn extend_motion_keys(&self, frame: &TypedDeltaFrame, entry: &TypedDeltaMotion, dst: &mut Vec<MotionKey>) -> f32 {
 		let start = entry.keys_start as usize;
 		let end = start + entry.keys_len as usize;
-		frame.motion_keys[start..end]
-			.iter()
-			.map(|k| MotionKey {
-				at: k.at as f32,
+		let slice = &frame.motion_keys[start..end];
+		dst.reserve(slice.len());
+		let mut max_at = f32::NEG_INFINITY;
+		for k in slice {
+			let at = k.at as f32;
+			max_at = max_at.max(at);
+			dst.push(MotionKey {
+				at,
 				cframe: k.cframe.iter().map(|&v| v as f32).collect(),
 				easing: None,
 				direction: None,
-			})
-			.collect()
+			});
+		}
+		max_at
 	}
 
 	/// Converts [`TypedDeltaCameraKey`]s into `video::CameraKey`s.

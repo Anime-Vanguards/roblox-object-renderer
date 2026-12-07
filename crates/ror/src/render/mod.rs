@@ -53,6 +53,8 @@ pub struct ClipKept {
 	highlights_cache: Mutex<Option<live_gpu::CachedHighlights>>,
 	/// Persistent live-frame GPU scene state (`ROR_GPU_SCENE=0` disables)
 	live_cache: Mutex<Option<live_gpu::LiveGpuCache>>,
+	/// Persistent per-clip live particle simulation cache (birth-time invariants + LUTs)
+	particle_sim: Mutex<particles::LiveParticleSimCache>,
 	/// Uses the persistent live-frame `GpuScene` fast path ([`ClipKept::live`])
 	live_gpu: bool,
 	/// Offline stand-in textures decoded during this clip, keyed by `(cache_key, usage)`
@@ -95,6 +97,7 @@ impl ClipKept {
 			effects_fast: Mutex::default(),
 			highlights_cache: Mutex::default(),
 			live_cache: Mutex::default(),
+			particle_sim: Mutex::default(),
 			live_gpu: false,
 			stand_ins: Default::default(),
 			reported_parts: Mutex::default(),
@@ -168,7 +171,7 @@ pub mod environment;
 pub mod geometry;
 pub mod gpu;
 pub mod gpu_scene;
-mod live_gpu;
+pub(crate) mod live_gpu;
 pub mod guis;
 mod gui_files;
 mod highlights;
@@ -5158,12 +5161,17 @@ impl Renderer {
 		// unless the scene has no part to frame and its effects' bounds frame it
 		let ahead = if geometry.bounds.is_some() && !views.is_empty() && views.iter().all(ViewRequest::layers_alone) {
 			Some(effects.particles.iter().map(|_| Vec::new()).collect())
-		} else if ahead.is_none() && clip.is_some_and(|c| c.live_gpu) && gpu_scene::enabled() && geometry.bounds.is_some() {
-			live_gpu::frustum_filter_particles(scene, &effects.particles, views, geometry.bounds)
+		} else if ahead.is_none()
+			&& let Some(clip) = clip.filter(|c| c.live_gpu)
+			&& gpu_scene::enabled()
+			&& geometry.bounds.is_some()
+		{
+			live_gpu::frustum_filter_particles(scene, &effects.particles, views, geometry.bounds, &clip.particle_sim)
 		} else {
 			ahead
 		};
-		let particles = self.prepare_particles(scene, &effects.particles, ahead);
+		let live_serial = scene.live || clip.is_some_and(|c| c.live_gpu);
+		let particles = self.prepare_particles(scene, &effects.particles, ahead, live_serial);
 		let particles_at = Instant::now();
 		drop(effects);
 		(stats.particles, stats.emitters, stats.beams, stats.trails) = (particles.drawn(), scene.particles.len(), scene.beams.len(), scene.trails.len());
@@ -5187,7 +5195,8 @@ impl Renderer {
 		} else {
 			highlights::PreparedHighlights::new(lease.device(), self.id_pipelines(), &scene.highlights, &geometry.part_draws, geometry.instance_count).map(Arc::new)
 		};
-		if std::env::var_os("ROR_PROFILE").is_some() {
+		static PROFILE_PREPARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+		if *PROFILE_PREPARE.get_or_init(|| std::env::var_os("ROR_PROFILE").is_some()) {
 			let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
 			eprintln!(
 				"profile: prepare split key {:.2} (kept {}), geometry {:.2}, environment {:.2}, effects {:.2}, particles {:.2} ({} drawn), rest {:.2}",
@@ -5197,11 +5206,12 @@ impl Renderer {
 				ms(assets_start, environment_at),
 				ms(environment_at, effects_at),
 				ms(effects_at, particles_at),
-				particles.drawn(),
+				stats.particles,
 				ms(particles_at, Instant::now())
 			);
 		}
-		Ok(Prepared { geometry, casters: None, immutable: !scene.live, lights, environment, sun_shadows: scene.environment.global_shadows && scene.environment.sun_shadow_maps && direct.strength.max_element() > 0.0, bounds, sun_direction: direct.direction, sun_strength: direct.strength, beam_textures, trail_textures, highlights, particles })
+		let immutable = !(scene.live || clip.is_some_and(|c| c.live_gpu && gpu_scene::enabled()));
+		Ok(Prepared { geometry, casters: None, immutable, lights, environment, sun_shadows: scene.environment.global_shadows && scene.environment.sun_shadow_maps && direct.strength.max_element() > 0.0, bounds, sun_direction: direct.direction, sun_strength: direct.strength, beam_textures, trail_textures, highlights, particles })
 	}
 
 	/// The effects' textures and bind groups ([`EffectBindings`]): the last frames' when they drew the

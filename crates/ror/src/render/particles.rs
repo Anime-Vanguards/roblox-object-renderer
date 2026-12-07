@@ -3,7 +3,7 @@
 //! (their orientation depends on the camera) and drawn with the transparent geometry into the
 //! √-space scene target.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -659,7 +659,7 @@ impl EmitterSim {
 		let steps = if has_drag && emitter.mount.is_none() { k * DRAG_STEP / (1.0 - (-k * DRAG_STEP).exp()) } else { 1.0 };
 		let terminal_world = if has_drag && !emitter.locked_to_part { emitter.acceleration / k } else { Vec3::ZERO };
 		let make_lut = |keys: &[(f32, f32, f32)], low: f32, high: f32| -> Option<[f32; SEQUENCE_SAMPLES]> {
-			if !use_luts || keys.len() > 24 || !keys.iter().all(|&(_, value, envelope)| envelope == 0.0 && value >= low && value <= high) {
+			if !use_luts || keys.len() > 24 || !keys.iter().all(|&(_, value, envelope)| envelope == 0.0 && value.is_finite() && value >= low && value <= high) {
 				return None;
 			}
 			let zeros = [0.0f32; 24];
@@ -683,6 +683,514 @@ impl EmitterSim {
 		let decay = (-k * age).exp();
 		let position = start + wind * age + terminal * (age - (1.0 - decay) / k) + (velocity - wind) * ((1.0 - decay) / k * self.steps);
 		(position, wind + terminal + (velocity - wind - terminal) * decay)
+	}
+
+	#[inline]
+	fn motion_with_terminal(&self, start: Vec3, velocity: Vec3, acceleration: Vec3, terminal: Vec3, wind: Vec3, age: f32) -> (Vec3, Vec3) {
+		if !self.has_drag {
+			return (start + velocity * age + acceleration * (0.5 * age * age), velocity + acceleration * age);
+		}
+		let k = self.k;
+		let decay = (-k * age).exp();
+		let position = start + wind * age + terminal * (age - (1.0 - decay) / k) + (velocity - wind) * ((1.0 - decay) / k * self.steps);
+		(position, wind + terminal + (velocity - wind - terminal) * decay)
+	}
+}
+
+#[inline]
+fn affine_bits_eq_p(a: glam::Affine3A, b: glam::Affine3A) -> bool {
+	let cols = |u: glam::Vec3A, v: glam::Vec3A| u.x.to_bits() == v.x.to_bits() && u.y.to_bits() == v.y.to_bits() && u.z.to_bits() == v.z.to_bits();
+	cols(a.matrix3.x_axis, b.matrix3.x_axis)
+		&& cols(a.matrix3.y_axis, b.matrix3.y_axis)
+		&& cols(a.matrix3.z_axis, b.matrix3.z_axis)
+		&& cols(a.translation, b.translation)
+}
+
+#[inline]
+fn vec3_bits_eq_p(a: Vec3, b: Vec3) -> bool {
+	a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+}
+
+/// Bit-exact key of every emitter-level property that enters [`EmitterSim`] or birth-time RNG draws.
+#[derive(PartialEq, Eq)]
+struct EmitterSimKey {
+	seed: u64,
+	lifetime: [u32; 2],
+	speed: [u32; 2],
+	spread_angle: [u32; 2],
+	acceleration: [u32; 3],
+	drag: u32,
+	wind: [u32; 3],
+	locked_to_part: bool,
+	emission_direction: u32,
+	attachment: bool,
+	shape: u32,
+	shape_in_out: u32,
+	shape_style: u32,
+	shape_partial: u32,
+	rotation: [u32; 2],
+	rot_speed: [u32; 2],
+	has_mount: bool,
+	flipbook_grid: (u32, u32),
+	flipbook_mode: u32,
+	flipbook_framerate: [u32; 2],
+	flipbook_start_random: bool,
+	flipbook_blend_frames: bool,
+	size_seconds: Option<u32>,
+	size_keys: Vec<[u32; 3]>,
+	squash: Vec<[u32; 3]>,
+	transparency: Vec<[u32; 3]>,
+	color: Vec<[u32; 4]>,
+}
+
+impl EmitterSimKey {
+	fn of(e: &ParticleEmitter) -> Self {
+		Self {
+			seed: e.seed,
+			lifetime: [e.lifetime.0.to_bits(), e.lifetime.1.to_bits()],
+			speed: [e.speed.0.to_bits(), e.speed.1.to_bits()],
+			spread_angle: [e.spread_angle.x.to_bits(), e.spread_angle.y.to_bits()],
+			acceleration: [e.acceleration.x.to_bits(), e.acceleration.y.to_bits(), e.acceleration.z.to_bits()],
+			drag: e.drag.to_bits(),
+			wind: [e.wind.x.to_bits(), e.wind.y.to_bits(), e.wind.z.to_bits()],
+			locked_to_part: e.locked_to_part,
+			emission_direction: e.emission_direction,
+			attachment: e.attachment,
+			shape: e.shape,
+			shape_in_out: e.shape_in_out,
+			shape_style: e.shape_style,
+			shape_partial: e.shape_partial.to_bits(),
+			rotation: [e.rotation.0.to_bits(), e.rotation.1.to_bits()],
+			rot_speed: [e.rot_speed.0.to_bits(), e.rot_speed.1.to_bits()],
+			has_mount: e.mount.is_some(),
+			flipbook_grid: e.flipbook_grid(),
+			flipbook_mode: e.flipbook_mode,
+			flipbook_framerate: [e.flipbook_framerate.0.to_bits(), e.flipbook_framerate.1.to_bits()],
+			flipbook_start_random: e.flipbook_start_random,
+			flipbook_blend_frames: e.flipbook_blend_frames,
+			size_seconds: e.size_seconds.map(f32::to_bits),
+			size_keys: e.size_keys.iter().map(|&(t, v, env)| [t.to_bits(), v.to_bits(), env.to_bits()]).collect(),
+			squash: e.squash.iter().map(|&(t, v, env)| [t.to_bits(), v.to_bits(), env.to_bits()]).collect(),
+			transparency: e.transparency.iter().map(|&(t, v, env)| [t.to_bits(), v.to_bits(), env.to_bits()]).collect(),
+			color: e.color.iter().map(|&(t, c)| [t.to_bits(), c.x.to_bits(), c.y.to_bits(), c.z.to_bits()]).collect(),
+		}
+	}
+
+	fn matches(&self, e: &ParticleEmitter) -> bool {
+		self.seed == e.seed
+			&& self.lifetime == [e.lifetime.0.to_bits(), e.lifetime.1.to_bits()]
+			&& self.speed == [e.speed.0.to_bits(), e.speed.1.to_bits()]
+			&& self.spread_angle == [e.spread_angle.x.to_bits(), e.spread_angle.y.to_bits()]
+			&& self.acceleration == [e.acceleration.x.to_bits(), e.acceleration.y.to_bits(), e.acceleration.z.to_bits()]
+			&& self.drag == e.drag.to_bits()
+			&& self.wind == [e.wind.x.to_bits(), e.wind.y.to_bits(), e.wind.z.to_bits()]
+			&& self.locked_to_part == e.locked_to_part
+			&& self.emission_direction == e.emission_direction
+			&& self.attachment == e.attachment
+			&& self.shape == e.shape
+			&& self.shape_in_out == e.shape_in_out
+			&& self.shape_style == e.shape_style
+			&& self.shape_partial == e.shape_partial.to_bits()
+			&& self.rotation == [e.rotation.0.to_bits(), e.rotation.1.to_bits()]
+			&& self.rot_speed == [e.rot_speed.0.to_bits(), e.rot_speed.1.to_bits()]
+			&& self.has_mount == e.mount.is_some()
+			&& self.flipbook_grid == e.flipbook_grid()
+			&& self.flipbook_mode == e.flipbook_mode
+			&& self.flipbook_framerate == [e.flipbook_framerate.0.to_bits(), e.flipbook_framerate.1.to_bits()]
+			&& self.flipbook_start_random == e.flipbook_start_random
+			&& self.flipbook_blend_frames == e.flipbook_blend_frames
+			&& self.size_seconds == e.size_seconds.map(f32::to_bits)
+			&& self.size_keys.len() == e.size_keys.len()
+			&& self.squash.len() == e.squash.len()
+			&& self.transparency.len() == e.transparency.len()
+			&& self.color.len() == e.color.len()
+			&& self.size_keys.iter().zip(&e.size_keys).all(|(a, &(t, v, env))| *a == [t.to_bits(), v.to_bits(), env.to_bits()])
+			&& self.squash.iter().zip(&e.squash).all(|(a, &(t, v, env))| *a == [t.to_bits(), v.to_bits(), env.to_bits()])
+			&& self.transparency.iter().zip(&e.transparency).all(|(a, &(t, v, env))| *a == [t.to_bits(), v.to_bits(), env.to_bits()])
+			&& self.color.iter().zip(&e.color).all(|(a, &(t, c))| *a == [t.to_bits(), c.x.to_bits(), c.y.to_bits(), c.z.to_bits()])
+	}
+}
+
+/// Birth-time invariant draws and transforms for one living particle (`Birth`), eliminating
+/// per-frame `Rng`, `spawn`, `spread`, `flipbook` birth draws, and `birth.cframe.inverse()`.
+struct CachedBirth {
+	stream: u64,
+	index: u64,
+	cframe: glam::Affine3A,
+	size: Vec3,
+	lifetime: f32,
+	start: Vec3,
+	init_vel: Vec3,
+	acceleration: Vec3,
+	terminal: Vec3,
+	rot_base: f32,
+	rot_speed: f32,
+	size_share: f32,
+	transparency_share: f32,
+	squash_share: f32,
+	fb_count: u32,
+	fb_framerate: f32,
+	fb_start: f32,
+	fb_phase: f32,
+	inv_cframe: glam::Affine3A,
+}
+
+impl CachedBirth {
+	fn build(emitter: &ParticleEmitter, sim: &EmitterSim, birth: &crate::scene::playback::Birth) -> Self {
+		let mut rng = Rng::new(emitter.seed, birth.stream);
+		let lifetime = rng.range(emitter.lifetime).min(LONGEST_LIFE);
+		if lifetime <= 0.0 {
+			return Self {
+				stream: birth.stream,
+				index: birth.index,
+				cframe: birth.cframe,
+				size: birth.size,
+				lifetime,
+				start: Vec3::ZERO,
+				init_vel: Vec3::ZERO,
+				acceleration: Vec3::ZERO,
+				terminal: Vec3::ZERO,
+				rot_base: 0.0,
+				rot_speed: 0.0,
+				size_share: 0.0,
+				transparency_share: 0.0,
+				squash_share: 0.0,
+				fb_count: 1,
+				fb_framerate: 0.0,
+				fb_start: 0.0,
+				fb_phase: 0.0,
+				inv_cframe: glam::Affine3A::IDENTITY,
+			};
+		}
+		let speed = rng.range(emitter.speed);
+		let (local, direction) = spawn(emitter, birth.size, &mut rng);
+		let direction = spread(direction, emitter.spread_angle, &mut rng);
+		let rotation = birth.cframe.matrix3;
+		let start = Vec3::from(birth.cframe.translation) + Vec3::from(rotation * glam::Vec3A::from(local));
+		let init_vel = Vec3::from(rotation * glam::Vec3A::from(direction)).normalize_or_zero() * speed + Vec3::ZERO;
+		let acceleration = if emitter.locked_to_part { Vec3::from(rotation * glam::Vec3A::from(emitter.acceleration)) } else { emitter.acceleration };
+		let terminal = if sim.has_drag { if emitter.locked_to_part { acceleration / sim.k } else { sim.terminal_world } } else { Vec3::ZERO };
+		let rot_base = rng.range(emitter.rotation);
+		let rot_speed = rng.range(emitter.rot_speed);
+		let size_share = rng.unit();
+		let transparency_share = rng.unit();
+		let squash_share = rng.unit();
+		let (columns, rows) = emitter.flipbook_grid();
+		let fb_count = (columns * rows).max(1);
+		let fb_framerate = rng.range(emitter.flipbook_framerate).max(0.0);
+		let fb_start = if emitter.flipbook_start_random { (rng.unit() * fb_count as f32).floor() } else { 0.0 };
+		let fb_phase = if fb_count > 1 && emitter.flipbook_mode == 3 {
+			match RANDOM_PHASES.get(birth.index as usize) {
+				Some(&sixtieths) => sixtieths as f32 / 120.0,
+				None => rng.unit(),
+			}
+		} else {
+			0.0
+		};
+		let inv_cframe = if emitter.locked_to_part { birth.cframe.inverse() } else { glam::Affine3A::IDENTITY };
+		Self {
+			stream: birth.stream,
+			index: birth.index,
+			cframe: birth.cframe,
+			size: birth.size,
+			lifetime,
+			start,
+			init_vel,
+			acceleration,
+			terminal,
+			rot_base,
+			rot_speed,
+			size_share,
+			transparency_share,
+			squash_share,
+			fb_count,
+			fb_framerate,
+			fb_start,
+			fb_phase,
+			inv_cframe,
+		}
+	}
+
+	#[inline]
+	fn matches_birth(&self, birth: &crate::scene::playback::Birth) -> bool {
+		self.stream == birth.stream
+			&& self.index == birth.index
+			&& affine_bits_eq_p(self.cframe, birth.cframe)
+			&& vec3_bits_eq_p(self.size, birth.size)
+	}
+
+	#[inline]
+	fn eval(&self, emitter: &ParticleEmitter, sim: &EmitterSim, age: f32, lived: f32) -> Option<Particle> {
+		let lifetime = self.lifetime;
+		if lifetime <= 0.0 || age >= lifetime - AGE_EDGE || lived > lifetime + LIFE_EDGE {
+			return None;
+		}
+		let (position, velocity) = sim.motion_with_terminal(self.start, self.init_vel, self.acceleration, self.terminal, emitter.wind, age);
+		let turned = if emitter.mount.is_none() { lifetime - age } else { age };
+		let spin = self.rot_base + self.rot_speed * turned;
+		let life = (age / lifetime).clamp(0.0, 1.0);
+		let frames = eval_flipbook_cached(emitter, age, lifetime, self.index, self.fb_count, self.fb_framerate, self.fb_start, self.fb_phase);
+		let position_seq = life * (SEQUENCE_SAMPLES - 1) as f32;
+		let seq_index = (position_seq.floor() as usize).min(SEQUENCE_SAMPLES - 2);
+		let seq_frac = position_seq - seq_index as f32;
+		let t0 = seq_index as f32 / (SEQUENCE_SAMPLES - 1) as f32;
+		let t1 = (seq_index + 1) as f32 / (SEQUENCE_SAMPLES - 1) as f32;
+		let sample_seq = |keys: &[(f32, f32, f32)], lut: &Option<[f32; SEQUENCE_SAMPLES]>, low: f32, high: f32, share: f32| -> f32 {
+			if let Some(table) = lut {
+				let a = table[seq_index];
+				let b = table[seq_index + 1];
+				return a + (b - a) * seq_frac;
+			}
+			let mut stack = [0.0f32; 24];
+			let mut heap = Vec::new();
+			let offsets: &[f32] = if keys.len() <= stack.len() {
+				for (dst, &(_, value, envelope)) in stack.iter_mut().zip(keys.iter()) {
+					let envelope = envelope.abs();
+					let (from, to) = ((value - envelope).max(low), (value + envelope).min(high));
+					*dst = from + (to - from) * share - value;
+				}
+				&stack[..keys.len()]
+			} else {
+				heap.extend(keys.iter().map(|&(_, value, envelope)| {
+					let envelope = envelope.abs();
+					let (from, to) = ((value - envelope).max(low), (value + envelope).min(high));
+					from + (to - from) * share - value
+				}));
+				&heap
+			};
+			let a = number_at(keys, t0, offsets);
+			let b = number_at(keys, t1, offsets);
+			a + (b - a) * seq_frac
+		};
+		let color = match &sim.color_lut {
+			Some(table) => table[seq_index].lerp(table[seq_index + 1], seq_frac),
+			None => color_at(&emitter.color, t0).lerp(color_at(&emitter.color, t1), seq_frac),
+		};
+		Some(Particle {
+			position,
+			moved: position - self.start,
+			velocity,
+			age,
+			size: match emitter.size_seconds {
+				Some(span) => number_at(&emitter.size_keys, (age / span).clamp(0.0, 1.0), &[]),
+				None => sample_seq(&emitter.size_keys, &sim.size_lut, 0.0, f32::INFINITY, self.size_share),
+			}
+			.max(0.0),
+			squash: sample_seq(&emitter.squash, &sim.squash_lut, f32::NEG_INFINITY, f32::INFINITY, self.squash_share),
+			rotation: spin,
+			color,
+			opacity: whole_255ths(emitter, 1.0 - sample_seq(&emitter.transparency, &sim.transparency_lut, 0.0, 1.0, self.transparency_share).clamp(0.0, 1.0)),
+			frames,
+			rate: self.stream < (1 << 40),
+			stream: self.stream,
+		})
+	}
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_flipbook_cached(emitter: &ParticleEmitter, age: f32, lifetime: f32, index: u64, count: u32, framerate: f32, start: f32, phase: f32) -> (u32, u32, f32) {
+	if count == 1 {
+		return (0, 0, 0.0);
+	}
+	let (frame, next, blend) = match emitter.flipbook_mode {
+		1 => {
+			let life = (age / lifetime.max(1e-6)).clamp(0.0, 1.0);
+			if emitter.flipbook_blend_frames {
+				let position = start + (count as f32 - 1.0 - start).max(0.0) * life;
+				let frame = (position.floor() as u32).min(count - 1);
+				(frame, (frame + 1).min(count - 1), position.fract())
+			} else {
+				let position = start + (count as f32 - start).max(0.0) * life;
+				let frame = ((position - FRAME_REACHED).floor().max(0.0) as u32).min(count - 1);
+				(frame, (frame + 1).min(count - 1), 0.0)
+			}
+		}
+		2 => {
+			let period = 2 * (count - 1);
+			let position = start + age * framerate;
+			let reached = if emitter.flipbook_blend_frames { position } else { (position - FRAME_REACHED).max(0.0) };
+			let step = reached.floor() as u32 % period;
+			let frame = if step < count { step } else { period - step };
+			let next = if step + 1 < count { step + 1 } else { period - (step + 1) % period };
+			(frame, next.min(count - 1), position.fract())
+		}
+		3 => {
+			let position = age * framerate + phase;
+			let reached = if emitter.flipbook_blend_frames { position } else { (position - FRAME_REACHED).max(0.0) };
+			let step = (reached.floor() as i64).wrapping_add(start as i64);
+			let key = ((index as u32) << 16).wrapping_add(step as u32);
+			let pick = |key: u32| xorshift32(key) % count;
+			(pick(key), pick(key.wrapping_add(1)), position.fract())
+		}
+		_ => {
+			let position = start + age * framerate;
+			let reached = if emitter.flipbook_blend_frames { position } else { (position - FRAME_REACHED).max(0.0) };
+			let frame = reached.floor() as u32 % count;
+			(frame, (frame + 1) % count, position.fract())
+		}
+	};
+	(frame, next, if emitter.flipbook_blend_frames { blend } else { 0.0 })
+}
+
+struct CachedEmitterSlot {
+	referent: Option<rbx_dom_weak::types::Ref>,
+	seed: u64,
+	path: String,
+	key: Option<EmitterSimKey>,
+	sim: Option<EmitterSim>,
+	bursts: Vec<CachedBirth>,
+	rate: VecDeque<CachedBirth>,
+}
+
+impl CachedEmitterSlot {
+	fn new(emitter: &ParticleEmitter) -> Self {
+		Self {
+			referent: emitter.referent,
+			seed: emitter.seed,
+			path: emitter.path.clone(),
+			key: None,
+			sim: None,
+			bursts: Vec::new(),
+			rate: VecDeque::new(),
+		}
+	}
+
+	fn is(&self, emitter: &ParticleEmitter) -> bool {
+		self.referent == emitter.referent && self.seed == emitter.seed && self.path == emitter.path
+	}
+
+	fn simulate_live(&mut self, emitter: &ParticleEmitter) -> Vec<Particle> {
+		let Some(births) = &emitter.births else {
+			return simulate(emitter);
+		};
+		if births.is_empty() {
+			self.bursts.clear();
+			self.rate.clear();
+			return Vec::new();
+		}
+		if !self.key.as_ref().is_some_and(|k| k.matches(emitter)) {
+			self.key = Some(EmitterSimKey::of(emitter));
+			self.sim = Some(EmitterSim::new(emitter, true));
+			self.bursts.clear();
+			self.rate.clear();
+		}
+		let sim = self.sim.as_ref().expect("populated above");
+		let mut particles = Vec::with_capacity(births.len().min(MAX_PARTICLES));
+		let mut burst_cursor = 0usize;
+		let mut rate_cursor = 0usize;
+		let mut hit_cap = false;
+		for birth in births.iter() {
+			let cached: &CachedBirth = if birth.stream < (1 << 40) {
+				if rate_cursor == 0 {
+					while self.rate.front().is_some_and(|c| c.stream < birth.stream) {
+						self.rate.pop_front();
+					}
+				}
+				if let Some(slot) = self.rate.get_mut(rate_cursor) {
+					if slot.stream == birth.stream {
+						if !slot.matches_birth(birth) {
+							*slot = CachedBirth::build(emitter, sim, birth);
+						}
+					} else {
+						self.rate.truncate(rate_cursor);
+						self.rate.push_back(CachedBirth::build(emitter, sim, birth));
+					}
+				} else {
+					self.rate.push_back(CachedBirth::build(emitter, sim, birth));
+				}
+				let idx = rate_cursor;
+				rate_cursor += 1;
+				&self.rate[idx]
+			} else {
+				if let Some(slot) = self.bursts.get_mut(burst_cursor) {
+					if slot.stream == birth.stream {
+						if !slot.matches_birth(birth) {
+							*slot = CachedBirth::build(emitter, sim, birth);
+						}
+					} else {
+						self.bursts.truncate(burst_cursor);
+						self.bursts.push(CachedBirth::build(emitter, sim, birth));
+					}
+				} else {
+					self.bursts.push(CachedBirth::build(emitter, sim, birth));
+				}
+				let idx = burst_cursor;
+				burst_cursor += 1;
+				&self.bursts[idx]
+			};
+			let Some(mut particle) = cached.eval(emitter, sim, emitter.age(birth), emitter.lived(birth)) else {
+				continue;
+			};
+			if emitter.locked_to_part {
+				let moved = birth.follow.unwrap_or(emitter.cframe) * cached.inv_cframe;
+				particle.position = moved.transform_point3(particle.position);
+				particle.velocity = moved.transform_vector3(particle.velocity);
+			}
+			particles.push(particle);
+			if particles.len() >= MAX_PARTICLES {
+				hit_cap = true;
+				break;
+			}
+		}
+		if !hit_cap {
+			self.bursts.truncate(burst_cursor);
+			self.rate.truncate(rate_cursor);
+		}
+		if !particles.windows(2).all(|pair| pair[0].age.total_cmp(&pair[1].age) != std::cmp::Ordering::Less) {
+			particles.sort_by(|a, b| b.age.total_cmp(&a.age));
+		}
+		particles
+	}
+}
+
+/// Persistent per-clip live particle simulation cache: caches emitter LUTs and per-birth RNG/spawn/
+/// spread/flipbook/inverse invariants across frames for bit-identical `simulate()` output in O(living) FMAs.
+#[derive(Default)]
+pub(super) struct LiveParticleSimCache {
+	slots: Vec<CachedEmitterSlot>,
+}
+
+impl LiveParticleSimCache {
+	fn align(&mut self, emitters: &[ParticleEmitter]) {
+		if self.slots.len() == emitters.len() && self.slots.iter().zip(emitters).all(|(slot, emitter)| slot.is(emitter)) {
+			return;
+		}
+		let mut old: HashMap<(Option<rbx_dom_weak::types::Ref>, u64, String), CachedEmitterSlot> = HashMap::with_capacity(self.slots.len());
+		for mut slot in self.slots.drain(..) {
+			let path = std::mem::take(&mut slot.path);
+			old.insert((slot.referent, slot.seed, path), slot);
+		}
+		self.slots = emitters
+			.iter()
+			.map(|emitter| match old.remove(&(emitter.referent, emitter.seed, emitter.path.clone())) {
+				Some(mut slot) => {
+					slot.path.clone_from(&emitter.path);
+					slot
+				}
+				None => CachedEmitterSlot::new(emitter),
+			})
+			.collect();
+	}
+
+	pub(super) fn simulate_filtered(
+		&mut self,
+		emitters: &[ParticleEmitter],
+		mut should_simulate: impl FnMut(usize, &ParticleEmitter) -> bool,
+	) -> Vec<Vec<Particle>> {
+		self.align(emitters);
+		self.slots
+			.iter_mut()
+			.zip(emitters.iter())
+			.enumerate()
+			.map(|(idx, (slot, emitter))| {
+				if should_simulate(idx, emitter) {
+					slot.simulate_live(emitter)
+				} else {
+					Vec::new()
+				}
+			})
+			.collect()
 	}
 }
 
@@ -1118,6 +1626,7 @@ pub struct PreparedParticles {
 	pre: Vec<Vec<PrecomputedParticle>>,
 	groups: Vec<Arc<wgpu::BindGroup>>,
 	summaries: Vec<EmitterSummary>,
+	drawn_count: usize,
 }
 
 impl PreparedParticles {
@@ -1138,7 +1647,7 @@ impl PreparedParticles {
 
 	/// How many particles draw (any opacity).
 	pub(super) fn drawn(&self) -> usize {
-		self.particles.iter().flatten().filter(|particle| particle.opacity > 0.0).count()
+		self.drawn_count
 	}
 
 	/// The box the live particles fill at this moment (each a square of its size round its place).
@@ -1252,12 +1761,12 @@ impl super::Renderer {
 	/// The particles of every emitter (made ahead, a clip's frames on its producer's threads: `ahead`;
 	/// else here) with their bind groups (`particle_groups`): none for an emitter whose texture did not
 	/// load.
-	pub(super) fn prepare_particles(&self, scene: &Scene, groups: &[(Arc<wgpu::BindGroup>, bool)], ahead: Option<Vec<Vec<Particle>>>) -> PreparedParticles {
+	pub(super) fn prepare_particles(&self, scene: &Scene, groups: &[(Arc<wgpu::BindGroup>, bool)], ahead: Option<Vec<Vec<Particle>>>, live_serial: bool) -> PreparedParticles {
 		let particles: Vec<Vec<Particle>> = match ahead {
 			Some(ahead) if ahead.len() == groups.len() => ahead.into_iter().zip(groups).map(|(particles, (_, loaded))| if *loaded { particles } else { Vec::new() }).collect(),
 			_ => {
 				let simulated = |(emitter, (_, loaded)): (&ParticleEmitter, &(Arc<wgpu::BindGroup>, bool))| if *loaded { simulate(emitter) } else { Vec::new() };
-				if scene.live || scene.particles.len() < 8 || !crate::par::spread(scene.particles.len(), crate::par::CLIP_EMITTERS) {
+				if live_serial || scene.live || scene.particles.len() < 8 || !crate::par::spread(scene.particles.len(), crate::par::CLIP_EMITTERS) {
 					scene.particles.iter().zip(groups).map(simulated).collect()
 				} else {
 					use rayon::prelude::*;
@@ -1266,6 +1775,7 @@ impl super::Renderer {
 			}
 		};
 		let mut pre: Vec<Vec<PrecomputedParticle>> = Vec::with_capacity(particles.len());
+		let mut drawn_count = 0usize;
 		let summaries = scene
 			.particles
 			.iter()
@@ -1293,7 +1803,11 @@ impl super::Renderer {
 				let mut has_non_rate = false;
 				let mut emitter_pre = Vec::with_capacity(list.len());
 				let slow_sq = SLOWEST_ORIENTED * SLOWEST_ORIENTED;
+				let needs_vel = matches!(emitter.orientation, 2 | 3);
 				for p in list {
+					if p.opacity > 0.0 {
+						drawn_count += 1;
+					}
 					let sz = p.size.max(0.0);
 					let half = Vec3::splat(sz);
 					occ_min = occ_min.min(p.position - half);
@@ -1305,15 +1819,33 @@ impl super::Renderer {
 					let stretch: f32 = if p.squash >= 0.0 { 1.0 + p.squash } else { 1.0 / (1.0 - p.squash) };
 					corner_reach = corner_reach.max(sz * stretch.max(1.0 / stretch) * std::f32::consts::SQRT_2);
 					has_non_rate |= !p.rate;
-					let (sin_r, cos_r) = p.rotation.to_radians().sin_cos();
-					emitter_pre.push(PrecomputedParticle {
-						vel_norm: p.velocity.normalize_or_zero(),
-						sin_r,
-						cos_r,
-						huge_fade: huge_fade(p.size),
-						stretch,
-						vel_ok: p.velocity.length_squared() > slow_sq,
-					});
+					let pre_p = if p.opacity <= 0.0 || p.size <= 0.0 {
+						PrecomputedParticle {
+							vel_norm: Vec3::ZERO,
+							sin_r: 0.0,
+							cos_r: 1.0,
+							huge_fade: 0.0,
+							stretch,
+							vel_ok: false,
+						}
+					} else {
+						let (sin_r, cos_r) = if p.rotation.to_bits() == 0 { (0.0, 1.0) } else { p.rotation.to_radians().sin_cos() };
+						let (vel_norm, vel_ok) = if needs_vel {
+							let len_sq = p.velocity.length_squared();
+							if len_sq > slow_sq { (p.velocity.normalize_or_zero(), true) } else { (Vec3::ZERO, false) }
+						} else {
+							(Vec3::ZERO, false)
+						};
+						PrecomputedParticle {
+							vel_norm,
+							sin_r,
+							cos_r,
+							huge_fade: huge_fade(p.size),
+							stretch,
+							vel_ok,
+						}
+					};
+					emitter_pre.push(pre_p);
 				}
 				pre.push(emitter_pre);
 				EmitterSummary {
@@ -1327,7 +1859,7 @@ impl super::Renderer {
 				}
 			})
 			.collect();
-		PreparedParticles { particles, pre, groups: groups.iter().map(|(group, _)| group.clone()).collect(), summaries }
+		PreparedParticles { particles, pre, groups: groups.iter().map(|(group, _)| group.clone()).collect(), summaries, drawn_count }
 	}
 
 	/// The particles' quads seen from `camera` (a view of `aspect` width / height), the emitters making `rate`
@@ -3370,5 +3902,130 @@ mod tests {
 		let steady = ParticleEmitter { lifetime: (1000.0, 1000.0), rate: 2.0, ..emitter() };
 		let count = simulate(&steady).len();
 		assert!((39..=41).contains(&count), "{count}");
+	}
+
+	#[test]
+	fn live_particle_sim_cache_matches_simulate_bit_for_bit() {
+		use crate::scene::playback::Birth;
+		let assert_particles_bits_eq = |got: &[Particle], want: &[Particle], ctx: &str| {
+			assert_eq!(got.len(), want.len(), "{ctx}: len mismatch");
+			for (i, (a, b)) in got.iter().zip(want).enumerate() {
+				assert!(vec3_bits_eq_p(a.position, b.position), "{ctx}[{i}] position {:?} != {:?}", a.position, b.position);
+				assert!(vec3_bits_eq_p(a.moved, b.moved), "{ctx}[{i}] moved {:?} != {:?}", a.moved, b.moved);
+				assert!(vec3_bits_eq_p(a.velocity, b.velocity), "{ctx}[{i}] velocity {:?} != {:?}", a.velocity, b.velocity);
+				assert_eq!(a.age.to_bits(), b.age.to_bits(), "{ctx}[{i}] age");
+				assert_eq!(a.size.to_bits(), b.size.to_bits(), "{ctx}[{i}] size");
+				assert_eq!(a.squash.to_bits(), b.squash.to_bits(), "{ctx}[{i}] squash");
+				assert_eq!(a.rotation.to_bits(), b.rotation.to_bits(), "{ctx}[{i}] rotation");
+				assert!(vec3_bits_eq_p(a.color, b.color), "{ctx}[{i}] color");
+				assert_eq!(a.opacity.to_bits(), b.opacity.to_bits(), "{ctx}[{i}] opacity");
+				assert_eq!((a.frames.0, a.frames.1, a.frames.2.to_bits()), (b.frames.0, b.frames.1, b.frames.2.to_bits()), "{ctx}[{i}] frames");
+				assert_eq!(a.rate, b.rate, "{ctx}[{i}] rate");
+				assert_eq!(a.stream, b.stream, "{ctx}[{i}] stream");
+			}
+		};
+
+		let mut cache = LiveParticleSimCache::default();
+		let mut emitters = Vec::new();
+		for shape in 0..4u32 {
+			for fb_mode in 0..4u32 {
+				let locked = (shape + fb_mode) % 2 == 1;
+				let mut e = ParticleEmitter {
+					path: format!("Workspace.E_{shape}_{fb_mode}"),
+					seed: 100 + shape as u64 * 17 + fb_mode as u64,
+					shape,
+					shape_in_out: (shape + fb_mode) % 3,
+					shape_style: fb_mode % 2,
+					shape_partial: if shape == 2 { 0.35 } else { 0.75 },
+					lifetime: (0.4, 1.2),
+					speed: (2.0, 9.0),
+					spread_angle: glam::Vec2::new(if shape % 2 == 0 { 35.0 } else { 0.0 }, 25.0),
+					acceleration: Vec3::new(0.5, -9.8, 0.25),
+					drag: if fb_mode % 2 == 0 { 0.0 } else { 4.5 },
+					wind: Vec3::new(3.0, 0.0, -1.5),
+					locked_to_part: locked,
+					rotation: (-45.0, 45.0),
+					rot_speed: (-90.0, 120.0),
+					size_keys: vec![(0.0, 0.5, if shape == 1 { 0.2 } else { 0.0 }), (1.0, 2.0, 0.0)],
+					squash: vec![(0.0, -0.3, if fb_mode == 2 { 0.1 } else { 0.0 }), (1.0, 0.4, 0.0)],
+					transparency: vec![(0.0, 0.1, 0.0), (0.5, 0.4, if shape == 3 { 0.1 } else { 0.0 }), (1.0, 1.0, 0.0)],
+					color: vec![(0.0, Vec3::new(1.0, 0.2, 0.1)), (1.0, Vec3::new(0.1, 0.5, 1.0))],
+					flipbook_layout: 2,
+					flipbook_mode: fb_mode,
+					flipbook_framerate: (8.0, 24.0),
+					flipbook_start_random: fb_mode % 2 == 1,
+					flipbook_blend_frames: shape % 2 == 1,
+					births: Some(Arc::new(VecDeque::new())),
+					clocks: (0.0, 0.0),
+					..emitter()
+				};
+				let mut q = VecDeque::new();
+				// Include bursts (stream >= 1<<40) and rate spawns (including index >= 256 for Random flipbook rng draw)
+				for b in 0..3u64 {
+					q.push_back(Birth {
+						born: 0.0,
+						spawned: 0.0,
+						cframe: glam::Affine3A::from_rotation_translation(Quat::from_rotation_y(0.2 * b as f32), Vec3::new(b as f32, 1.0, 0.0)),
+						velocity: Vec3::ZERO,
+						size: Vec3::new(2.0, 3.0, 4.0),
+						follow: None,
+						stream: (1 << 40) + b,
+						index: 255 + b,
+					});
+				}
+				for r in 1..=6u64 {
+					q.push_back(Birth {
+						born: r as f32 * 0.05,
+						spawned: r as f32 * 0.05,
+						cframe: glam::Affine3A::from_translation(Vec3::new(0.0, r as f32 * 0.1, 0.0)),
+						velocity: Vec3::ZERO,
+						size: Vec3::new(1.5, 2.5, 3.5),
+						follow: None,
+						stream: r,
+						index: 254 + r,
+					});
+				}
+				e.births = Some(Arc::new(q));
+				emitters.push(e);
+			}
+		}
+
+		for step in 1..=12usize {
+			let t = step as f32 * 0.1;
+			for (ei, e) in emitters.iter_mut().enumerate() {
+				e.clocks = (t, t);
+				e.cframe = glam::Affine3A::from_rotation_translation(Quat::from_rotation_z(t * 0.3), Vec3::new(t, 2.0, -t * 0.5));
+				let q = Arc::make_mut(e.births.as_mut().unwrap());
+				// Pop an old rate birth on even steps and push a new one every step
+				if step.is_multiple_of(2)
+					&& let Some(pos) = q.iter().position(|b| b.stream < (1 << 40))
+				{
+					q.remove(pos);
+				}
+				let next_stream = 6 + step as u64;
+				q.push_back(Birth {
+					born: t - 0.01,
+					spawned: t - 0.01,
+					cframe: e.cframe,
+					velocity: Vec3::ZERO,
+					size: Vec3::new(2.0, 2.0, 2.0),
+					follow: None,
+					stream: next_stream,
+					index: 254 + next_stream,
+				});
+				// Mutate a birth's cframe in place on step 5 and an emitter property on step 8
+				if step == 5 && let Some(first) = q.front_mut() {
+					first.cframe = glam::Affine3A::from_translation(Vec3::new(9.0, 1.0, -2.0));
+				}
+				if step == 8 && ei % 3 == 0 {
+					e.drag += 1.0;
+				}
+			}
+			let cached = cache.simulate_filtered(&emitters, |_, _| true);
+			for (ei, (got, e)) in cached.iter().zip(&emitters).enumerate() {
+				let want = simulate(e);
+				assert_particles_bits_eq(got, &want, &format!("step {step} emitter {ei}"));
+			}
+		}
 	}
 }
