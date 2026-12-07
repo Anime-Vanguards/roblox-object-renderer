@@ -13,6 +13,10 @@
 
 @group(1) @binding(0) var particle_texture: texture_2d<f32>;
 @group(1) @binding(1) var particle_sampler: sampler;
+// the emitter's Detail and Warp textures (white and a flat normal where it has none), repeating
+@group(1) @binding(2) var detail_texture: texture_2d<f32>;
+@group(1) @binding(3) var warp_texture: texture_2d<f32>;
+@group(1) @binding(4) var layer_sampler: sampler;
 
 struct ParticleInput {
 	@location(0) position: vec3<f32>,
@@ -30,6 +34,18 @@ struct ParticleInput {
 	@location(6) z_offset: f32,
 }
 
+// A particle's layers at this corner (render::particles::LayerVertex, a buffer of their own): where it reads the detail
+// (xy) and the warp (zw); the corner in its flipbook frame (xy) and the frame's size in the sheet (zw); the matrices from
+// a warp vector to the move of the frame's read and of the detail's, by columns; AlphaErosion, and 1 where the detail
+// and the warp draw
+struct LayerInput {
+	@location(7) layer_uv: vec4<f32>,
+	@location(8) local: vec4<f32>,
+	@location(9) warp_base: vec4<f32>,
+	@location(10) warp_detail: vec4<f32>,
+	@location(11) layer: vec4<f32>,
+}
+
 struct ParticleOutput {
 	@builtin(position) clip: vec4<f32>,
 	@location(0) uv: vec4<f32>,
@@ -42,8 +58,33 @@ struct ParticleOutput {
 	@location(6) @interpolate(flat) lit: vec3<f32>,
 }
 
+// A particle with layers: `ParticleOutput`'s fields, then its layers' (`LayerInput`), which plain particles never carry
+struct LayeredOutput {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec4<f32>,
+	@location(1) color: vec4<f32>,
+	@location(2) normal: vec4<f32>,
+	@location(3) @interpolate(flat) params: vec4<f32>,
+	@location(4) world_position: vec3<f32>,
+	@location(5) @interpolate(flat) extra: vec4<f32>,
+	@location(6) @interpolate(flat) lit: vec3<f32>,
+	@location(7) layer_uv: vec4<f32>,
+	@location(8) local: vec4<f32>,
+	@location(9) @interpolate(flat) warp_base: vec4<f32>,
+	@location(10) @interpolate(flat) warp_detail: vec4<f32>,
+	@location(11) @interpolate(flat) layer: vec4<f32>,
+}
+
+fn plain_output(input: LayeredOutput) -> ParticleOutput {
+	return ParticleOutput(input.clip, input.uv, input.color, input.normal, input.params, input.world_position, input.extra, input.lit);
+}
+
 @vertex
 fn vs_particle(input: ParticleInput) -> ParticleOutput {
+	return particle_vertex(input);
+}
+
+fn particle_vertex(input: ParticleInput) -> ParticleOutput {
 	var output: ParticleOutput;
 	output.clip = frame.view_proj * vec4<f32>(input.position, 1.0);
 	// ZOffset (a negative one alike, draw-order "zstrip") keeps the corner where it is on screen and gives it the depth of its own depth along the
@@ -66,6 +107,13 @@ fn vs_particle(input: ParticleInput) -> ParticleOutput {
 	output.extra = input.extra;
 	output.lit = particle_lit(input.normal.xyz);
 	return output;
+}
+
+// A particle with layers: its corner as `vs_particle` places it, and its layers
+@vertex
+fn vs_particle_layered(input: ParticleInput, layers: LayerInput) -> LayeredOutput {
+	let plain = particle_vertex(input);
+	return LayeredOutput(plain.clip, plain.uv, plain.color, plain.normal, plain.params, plain.world_position, plain.extra, plain.lit, layers.layer_uv, layers.local, layers.warp_base, layers.warp_detail, layers.layer);
 }
 
 // Particles take the sun at full strength, flat ambient at 1.947 times the squared colour, and the
@@ -93,22 +141,51 @@ struct ParticleLight {
 // King's particles 2.25 -> 2.19 ms a view)
 override CROSS_FADE: bool = true;
 
-// The particle's texel at this pixel (the flipbook's two frames cross-faded). A client weighs each frame's
-// colour by its alpha as it fades between them, so the colour under a transparent frame's texels counts
-// for nothing (fixtures/playback-timing.luau "crossfade", a 0.747 client: a white frame fading into a
+// The particle's texel at this pixel
+fn particle_texel(input: ParticleOutput) -> vec4<f32> {
+	return frame_texel(input, input.uv);
+}
+
+// The texel of the frames read at `uv` (the current frame's xy, the next's zw), cross-faded. A client weighs
+// each frame's colour by its alpha as it fades between them, so the colour under a transparent frame's texels
+// counts for nothing (fixtures/playback-timing.luau "crossfade", a 0.747 client: a white frame fading into a
 // transparent one reads 223 / 204 / 174 / 130 at blends 0, 1/6, 1/3 and 1/2 whether black or white lies
 // under the transparent one, Normal and additive alike; mixed straight, the black one read 179 / 112 / 46).
-fn particle_texel(input: ParticleOutput) -> vec4<f32> {
+fn frame_texel(input: ParticleOutput, uv: vec4<f32>) -> vec4<f32> {
 	if (CROSS_FADE) {
-		let shown = textureSample(particle_texture, particle_sampler, input.uv.xy);
-		let next = textureSample(particle_texture, particle_sampler, input.uv.zw);
+		let shown = textureSample(particle_texture, particle_sampler, uv.xy);
+		let next = textureSample(particle_texture, particle_sampler, uv.zw);
 		let blend = input.params.w;
 		let alpha = mix(shown.a, next.a, blend);
 		let weighted = mix(shown.rgb * shown.a, next.rgb * next.a, blend) / max(alpha, 1e-6);
 		let colour = select(mix(shown.rgb, next.rgb, blend), weighted, alpha > 1e-6);
 		return vec4<f32>(colour, alpha);
 	}
-	return textureSample(particle_texture, particle_sampler, input.uv.xy);
+	return textureSample(particle_texture, particle_sampler, uv.xy);
+}
+
+// The texel of a particle with layers (crate::scene::particles::Layers): the warp moves where it reads its frame,
+// clamped to the frame, and where it reads the detail; AlphaErosion eats its alpha from the faintest up; a detail
+// lies over the texture's colour by its own alpha, the texture keeping its alpha (any texture draws white under an
+// opaque white detail)
+fn layered_texel(input: LayeredOutput, plain: ParticleOutput) -> vec4<f32> {
+	let vector = textureSample(warp_texture, layer_sampler, input.layer_uv.zw).rg * 2.0 - 1.0;
+	let warped = input.layer.z > 0.5;
+	let cell = input.local.zw;
+	let moved = clamp(input.local.xy + mat2x2<f32>(input.warp_base.xy, input.warp_base.zw) * vector, vec2<f32>(0.0), vec2<f32>(1.0));
+	let shift = (moved - input.local.xy) * cell;
+	let uv = select(input.uv, input.uv + vec4<f32>(shift, shift), warped);
+	let detail_uv = input.layer_uv.xy + select(vec2<f32>(0.0), mat2x2<f32>(input.warp_detail.xy, input.warp_detail.zw) * vector, warped);
+	let detail = textureSample(detail_texture, layer_sampler, detail_uv);
+	var texel = frame_texel(plain, uv);
+	let erosion = input.layer.x;
+	if (erosion > 0.0) {
+		texel.a = select(0.0, saturate((texel.a - erosion) / (1.0 - erosion)), erosion < 1.0);
+	}
+	if (input.layer.y > 0.5) {
+		texel = vec4<f32>(mix(texel.rgb, detail.rgb, detail.a), texel.a);
+	}
+	return texel;
 }
 
 // How much of the pixel the texel covers: its alpha, or a legacy effect's above a threshold of it over a
@@ -167,7 +244,17 @@ fn particle_light(input: ParticleOutput, texel: vec4<f32>) -> ParticleLight {
 // 1.17)
 @fragment
 fn fs_particle(input: ParticleOutput) -> @location(0) vec4<f32> {
-	let texel = particle_texel(input);
+	return particle_shade(input, particle_texel(input));
+}
+
+// A particle with layers (render::particles::ParticleDraw::layers), shaded as `fs_particle` shades the texel its layers give
+@fragment
+fn fs_particle_layered(input: LayeredOutput) -> @location(0) vec4<f32> {
+	let plain = plain_output(input);
+	return particle_shade(plain, layered_texel(input, plain));
+}
+
+fn particle_shade(input: ParticleOutput, texel: vec4<f32>) -> vec4<f32> {
 	if (particle_coverage(input, texel) == 0.0) {
 		discard;
 	}

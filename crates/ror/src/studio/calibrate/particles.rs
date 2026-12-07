@@ -314,6 +314,133 @@ pub fn particle_age() -> Experiment {
 	Experiment { name: name.into(), model, probes: Vec::new(), runs }
 }
 
+/// Detail and Warp layers and AlphaErosion (Studio 0.749's beta "Particle Emitter Detail & Warp Effects", which must be
+/// on in the capture Studio): four rows of single particles, frozen at ages 0 and 2, seen from the front. The arrow as
+/// a detail over a square (its turn, size, squash, scroll, a turned and squashed particle), the arrow as a warp of the
+/// arrow (turned, sized, squashed, on a turned and squashed particle) and of the sparkle's first frame in a Grid2x2
+/// flipbook, of a detail only (at DetailSize 1 and 0.5), AlphaErosion fixed and over life on the soft default sparkle,
+/// the layers' default cloud and noise on the sparkle together and apart (the opaque cloud over the sparkle's own grey
+/// colour), the cloud under a grey Color and at DetailSize 0, the arrow at DetailSize 0 over the arrow, and the arrow
+/// warping the arrow at both strengths 0 and at WarpSize 0, and under both layers with their Content empty. Every
+/// emitter holds every layer property, as a file Studio saves does. With the beta off, Studio ignores these properties
+/// and draws every case as a plain particle: the run then reads as ror without layers.
+pub fn particle_layers() -> Experiment {
+	let name = "particle-layers";
+	let mut model = ModelBuilder::new("ParticleLayers");
+	let arrow = || -> Variant { rbx_dom_weak::types::Content::from_uri(ARROW).into() };
+	let detail = || -> (&'static str, Variant) { ("DetailEnabled", true.into()) };
+	let warp = || -> (&'static str, Variant) { ("WarpEnabled", true.into()) };
+	let keys = |keys: &[(f32, f32)]| -> Variant { NumberSequence { keypoints: keys.iter().map(|(time, value)| NumberSequenceKeypoint::new(*time, *value, 0.0)).collect() }.into() };
+	let sparkles = ("Texture", ContentId::from("rbxasset://textures/particles/sparkles_main.dds").into());
+	// every layer property as a new emitter has it, as a file Studio saves holds them: the default cloud and noise,
+	// sizes and strengths 1
+	let saved: Props = vec![
+		("DetailEnabled", false.into()),
+		("DetailContent", rbx_dom_weak::types::Content::from_uri(crate::scene::particles::DEFAULT_DETAIL_CONTENT).into()),
+		("DetailSize", constant(1.0)),
+		("DetailSquash", constant(0.0)),
+		("DetailRotation", fixed(0.0)),
+		("DetailRotSpeed", fixed(0.0)),
+		("DetailScrollSpeedX", constant(0.0)),
+		("DetailScrollSpeedY", constant(0.0)),
+		("DetailWarpStrength", constant(1.0)),
+		("WarpEnabled", false.into()),
+		("WarpContent", rbx_dom_weak::types::Content::from_uri(crate::scene::particles::DEFAULT_WARP_CONTENT).into()),
+		("WarpSize", constant(1.0)),
+		("WarpSquash", constant(0.0)),
+		("WarpRotation", fixed(0.0)),
+		("WarpRotSpeed", fixed(0.0)),
+		("WarpScrollSpeedX", constant(0.0)),
+		("WarpScrollSpeedY", constant(0.0)),
+		("BaseWarpStrength", constant(1.0)),
+		("AlphaErosion", constant(0.0)),
+	];
+	let cases: Vec<(&str, Props)> = vec![
+		("detail", vec![detail(), ("DetailContent", arrow())]),
+		("detail-size", vec![detail(), ("DetailContent", arrow()), ("DetailSize", constant(0.5))]),
+		("detail-turn", vec![detail(), ("DetailContent", arrow()), ("DetailRotation", fixed(90.0)), ("DetailRotSpeed", fixed(45.0))]),
+		("detail-squash", vec![detail(), ("DetailContent", arrow()), ("DetailSquash", constant(1.0))]),
+		("detail-scroll", vec![detail(), ("DetailContent", arrow()), ("DetailScrollSpeedX", constant(0.2)), ("DetailScrollSpeedY", keys(&[(0.0, 0.0), (1.0, -1.0)]))]),
+		("detail-tilted", vec![detail(), ("DetailContent", arrow()), ("Rotation", fixed(30.0)), ("Squash", constant(0.5))]),
+		("warp", vec![("Texture", ContentId::from(ARROW).into()), warp(), ("WarpContent", arrow())]),
+		("warp-detail", vec![detail(), ("DetailContent", arrow()), warp(), ("WarpContent", arrow()), ("BaseWarpStrength", constant(0.0)), ("DetailWarpStrength", constant(2.0))]),
+		("erosion", vec![sparkles.clone(), ("AlphaErosion", constant(0.5))]),
+		("erosion-life", vec![sparkles.clone(), ("AlphaErosion", keys(&[(0.0, 0.0), (1.0, 1.0)]))]),
+		("defaults", vec![sparkles.clone(), detail(), warp(), ("AlphaErosion", constant(0.2)), ("WarpScrollSpeedY", constant(0.3))]),
+		("defaults-detail", vec![sparkles.clone(), detail()]),
+		("defaults-warp", vec![sparkles.clone(), warp(), ("WarpScrollSpeedY", constant(0.3))]),
+		("detail-color", vec![detail(), ("Color", solid([0.5, 0.5, 0.5]))]),
+		("warp-turn", vec![("Texture", ContentId::from(ARROW).into()), warp(), ("WarpContent", arrow()), ("WarpRotation", fixed(90.0))]),
+		("warp-size", vec![("Texture", ContentId::from(ARROW).into()), warp(), ("WarpContent", arrow()), ("WarpSize", constant(0.5))]),
+		("warp-squash", vec![("Texture", ContentId::from(ARROW).into()), warp(), ("WarpContent", arrow()), ("WarpSquash", constant(1.0))]),
+		// Grid2x2, OneShot: the sparkle's top left quarter through ages 0 and 2, its reads pushed past its edges
+		(
+			"warp-flipbook",
+			vec![sparkles.clone(), ("FlipbookLayout", Enum::from_u32(1).into()), ("FlipbookMode", Enum::from_u32(1).into()), warp(), ("WarpContent", arrow()), ("BaseWarpStrength", constant(3.0))],
+		),
+		// the default cloud at Size 0
+		("detail-size0", vec![detail(), ("DetailSize", constant(0.0))]),
+		("warp-strength0", vec![("Texture", ContentId::from(ARROW).into()), warp(), ("WarpContent", arrow()), ("BaseWarpStrength", constant(0.0)), ("DetailWarpStrength", constant(0.0))]),
+		// the arrow's mean (mostly clear) over the arrow: its black kept, where taking its place would whiten it
+		("detail-over", vec![("Texture", ContentId::from(ARROW).into()), detail(), ("DetailContent", arrow()), ("DetailSize", constant(0.0))]),
+		(
+			"content-empty",
+			vec![("Texture", ContentId::from(ARROW).into()), detail(), ("DetailContent", rbx_dom_weak::types::Content::none().into()), warp(), ("WarpContent", rbx_dom_weak::types::Content::none().into())],
+		),
+		// the arrow warping the arrow at WarpSize 0: the arrow's mean vector would shift it whole
+		("warp-size0", vec![("Texture", ContentId::from(ARROW).into()), warp(), ("WarpContent", arrow()), ("WarpSize", constant(0.0))]),
+		// the detail's move at DetailSize 0.5: twice as far in its texture, where unscaled it would match warp-detail's
+		(
+			"warp-detail-size",
+			vec![detail(), ("DetailContent", arrow()), ("DetailSize", constant(0.5)), warp(), ("WarpContent", arrow()), ("BaseWarpStrength", constant(0.0)), ("DetailWarpStrength", constant(2.0))],
+		),
+		("warp-tilted", vec![("Texture", ContentId::from(ARROW).into()), warp(), ("WarpContent", arrow()), ("Rotation", fixed(30.0)), ("Squash", constant(0.5))]),
+	];
+	let centers: Vec<Vec3> = (0..cases.len()).map(|index| Vec3::new((index % 7) as f32 * 6.0 - 18.0, 6.0 - (index / 7) as f32 * 6.0, 0.0)).collect();
+	for ((label, set), center) in cases.into_iter().zip(&centers) {
+		add_emitter(&mut model, label, Affine3A::from_translation(*center), &[&[("Size", constant(2.0))][..], &saved[..], &set[..]].concat());
+	}
+	layers_runs(name, model)
+}
+
+/// A layers experiment's runs: its particles frozen at ages 0 and 2 before a black wall, seen from the front in flat
+/// light.
+fn layers_runs(name: &str, mut model: ModelBuilder) -> Experiment {
+	model.part(&PartSpec { name: "Wall".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 0.0, 10.0)), size: Vec3::new(200.0, 100.0, 1.0), color: [0, 0, 0], ..Default::default() });
+	let flat = Environment { brightness: 0.0, ambient: Vec3::splat(0.5), ..dark() };
+	let mut runs = Vec::new();
+	for age in [0.0f32, 2.0] {
+		let label = format!("age{age}");
+		runs.push(Run { label: label.clone(), environment: flat.clone(), camera: CameraSpec::LookAt { eye: [0.0, 0.0, -60.0], target: [0.0, 0.0, 0.0], fov: 30.0 } });
+		register(name, &label, freeze(age, &[]));
+	}
+	Experiment { name: name.into(), model, probes: Vec::new(), runs }
+}
+
+/// Detail and Warp layers whose other properties the file leaves out (no emitter holds a size, a warp strength or a
+/// Content, so the file has none of them), as in a model written by a script or a tool that sets only the properties
+/// it is given: the default cloud over the sparkle and over the arrow, the default noise warping the arrow, and both
+/// on the sparkle. Frozen at ages 0 and 2, seen from the front, with the beta on as `particle-layers` needs it.
+pub fn particle_layers_absent() -> Experiment {
+	let name = "particle-layers-absent";
+	let mut model = ModelBuilder::new("ParticleLayersAbsent");
+	let detail = ("DetailEnabled", true.into());
+	let warp = ("WarpEnabled", true.into());
+	let sparkles = ("Texture", ContentId::from("rbxasset://textures/particles/sparkles_main.dds").into());
+	let arrow = ("Texture", ContentId::from(ARROW).into());
+	let cases: Vec<(&str, Props)> = vec![
+		("absent-detail", vec![sparkles.clone(), detail.clone()]),
+		("absent-detail-arrow", vec![arrow.clone(), detail.clone()]),
+		("absent-warp", vec![arrow, warp.clone()]),
+		("absent-both", vec![sparkles, detail, warp]),
+	];
+	for (index, (label, set)) in cases.into_iter().enumerate() {
+		let center = Vec3::new(index as f32 * 6.0 - 9.0, 0.0, 0.0);
+		add_emitter(&mut model, label, Affine3A::from_translation(center), &[&[("Size", constant(2.0))][..], &set[..]].concat());
+	}
+	layers_runs(name, model)
+}
+
 
 /// Draw order, ZOffset and emission direction: two opaque particles of one emitter at one spot (the
 /// older green, the newer red: which is on top?), a particle that flew in front of a glass panel from

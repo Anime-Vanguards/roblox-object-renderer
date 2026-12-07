@@ -128,9 +128,140 @@ pub struct ParticleEmitter {
 	/// World studs per second its Drag pulls the particles' velocity towards: Workspace.GlobalWind with
 	/// WindAffectsDrag, else none (and none in a file without a Workspace).
 	pub wind: Vec3,
+	/// Its Detail and Warp layers and AlphaErosion (Studio 0.749's beta), None where it uses none of them.
+	pub layers: Option<Box<Layers>>,
+}
+
+/// A ParticleEmitter's Detail and Warp layers and AlphaErosion (Studio 0.749's beta "Particle Emitter Detail & Warp
+/// Effects"), by the `particle-layers` calibration experiment against Studio 0.749.0.7491426 with the beta on (one
+/// frozen particle a case at ages 0 and 2; shares of a case's pixels within 8/255 of Studio's, ror without layers →
+/// with them, age 0 / age 2; at age 2 a capture's particles are at times a frame younger than the age it asks for,
+/// which the cases that move with age show as a dip there, and its thin edges vary from capture to capture):
+/// - Both layers are laid over the particle's quad before its Rotation, so they keep upright as it turns, and stretch
+///   with its Size and Squash (detail-tilted, Rotation 30 and Squash 0.5: 0.88 / 0.88 → 1.00 / 1.00; warp-tilted, the
+///   same particle warped: 0.12 / 0.12 → 0.99 / 1.00). Each is its texture once over the quad at Size 1, repeating
+///   (detail: 0.87 / 0.87 → 1.00 / 1.00), scaled about the quad's middle by Size (detail-size, 0.5: 0.96 / 0.96 → 1.00
+///   / 1.00) and squashed as Squash squashes a particle (detail-squash, 1: half as wide, twice as tall: 0.96 / 0.95 →
+///   1.00 / 0.99), then turned clockwise on screen by Rotation + RotSpeed · age, the age, not the life left that a
+///   particle's own RotSpeed counts (detail-turn, 90 and 45 a second: 0.88 / 0.87 → 1.00 / 0.95), then scrolled by the
+///   integral of ScrollSpeedX and Y over the age, in the texture's widths a second, left and up for positive speeds
+///   (detail-scroll, X 0.2 and Y ramping to -1: 0.87 / 0.99 → 1.00 / 0.99).
+/// - A detail lies over the texture's colour by its own alpha, mix(texture, detail, detail alpha), the texture's alpha
+///   kept (defaults-detail, the opaque default cloud over the grey sparkle: 0.17 / 0.17 → 1.00 / 1.00; detail-over,
+///   the mostly clear arrow at Size 0 over the black arrow, which stays black: 0.92 / 0.91 → 1.00 / 1.00); the
+///   particle's Color tints the result (detail-color: 0.01 / 0.01 → 1.00 / 1.00). A detail that names no texture leaves
+///   the texture's colour as it is.
+/// - Warp reads a vector from its texture's red and green, 2 · channel - 1 (128 is 1/255, near none; red right, green
+///   down), turned with the layer (warp-turn, the arrow as a warp at WarpRotation 90: 0.06 / 0.06 → 1.00 / 0.99). It
+///   moves where the particle reads its texture by 0.1 of the quad per unit times BaseWarpStrength (warp: 0.12 / 0.12
+///   → 0.99 / 0.98), in a flipbook 0.1 of the frame, clamped to the frame (warp-flipbook, BaseWarpStrength 3 on a
+///   Grid2x2 frame: 0.01 / 0.12 → 0.97 / 1.00; 0.41 at age 2 without the clamp), and where the detail reads its own by
+///   the same move in the quad times DetailWarpStrength (warp-detail: 0.92 / 0.92 → 1.00 / 1.00), scaled into the
+///   detail's texture as the detail is (warp-detail-size, DetailSize 0.5: 0.86 / 0.86 → 1.00 / 1.00; 0.81 / 0.80
+///   unscaled). WarpSize and WarpSquash scale the field, not its vectors (warp-size, 0.5: 0.10 / 0.10 → 0.96 / 0.98;
+///   warp-squash, 1: 0.11 / 0.11 → 1.00 / 0.96). The default noise, scrolled, is the least alike of the cases
+///   (defaults-warp, WarpScrollSpeedY 0.3: 0.35 / 0.23 → 0.92 / 0.73; defaults, with the default cloud and
+///   AlphaErosion 0.2 as well: 0.02 / 0.03 → 0.92 / 0.74).
+/// - AlphaErosion e takes the texture's alpha a to (a - e) / (1 - e), nothing at or under e, before Transparency
+///   (erosion, 0.5: 0.00 / 0.00 → 1.00 / 1.00; erosion-life, 0 to 1 over life: 1.00 / 0.00 → 1.00 / 1.00).
+/// - A layer at Size 0 shows its texture's mean colour, its smallest mip (detail-size0, the default cloud: 0.00 / 0.00
+///   → 1.00 / 1.00).
+/// - A stored 0 or empty Content draws as stored: an empty Content draws no layer (content-empty: 1.00 / 0.99 → 1.00
+///   / 0.99; 0.03 / 0.03 with the default cloud and noise in its place), WarpSize 0 warps by the warp's mean vector,
+///   which shifts the texture whole (warp-size0: 0.11 / 0.11 → 1.00 / 1.00; 0.40 / 0.39 at WarpSize 1), and both warp
+///   strengths 0 warp nothing (warp-strength0: 1.00 / 1.00 → 1.00 / 1.00; 0.14 / 0.14 at strengths 1).
+/// - A property the file leaves out reads as a new emitter has it, as a script reads it back (the model loaded through
+///   SerializationService:DeserializeInstancesAsync, as the experiments load it): the default cloud and noise, sizes
+///   and strengths 1 (`particle-layers-absent`, ror reading them as 0 with no Content, which draws no layer → as a new
+///   emitter has them: absent-detail, the cloud over the sparkle: 0.17 / 0.17 → 1.00 / 1.00, 0.28 / 0.29 with
+///   DetailSize read as 0; absent-detail-arrow, over the arrow: 0.05 / 0.05 → 1.00 / 1.00, 0.11 / 0.11 at DetailSize
+///   0; absent-both: 0.13 / 0.13 → 0.93 / 0.93, 0.24 / 0.25 at sizes 0; absent-warp, the noise warping the arrow:
+///   0.37 / 0.38 → 0.55 / 0.56, 0.36 / 0.36 at WarpSize 0. The arrow stands where Studio's does; the pixels that differ
+///   lie along its thin bright edge, unbiased, and no whole-pixel shift does better).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layers {
+	pub detail: Option<Layer>,
+	pub warp: Option<Layer>,
+	pub base_warp: NumberKeys,
+	pub detail_warp: NumberKeys,
+	pub erosion: NumberKeys,
+}
+
+/// One of an emitter's two layers: its texture and how it lies over the quad (sequences over the particle's life,
+/// ranges drawn per particle).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layer {
+	pub texture: String,
+	pub size: NumberKeys,
+	pub squash: NumberKeys,
+	pub scroll_x: NumberKeys,
+	pub scroll_y: NumberKeys,
+	/// Degrees, and degrees per second.
+	pub rotation: (f32, f32),
+	pub rot_speed: (f32, f32),
+}
+
+/// A new emitter's DetailContent: the default cloud.
+pub(crate) const DEFAULT_DETAIL_CONTENT: &str = "rbxassetid://122825750317644";
+/// A new emitter's WarpContent: the default noise.
+pub(crate) const DEFAULT_WARP_CONTENT: &str = "rbxassetid://109051681185542";
+
+/// An emitter's layers: a layer draws where it is enabled and its Content names a texture, a property the file leaves
+/// out read as a new emitter has it (see [`Layers`]); None where neither draws and AlphaErosion is 0 throughout.
+fn layers(instance: &Instance) -> Option<Box<Layers>> {
+	let layer = |prefix: &str, default_texture: &str| -> Option<Layer> {
+		if !props::bool(instance, &format!("{prefix}Enabled"), false) {
+			return None;
+		}
+		let content = format!("{prefix}Content");
+		Some(Layer {
+			texture: if instance.properties.contains_key(&rbx_dom_weak::ustr(&content)) { props::content(instance, &[&content])? } else { default_texture.to_string() },
+			size: number_keys(instance, &format!("{prefix}Size"), 1.0),
+			squash: number_keys(instance, &format!("{prefix}Squash"), 0.0),
+			scroll_x: number_keys(instance, &format!("{prefix}ScrollSpeedX"), 0.0),
+			scroll_y: number_keys(instance, &format!("{prefix}ScrollSpeedY"), 0.0),
+			rotation: range(instance, &format!("{prefix}Rotation"), (0.0, 0.0)),
+			rot_speed: range(instance, &format!("{prefix}RotSpeed"), (0.0, 0.0)),
+		})
+	};
+	let (detail, warp) = (layer("Detail", DEFAULT_DETAIL_CONTENT), layer("Warp", DEFAULT_WARP_CONTENT));
+	let erosion = number_keys(instance, "AlphaErosion", 0.0);
+	if detail.is_none() && warp.is_none() && erosion.iter().all(|key| key.1 == 0.0 && key.2 == 0.0) {
+		return None;
+	}
+	Some(Box::new(Layers { detail, warp, base_warp: number_keys(instance, "BaseWarpStrength", 1.0), detail_warp: number_keys(instance, "DetailWarpStrength", 1.0), erosion }))
+}
+
+/// The integral of a NumberSequence over a life's first `t` (0..1), each keypoint moved by `offsets[k]` as
+/// [`number_at`] moves it, linear between keypoints and held before the first and past the last: in lives.
+pub fn number_integral(keys: &[(f32, f32, f32)], t: f32, offsets: &[f32]) -> f32 {
+	let value = |index: usize| keys[index].1 + offsets.get(index).copied().unwrap_or(0.0);
+	let Some(first) = keys.first() else {
+		return 0.0;
+	};
+	let mut total = value(0) * first.0.min(t).max(0.0);
+	for index in 1..keys.len() {
+		let (from, to) = (keys[index - 1].0, keys[index].0);
+		if t <= from {
+			return total;
+		}
+		let end = t.min(to);
+		let span = to - from;
+		let at = |x: f32| if span > 1e-6 { value(index - 1) + (value(index) - value(index - 1)) * (x - from) / span } else { value(index) };
+		total += (at(from) + at(end)) * 0.5 * (end - from);
+	}
+	total + value(keys.len() - 1) * (t - keys[keys.len() - 1].0).max(0.0)
 }
 
 impl ParticleEmitter {
+	/// The URIs of the textures its detail and warp read, where it has them.
+	pub fn layer_textures(&self) -> (Option<&str>, Option<&str>) {
+		let Some(layers) = self.layers.as_deref() else {
+			return (None, None);
+		};
+		(layers.detail.as_ref().map(|layer| layer.texture.as_str()), layers.warp.as_ref().map(|layer| layer.texture.as_str()))
+	}
+
 	/// A birth's age at the moment drawn, in its particle time.
 	pub fn age(&self, birth: &super::playback::Birth) -> f32 {
 		(self.clocks.0 - birth.born).max(0.0)
@@ -436,6 +567,7 @@ pub fn read(document: &Document, referent: Ref, instance: &Instance, _warnings: 
 		spin_texture: false,
 		first_pack: false,
 		wind: if props::bool(instance, "WindAffectsDrag", false) { global_wind(document) } else { Vec3::ZERO },
+		layers: layers(instance),
 	})
 }
 
@@ -451,6 +583,54 @@ mod tests {
 	use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint};
 
 	use super::*;
+
+	/// An emitter's Detail and Warp layers draw where they are enabled with a texture: a file from before the beta has
+	/// neither (and no AlphaErosion), a property the file leaves out reads as a new emitter has it (the default textures,
+	/// both sizes and both warp strengths 1), a stored 0 or empty Content is kept, and AlphaErosion alone still makes
+	/// layers
+	#[test]
+	fn emitters_take_their_detail_and_warp_layers_where_enabled() {
+		use rbx_dom_weak::types::{Content, NumberSequence, NumberSequenceKeypoint};
+		let read = |builder: InstanceBuilder| {
+			let dom = rbx_dom_weak::WeakDom::new(builder);
+			layers(dom.root())
+		};
+		let emitter = || InstanceBuilder::new("ParticleEmitter");
+		let constant = |value: f32| vec![(0.0, value, 0.0), (1.0, value, 0.0)];
+		assert_eq!(read(emitter()), None);
+		assert_eq!(read(emitter().with_property("DetailContent", Content::from_uri("rbxassetid://1"))), None, "a layer not enabled");
+		let defaults = read(emitter().with_property("DetailEnabled", true).with_property("WarpEnabled", true)).expect("enabled layers with nothing else");
+		assert_eq!(defaults.detail.as_ref().map(|layer| (layer.texture.as_str(), layer.size.clone())), Some(("rbxassetid://122825750317644", constant(1.0))));
+		assert_eq!(defaults.warp.as_ref().map(|layer| (layer.texture.as_str(), layer.size.clone())), Some(("rbxassetid://109051681185542", constant(1.0))));
+		assert_eq!((defaults.base_warp.clone(), defaults.detail_warp.clone()), (constant(1.0), constant(1.0)));
+		let detail = read(emitter().with_property("DetailEnabled", true).with_property("DetailContent", Content::from_uri("rbxassetid://1"))).expect("an enabled detail");
+		assert_eq!(detail.detail.as_ref().map(|layer| layer.texture.as_str()), Some("rbxassetid://1"));
+		assert!(detail.warp.is_none());
+		let zero = NumberSequence { keypoints: vec![NumberSequenceKeypoint::new(0.0, 0.0, 0.0), NumberSequenceKeypoint::new(1.0, 0.0, 0.0)] };
+		let stored = read(emitter().with_property("WarpEnabled", true).with_property("WarpSize", zero.clone()).with_property("BaseWarpStrength", zero.clone()).with_property("DetailWarpStrength", zero)).expect("a warp with stored zeros");
+		assert_eq!(stored.warp.as_ref().map(|layer| layer.size.clone()), Some(constant(0.0)));
+		assert_eq!((stored.base_warp.clone(), stored.detail_warp.clone()), (constant(0.0), constant(0.0)));
+		assert_eq!(read(emitter().with_property("WarpEnabled", true).with_property("WarpContent", Content::from_uri(""))), None, "a stored empty Content");
+		let erosion = NumberSequence { keypoints: vec![NumberSequenceKeypoint::new(0.0, 0.0, 0.0), NumberSequenceKeypoint::new(1.0, 0.5, 0.0)] };
+		let eroded = read(emitter().with_property("AlphaErosion", erosion)).expect("AlphaErosion alone");
+		assert!(eroded.detail.is_none() && eroded.warp.is_none());
+		assert_eq!(eroded.erosion, vec![(0.0, 0.0, 0.0), (1.0, 0.5, 0.0)]);
+	}
+
+	/// A sequence's integral over the start of a life: a ramp's area, held before its first keypoint and past its last,
+	/// with each keypoint moved by its envelope's share
+	#[test]
+	fn sequence_integrals_add_the_area_under_the_keys() {
+		let ramp = [(0.0, 0.0, 0.0), (0.5, 1.0, 0.0), (1.0, 1.0, 0.0)];
+		assert!((number_integral(&ramp, 0.5, &[]) - 0.25).abs() < 1e-6);
+		assert!((number_integral(&ramp, 1.0, &[]) - 0.75).abs() < 1e-6);
+		assert!((number_integral(&ramp, 0.25, &[]) - 0.0625).abs() < 1e-6);
+		// a constant from a late first keypoint
+		assert!((number_integral(&[(0.2, 2.0, 0.0), (0.6, 2.0, 0.0)], 1.0, &[]) - 2.0).abs() < 1e-6);
+		// every keypoint moved up by 1: a whole life gains 1
+		assert!((number_integral(&ramp, 1.0, &[1.0, 1.0, 1.0]) - 1.75).abs() < 1e-6);
+		assert_eq!(number_integral(&[], 1.0, &[]), 0.0);
+	}
 
 	/// A ColorSequence with a channel outside 0..1 (or not a number) loads as white, as in Studio
 	/// (vfx-color-range); one inside keeps its keypoints

@@ -14,7 +14,7 @@ use wgpu::util::DeviceExt;
 use super::camera::Camera;
 use super::pipelines::{DEPTH_FORMAT, HDR_FORMAT, Maker, SAMPLE_COUNTS};
 use super::resources::TextureUse;
-use crate::scene::particles::{ParticleEmitter, color_at, cylinder_beyond, number_at};
+use crate::scene::particles::{ParticleEmitter, color_at, cylinder_beyond, number_at, number_integral};
 use crate::scene::Scene;
 
 const COMMON: &str = include_str!("../../shaders/common.wgsl");
@@ -172,6 +172,28 @@ impl ParticleVertex {
 	}
 }
 
+/// A [`ParticleVertex`]'s layers ([`QuadLayers`]), in a buffer of their own that only emitters with layers fill, one for
+/// one with their particle vertices: where the corner reads the detail (xy) and the warp (zw); the corner in its
+/// flipbook frame (xy) and the frame's size in the sheet (zw); the matrices (by columns) from a warp vector to the move
+/// of the frame's read and of the detail's; AlphaErosion, and 1 where the detail and the warp draw.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct LayerVertex {
+	pub layer_uv: [f32; 4],
+	pub local: [f32; 4],
+	pub warp_base: [f32; 4],
+	pub warp_detail: [f32; 4],
+	pub layer: [f32; 4],
+}
+
+impl LayerVertex {
+	const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4];
+
+	fn layout() -> wgpu::VertexBufferLayout<'static> {
+		wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<LayerVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &Self::ATTRIBUTES }
+	}
+}
+
 /// One particle of a snapshot.
 #[derive(Clone, Copy, Debug)]
 pub struct Particle {
@@ -195,6 +217,56 @@ pub struct Particle {
 	/// Its emission's stream (Rate's count up from 1, bursts from 2^40): which particle it is from frame
 	/// to frame, whatever dies around it (`quads` thins by it).
 	pub stream: u64,
+}
+
+/// A particle's layers at its age (crate::scene::particles::Layers): each drawn layer's pose, the warp's strengths and
+/// AlphaErosion ([`particle_layers`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ParticleLayers {
+	pub detail: Option<LayerPose>,
+	pub warp: Option<LayerPose>,
+	pub base_warp: f32,
+	pub detail_warp: f32,
+	pub erosion: f32,
+}
+
+/// How a layer lies over its particle's quad: its Size and Squash, its clockwise turn in degrees and how far it has
+/// scrolled, in its texture's widths.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LayerPose {
+	pub size: f32,
+	pub squash: f32,
+	pub turn: f32,
+	pub scroll: glam::Vec2,
+}
+
+impl LayerPose {
+	/// The layer's texture coordinates as a function of a point of the unturned quad (0..1 across, 0..1 down, its middle
+	/// at 0.5): its linear part (columns) and where the middle lands. Squashed as a particle is ([`squash_stretch`]),
+	/// turned clockwise on screen, scaled about the middle, then scrolled.
+	fn mapping(&self) -> (glam::Mat2, glam::Vec2) {
+		let stretch = squash_stretch(self.squash);
+		// Size 0 reads the texture's smallest mip, its mean colour (particle-layers' detail-size0)
+		let size = self.size.max(1e-4);
+		let (sin, cos) = self.turn.to_radians().sin_cos();
+		// the texture point a screen point shows, the image turned clockwise (y down): its transpose turns back
+		let unturn = glam::Mat2::from_cols(glam::Vec2::new(cos, -sin), glam::Vec2::new(sin, cos));
+		let scale = glam::Mat2::from_diagonal(glam::Vec2::new(stretch / size, 1.0 / (size * stretch)));
+		(scale * unturn, glam::Vec2::splat(0.5) + self.scroll)
+	}
+
+	/// A vector of the layer's texture turned onto the screen with it (y down).
+	fn turned(&self) -> glam::Mat2 {
+		let (sin, cos) = self.turn.to_radians().sin_cos();
+		glam::Mat2::from_cols(glam::Vec2::new(cos, sin), glam::Vec2::new(-sin, cos))
+	}
+}
+
+/// How much Squash s stretches a quad's height and narrows its width: by 1 + s, or for s < 0 squashed to 1 / (1 - s)
+/// (particle-basic: arrow-squash 0.5 is 1.52 tall and 0.65 wide; particle-orient: -0.5 the reverse, 1 and 2 stretch 2
+/// and 3 times)
+fn squash_stretch(squash: f32) -> f32 {
+	if squash >= 0.0 { 1.0 + squash } else { 1.0 / (1.0 - squash) }
 }
 
 /// SplitMix64: a small, fast, seedable generator (the snapshot only needs to be repeatable).
@@ -608,6 +680,94 @@ fn flipbook(emitter: &ParticleEmitter, age: f32, lifetime: f32, index: u64, rng:
 fn particle(emitter: &ParticleEmitter, frame: &glam::Affine3A, size: Vec3, inherited: Vec3, age: f32, lived: f32, index: u64, rng: &mut Rng) -> Option<Particle> {
 	let sim = EmitterSim::new(emitter, false);
 	particle_with(emitter, &sim, SpawnSample { frame, size, inherited, age, lived, index }, rng)
+}
+
+/// A particle's Lifetime: the first draw of its stream ([`particle_with`]; [`particle_layers`] draws it again).
+fn draw_lifetime(emitter: &ParticleEmitter, rng: &mut Rng) -> f32 {
+	rng.range(emitter.lifetime).min(LONGEST_LIFE)
+}
+
+/// Where a life (0..1) falls among a sequence's 32 samples (k / 31), which a particle's sequences are read at and
+/// interpolated between.
+#[derive(Clone, Copy)]
+struct SequenceSample {
+	index: usize,
+	t0: f32,
+	t1: f32,
+	fraction: f32,
+}
+
+impl SequenceSample {
+	fn at(life: f32) -> Self {
+		let position = life * (SEQUENCE_SAMPLES - 1) as f32;
+		let index = (position.floor() as usize).min(SEQUENCE_SAMPLES - 2);
+		Self { index, t0: index as f32 / (SEQUENCE_SAMPLES - 1) as f32, t1: (index + 1) as f32 / (SEQUENCE_SAMPLES - 1) as f32, fraction: position - index as f32 }
+	}
+
+	/// `keys` here, each keypoint moved by a particle's envelope `share` within (`low`, `high`).
+	fn read(self, keys: &[(f32, f32, f32)], low: f32, high: f32, share: f32) -> f32 {
+		with_envelope_offsets(keys, low, high, share, |offsets| {
+			let (a, b) = (number_at(keys, self.t0, offsets), number_at(keys, self.t1, offsets));
+			a + (b - a) * self.fraction
+		})
+	}
+}
+
+/// `read` given each keypoint's move by a particle's envelope share: value ± envelope cut to the property's range
+/// (`low`, `high`), at that share of it. Stack-buffered for <= 24 keypoints, so reading a particle's sequence makes no
+/// heap allocation.
+fn with_envelope_offsets(keys: &[(f32, f32, f32)], low: f32, high: f32, share: f32, read: impl FnOnce(&[f32]) -> f32) -> f32 {
+	let offset = |&(_, value, envelope): &(f32, f32, f32)| {
+		let envelope = envelope.abs();
+		let (from, to) = ((value - envelope).max(low), (value + envelope).min(high));
+		from + (to - from) * share - value
+	};
+	let mut stack = [0.0f32; 24];
+	if keys.len() <= stack.len() {
+		for (dst, key) in stack.iter_mut().zip(keys) {
+			*dst = offset(key);
+		}
+		read(&stack[..keys.len()])
+	} else {
+		read(&keys.iter().map(offset).collect::<Vec<_>>())
+	}
+}
+
+/// The salt of a particle's layers' random stream, apart from its own ([`particle_layers`]).
+const LAYER_DRAWS: u64 = 0x4C41_5945_5253;
+
+/// A particle's layers at its age, for an emitter with `layers`, leaving out a layer that did not load (`loaded`).
+/// Drawn when its quad is, from a stream of their own keyed by the particle's (`stream`), so they are the same each
+/// frame, a plain particle carries none of them and its own draws are as they were. Its Lifetime is drawn again from
+/// its own stream ([`draw_lifetime`]).
+pub(super) fn particle_layers(emitter: &ParticleEmitter, layers: &crate::scene::particles::Layers, particle: &Particle, loaded: LayersLoaded) -> ParticleLayers {
+	let lifetime = draw_lifetime(emitter, &mut Rng::new(emitter.seed, particle.stream));
+	let life = (particle.age / lifetime).clamp(0.0, 1.0);
+	let mut rng = Rng::new(emitter.seed ^ LAYER_DRAWS, particle.stream);
+	let at = SequenceSample::at(life);
+	let sampled = |keys: &[(f32, f32, f32)], low: f32, high: f32, share: f32| at.read(keys, low, high, share);
+	let mut pose = |layer: &crate::scene::particles::Layer| {
+		let turn = rng.range(layer.rotation) + rng.range(layer.rot_speed) * particle.age;
+		let (size_share, squash_share, x_share, y_share) = (rng.unit(), rng.unit(), rng.unit(), rng.unit());
+		// scrolled by the speed's integral over the age, in seconds (lives times the Lifetime)
+		let scrolled = |keys: &[(f32, f32, f32)], share: f32| with_envelope_offsets(keys, f32::NEG_INFINITY, f32::INFINITY, share, |offsets| number_integral(keys, life, offsets)) * lifetime;
+		LayerPose {
+			size: sampled(&layer.size, 0.0, f32::INFINITY, size_share),
+			squash: sampled(&layer.squash, f32::NEG_INFINITY, f32::INFINITY, squash_share),
+			turn,
+			scroll: glam::Vec2::new(scrolled(&layer.scroll_x, x_share), scrolled(&layer.scroll_y, y_share)),
+		}
+	};
+	let detail = layers.detail.as_ref().map(&mut pose);
+	let warp = layers.warp.as_ref().map(&mut pose);
+	let (base_share, detail_share, erosion_share) = (rng.unit(), rng.unit(), rng.unit());
+	ParticleLayers {
+		detail: detail.filter(|_| loaded.detail),
+		warp: warp.filter(|_| loaded.warp),
+		base_warp: sampled(&layers.base_warp, f32::NEG_INFINITY, f32::INFINITY, base_share),
+		detail_warp: sampled(&layers.detail_warp, f32::NEG_INFINITY, f32::INFINITY, detail_share),
+		erosion: sampled(&layers.erosion, 0.0, 1.0, erosion_share),
+	}
 }
 
 /// A ParticleEmitter's particle keeps its opacity (1 - Transparency) in whole 255ths, cut down
@@ -1205,7 +1365,7 @@ struct SpawnSample<'a> {
 
 fn particle_with(emitter: &ParticleEmitter, sim: &EmitterSim, sample: SpawnSample<'_>, rng: &mut Rng) -> Option<Particle> {
 	let SpawnSample { frame, size, inherited, age, lived, index } = sample;
-	let lifetime = rng.range(emitter.lifetime).min(LONGEST_LIFE);
+	let lifetime = draw_lifetime(emitter, rng);
 	if lifetime <= 0.0 || age >= lifetime - AGE_EDGE || lived > lifetime + LIFE_EDGE {
 		return None;
 	}
@@ -1224,41 +1384,18 @@ fn particle_with(emitter: &ParticleEmitter, sim: &EmitterSim, sample: SpawnSampl
 	let squash_share = rng.unit();
 	let life = (age / lifetime).clamp(0.0, 1.0);
 	let frames = flipbook(emitter, age, lifetime, index, rng);
-	let position_seq = life * (SEQUENCE_SAMPLES - 1) as f32;
-	let seq_index = (position_seq.floor() as usize).min(SEQUENCE_SAMPLES - 2);
-	let seq_frac = position_seq - seq_index as f32;
-	let t0 = seq_index as f32 / (SEQUENCE_SAMPLES - 1) as f32;
-	let t1 = (seq_index + 1) as f32 / (SEQUENCE_SAMPLES - 1) as f32;
+	let at = SequenceSample::at(life);
 	let sample_seq = |keys: &[(f32, f32, f32)], lut: &Option<[f32; SEQUENCE_SAMPLES]>, low: f32, high: f32, share: f32| -> f32 {
 		if let Some(table) = lut {
-			let a = table[seq_index];
-			let b = table[seq_index + 1];
-			return a + (b - a) * seq_frac;
+			let a = table[at.index];
+			let b = table[at.index + 1];
+			return a + (b - a) * at.fraction;
 		}
-		let mut stack = [0.0f32; 24];
-		let mut heap = Vec::new();
-		let offsets: &[f32] = if keys.len() <= stack.len() {
-			for (dst, &(_, value, envelope)) in stack.iter_mut().zip(keys.iter()) {
-				let envelope = envelope.abs();
-				let (from, to) = ((value - envelope).max(low), (value + envelope).min(high));
-				*dst = from + (to - from) * share - value;
-			}
-			&stack[..keys.len()]
-		} else {
-			heap.extend(keys.iter().map(|&(_, value, envelope)| {
-				let envelope = envelope.abs();
-				let (from, to) = ((value - envelope).max(low), (value + envelope).min(high));
-				from + (to - from) * share - value
-			}));
-			&heap
-		};
-		let a = number_at(keys, t0, offsets);
-		let b = number_at(keys, t1, offsets);
-		a + (b - a) * seq_frac
+		at.read(keys, low, high, share)
 	};
 	let color = match &sim.color_lut {
-		Some(table) => table[seq_index].lerp(table[seq_index + 1], seq_frac),
-		None => color_at(&emitter.color, t0).lerp(color_at(&emitter.color, t1), seq_frac),
+		Some(table) => table[at.index].lerp(table[at.index + 1], at.fraction),
+		None => color_at(&emitter.color, at.t0).lerp(color_at(&emitter.color, at.t1), at.fraction),
 	};
 	Some(Particle {
 		position,
@@ -1371,18 +1508,19 @@ pub fn simulate(emitter: &ParticleEmitter) -> Vec<Particle> {
 	particles
 }
 
-/// The particle pipelines (per MSAA sample count, and whether the draw's flipbook cross-fades), their
-/// texture bind group layout and sampler; the legacy effects' linear-light pipelines, the composite of
-/// their layer over the scene and the layer of what blends after them laid over that. Each pipeline is
-/// made the first time an emitter draws with it.
+/// The particle pipelines (per MSAA sample count, whether the draw's flipbook cross-fades and whether its emitter has
+/// layers), their texture bind group layout and samplers (the layers' repeat); the legacy effects' linear-light
+/// pipelines, the composite of their layer over the scene and the layer of what blends after them laid over that. Each
+/// pipeline is made the first time an emitter draws with it.
 pub struct ParticlePipelines {
 	maker: Maker,
 	layout: wgpu::BindGroupLayout,
 	sampler: wgpu::Sampler,
+	layer_sampler: wgpu::Sampler,
 	module: wgpu::ShaderModule,
 	pipeline_layout: wgpu::PipelineLayout,
-	/// [into the legacy effects' linear-light layer?][sample count][cross-fades?]
-	pipelines: [[[std::sync::OnceLock<wgpu::RenderPipeline>; 2]; SAMPLE_COUNTS.len()]; 2],
+	/// [into the legacy effects' linear-light layer?][sample count][cross-fades?][layers?]
+	pipelines: [[[[std::sync::OnceLock<wgpu::RenderPipeline>; 2]; 2]; SAMPLE_COUNTS.len()]; 2],
 	pub composite_layout: wgpu::BindGroupLayout,
 	composite_module: wgpu::ShaderModule,
 	composite_pipeline_layout: wgpu::PipelineLayout,
@@ -1400,27 +1538,27 @@ pub struct ParticlePipelines {
 impl ParticlePipelines {
 	pub fn new(maker: Maker, frame_layout: &wgpu::BindGroupLayout) -> Self {
 		let device = &maker.device;
-		let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-			label: Some("particle texture"),
-			entries: &[
-				wgpu::BindGroupLayoutEntry {
-					binding: 0,
-					visibility: wgpu::ShaderStages::FRAGMENT,
-					ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-					count: None,
-				},
-				wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
-			],
-		});
-		let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-			label: Some("particle"),
-			address_mode_u: wgpu::AddressMode::ClampToEdge,
-			address_mode_v: wgpu::AddressMode::ClampToEdge,
-			mag_filter: wgpu::FilterMode::Linear,
-			min_filter: wgpu::FilterMode::Linear,
-			mipmap_filter: wgpu::FilterMode::Linear,
-			..Default::default()
-		});
+		let filtered = |binding: u32| wgpu::BindGroupLayoutEntry {
+			binding,
+			visibility: wgpu::ShaderStages::FRAGMENT,
+			ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+			count: None,
+		};
+		let sampling = |binding: u32| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None };
+		// the particle's texture and sampler, its detail's and warp's textures and their repeating sampler
+		let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("particle texture"), entries: &[filtered(0), sampling(1), filtered(2), filtered(3), sampling(4)] });
+		let sampler = |label: &str, address_mode: wgpu::AddressMode| {
+			device.create_sampler(&wgpu::SamplerDescriptor {
+				label: Some(label),
+				address_mode_u: address_mode,
+				address_mode_v: address_mode,
+				mag_filter: wgpu::FilterMode::Linear,
+				min_filter: wgpu::FilterMode::Linear,
+				mipmap_filter: wgpu::FilterMode::Linear,
+				..Default::default()
+			})
+		};
+		let (sampler, layer_sampler) = (sampler("particle", wgpu::AddressMode::ClampToEdge), sampler("particle layers", wgpu::AddressMode::Repeat));
 		let particle_source = format!("{}\n{}\n{}", super::pipelines::shader_source("common.wgsl", COMMON), super::pipelines::shader_source("particle.wgsl", PARTICLE), super::pipelines::shader_source("voxel_read.wgsl", super::pipelines::VOXEL_READ));
 		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particle"), source: wgpu::ShaderSource::Wgsl(particle_source.into()) });
 		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("particle"), bind_group_layouts: &[frame_layout, &layout], push_constant_ranges: &[] });
@@ -1435,7 +1573,7 @@ impl ParticlePipelines {
 		let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("legacy composite"), source: wgpu::ShaderSource::Wgsl(composite_source.into()) });
 		let composite_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("legacy composite"), bind_group_layouts: &[&composite_layout], push_constant_ranges: &[] });
 		let cap_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("target cap"), bind_group_layouts: &[frame_layout], push_constant_ranges: &[] });
-		Self { layout, sampler, module, pipeline_layout, pipelines: Default::default(), composite_layout, composite_module, composite_pipeline_layout, composites: Default::default(), cap_layout, caps: Default::default(), cap_quads: Default::default(), quad_ib: std::sync::OnceLock::new(), maker }
+		Self { layout, sampler, layer_sampler, module, pipeline_layout, pipelines: Default::default(), composite_layout, composite_module, composite_pipeline_layout, composites: Default::default(), cap_layout, caps: Default::default(), cap_quads: Default::default(), quad_ib: std::sync::OnceLock::new(), maker }
 	}
 
 	/// Shared static quad `u32` index buffer covering up to `MAX_PARTICLES` quads per emitter (`24,576` indices = 96 KB).
@@ -1512,30 +1650,39 @@ impl ParticlePipelines {
 		})
 	}
 
-	pub fn pipeline(&self, samples: u32, cross_fade: bool) -> &wgpu::RenderPipeline {
-		self.made(samples, cross_fade, false)
+	pub fn pipeline(&self, samples: u32, cross_fade: bool, layers: bool) -> &wgpu::RenderPipeline {
+		self.made(samples, cross_fade, layers, false)
 	}
 
 	/// The legacy effects' pipeline into their linear-light layer.
 	pub fn linear(&self, samples: u32, cross_fade: bool) -> &wgpu::RenderPipeline {
-		self.made(samples, cross_fade, true)
+		self.made(samples, cross_fade, false, true)
 	}
 
-	fn made(&self, samples: u32, cross_fade: bool, linear: bool) -> &wgpu::RenderPipeline {
+	fn made(&self, samples: u32, cross_fade: bool, layers: bool, linear: bool) -> &wgpu::RenderPipeline {
 		// (a sample count the pipelines are not made for draws with the first's)
 		let index = SAMPLE_COUNTS.iter().position(|&count| count == samples).unwrap_or(0);
-		self.maker.once(&self.pipelines[linear as usize][index][cross_fade as usize], &if linear { "fs_particle_linear" } else { "fs_particle" }, || {
+		// the fragment entry point, which names the pipeline in profiles too
+		let entry = match (linear, layers) {
+			(true, _) => "fs_particle_linear",
+			(false, false) => "fs_particle",
+			(false, true) => "fs_particle_layered",
+		};
+		self.maker.once(&self.pipelines[linear as usize][index][cross_fade as usize][layers as usize], &entry, || {
 			// premultiplied in √x; the alpha written is opacity · (1 - LightEmission)
 			let blend = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
 			// legacy effects' layer: premultiplied linear light over the layer, its alpha the transmittance
 			// of what is behind (cleared to 1)
 			let transmittance = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
-			let (entry, blend) = if linear { ("fs_particle_linear", wgpu::BlendState { color: blend, alpha: transmittance }) } else { ("fs_particle", wgpu::BlendState { color: blend, alpha: blend }) };
+			let blend = if linear { wgpu::BlendState { color: blend, alpha: transmittance } } else { wgpu::BlendState { color: blend, alpha: blend } };
 			let constants = [("CROSS_FADE", if cross_fade { 1.0 } else { 0.0 })];
+			// an emitter with layers reads them from a second buffer
+			let buffers = [ParticleVertex::layout(), LayerVertex::layout()];
+			let (vertex_entry, buffers) = if layers { ("vs_particle_layered", &buffers[..]) } else { ("vs_particle", &buffers[..1]) };
 			self.maker.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 				label: Some(entry),
 				layout: Some(&self.pipeline_layout),
-				vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_particle"), buffers: &[ParticleVertex::layout()], compilation_options: Default::default() },
+				vertex: wgpu::VertexState { module: &self.module, entry_point: Some(vertex_entry), buffers, compilation_options: Default::default() },
 				primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
 				depth_stencil: Some(wgpu::DepthStencilState {
 					format: DEPTH_FORMAT,
@@ -1624,7 +1771,7 @@ struct PrecomputedParticle {
 pub struct PreparedParticles {
 	particles: Vec<Vec<Particle>>,
 	pre: Vec<Vec<PrecomputedParticle>>,
-	groups: Vec<Arc<wgpu::BindGroup>>,
+	groups: Vec<ParticleGroup>,
 	summaries: Vec<EmitterSummary>,
 	drawn_count: usize,
 }
@@ -1642,7 +1789,7 @@ impl PreparedParticles {
 
 	/// Texture bind group for one emitter.
 	pub(super) fn group(&self, emitter: usize) -> &wgpu::BindGroup {
-		self.groups[emitter].as_ref()
+		self.groups[emitter].group.as_ref()
 	}
 
 	/// How many particles draw (any opacity).
@@ -1660,9 +1807,11 @@ impl PreparedParticles {
 	}
 }
 
-/// A view's particle quads: one vertex buffer, each emitter's vertex range and the point it sorts by.
+/// A view's particle quads: one vertex buffer, the layers' of the emitters with layers, each emitter's vertex range and
+/// the point it sorts by.
 pub struct ViewParticles {
 	pub(super) buffer: Option<wgpu::Buffer>,
+	layer_buffer: Option<wgpu::Buffer>,
 	pub draws: Vec<ParticleDraw>,
 	/// The box where its particles with LightInfluence read the lights' voxels (render::voxel_field).
 	pub lit: Option<(Vec3, Vec3)>,
@@ -1677,6 +1826,9 @@ pub struct ParticleDraw {
 	pub index_count: u32,
 	/// Whether any of its particles shows two flipbook frames cross-faded (the others read one)
 	pub cross_fades: bool,
+	/// Where its [`LayerVertex`]es start in the view's layer buffer, for an emitter with layers (Detail, Warp or
+	/// AlphaErosion): drawn by the pipeline that reads them
+	pub layers: Option<u32>,
 	pub center: Vec3,
 	/// How far its particles moved along the view since they spawned, on average (away from the
 	/// camera positive): what orders emitters at one place before their sizes.
@@ -1707,65 +1859,122 @@ pub(super) fn clip_box(positions: impl Iterator<Item = Vec3>, view_proj: &glam::
 		.unwrap_or([-1.0, -1.0, 1.0, 1.0])
 }
 
+/// An emitter's texture bind group and what of it loaded.
+#[derive(Clone)]
+pub(super) struct ParticleGroup {
+	pub group: Arc<wgpu::BindGroup>,
+	/// Its texture loaded: one that did not draws no particle.
+	pub texture: bool,
+	/// Which of its layers draw.
+	pub layers: LayersLoaded,
+	/// Why its texture or a layer of it is not drawn, or is drawn from a stand-in, each by what it was loaded as: a
+	/// render reports each once, with the first emitter it is met on, and keeps them here for every emitter of the
+	/// group (the live fast path's cached entries, live_gpu::FastEffectBindings).
+	pub reasons: Arc<[(LoadedAs, String)]>,
+}
+
+/// What a particle texture was loaded as: an emitter's own by its key (None), a layer's by its key and use.
+pub(super) type LoadedAs = (Option<TextureUse>, String);
+
+/// Whether an emitter's detail and warp did not fail to load (true where it has none): one that did draws as none, the
+/// texture's own colour kept and its reads unmoved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LayersLoaded {
+	pub detail: bool,
+	pub warp: bool,
+}
+
 impl super::Renderer {
 	/// Simulates every emitter and loads its texture; one without a texture draws no particles, as
 	/// Studio's (particle-orient-texture: TextureContent none or an empty URI, or the old Texture empty,
 	/// in every Orientation, where ror drew solid quads), nor one whose texture cannot be loaded
 	/// (an attack run: an emitter whose flipbook the account may not download).
-	/// Each emitter's texture bind group, and whether its texture loaded (one that did not draws no
-	/// particle).
-	pub(super) fn particle_groups_with(&self, scene: &Scene, preloaded: &HashMap<String, Arc<super::resources::GpuTexture>>, missing: &mut Vec<String>) -> Vec<(Arc<wgpu::BindGroup>, bool)> {
-		let mut cache: HashMap<Option<String>, (Arc<wgpu::BindGroup>, bool)> = HashMap::new();
-		let groups: Vec<(Arc<wgpu::BindGroup>, bool)> = scene
-			.particles
-			.iter()
-			.map(|emitter| {
-				cache
-					.entry(super::transcode::emitter_key(emitter))
-					.or_insert_with(|| {
-						let texture = super::transcode::emitter_key(emitter).map(|key| {
-							let loaded = match preloaded.get(&key) {
-								Some(tex) => Ok(tex.clone()),
-								None => self.load_whole(&key, TextureUse::Color),
-							};
-							match loaded {
-								Ok(texture) => {
-									// an upload drawn for a transcode not to be had now: drawn, and reported
-									missing.extend(texture.stand_in.as_deref().map(|why| format!("{}: {why}", emitter.path)));
-									Some(texture)
-								}
-								Err(error) => {
-									missing.push(format!("{}: {error:#} (its particles are not drawn)", emitter.path));
-									None
-								}
-							}
-						});
-						let loaded = matches!(texture, Some(Some(_)));
-						let view = texture.as_ref().and_then(|texture| texture.as_ref()).map_or_else(|| self.defaults.white.view.clone(), |texture| texture.view());
-						let group = Arc::new(self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-							label: Some("particle texture"),
-							layout: &self.particles.layout,
-							entries: &[
-								wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-								wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.particles.sampler) },
-							],
-						}));
-						(group, loaded)
-					})
-					.clone()
-			})
-			.collect();
+	/// Each emitter's texture bind group and what of it loaded.
+	/// `preloaded`: the colour textures loaded ahead (the particles' own, their details); `warps`: the warps, loaded as data.
+	pub(super) fn particle_groups_with(&self, scene: &Scene, preloaded: &HashMap<String, Arc<super::resources::GpuTexture>>, warps: &HashMap<String, Arc<super::resources::GpuTexture>>, missing: &mut Vec<String>) -> Vec<ParticleGroup> {
+		type Texture = Arc<super::resources::GpuTexture>;
+		// a texture (which says why it stands in, if it does), or why it is not drawn
+		type Load = Result<Texture, String>;
+		let reason = |load: &Load| match load {
+			Ok(texture) => texture.stand_in.as_deref().map(str::to_string),
+			Err(why) => Some(why.clone()),
+		};
+		// each texture loaded once and its failure or stand-in reported once, with the first emitter it is met on
+		let mut loads: HashMap<LoadedAs, Load> = HashMap::new();
+		let mut load = |loaded_as: LoadedAs, ahead: &HashMap<String, Texture>, emitter: &ParticleEmitter, not_drawn: &str| -> Load {
+			loads
+				.entry(loaded_as)
+				.or_insert_with_key(|(usage, key)| {
+					let loaded = match ahead.get(key) {
+						Some(texture) => Ok(texture.clone()),
+						None => self.load_whole(key, usage.unwrap_or(TextureUse::Color)),
+					};
+					let load: Load = loaded.map_err(|error| format!("{error:#} ({not_drawn} not drawn)"));
+					missing.extend(reason(&load).map(|why| format!("{}: {why}", emitter.path)));
+					load
+				})
+				.clone()
+		};
+		// the groups, by the emitter's texture, its detail's and its warp's
+		type Key = (Option<String>, Option<String>, Option<String>);
+		let mut cache: HashMap<Key, ParticleGroup> = HashMap::new();
+		let layer_key = |emitter: &ParticleEmitter, detail: bool| {
+			let (detail_texture, warp_texture) = emitter.layer_textures();
+			Some(super::transcode::image_key(if detail { detail_texture } else { warp_texture }?))
+		};
+		let mut groups = Vec::with_capacity(scene.particles.len());
+		for emitter in &scene.particles {
+			let texture_key = super::transcode::emitter_key(emitter);
+			// an upload drawn for a transcode not to be had now is drawn, and reported
+			let texture = texture_key.clone().map(|key| ((None, key.clone()), load((None, key), preloaded, emitter, "its particles are")));
+			let (detail_key, warp_key) = (layer_key(emitter, true), layer_key(emitter, false));
+			let mut layer = |key: &Option<String>, usage: TextureUse| {
+				let loaded_as = (Some(usage), key.clone()?);
+				let ahead = if usage == TextureUse::Color { preloaded } else { warps };
+				Some((loaded_as.clone(), load(loaded_as, ahead, emitter, "its layer is")))
+			};
+			let (detail, warp) = (layer(&detail_key, TextureUse::Color), layer(&warp_key, TextureUse::Data));
+			let group = cache.entry((texture_key, detail_key, warp_key)).or_insert_with(|| {
+				// a layer whose texture does not load draws as none (white for a detail its particles then leave out, a
+				// flat warp)
+				let view = |layer: &Option<(LoadedAs, Load)>, none: &wgpu::TextureView| match layer {
+					Some((_, Ok(texture))) => texture.view(),
+					_ => none.clone(),
+				};
+				let (detail_view, warp_view) = (view(&detail, &self.defaults.white.view), view(&warp, &self.defaults.normal.view));
+				let texture_view = view(&texture, &self.defaults.white.view);
+				let group = Arc::new(self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+					label: Some("particle texture"),
+					layout: &self.particles.layout,
+					entries: &[
+						wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&texture_view) },
+						wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.particles.sampler) },
+						wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&detail_view) },
+						wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&warp_view) },
+						wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.particles.layer_sampler) },
+					],
+				}));
+				let failed = |layer: &Option<(LoadedAs, Load)>| matches!(layer, Some((_, Err(_))));
+				ParticleGroup {
+					group,
+					texture: matches!(texture, Some((_, Ok(_)))),
+					layers: LayersLoaded { detail: !failed(&detail), warp: !failed(&warp) },
+					reasons: [&texture, &detail, &warp].into_iter().flatten().filter_map(|(loaded_as, load)| Some((loaded_as.clone(), reason(load)?))).collect(),
+				}
+			});
+			groups.push(group.clone());
+		}
 		groups
 	}
 
 	/// The particles of every emitter (made ahead, a clip's frames on its producer's threads: `ahead`;
 	/// else here) with their bind groups (`particle_groups`): none for an emitter whose texture did not
 	/// load.
-	pub(super) fn prepare_particles(&self, scene: &Scene, groups: &[(Arc<wgpu::BindGroup>, bool)], ahead: Option<Vec<Vec<Particle>>>, live_serial: bool) -> PreparedParticles {
+	pub(super) fn prepare_particles(&self, scene: &Scene, groups: &[ParticleGroup], ahead: Option<Vec<Vec<Particle>>>, live_serial: bool) -> PreparedParticles {
 		let particles: Vec<Vec<Particle>> = match ahead {
-			Some(ahead) if ahead.len() == groups.len() => ahead.into_iter().zip(groups).map(|(particles, (_, loaded))| if *loaded { particles } else { Vec::new() }).collect(),
+			Some(ahead) if ahead.len() == groups.len() => ahead.into_iter().zip(groups).map(|(particles, group)| if group.texture { particles } else { Vec::new() }).collect(),
 			_ => {
-				let simulated = |(emitter, (_, loaded)): (&ParticleEmitter, &(Arc<wgpu::BindGroup>, bool))| if *loaded { simulate(emitter) } else { Vec::new() };
+				let simulated = |(emitter, group): (&ParticleEmitter, &ParticleGroup)| if group.texture { simulate(emitter) } else { Vec::new() };
 				if live_serial || scene.live || scene.particles.len() < 8 || !crate::par::spread(scene.particles.len(), crate::par::CLIP_EMITTERS) {
 					scene.particles.iter().zip(groups).map(simulated).collect()
 				} else {
@@ -1859,7 +2068,7 @@ impl super::Renderer {
 				}
 			})
 			.collect();
-		PreparedParticles { particles, pre, groups: groups.iter().map(|(group, _)| group.clone()).collect(), summaries, drawn_count }
+		PreparedParticles { particles, pre, groups: groups.to_vec(), summaries, drawn_count }
 	}
 
 	/// The particles' quads seen from `camera` (a view of `aspect` width / height), the emitters making `rate`
@@ -1879,13 +2088,15 @@ impl super::Renderer {
 			missing.push(format!("particles: they would cover the view {covered:.0} times over; drawing {:.1} % of each emitter's", keep * 100.0));
 		}
 		let mut vertices = Vec::new();
+		let mut layer_vertices = Vec::new();
 		let mut draws = Vec::new();
 		let forward = -Vec3::from(camera.world.matrix3.z_axis);
 		// the frame's own projection (render_view's frame uniform): quads off the view are left out
 		let view_proj = camera.view_projection(aspect);
 		for (index, (emitter, particles)) in emitters().enumerate() {
 			let start = vertices.len() as u32;
-			quads_at(emitter, particles, camera, rate, keep, Some(&view_proj), &mut vertices);
+			let layer_start = layer_vertices.len() as u32;
+			quads_at(emitter, particles, camera, rate, keep, Some(&view_proj), &mut vertices, emitter.layers.is_some().then_some((&mut layer_vertices, prepared.groups[index].layers)));
 			if vertices.len() as u32 > start {
 				let moved = particles.iter().map(|particle| particle.moved.dot(forward)).sum::<f32>() / particles.len().max(1) as f32;
 				let cross_fades = vertices[start as usize..].iter().any(|vertex| vertex.params[3] != 0.0);
@@ -1898,6 +2109,7 @@ impl super::Renderer {
 					base_vertex: 0,
 					index_count: 0,
 					cross_fades,
+					layers: emitter.layers.is_some().then_some(layer_start),
 					center: Vec3::from(emitter.cframe.translation),
 					moved,
 					adds: light_emission > 0.0,
@@ -1909,18 +2121,29 @@ impl super::Renderer {
 			}
 		}
 		let buffer = (!vertices.is_empty()).then(|| lease.buffer("particles", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&vertices)));
+		let layer_buffer = (!layer_vertices.is_empty()).then(|| lease.buffer("particle layers", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&layer_vertices)));
 		// each corner read up to PARTICLE_READ studs towards the camera
 		let lit = super::voxel_field::bounds(vertices.iter().filter(|vertex| vertex.params[1] > 0.0).map(|vertex| Vec3::from(vertex.position)), super::voxel_field::PARTICLE_READ);
-		ViewParticles { buffer, draws, lit }
+		ViewParticles { buffer, layer_buffer, draws, lit }
 	}
 
 	/// Fast bit-exact CPU particle quad builder: O(emitters) conservative overdraw fast-path,
 	/// O(emitters) 4-side-plane frustum cull, precomputed IEEE-754 trig/fade/stretch/velocity from
 	/// `prepare_particles`, and single-pass `off_view` + `clip_box` + `lit` (0 ULP diff vs `particle_geometry`).
 	#[allow(clippy::too_many_arguments)]
-	pub(super) fn particle_geometry_fast(&self, scene: &Scene, prepared: &PreparedParticles, indirect_scene: &super::indirect::IndirectScene, camera: &Camera, aspect: f32, rate: f32, missing: &mut Vec<String>) -> ViewParticles {
+	pub(super) fn particle_geometry_fast(
+		&self,
+		scene: &Scene,
+		prepared: &PreparedParticles,
+		indirect_scene: &super::indirect::IndirectScene,
+		camera: &Camera,
+		aspect: f32,
+		rate: f32,
+		missing: &mut Vec<String>,
+		lease: &super::reuse::Lease,
+	) -> ViewParticles {
 		if scene.particles.is_empty() {
-			return ViewParticles { buffer: None, draws: Vec::new(), lit: None };
+			return ViewParticles { buffer: None, layer_buffer: None, draws: Vec::new(), lit: None };
 		}
 		let m = camera.world.matrix3;
 		let (camera_right, camera_up, camera_back) = (Vec3::from(m.x_axis), Vec3::from(m.y_axis), Vec3::from(m.z_axis));
@@ -2012,7 +2235,7 @@ impl super::Renderer {
 		};
 
 		if visible.is_empty() {
-			return ViewParticles { buffer: None, draws: Vec::new(), lit: None };
+			return ViewParticles { buffer: None, layer_buffer: None, draws: Vec::new(), lit: None };
 		}
 
 		let mut draws: Vec<ParticleDraw> = Vec::with_capacity(visible.len());
@@ -2020,6 +2243,7 @@ impl super::Renderer {
 		let mut lit_max = Vec3::splat(f32::NEG_INFINITY);
 		let mut any_lit = false;
 		let need_keep_rng = keep < 1.0;
+		let mut layer_vertices = Vec::new();
 
 		let (_, buffer) = indirect_scene.build_particles(&self.gpu, |vertices| {
 			vertices.reserve(est_particles * 4);
@@ -2032,12 +2256,15 @@ impl super::Renderer {
 				let light_emission = emitter.light_emission;
 				let start = vertices.len() as u32;
 
-				// Legacy mounted effects sort per-particle back to front; use exact `quads_at` (non-indexed).
-				if emitter.mount.is_some() && list.len() > 1 {
+				// Legacy mounted effects sort per-particle back to front, and an emitter's layers have vertices of their
+				// own: use exact `quads_at` (non-indexed).
+				let layer_start = layer_vertices.len() as u32;
+				if (emitter.mount.is_some() && list.len() > 1) || emitter.layers.is_some() {
+					let layers = emitter.layers.is_some().then_some((&mut layer_vertices, prepared.groups[index].layers));
 					if let Some((em, moved_list)) = followed(emitter, list, camera) {
-						quads_at(&em, &moved_list, camera, rate, keep, Some(&view_proj), vertices);
+						quads_at(&em, &moved_list, camera, rate, keep, Some(&view_proj), vertices, layers);
 					} else {
-						quads_at(emitter, list, camera, rate, keep, Some(&view_proj), vertices);
+						quads_at(emitter, list, camera, rate, keep, Some(&view_proj), vertices, layers);
 					}
 					if vertices.len() as u32 > start {
 						let slice = &vertices[start as usize..];
@@ -2058,6 +2285,7 @@ impl super::Renderer {
 							base_vertex: 0,
 							index_count: 0,
 							cross_fades,
+							layers: emitter.layers.is_some().then_some(layer_start),
 							center: em_center,
 							moved: summary.avg_moved.dot(forward),
 							adds: light_emission > 0.0,
@@ -2237,6 +2465,7 @@ impl super::Renderer {
 						base_vertex: start as i32,
 						index_count: quad_count * 6,
 						cross_fades,
+						layers: None,
 						center: em_center,
 						moved: summary.avg_moved.dot(forward),
 						adds: light_emission > 0.0,
@@ -2253,7 +2482,8 @@ impl super::Renderer {
 			let margin = Vec3::splat(super::voxel_field::PARTICLE_READ);
 			(lit_min - margin, lit_max + margin)
 		});
-		ViewParticles { buffer, draws, lit }
+		let layer_buffer = (!layer_vertices.is_empty()).then(|| lease.buffer("particle layers", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&layer_vertices)));
+		ViewParticles { buffer, layer_buffer, draws, lit }
 	}
 
 	/// Draws one emitter of `view` into the main pass, or a legacy effect's into its linear-light layer
@@ -2272,9 +2502,21 @@ impl super::Renderer {
 		let Some(buffer) = &view.buffer else {
 			return;
 		};
-		pass.set_pipeline(if linear { self.particles.linear(samples, draw.cross_fades) } else { self.particles.pipeline(samples, draw.cross_fades) });
+		pass.set_bind_group(1, prepared.groups[draw.emitter].group.as_ref(), &[]);
+		if let (Some(layer_start), Some(layer_buffer), false) = (draw.layers, &view.layer_buffer, linear) {
+			// both buffers from the emitter's first vertex, drawn from 0 (its gate counts from 0 too)
+			let stride = |size: usize, start: u32| start as u64 * size as u64;
+			pass.set_pipeline(self.particles.pipeline(samples, draw.cross_fades, true));
+			pass.set_vertex_buffer(0, buffer.slice(stride(std::mem::size_of::<ParticleVertex>(), draw.vertices.start)..));
+			pass.set_vertex_buffer(1, layer_buffer.slice(stride(std::mem::size_of::<LayerVertex>(), layer_start)..));
+			match (gated, draw.indirect_slot) {
+				(Some(g), Some(slot)) => pass.draw_indirect(&g.draw_indirect, slot as u64 * super::indirect::GATE_STRIDE),
+				_ => pass.draw(0..draw.vertices.len() as u32, 0..1),
+			}
+			return;
+		}
+		pass.set_pipeline(if linear { self.particles.linear(samples, draw.cross_fades) } else { self.particles.pipeline(samples, draw.cross_fades, false) });
 		pass.set_vertex_buffer(0, buffer.slice(..));
-		pass.set_bind_group(1, prepared.groups[draw.emitter].as_ref(), &[]);
 		if draw.indexed {
 			pass.set_index_buffer(self.particles.quad_ib().slice(..), wgpu::IndexFormat::Uint32);
 			if let (Some(g), Some(slot)) = (gated, draw.indirect_slot) {
@@ -2433,14 +2675,17 @@ fn thinned(share: f32, draw: f32) -> f32 {
 /// The particles' quads seen from `camera`, as two triangles each, in their order; with `view` (the
 /// frame's view-projection) leaving out those no pixel of the view can show ([`off_view`]).
 pub fn quads(emitter: &ParticleEmitter, particles: &[Particle], camera: &Camera, keep: f32, view: Option<&Mat4>, out: &mut Vec<ParticleVertex>) {
-	quads_at(emitter, particles, camera, 1.0, keep, view, out);
+	quads_at(emitter, particles, camera, 1.0, keep, view, out, None);
 }
 
 /// [`quads`] where the emitter makes `rate` of what its Rate emits: a graphics quality level's share
 /// (crate::quality::Quality::particle_rate: the client's Rate 300 emitter made 0.100 of level 21's at levels 1
 /// and 2, 0.240 at 5, 0.480 at 10, 0.765 at 16, within 1 % of max(level, 2) / 21, and `Emit(300)` 300 at every
-/// level), thinned as the far Rate is (by each particle's fixed draw, bursts kept whole).
-pub fn quads_at(emitter: &ParticleEmitter, particles: &[Particle], camera: &Camera, rate: f32, keep: f32, view: Option<&Mat4>, out: &mut Vec<ParticleVertex>) {
+/// level), thinned as the far Rate is (by each particle's fixed draw, bursts kept whole). With `layers`, for an emitter
+/// with layers, each particle also writes its vertices' [`LayerVertex`] there, one for one with `out`'s, but for
+/// a layer that did not load ([`particle_layers`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn quads_at(emitter: &ParticleEmitter, particles: &[Particle], camera: &Camera, rate: f32, keep: f32, view: Option<&Mat4>, out: &mut Vec<ParticleVertex>, mut layers: Option<(&mut Vec<LayerVertex>, LayersLoaded)>) {
 	let m = camera.world.matrix3;
 	let (camera_right, camera_up, camera_back) = (Vec3::from(m.x_axis), Vec3::from(m.y_axis), Vec3::from(m.z_axis));
 	let grid = emitter.flipbook_grid();
@@ -2564,13 +2809,12 @@ pub fn quads_at(emitter: &ParticleEmitter, particles: &[Particle], camera: &Came
 		};
 		// Rotation turns the image counterclockwise on screen (particle-basic: arrow-rot45)
 		let (sin, cos) = particle.rotation.to_radians().sin_cos();
+		// the quad's axes before its turn: what its layers lie along
+		let (upright_right, upright_up) = (right, up);
 		// a legacy effect's spin turns the texture within the upright quad instead
 		let (right, up) = if emitter.spin_texture { (right, up) } else { (right * cos + up * sin, up * cos - right * sin) };
-		// the quad spans twice Size (particle-basic: square, Size 4 is 8 studs across); Squash s
-		// stretches it by 1 + s and narrows it as much, or for s < 0 squashes it to 1 / (1 - s)
-		// (particle-basic: arrow-squash 0.5 is 1.52 tall and 0.65 wide; particle-orient: -0.5 the
-		// reverse, 1 and 2 stretch 2 and 3 times)
-		let stretch = if particle.squash >= 0.0 { 1.0 + particle.squash } else { 1.0 / (1.0 - particle.squash) };
+		// the quad spans twice Size (particle-basic: square, Size 4 is 8 studs across), stretched by its Squash
+		let stretch = squash_stretch(particle.squash);
 		let (width, height) = (2.0 * size / stretch, 2.0 * size * stretch);
 		let (half_right, half_up) = (right * (width * 0.5), up * (height * 0.5));
 		let normal = (camera.eye - center).normalize_or(camera_back);
@@ -2598,7 +2842,76 @@ pub fn quads_at(emitter: &ParticleEmitter, particles: &[Particle], camera: &Came
 		let bottom_left = corner(corners[2], 0.0, 1.0);
 		let bottom_right = corner(corners[3], 1.0, 1.0);
 		out.extend_from_slice(&[top_left, bottom_left, bottom_right, top_left, bottom_right, top_right]);
+		if let (Some((layers, loaded)), Some(spec)) = (layers.as_mut(), emitter.layers.as_deref()) {
+			let pose = particle_layers(emitter, spec, particle, *loaded);
+			let quad = quad_layers(&pose, &corners, center, (upright_right, upright_up), (width, height), [a[2] - a[0], a[3] - a[1]]);
+			let corner = |index: usize, u: f32, v: f32| quad.vertex(corners[index], u, v);
+			let (top_left, top_right, bottom_left, bottom_right) = (corner(0, 0.0, 0.0), corner(1, 1.0, 0.0), corner(2, 0.0, 1.0), corner(3, 1.0, 1.0));
+			layers.extend_from_slice(&[top_left, bottom_left, bottom_right, top_left, bottom_right, top_right]);
+		}
 	}
+}
+
+/// How far a warp vector of length 1 moves where a particle reads its texture, in its quads (`particle-layers` warp, the
+/// arrow as its own warp: 0.12 / 0.12 of its pixels within 8/255 of Studio 0.749's without the warp, 1.00 / 0.99 with
+/// this reach; warp-flipbook, BaseWarpStrength 3 in a Grid2x2 frame: 0.01 / 0.12 → 0.96 / 1.00).
+const WARP_REACH: f32 = 0.1;
+
+/// A particle's layers over its quad, as its corners carry them to particle.wgsl `layered_texel`: where each corner
+/// reads the detail and the warp, how a warp vector moves where the particle reads its frame (in the frame's 0..1) and
+/// where the detail reads its texture, its AlphaErosion and which layers draw.
+struct QuadLayers {
+	center: Vec3,
+	/// The quad's right and up before its turn, and its width and height.
+	axes: (Vec3, Vec3),
+	size: (f32, f32),
+	/// Each layer's mapping of the unturned quad's middle-relative point ([`LayerPose::mapping`]).
+	detail: (glam::Mat2, glam::Vec2),
+	warp: (glam::Mat2, glam::Vec2),
+	/// The flipbook frame's width and height in the sheet.
+	cell: [f32; 2],
+	/// The 2 x 2 matrices (by columns) from a warp vector to the move of the frame's read and of the detail's.
+	warp_base: [f32; 4],
+	warp_detail: [f32; 4],
+	/// AlphaErosion, whether the detail draws, whether the warp does.
+	layer: [f32; 4],
+}
+
+impl QuadLayers {
+	/// A point of the quad on the unturned quad: 0..1 across its right, 0..1 down its up.
+	fn upright(&self, position: Vec3) -> glam::Vec2 {
+		let offset = position - self.center;
+		glam::Vec2::new(offset.dot(self.axes.0) / self.size.0 + 0.5, 0.5 - offset.dot(self.axes.1) / self.size.1)
+	}
+
+	/// A corner's layer vertex: the corner at `position`, `u` and `v` in its frame.
+	fn vertex(&self, position: Vec3, u: f32, v: f32) -> LayerVertex {
+		let point = self.upright(position) - 0.5;
+		let (detail, warp) = (self.detail.0 * point + self.detail.1, self.warp.0 * point + self.warp.1);
+		LayerVertex { layer_uv: [detail.x, detail.y, warp.x, warp.y], local: [u, v, self.cell[0], self.cell[1]], warp_base: self.warp_base, warp_detail: self.warp_detail, layer: self.layer }
+	}
+}
+
+/// A particle's [`QuadLayers`] for its quad: its corners (top left, top right, bottom left, bottom right), middle, axes
+/// before its turn, width and height, and its flipbook frame's size in the sheet.
+fn quad_layers(layers: &ParticleLayers, corners: &[Vec3; 4], center: Vec3, axes: (Vec3, Vec3), size: (f32, f32), cell: [f32; 2]) -> QuadLayers {
+	let off = (glam::Mat2::ZERO, glam::Vec2::ZERO);
+	let detail = layers.detail.map_or(off, |pose| pose.mapping());
+	let warp = layers.warp.map_or(off, |pose| pose.mapping());
+	let drawn = |layer: Option<LayerPose>| if layer.is_some() { 1.0 } else { 0.0 };
+	let mut quad = QuadLayers { center, axes, size, detail, warp, cell, warp_base: [0.0; 4], warp_detail: [0.0; 4], layer: [layers.erosion.clamp(0.0, 1.0), drawn(layers.detail), drawn(layers.warp), 0.0] };
+	if let Some(pose) = layers.warp {
+		let moved = pose.turned() * WARP_REACH;
+		// the frame's 0..1 as a function of the unturned quad's, from three corners: the particle's turn and its Squash
+		let (origin, across, down) = (quad.upright(corners[0]), quad.upright(corners[1]), quad.upright(corners[2]));
+		let to_frame = glam::Mat2::from_cols(across - origin, down - origin).inverse();
+		let columns = |m: glam::Mat2| [m.x_axis.x, m.x_axis.y, m.y_axis.x, m.y_axis.y];
+		quad.warp_base = columns(to_frame * moved * layers.base_warp);
+		if layers.detail.is_some() {
+			quad.warp_detail = columns(detail.0 * moved * layers.detail_warp);
+		}
+	}
+	quad
 }
 
 /// Whether no pixel of a quad can show for its corners' depths (along `camera`'s axis): all of them at or
@@ -2681,6 +2994,7 @@ mod tests {
 			spin_texture: false,
 			first_pack: false,
 			wind: Vec3::ZERO,
+			layers: None,
 		}
 	}
 
@@ -4027,5 +4341,255 @@ mod tests {
 				assert_particles_bits_eq(got, &want, &format!("step {step} emitter {ei}"));
 			}
 		}
+	}
+
+	/// A layer lies over its quad as Studio 0.749's beta lays it: once over the quad at Size 1, scaled about the middle
+	/// (DetailSize 0.5 tiles it twice), turned clockwise on screen (DetailRotation 90 shows the texture's bottom left at
+	/// the top left), squashed as a particle is (1: half as wide, twice as tall) and scrolled left and up for positive
+	/// speeds (crate::scene::particles::Layers)
+	#[test]
+	fn layers_lie_over_the_quad_as_studio_lays_them() {
+		let at = |size: f32, squash: f32, turn: f32, scroll: [f32; 2], point: [f32; 2]| {
+			let (linear, middle) = LayerPose { size, squash, turn, scroll: scroll.into() }.mapping();
+			linear * glam::Vec2::from(point) + middle
+		};
+		let near = |a: glam::Vec2, b: [f32; 2]| assert!(a.distance(b.into()) < 1e-5, "{a} where {b:?}");
+		near(at(1.0, 0.0, 0.0, [0.0, 0.0], [-0.5, -0.5]), [0.0, 0.0]);
+		near(at(1.0, 0.0, 0.0, [0.0, 0.0], [0.5, 0.5]), [1.0, 1.0]);
+		near(at(0.5, 0.0, 0.0, [0.0, 0.0], [-0.25, -0.25]), [0.0, 0.0]);
+		near(at(2.0, 0.0, 0.0, [0.0, 0.0], [-0.5, -0.5]), [0.25, 0.25]);
+		near(at(1.0, 0.0, 90.0, [0.0, 0.0], [-0.25, -0.25]), [0.25, 0.75]);
+		near(at(1.0, 1.0, 0.0, [0.0, 0.0], [-0.25, -0.25]), [0.0, 0.375]);
+		near(at(1.0, -1.0, 0.0, [0.0, 0.0], [-0.25, -0.25]), [0.375, 0.0]);
+		near(at(1.0, 0.0, 0.0, [0.25, -0.5], [0.0, 0.0]), [0.75, 0.0]);
+		// a texture's vector turns with its layer: right becomes down at 90 degrees clockwise
+		let turned = LayerPose { turn: 90.0, ..Default::default() }.turned() * glam::Vec2::X;
+		assert!(turned.distance(glam::Vec2::Y) < 1e-6, "{turned}");
+	}
+
+	/// A particle's layers keep upright as its quad turns: at Rotation 90 (counterclockwise) the frame's top left lies
+	/// at the layers' bottom left, and a warp's right moves the frame's read down the frame. A full warp moves the
+	/// frame's read 0.1 of it, squashed or not, and a detail's at Size 0.5 twice as far in the detail's texture.
+	#[test]
+	fn quad_layers_keep_upright_as_the_quad_turns() {
+		let upright = LayerPose { size: 1.0, ..Default::default() };
+		let layers = |detail: LayerPose| ParticleLayers { detail: Some(detail), warp: Some(upright), base_warp: 1.0, detail_warp: 1.0, erosion: 0.0 };
+		let near = |a: &[f32], b: &[f32]| assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5), "{a:?} where {b:?}");
+		// corners top left, top right, bottom left, bottom right, as the frame reads them
+		let corners = |points: [[f32; 2]; 4]| points.map(|[x, y]| Vec3::new(x, y, 0.0));
+		let axes = (Vec3::X, Vec3::Y);
+
+		let square = corners([[-1.0, 1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]]);
+		let quad = quad_layers(&layers(upright), &square, Vec3::ZERO, axes, (2.0, 2.0), [1.0, 1.0]);
+		near(&quad.vertex(square[0], 0.0, 0.0).layer_uv[..2], &[0.0, 0.0]);
+		near(&quad.warp_base, &[0.1, 0.0, 0.0, 0.1]);
+
+		// the frame's right along the screen's up, its down along the screen's right
+		let turned = corners([[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]]);
+		let quad = quad_layers(&layers(upright), &turned, Vec3::ZERO, axes, (2.0, 2.0), [1.0, 1.0]);
+		near(&quad.vertex(turned[0], 0.0, 0.0).layer_uv[..2], &[0.0, 1.0]);
+		near(&quad.warp_base, &[0.0, 0.1, -0.1, 0.0]);
+
+		// Squash 1: half as wide, twice as tall
+		let squashed = corners([[-0.5, 2.0], [0.5, 2.0], [-0.5, -2.0], [0.5, -2.0]]);
+		let quad = quad_layers(&layers(LayerPose { size: 0.5, ..upright }), &squashed, Vec3::ZERO, axes, (1.0, 4.0), [1.0, 1.0]);
+		near(&quad.vertex(squashed[0], 0.0, 0.0).layer_uv[..2], &[-0.5, -0.5]);
+		near(&quad.warp_base, &[0.1, 0.0, 0.0, 0.1]);
+		near(&quad.warp_detail, &[0.2, 0.0, 0.0, 0.2]);
+	}
+
+	/// A particle's layers turn by Rotation + RotSpeed · age and scroll by their speeds' integral over its age, and its
+	/// strengths and AlphaErosion are its sequences at its life (particle-layers' detail-turn, DetailRotation 90 and
+	/// DetailRotSpeed 45 a second at ages 0 and 2: 0.88 / 0.87 → 1.00 / 0.95; at age 0 it lies at its Rotation, where
+	/// a turn by the life left, as a particle's own RotSpeed counts, would add 45 · 10)
+	#[test]
+	fn a_particles_layers_turn_and_scroll_by_its_age() {
+		use crate::scene::particles::{Layer, Layers};
+		let constant = |value: f32| vec![(0.0, value, 0.0), (1.0, value, 0.0)];
+		let detail = Layer { texture: "rbxassetid://1".into(), size: constant(1.0), squash: constant(0.0), scroll_x: constant(0.1), scroll_y: vec![(0.0, 0.0, 0.0), (0.4, -0.4, 0.0), (1.0, -0.4, 0.0)], rotation: (10.0, 10.0), rot_speed: (90.0, 90.0) };
+		let warp = Layer { texture: "rbxassetid://2".into(), rotation: (0.0, 0.0), rot_speed: (0.0, 0.0), ..detail.clone() };
+		let layers = Layers { detail: Some(detail), warp: Some(warp), base_warp: constant(1.0), detail_warp: constant(0.5), erosion: vec![(0.0, 0.0, 0.0), (1.0, 1.0, 0.0)] };
+		let layered = ParticleEmitter { bursts: vec![(2.0, 1)], layers: Some(Box::new(layers.clone())), ..emitter() };
+		let particle = simulate(&layered)[0];
+		let drawn = particle_layers(&layered, &layers, &particle, LayersLoaded { detail: true, warp: true });
+		let pose = drawn.detail.expect("its detail");
+		assert!((pose.turn - 190.0).abs() < 1e-3, "{}", pose.turn);
+		// 0.1 a second for 2 s; Y ramps to -0.4 over 4 s of its 10 s life, so its first 2 s average -0.1
+		assert!((pose.scroll - glam::Vec2::new(0.2, -0.2)).length() < 1e-4, "{}", pose.scroll);
+		assert!(drawn.warp.is_some_and(|warp| warp.turn == 0.0), "{drawn:?}");
+		assert!((drawn.detail_warp - 0.5).abs() < 1e-6 && (drawn.erosion - 0.2).abs() < 1e-3, "{drawn:?}");
+		// a layer that did not load is left out, the rest kept
+		let without = particle_layers(&layered, &layers, &particle, LayersLoaded { detail: false, warp: true });
+		assert!(without.detail.is_none() && without.warp.is_some() && (without.erosion - drawn.erosion).abs() < 1e-6, "{without:?}");
+		let without = particle_layers(&layered, &layers, &particle, LayersLoaded { detail: true, warp: false });
+		assert!(without.warp.is_none() && without.detail.is_some(), "{without:?}");
+		// the rest of the particle is drawn as without layers
+		let plain = simulate(&ParticleEmitter { bursts: vec![(2.0, 1)], ..emitter() })[0];
+		assert_eq!((plain.position, plain.size, plain.rotation, plain.opacity), (particle.position, particle.size, particle.rotation, particle.opacity));
+	}
+
+	/// A particle's layers read their sequences at the life its own sequences are read at, its Lifetime drawn again as
+	/// the particle drew it: AlphaErosion and Transparency on one ramp erode a particle as much as it has faded, for a
+	/// ranged Lifetime and particles from Rate and a burst
+	#[test]
+	fn a_particles_layers_read_its_own_life() {
+		use crate::scene::particles::Layers;
+		let ramp = vec![(0.0, 0.0, 0.0), (1.0, 1.0, 0.0)];
+		let none = vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)];
+		let layers = Layers { detail: None, warp: None, base_warp: none.clone(), detail_warp: none, erosion: ramp.clone() };
+		let emitter = ParticleEmitter { lifetime: (1.0, 20.0), rate: 2.0, bursts: vec![(3.0, 16)], transparency: ramp, layers: Some(Box::new(layers.clone())), ..emitter() };
+		let particles = simulate(&emitter);
+		assert!(particles.iter().filter(|particle| particle.rate).count() > 8 && particles.iter().filter(|particle| !particle.rate).count() > 8, "{}", particles.len());
+		for particle in &particles {
+			let erosion = particle_layers(&emitter, &layers, particle, LayersLoaded { detail: true, warp: true }).erosion;
+			// the particle's opacity is cut down to whole 255ths
+			let faded = 1.0 - particle.opacity;
+			assert!(erosion <= faded + 1e-4 && faded - erosion <= 1.0 / 255.0 + 1e-4, "age {}: eroded {erosion}, faded {faded}", particle.age);
+		}
+	}
+
+	/// Particles with layers draw by the rules `particle-layers` measures (crate::scene::particles::Layers), each case
+	/// one particle of a small texture made here: a detail lies over the texture by its own alpha (a red, green, blue and
+	/// white quartered detail at DetailRotation 90 shows blue at the top left, at DetailSize 0.5 red a quarter in from
+	/// the top left and white an eighth in; an orange texture under an opaque white detail draws white, under a
+	/// half-clear one half way to white), unless it cannot be loaded (the orange kept); AlphaErosion 0.5 takes a texel's
+	/// alpha 0.4 to nothing and 0.8 to what 0.6 shows uneroded; a full red warp moves a bar in the middle of the texture
+	/// 0.1 of the quad to the left, and in a Grid2x2 sheet 0.1 of the frame, its reads kept to the frame (a red frame
+	/// beside a green one stays red); a detail under a ZOffset draws the same through the effects' occlusion gate, and
+	/// one wholly behind a plate is culled by it; a plain particle drawn after layered ones draws as plain
+	#[test]
+	fn particles_draw_their_detail_warp_and_erosion() {
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::{Content, ContentId, Enum, NumberRange, NumberSequence, NumberSequenceKeypoint};
+
+		let state = std::env::temp_dir().join(format!("ror-particle-layers-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let image = |name: &str, width: u32, height: u32, texel: &dyn Fn(u32, u32) -> [u8; 4]| {
+			let path = state.join(name);
+			let pixels: Vec<u8> = (0..height).flat_map(|y| (0..width).flat_map(move |x| texel(x, y))).collect();
+			crate::output::write_png(&path, width, height, &pixels, false).unwrap();
+			format!("file:///{}", path.display().to_string().replace('\\', "/"))
+		};
+		let white = image("white.png", 8, 8, &|_, _| [255; 4]);
+		let quarters = image("quarters.png", 8, 8, &|x, y| match (x < 4, y < 4) {
+			(true, true) => [255, 0, 0, 255],
+			(false, true) => [0, 255, 0, 255],
+			(true, false) => [0, 0, 255, 255],
+			(false, false) => [255; 4],
+		});
+		// alpha 0, 0.2, 0.4, 0.6, 0.8, 1 by column
+		let steps = image("steps.png", 6, 1, &|x, _| [255, 255, 255, (x * 51) as u8]);
+		// opaque columns 7 and 8 of 16
+		let bar = image("bar.png", 16, 16, &|x, _| if (7..9).contains(&x) { [255; 4] } else { [255, 255, 255, 0] });
+		// a full red warp, and an orange texture
+		let right = image("right.png", 4, 4, &|_, _| [255, 128, 0, 255]);
+		// white at half alpha
+		let half = image("half.png", 8, 8, &|_, _| [255, 255, 255, 128]);
+		// a Grid2x2 sheet: a red frame (the first), green beside it, blue and white below
+		let sheet = image("sheet.png", 16, 16, &|x, y| match (x < 8, y < 8) {
+			(true, true) => [255, 0, 0, 255],
+			(false, true) => [0, 255, 0, 255],
+			(true, false) => [0, 0, 255, 255],
+			(false, false) => [255; 4],
+		});
+		let absent = format!("file:///{}", state.join("absent.png").display().to_string().replace('\\', "/"));
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = super::super::Renderer::new(crate::render::test_gpu(), assets).expect("a renderer");
+		let constant = |value: f32| NumberSequence { keypoints: vec![NumberSequenceKeypoint::new(0.0, value, 0.0), NumberSequenceKeypoint::new(1.0, value, 0.0)] };
+		let mut model = ModelBuilder::new("Layers");
+		// each case's texture and layer properties, at x = 6 studs apart (a property left out reads as a new emitter has
+		// it: sizes and strengths 1; the warps here are uniform, so their size is moot)
+		let cases: Vec<(&str, Vec<(&str, rbx_dom_weak::types::Variant)>)> = vec![
+			(&white, vec![("DetailEnabled", true.into()), ("DetailContent", Content::from_uri(quarters.as_str()).into()), ("DetailRotation", NumberRange::new(90.0, 90.0).into())]),
+			(&white, vec![("DetailEnabled", true.into()), ("DetailContent", Content::from_uri(quarters.as_str()).into()), ("DetailSize", constant(0.5).into())]),
+			(&steps, vec![("AlphaErosion", constant(0.5).into())]),
+			(&steps, vec![]),
+			(&bar, vec![("WarpEnabled", true.into()), ("WarpContent", Content::from_uri(right.as_str()).into())]),
+			(&right, vec![("DetailEnabled", true.into()), ("DetailContent", Content::from_uri(white.as_str()).into())]),
+			(&right, vec![("DetailEnabled", true.into()), ("DetailContent", Content::from_uri(absent.as_str()).into())]),
+			// Grid2x2, OneShot: its first frame at age 0
+			(&sheet, vec![("FlipbookLayout", Enum::from_u32(1).into()), ("FlipbookMode", Enum::from_u32(1).into()), ("WarpEnabled", true.into()), ("WarpContent", Content::from_uri(right.as_str()).into())]),
+			(&right, vec![("DetailEnabled", true.into()), ("DetailContent", Content::from_uri(half.as_str()).into())]),
+			// the first case under a ZOffset, which draws through the effects' occlusion gate where the GPU has one
+			(&white, vec![("DetailEnabled", true.into()), ("DetailContent", Content::from_uri(quarters.as_str()).into()), ("DetailRotation", NumberRange::new(90.0, 90.0).into()), ("ZOffset", 1.0f32.into())]),
+			// a plain particle drawn after layered ones (4 to 8) that come after a plain one (3): the cases tie in depth, so
+			// they draw in this order, the ZOffsets of cases 9 and 11 putting them after it
+			(&white, vec![]),
+			// a small layered particle under ZOffset 4 a stud behind a plate (below): the gate culls it, where drawn it
+			// would be pulled over the plate
+			(&white, vec![("DetailEnabled", true.into()), ("DetailContent", Content::from_uri(white.as_str()).into()), ("Size", constant(0.5).into()), ("ZOffset", 4.0f32.into())]),
+		];
+		let mut centers: Vec<Vec3> = (0..cases.len()).map(|index| Vec3::new((index as f32 - (cases.len() - 1) as f32 / 2.0) * 6.0, 0.0, 0.0)).collect();
+		centers[11].z = -1.0;
+		// the plate covers the particle's culling box (its place ± its size) as the camera sees it, off the view's axis;
+		// the anchors draw nothing, and the GPU-driven path, which runs the effects' gate, needs a part to draw
+		model.part(&PartSpec { name: "Plate".into(), cframe: glam::Affine3A::from_translation(Vec3::new(32.0, 0.0, 0.0)), size: Vec3::new(5.0, 5.0, 0.2), color: [0, 255, 255], material: 288, ..Default::default() });
+		for ((texture, set), center) in cases.iter().zip(&centers) {
+			// a speck of a part, so its particle starts where it stands
+			let anchor = model.part(&PartSpec { name: "Anchor".into(), cframe: glam::Affine3A::from_translation(*center), size: Vec3::splat(0.01), transparency: 1.0, cast_shadow: false, ..Default::default() });
+			let mut emitter = InstanceBuilder::new("ParticleEmitter")
+				.with_property("Texture", ContentId::from(*texture))
+				.with_property("Size", constant(2.0))
+				.with_property("Speed", NumberRange::new(0.0, 0.0))
+				.with_property("Rate", 0.0f32);
+			for (name, value) in set {
+				emitter = emitter.with_property(*name, value.clone());
+			}
+			model.child(anchor, emitter);
+		}
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		for emitter in &mut scene.particles {
+			emitter.bursts = vec![(0.0, 1)];
+		}
+		scene.environment = crate::scene::Environment { brightness: 0.0, ambient: Vec3::ZERO, outdoor_ambient: Vec3::ZERO, environment_diffuse_scale: 0.0, environment_specular_scale: 0.0, ..Default::default() };
+		// 15 pixels a stud
+		let spec = super::super::CameraSpec::LookAt { eye: [0.0, 0.0, 30.0], target: [0.0; 3], fov: 30.0 };
+		let (width, height) = (1100u32, 240u32);
+		let project = spec.place(None, width, height).view_projection(width as f32 / height as f32);
+		let view = super::super::ViewRequest { width, height, camera: spec, background: super::super::Background::Color([0.0; 3]), bloom: false, ..Default::default() };
+		let (images, stats) = renderer.render(&scene, &[view]).unwrap();
+		assert!(stats.missing.iter().any(|reason| reason.contains("absent.png") && reason.ends_with("(its layer is not drawn)")), "the detail that cannot be loaded is reported: {:?}", stats.missing);
+		// the pixel at a point of a case's 4-stud quad, 0..1 across and down it
+		let read = |case: usize, u: f32, v: f32| {
+			let at = centers[case] + Vec3::new((u - 0.5) * 4.0, (0.5 - v) * 4.0, 0.0);
+			let clip = project * at.extend(1.0);
+			let (x, y) = (((clip.x / clip.w * 0.5 + 0.5) * width as f32) as usize, ((0.5 - clip.y / clip.w * 0.5) * height as f32) as usize);
+			let index = (y * width as usize + x) * 4;
+			[images[0].rgba[index], images[0].rgba[index + 1], images[0].rgba[index + 2]]
+		};
+		let blue = read(0, 0.25, 0.25);
+		assert!(blue[2] > 100 && blue[0] < 20 && blue[1] < 20, "DetailRotation 90's top left: {blue:?}");
+		let red = read(1, 0.375, 0.375);
+		assert!(red[0] > 100 && red[1] < 20 && red[2] < 20, "DetailSize 0.5 a quarter in: {red:?}");
+		let tiled = read(1, 0.125, 0.125);
+		assert!(tiled.iter().all(|&channel| channel > 100), "DetailSize 0.5 an eighth in: {tiled:?}");
+		// the 0.4 and 0.8 columns' middles, eroded, against the 0.6 column's uneroded
+		assert_eq!(read(2, 2.5 / 6.0, 0.5), [0, 0, 0], "alpha 0.4 eroded by 0.5");
+		let (eroded, plain) = (read(2, 4.5 / 6.0, 0.5)[0], read(3, 3.5 / 6.0, 0.5)[0]);
+		// (erosion doubles the alpha's slope across the column, so half a pixel off its middle reads a few levels apart)
+		assert!(plain > 50 && eroded.abs_diff(plain) <= 5, "alpha 0.8 eroded by 0.5 reads {eroded}, alpha 0.6 {plain}");
+		assert!(read(4, 0.4, 0.5)[0] > 100 && read(4, 0.53, 0.5)[0] < 20, "the bar warped left: {:?} at 0.4, {:?} at 0.53", read(4, 0.4, 0.5), read(4, 0.53, 0.5));
+		let whitened = read(5, 0.5, 0.5);
+		assert!(whitened[2] > 100 && whitened[0].abs_diff(whitened[2]) <= 2, "an orange texture under a white detail: {whitened:?}");
+		let kept = read(6, 0.5, 0.5);
+		assert!(kept[0] > 100 && kept[2] < 20, "an orange texture under a detail that cannot be loaded: {kept:?}");
+		// 0.85 across the frame reads 0.95 of it (0.1 of the frame, not of the sheet); 0.97 would read 1.07, past the
+		// frame, and reads its edge, at most half the green beside it
+		let inside = read(7, 0.85, 0.5);
+		assert!(inside[0] > 100 && inside[1] < 20, "a warp moves 0.1 of the frame: {inside:?}");
+		let edge = read(7, 0.97, 0.5);
+		assert!(edge[0] > 100, "a warp past the frame reads its edge: {edge:?}");
+		// half a white detail over orange: half way to white, where taking the colour's place would draw it white
+		let over = read(8, 0.5, 0.5);
+		assert!(over[0] > 200 && over[2] > 40 && over[2] < 220, "an orange texture under a half-clear white detail: {over:?}");
+		let offset = read(9, 0.25, 0.25);
+		assert!(offset[2] > 100 && offset[0] < 20 && offset[1] < 20, "DetailRotation 90's top left under a ZOffset: {offset:?}");
+		let after = read(10, 0.5, 0.5);
+		assert!(after.iter().all(|&channel| channel > 200), "a plain particle after layered ones: {after:?}");
+		let plate = read(11, 0.5, 0.5);
+		assert!(plate[0] < 20 && plate[1] > 100 && plate[2] > 100, "a layered particle under ZOffset 4 behind a plate: {plate:?}");
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
 	}
 }

@@ -931,6 +931,10 @@ fn collect_scene_textures(
 		if let Some(texture) = &emitter.texture {
 			add_uri(out, texture, true, false);
 		}
+		let (detail, warp) = emitter.layer_textures();
+		for texture in detail.into_iter().chain(warp) {
+			add_uri(out, texture, true, false);
+		}
 	}
 	for beam in &scene.beams {
 		if let Some(texture) = &beam.texture {
@@ -1524,6 +1528,35 @@ mod tests {
 		let desktop_line = summary_line(&report, false);
 		assert!(phone_line.contains("upper-bound estimate") && !phone_line.contains("PARTIAL") && phone_line.contains("0 missing") && phone_line.contains("ETC2") && phone_line.contains("no ASTC recorded") && !phone_line.contains("ASTC4x4"));
 		assert!(desktop_line.contains("upper-bound estimate") && !desktop_line.contains("PARTIAL") && desktop_line.contains("0 missing") && desktop_line.contains("BC1/BC3") && !desktop_line.contains("ASTC") && !desktop_line.to_ascii_lowercase().contains("phone"));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn a_particles_detail_and_warp_textures_count_beside_its_texture() {
+		let dir = std::env::temp_dir().join(format!("ror-memory-layers-test-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let (texture, detail, warp) = (dir.join("texture.png"), dir.join("detail.png"), dir.join("warp.png"));
+		let bytes = write_png(&texture, 64, 64, true) + write_png(&detail, 32, 32, true) + write_png(&warp, 16, 16, false);
+
+		let uri = |p: &std::path::Path| format!("file://{}", p.to_string_lossy().replace('\\', "/"));
+		let mut model = ModelBuilder::new("Mem");
+		let host = model.part(&PartSpec { name: "Host".into(), transparency: 1.0, ..Default::default() });
+		model.child(
+			host,
+			InstanceBuilder::new("ParticleEmitter")
+				.with_property("Texture", ContentId::from(uri(&texture)))
+				.with_property("DetailEnabled", true)
+				.with_property("DetailContent", ContentId::from(uri(&detail)))
+				.with_property("WarpEnabled", true)
+				.with_property("WarpContent", ContentId::from(uri(&warp))),
+		);
+		let scene = crate::scene::extract::extract(&model.into_document());
+		let assets = Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(dir.join("cache")) });
+		let report = measure(&scene, &Meshes::load(&scene.parts, &assets), &assets);
+
+		assert_eq!(report.textures.unique, 3, "the texture, its detail and its warp: {:?}", report.textures.top);
+		assert_eq!(report.textures.file_bytes, bytes);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 

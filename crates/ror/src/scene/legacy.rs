@@ -583,6 +583,7 @@ fn emitter(document: &Document, referent: Ref, class: &str, system: System, plac
 		spin_texture: system.spin_texture,
 		first_pack: false,
 		wind: Vec3::ZERO,
+		layers: None,
 	}
 }
 

@@ -475,6 +475,10 @@ impl Effects {
 			if let Some(texture) = &emitter.texture {
 				note(&mut self.images, texture, &emitter.path);
 			}
+			let (detail, warp) = emitter.layer_textures();
+			for texture in detail.into_iter().chain(warp) {
+				note(&mut self.images, texture, &emitter.path);
+			}
 			let (seen, new) = place_of(&mut self.emitters, &mut places, &emitter.path);
 			if new {
 				*seen = EmitterSeen { legacy: emitter.mount.is_some(), texture: emitter.texture.clone(), light_emission: emitter.light_emission, ..Default::default() };
@@ -1269,7 +1273,7 @@ mod tests {
 	}
 
 	/// Images Roblox refuses to everyone, read from the renderer's missing assets, with every instance
-	/// drawing them; one refused to this account alone, or missing otherwise, is not
+	/// drawing them (as a texture or a layer); one refused to this account alone, or missing otherwise, is not
 	#[test]
 	fn refused_images_and_what_draws_them() {
 		use ror_assets::{AssetError, RefusalReason};
@@ -1277,6 +1281,8 @@ mod tests {
 		let part = model.part(&PartSpec { name: "Core".into(), ..Default::default() });
 		emitter_with(&mut model, part, "Sparks", &[("Texture", content("rbxassetid://19"))]);
 		emitter_with(&mut model, part, "Embers", &[("Texture", content("http://www.roblox.com/asset/?id=19"))]);
+		// a detail
+		emitter_with(&mut model, part, "Haze", &[("Texture", content("rbxassetid://21")), ("DetailEnabled", true.into()), ("DetailContent", content("rbxassetid://19"))]);
 		model.child(part, InstanceBuilder::new("Decal").with_name("Scorch").with_property("Texture", content("rbxassetid://22")));
 		let mut effects = Effects::default();
 		effects.add(&drawn(model, None));
@@ -1291,11 +1297,11 @@ mod tests {
 		assert_eq!(
 			lint.refused,
 			vec![
-				Refused { path: "Effect.Core.Embers".into(), asset: "rbxassetid://19".into(), reason: "moderated".into(), paths: vec!["Effect.Core.Embers".into(), "Effect.Core.Sparks".into()] },
+				Refused { path: "Effect.Core.Embers".into(), asset: "rbxassetid://19".into(), reason: "moderated".into(), paths: vec!["Effect.Core.Embers".into(), "Effect.Core.Haze".into(), "Effect.Core.Sparks".into()] },
 				Refused { path: "Effect.Core".into(), asset: "rbxassetid://22".into(), reason: "archived".into(), paths: vec!["Effect.Core".into()] },
 			]
 		);
-		assert_eq!(lint.lines().last().unwrap(), "refused: 2 images Roblox refuses to everyone, drawn by nothing: rbxassetid://19 (moderated, 2 instances), rbxassetid://22 (archived, 1 instance)");
+		assert_eq!(lint.lines().last().unwrap(), "refused: 2 images Roblox refuses to everyone, drawn by nothing: rbxassetid://19 (moderated, 3 instances), rbxassetid://22 (archived, 1 instance)");
 		assert_eq!(refusal(&format!("x: {}", error(18, RefusalReason::Unreviewed))), Some(("rbxassetid://18".to_string(), "unreviewed")));
 		// the labels are ror_assets' own names for the reasons
 		for (reason, label) in [(RefusalReason::Moderated, "moderated"), (RefusalReason::Archived, "archived"), (RefusalReason::Unreviewed, "unreviewed")] {

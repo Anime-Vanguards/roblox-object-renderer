@@ -23,6 +23,7 @@ use super::{
 	TEX_DECAL, TEX_DECAL_FACE_ONLY, TEX_DECAL_MESH_UV, TEX_DECAL_TILED, TEX_ORGANIC, TextureUse, ViewRequest, grid_sun_for, light_grid_enabled, lightgrid, names_local_file,
 	particles, prepared, residency, resources, reuse, sort_point, surface_groups, transcode, transformed_bounds,
 };
+use crate::scene::particles::ParticleEmitter;
 use crate::scene::{Highlight, Part, Scene};
 use super::RenderStats;
 
@@ -80,8 +81,27 @@ impl CachedHighlights {
 /// Hold window for permanent/stand-in asset failures on live views (matches `resources::FAILURE_TTL`).
 const LIVE_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
-type ParticleGroupEntry = (Arc<wgpu::BindGroup>, bool, Option<String>);
+/// The groups of the emitters that read one texture, by their detail's and warp's textures.
+type ParticleGroupEntries = Vec<(Option<String>, Option<String>, particles::ParticleGroup)>;
+/// An emitter's textures (its own, its detail's, its warp's) and its `first_pack`.
+type ParticleKey = (Option<String>, Option<String>, Option<String>, bool);
 type BeamGroupEntry = (Option<Arc<wgpu::BindGroup>>, Option<String>);
+
+fn particle_key(emitter: &ParticleEmitter) -> ParticleKey {
+	let (detail, warp) = emitter.layer_textures();
+	(emitter.texture.clone(), detail.map(str::to_string), warp.map(str::to_string), emitter.first_pack)
+}
+
+fn same_particle_key(emitter: &ParticleEmitter, key: &ParticleKey) -> bool {
+	let (detail, warp) = emitter.layer_textures();
+	emitter.first_pack == key.3 && emitter.texture.as_deref() == key.0.as_deref() && detail == key.1.as_deref() && warp == key.2.as_deref()
+}
+
+/// Whether one of an emitter's textures is a local file (whose stamp only the full `effect_hash` checks).
+fn particle_reads_local_file(emitter: &ParticleEmitter) -> bool {
+	let (detail, warp) = emitter.layer_textures();
+	[emitter.texture.as_deref(), detail, warp].into_iter().flatten().any(|uri| !is_remote_uri_fast(uri) && names_local_file(uri))
+}
 
 /// Zero-alloc fast check + per-URI bind-group cache for `ClipKept::effects_fast` when no effect
 /// references a local file.
@@ -92,14 +112,14 @@ pub(super) struct FastEffectBindings {
 	pub offline_view: bool,
 	pub live_retry: Option<(Instant, u64)>,
 	pub bindings: Arc<EffectBindings>,
-	particle_keys: Vec<(Option<String>, bool)>,
+	particle_keys: Vec<ParticleKey>,
 	beam_keys: Vec<Option<String>>,
 	trail_keys: Vec<Option<String>>,
 	particle_missing: Vec<bool>,
 	beam_missing: Vec<bool>,
 	trail_missing: Vec<bool>,
-	particle_none: [Option<ParticleGroupEntry>; 2],
-	particle_uri: [HashMap<String, ParticleGroupEntry>; 2],
+	particle_none: [ParticleGroupEntries; 2],
+	particle_uri: [HashMap<String, ParticleGroupEntries>; 2],
 	beam_none: Option<BeamGroupEntry>,
 	beam_uri: HashMap<String, BeamGroupEntry>,
 	trail_none: Option<BeamGroupEntry>,
@@ -108,6 +128,17 @@ pub(super) struct FastEffectBindings {
 }
 
 impl FastEffectBindings {
+	/// The cached group of an emitter with these textures and `first_pack`.
+	fn particle_entry(&self, emitter: &ParticleEmitter) -> Option<&particles::ParticleGroup> {
+		let pack = usize::from(emitter.first_pack);
+		let entries = match emitter.texture.as_deref() {
+			None => &self.particle_none[pack],
+			Some(uri) => self.particle_uri[pack].get(uri)?,
+		};
+		let (detail, warp) = emitter.layer_textures();
+		entries.iter().find(|(d, w, _)| d.as_deref() == detail && w.as_deref() == warp).map(|(_, _, entry)| entry)
+	}
+
 	fn retry_holds(&self, now: Instant, dropped: u64) -> bool {
 		let retry_ok = self.bindings.retry.is_none_or(|retry| retry.holds(now, dropped));
 		let live_ok = self.live_retry.is_none_or(|(until, was_dropped)| now < until && dropped == was_dropped);
@@ -143,31 +174,24 @@ impl FastEffectBindings {
 			&& scene.beams.len() == self.beam_keys.len()
 			&& scene.trails.len() == self.trail_keys.len()
 		{
-			let mut changed_p: Vec<(usize, (Arc<wgpu::BindGroup>, bool))> = Vec::new();
+			let mut changed_p: Vec<(usize, particles::ParticleGroup)> = Vec::new();
 			let mut changed_b: Vec<(usize, Option<Arc<wgpu::BindGroup>>)> = Vec::new();
 			let mut changed_t: Vec<(usize, Option<Arc<wgpu::BindGroup>>)> = Vec::new();
 			let mut fell_back_missing = false;
 
-			for (i, (emitter, (prev_uri, prev_pack))) in scene.particles.iter().zip(&self.particle_keys).enumerate() {
-				if emitter.first_pack == *prev_pack && emitter.texture.as_deref() == prev_uri.as_deref() {
+			for (i, (emitter, key)) in scene.particles.iter().zip(&self.particle_keys).enumerate() {
+				if same_particle_key(emitter, key) {
 					continue;
 				}
-				if let Some(uri) = emitter.texture.as_deref()
-					&& !is_remote_uri_fast(uri)
-					&& names_local_file(uri)
-				{
+				if particle_reads_local_file(emitter) {
 					return None;
 				}
-				let pack = usize::from(emitter.first_pack);
-				let entry = match emitter.texture.as_deref() {
-					None => self.particle_none[pack].as_ref()?,
-					Some(uri) => self.particle_uri[pack].get(uri)?,
-				};
-				if self.particle_missing[i] || entry.2.is_some() {
+				let entry = self.particle_entry(emitter)?;
+				if self.particle_missing[i] || !entry.reasons.is_empty() {
 					fell_back_missing = true;
 					break;
 				}
-				changed_p.push((i, (entry.0.clone(), entry.1)));
+				changed_p.push((i, entry.clone()));
 			}
 			if !fell_back_missing {
 				for (i, (beam, prev_uri)) in scene.beams.iter().zip(&self.beam_keys).enumerate() {
@@ -223,7 +247,7 @@ impl FastEffectBindings {
 				self.sig = (0, 0, usize::MAX, usize::MAX, usize::MAX);
 				for (i, val) in changed_p {
 					bindings.particles[i] = val;
-					self.particle_keys[i] = (scene.particles[i].texture.clone(), scene.particles[i].first_pack);
+					self.particle_keys[i] = particle_key(&scene.particles[i]);
 				}
 				for (i, val) in changed_b {
 					bindings.beams[i] = val;
@@ -250,7 +274,8 @@ impl FastEffectBindings {
 		let mut beams = Vec::with_capacity(scene.beams.len());
 		let mut trails = Vec::with_capacity(scene.trails.len());
 		let mut missing = Vec::new();
-		let mut reported_p: std::collections::HashSet<(Option<&str>, bool)> = std::collections::HashSet::new();
+		// each texture's reason once, however many emitters and groups share it, as a fresh render reports it
+		let mut reported_p: std::collections::HashSet<&particles::LoadedAs> = std::collections::HashSet::new();
 		let mut reported_b: std::collections::HashSet<Option<&str>> = std::collections::HashSet::new();
 		let mut reported_t: std::collections::HashSet<Option<&str>> = std::collections::HashSet::new();
 
@@ -258,18 +283,12 @@ impl FastEffectBindings {
 		let mut beam_missing = Vec::with_capacity(scene.beams.len());
 		let mut trail_missing = Vec::with_capacity(scene.trails.len());
 		for emitter in &scene.particles {
-			let pack = usize::from(emitter.first_pack);
-			let entry = match emitter.texture.as_deref() {
-				None => self.particle_none[pack].as_ref()?,
-				Some(uri) => self.particle_uri[pack].get(uri)?,
-			};
-			particle_missing.push(entry.2.is_some());
-			if let Some(why) = &entry.2
-				&& reported_p.insert((emitter.texture.as_deref(), emitter.first_pack))
-			{
+			let entry = self.particle_entry(emitter)?;
+			particle_missing.push(!entry.reasons.is_empty());
+			for (_, why) in entry.reasons.iter().filter(|(loaded_as, _)| reported_p.insert(loaded_as)) {
 				missing.push(format!("{}: {why}", emitter.path));
 			}
-			particles.push((entry.0.clone(), entry.1));
+			particles.push(entry.clone());
 		}
 		for beam in &scene.beams {
 			let entry = match beam.texture.as_deref() {
@@ -309,7 +328,7 @@ impl FastEffectBindings {
 			offline_only: self.bindings.offline_only,
 		});
 		self.sig = sig;
-		self.particle_keys = scene.particles.iter().map(|e| (e.texture.clone(), e.first_pack)).collect();
+		self.particle_keys = scene.particles.iter().map(particle_key).collect();
 		self.beam_keys = scene.beams.iter().map(|b| b.texture.clone()).collect();
 		self.trail_keys = scene.trails.iter().map(|t| t.texture.clone()).collect();
 		self.particle_missing = particle_missing;
@@ -334,7 +353,7 @@ impl FastEffectBindings {
 	) {
 		let bindings_base_zero = bindings.held.iter().all(|(tex, _)| tex.held().is_some_and(|h| h.base == 0));
 		let reuse_maps = slot.as_ref().is_some_and(|prev| prev.offline_view == offline_view && (prev.all_base_zero || prev.levels_version == levels_version));
-		let particle_keys: Vec<(Option<String>, bool)> = scene.particles.iter().map(|e| (e.texture.clone(), e.first_pack)).collect();
+		let particle_keys: Vec<ParticleKey> = scene.particles.iter().map(particle_key).collect();
 		let beam_keys: Vec<Option<String>> = scene.beams.iter().map(|b| b.texture.clone()).collect();
 		let trail_keys: Vec<Option<String>> = scene.trails.iter().map(|t| t.texture.clone()).collect();
 		let fast = if reuse_maps {
@@ -365,7 +384,7 @@ impl FastEffectBindings {
 				particle_missing: Vec::with_capacity(scene.particles.len()),
 				beam_missing: Vec::with_capacity(scene.beams.len()),
 				trail_missing: Vec::with_capacity(scene.trails.len()),
-				particle_none: [None, None],
+				particle_none: [Vec::new(), Vec::new()],
 				particle_uri: [HashMap::new(), HashMap::new()],
 				beam_none: None,
 				beam_uri: HashMap::new(),
@@ -392,22 +411,17 @@ impl FastEffectBindings {
 				.unwrap_or_else(|| fallback.to_string())
 		};
 
-		for (emitter, (group, loaded)) in scene.particles.iter().zip(&bindings.particles) {
+		for (emitter, group) in scene.particles.iter().zip(&bindings.particles) {
 			let pack = usize::from(emitter.first_pack);
-			let reason = if !*loaded {
-				emitter.texture.as_ref().map(|_| find_reason(&emitter.path, "missing particle texture (its particles are not drawn)"))
-			} else if let Some(loaded_map) = loaded_by_uri {
-				transcode::emitter_key(emitter).and_then(|key| loaded_map.get(&key)).and_then(|t| t.stand_in.as_deref().map(str::to_string))
-			} else {
-				None
+			fast.particle_missing.push(!group.reasons.is_empty());
+			let (detail, warp) = emitter.layer_textures();
+			let entries = match emitter.texture.as_deref() {
+				None => &mut fast.particle_none[pack],
+				Some(uri) => fast.particle_uri[pack].entry(uri.to_string()).or_default(),
 			};
-			fast.particle_missing.push(reason.is_some());
-			let entry = (group.clone(), *loaded, reason);
-			match emitter.texture.as_deref() {
-				None => fast.particle_none[pack] = Some(entry),
-				Some(uri) => {
-					fast.particle_uri[pack].insert(uri.to_string(), entry);
-				}
+			match entries.iter_mut().find(|(d, w, _)| d.as_deref() == detail && w.as_deref() == warp) {
+				Some(slot) => slot.2 = group.clone(),
+				None => entries.push((detail.map(str::to_string), warp.map(str::to_string), group.clone())),
 			}
 		}
 		for (beam, group) in scene.beams.iter().zip(&bindings.beams) {
@@ -457,9 +471,9 @@ fn is_remote_uri_fast(uri: &str) -> bool {
 		|| uri.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Computes a zero-allocation 128-bit signature of every effect's texture URI and `first_pack`
-/// flag in order, returning `None` if any effect names a local file (so local files always run
-/// full stamp-checked `effect_hash`).
+/// Computes a zero-allocation 128-bit signature of every effect's texture URI (an emitter's detail's
+/// and warp's too) and `first_pack` flag in order, returning `None` if any effect names a local file
+/// (so local files always run full stamp-checked `effect_hash`).
 pub(super) fn effect_fast_signature(scene: &Scene) -> Option<(u64, u64, usize, usize, usize)> {
 	let mut h1 = foldhash::quality::FixedState::with_seed(0x9e37_79b9_7f4a_7c15).build_hasher();
 	let mut h2 = foldhash::quality::FixedState::with_seed(0xd1b5_4a32_d192_ed03).build_hasher();
@@ -485,7 +499,8 @@ pub(super) fn effect_fast_signature(scene: &Scene) -> Option<(u64, u64, usize, u
 		}
 	};
 	for emitter in &scene.particles {
-		if !feed(emitter.texture.as_deref(), 1 + u8::from(emitter.first_pack)) {
+		let (detail, warp) = emitter.layer_textures();
+		if !feed(emitter.texture.as_deref(), 1 + u8::from(emitter.first_pack)) || !feed(detail, 5) || !feed(warp, 6) {
 			return None;
 		}
 	}
@@ -1138,7 +1153,7 @@ fn patch_part_transform_in_place(
 /// Produces 0 px diff.
 pub(super) fn frustum_filter_particles(
 	scene: &Scene,
-	groups: &[(Arc<wgpu::BindGroup>, bool)],
+	groups: &[particles::ParticleGroup],
 	views: &[ViewRequest],
 	bounds: Option<(Vec3, Vec3)>,
 	sim_cache: &Mutex<particles::LiveParticleSimCache>,
@@ -1156,7 +1171,7 @@ pub(super) fn frustum_filter_particles(
 		.collect();
 	let mut cache = sim_cache.lock();
 	let out = cache.simulate_filtered(&scene.particles, |idx, emitter| {
-		groups[idx].1 && !emitter_strictly_outside_frustums(emitter, &frustums)
+		groups[idx].texture && !emitter_strictly_outside_frustums(emitter, &frustums)
 	});
 	Some(out)
 }
@@ -2560,7 +2575,10 @@ mod tests {
 	/// Multi-frame live GPU parity: `ClipKept::live()` (`LiveGpuCache` + `GpuScene` + fast effect
 	/// bindings + conservative particle frustum filter) must match fresh `ClipKept::new()` pixel-for-pixel
 	/// (0 differing bytes) across transform-only motion, material/transparency swaps, highlight changes,
-	/// part spawn/despawn, local lights, and both visible and off-frustum particle emitters.
+	/// part spawn/despawn, local lights, both visible and off-frustum particle emitters, and a detail
+	/// turned on under an emitter's unchanged texture, beside another emitter of that texture without one;
+	/// and reports a detail or a particle texture that cannot be loaded as a fresh render does, once and under the
+	/// emitter it names, however many emitters and groups share it, as they change and join.
 	#[test]
 	fn live_gpu_fast_path_matches_fresh_render_zero_pixel_diff() {
 		use super::super::{CameraSpec, ClipKept, Renderer, ViewRequest, content_key, texture_files};
@@ -2718,6 +2736,7 @@ mod tests {
 				spin_texture: false,
 				first_pack: false,
 				wind: Vec3::ZERO,
+				layers: None,
 			};
 			// One visible textured emitter, one far behind the camera, and one visible Beam whose texture cycles.
 			scene.particles.push(make_emitter("Workspace.VisibleFx", Vec3::new(0.0, 3.0, 0.0), Some(fx_uri_a)));
@@ -2754,7 +2773,27 @@ mod tests {
 				..Default::default()
 			}];
 
-			for frame in 0..13usize {
+			let detail_of = |uri: &str| {
+				let constant = |value: f32| vec![(0.0, value, 0.0), (1.0, value, 0.0)];
+				Some(Box::new(crate::scene::particles::Layers {
+					detail: Some(crate::scene::particles::Layer {
+						texture: uri.to_string(),
+						size: constant(0.5),
+						squash: constant(0.0),
+						scroll_x: constant(0.0),
+						scroll_y: constant(0.0),
+						rotation: (0.0, 0.0),
+						rot_speed: (0.0, 0.0),
+					}),
+					warp: None,
+					base_warp: constant(1.0),
+					detail_warp: constant(1.0),
+					erosion: constant(0.0),
+				}))
+			};
+			let absent = "rbxassetid://990044";
+			let (absent_x, absent_y) = ("rbxassetid://990045", "rbxassetid://990046");
+			for frame in 0..24usize {
 				match frame {
 					0 => {}
 					1..=3 => {
@@ -2820,11 +2859,70 @@ mod tests {
 							tiling.offset_studs_u = 3.25;
 						}
 					}
+					13 => {
+						// A detail turned on under the same texture (in place: its bind group binds the detail)
+						scene.particles[0].layers = detail_of(fx_uri_b);
+					}
+					14 => {
+						// A second emitter of the same texture without a detail (assembled: one group each)
+						scene.particles.push(make_emitter("Workspace.PlainFx", Vec3::new(2.0, 3.0, 2.0), Some(fx_uri_a)));
+					}
+					15 => {
+						// The two trade the detail (in place, both from the cache)
+						scene.particles[0].layers = None;
+						scene.particles[1].layers = detail_of(fx_uri_b);
+					}
+					16 => {
+						// Both emitters of the texture under a detail that cannot be loaded (one group, two emitters)
+						scene.particles[0].layers = detail_of(absent);
+						scene.particles[1].layers = detail_of(absent);
+					}
+					17 => {
+						// The first drops its detail: the second's failed one is still reported, from the entry they shared
+						scene.particles[0].layers = None;
+					}
+					18 => {
+						// The first takes it back, the second on another texture (two groups that share the failed detail)
+						scene.particles[0].layers = detail_of(absent);
+						scene.particles[1].texture = Some(fx_uri_b.to_string());
+					}
+					19 => {
+						// A third joins without a layer (assembled from the cache: two groups share the failed detail)
+						scene.particles.push(make_emitter("Workspace.ThirdFx", Vec3::new(-2.0, 3.0, 2.0), Some(fx_uri_a)));
+					}
+					20 => {
+						// A texture that cannot be loaded under two groups: the second emitter's (with the failed detail) and the third's
+						scene.particles[1].texture = Some(absent_x.to_string());
+						scene.particles[2].texture = Some(absent_x.to_string());
+					}
+					21 => {
+						// A fourth joins (assembled: the two groups share the failed texture)
+						scene.particles.push(make_emitter("Workspace.FourthFx", Vec3::new(2.0, 3.0, -2.0), Some(fx_uri_a)));
+					}
+					22 => {
+						// Another texture that cannot be loaded, the fourth's and a fifth's (one group of two emitters)
+						scene.particles[3].texture = Some(absent_y.to_string());
+						scene.particles.push(make_emitter("Workspace.FifthFx", Vec3::new(-2.0, 3.0, -2.0), Some(absent_y)));
+					}
+					23 => {
+						// A sixth joins (assembled: two failed textures, each shared by two emitters)
+						scene.particles.push(make_emitter("Workspace.SixthFx", Vec3::new(0.0, 3.0, 3.0), Some(fx_uri_b)));
+					}
 					_ => unreachable!(),
 				}
-				let (fast_imgs, _) = renderer.render_kept(&scene, &views, &kept).expect("fast render");
+				let (fast_imgs, fast_stats) = renderer.render_kept(&scene, &views, &kept).expect("fast render");
 				let fresh = ClipKept::new();
-				let (ref_imgs, _) = renderer.render_kept(&scene, &views, &fresh).expect("fresh render");
+				let (ref_imgs, ref_stats) = renderer.render_kept(&scene, &views, &fresh).expect("fresh render");
+				if frame >= 16 {
+					let reported = |missing: &[String]| missing.iter().filter(|line| line.contains(absent) && line.ends_with("(its layer is not drawn)")).cloned().collect::<Vec<_>>();
+					assert_eq!(reported(&ref_stats.missing).len(), 1, "live={scene_live} frame {frame}: a fresh render reports the failed detail once: {:?}", ref_stats.missing);
+					assert_eq!(reported(&fast_stats.missing), reported(&ref_stats.missing), "live={scene_live} frame {frame}: the fast path reports the failed detail as a fresh render does");
+				}
+				let not_drawn = |missing: &[String]| missing.iter().filter(|line| line.ends_with("(its layer is not drawn)") || line.ends_with("(its particles are not drawn)")).cloned().collect::<Vec<_>>();
+				assert_eq!(not_drawn(&fast_stats.missing), not_drawn(&ref_stats.missing), "live={scene_live} frame {frame}: the fast path reports what is not drawn as a fresh render does");
+				if frame >= 22 {
+					assert!(ref_stats.missing.iter().any(|line| line.contains(absent_y)), "live={scene_live} frame {frame}: {:?}", ref_stats.missing);
+				}
 				assert!(kept.live_cache.lock().is_some(), "live={scene_live} frame {frame}: live_cache must stay seeded");
 				let diff_pixels = fast_imgs[0]
 					.rgba

@@ -4269,6 +4269,8 @@ pub fn experiment(name: &str) -> Result<Experiment> {
 		"particle-basic" => particles::particle_basic(),
 		"particle-orient" => particles::particle_orient(),
 		"particle-age" => particles::particle_age(),
+		"particle-layers" => particles::particle_layers(),
+		"particle-layers-absent" => particles::particle_layers_absent(),
 		"particle-order" => particles::particle_order(),
 		"particle-motion" => particles::particle_motion(),
 		"particle-spread" => particles::particle_spread(),
