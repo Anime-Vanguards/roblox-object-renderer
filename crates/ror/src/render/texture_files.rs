@@ -12,9 +12,11 @@
 //! BC encoding across renders and wakes (and streams mips through `render::residency`), while a file
 //! rewritten in place produces a new key automatically. Studio's own content and composites are made
 //! every time. `<code>` is a hash of the code that makes a texture's texels (build.rs:
-//! render::texels, the transcodes' code, ror-image and its locked dependencies), so another build's
-//! textures never stand in for this one's, and a rebuild that changed none of it finds them all. The
-//! least recently used go past [`budget`]; another code's folder a day after it was last used.
+//! render::texels, the transcodes' code and which representations are asked for, ror-image and its
+//! locked dependencies), so another build's textures never stand in for this one's, and a rebuild
+//! that changed none of it finds them all. Only a texture made from the sources its name stands for
+//! is kept (texels::Made::kept). The least recently used go past [`budget`]; another code's folder a
+//! day after it was last used.
 //!
 //! The content store (ror_assets::store) keeps them for every state dir: a texture this state dir
 //! has not kept is taken from the store's `textures/<code>/` (hard-linked in, its header checked
@@ -29,7 +31,8 @@ use anyhow::Result;
 use parking_lot::Mutex;
 
 use super::gpu::Gpu;
-use super::resources::{GpuTexture, TextureUse};
+use super::resources::GpuTexture;
+use super::texels::TextureUse;
 use super::texels::{FLAG_ALPHA, FLAG_DXT5NM, FLAG_NORMAL_RG, HEADER, header, layout};
 
 /// The code that makes a texture's texels (build.rs).
@@ -82,35 +85,36 @@ fn name(key: &str, usage: TextureUse, bc: bool) -> String {
 	format!("{}.tex", &hash.to_hex()[..32])
 }
 
+/// The file name of a downloaded asset's texture: [`name`] with the transcode version and GPU formats
+/// the fetch asks for. A layer key says them too, but from the environment's setting, which a caller's
+/// own asset config need not follow.
+fn asset_name(key: &str, usage: TextureUse, bc: bool, config: &ror_assets::AssetConfig) -> String {
+	name(&format!("{key}\n{}\n{:?}", config.transcode_version.name(), config.transcode_target), usage, bc)
+}
+
 /// The file name a local file with `bytes` drawn as `usage` is kept under, keyed by its content (and apart when it
 /// keeps its blue, [`keeps_blue`]: a file kept before as a BC5 normal map never stands in for it).
 fn local_name(uri: &str, bytes: &[u8], usage: TextureUse, bc: bool) -> String {
 	let content = blake3::hash(bytes).to_hex();
-	let kind = if keeps_blue(uri, usage) { "local:v1:blue" } else { "local:v1" };
+	let kind = if super::texels::keeps_blue(uri, usage) { "local:v1:blue" } else { "local:v1" };
 	name(&format!("{kind}\n{content}"), usage, bc)
 }
 
-/// An EditableImage drawn as a normal map keeps its blue channel as the normal's z: a Roblox client lights such a map
-/// by (2 x - 1, 2 y - 1, 2 blue - 1) normalised, whatever its blue (0.747, fixtures/sky-reflections.luau "normal-z":
-/// blue 255 to 0 under x 200, 128 and 60), where a BC5 transcode keeps x and y alone and the shader rebuilds z from
-/// them. It stays RGBA8 with box mips of its stored values.
-fn keeps_blue(uri: &str, usage: TextureUse) -> bool {
-	usage == TextureUse::Normal && super::is_editable_image_uri(uri)
-}
-
-/// Keeps the texture made from `image` (as uploaded, `GpuTexture::uploadable`) for `usage` at
-/// `path`; false when its levels are not whole (it is then made every time) or it could not be
-/// written. Uses a unique temp file per write (`ror_assets::store::write`), so concurrent writers
-/// racing on the same `.tex` key never collide.
-pub(super) fn write(path: &Path, image: &ror_image::Image, usage: TextureUse) -> bool {
-	let Some(bytes) = super::texels::file_bytes(image, usage) else {
-		return false;
-	};
-	let written = ror_assets::store::write(path, &bytes).is_ok();
+/// Keeps `file` (render::texels makes every one) at `path`; false when it could not be written. Uses a
+/// unique temp file per write (`ror_assets::store::write`), so concurrent writers racing on the same
+/// `.tex` key never collide.
+fn keep(path: &Path, file: &super::texels::Kept) -> bool {
+	let written = ror_assets::store::write(path, file.bytes()).is_ok();
 	if let Some(dir) = path.parent() {
 		prune_dir(dir);
 	}
 	written
+}
+
+/// [`keep`] of the texture made from `image` (as uploaded) for `usage`, for tests.
+#[cfg(test)]
+pub(super) fn write(path: &Path, image: &ror_image::Image, usage: TextureUse) -> bool {
+	super::texels::Kept::of(image, usage).is_some_and(|file| keep(path, &file))
 }
 
 /// Gives the content store the texture kept at `path` (a name of the same file).
@@ -417,31 +421,6 @@ pub(super) fn open(path: &Path, label: &str) -> Option<GpuTexture> {
 	Some(GpuTexture::on_disk(source, header.width, header.height, [flag(FLAG_ALPHA), flag(FLAG_DXT5NM), flag(FLAG_NORMAL_RG)], header.bytes))
 }
 
-/// Decodes a local image's bytes and builds its mips and block compression identically to
-/// `texels::source_image`, without touching `texels.rs` (whose hash is `ROR_TEXTURE_CODE`).
-fn decode_local(uri: &str, bytes: &[u8], usage: TextureUse, supports_bc: bool) -> Result<ror_image::Image> {
-	let mut image = ror_image::decode(bytes).map_err(|error| anyhow::anyhow!("{uri}: {error}"))?;
-	if image.format == ror_image::PixelFormat::Rgba8 && image.levels.len() <= 1 {
-		let blue = keeps_blue(uri, usage);
-		match usage {
-			TextureUse::Color => ror_image::generate_mips_client(&mut image),
-			TextureUse::Normal if blue => ror_image::generate_mips(&mut image),
-			TextureUse::Normal => super::texels::normal_mips(&mut image),
-			TextureUse::Data | TextureUse::Scalar => ror_image::generate_mips(&mut image),
-		}
-		let compressed = match usage {
-			TextureUse::Normal if blue => None,
-			TextureUse::Normal if !image.dxt5nm => ror_image::encode_bc5(&image),
-			TextureUse::Scalar => ror_image::encode_bc4(&image),
-			_ => None,
-		};
-		if let Some(compressed) = compressed.filter(|_| supports_bc) {
-			image = compressed;
-		}
-	}
-	Ok(image)
-}
-
 impl super::Renderer {
 	/// The texture of a texture cache key: a composite's, a transcode layer's (an image asset's, else
 	/// its upload), a local image file's (kept on disk by content hash so unchanged files skip decode
@@ -521,11 +500,11 @@ impl super::Renderer {
 				texture.proof = proof;
 				return Ok(LoadOutcome { value: texture, keep: verified, offline_fallback: false });
 			}
-			let image = match decode_local(uri, &bytes, usage, self.gpu.supports_bc()) {
-				Ok(image) => image,
+			let made = match super::texels::local_texture(uri, &bytes, usage, self.gpu.supports_bc()) {
+				Ok(made) => made,
 				Err(err) => return Err(if verified { LoadError::Cached(err) } else { LoadError::Uncached(err) }),
 			};
-			if write(&own, &GpuTexture::uploadable(&self.gpu, &image), usage)
+			if made.kept(usage, self.gpu.supports_bc()).is_some_and(|file| keep(&own, &file))
 				&& let Some(mut texture) = open(&own, uri)
 			{
 				publish_to(&own, store_root);
@@ -533,6 +512,7 @@ impl super::Renderer {
 				texture.proof = proof;
 				return Ok(LoadOutcome { value: texture, keep: verified, offline_fallback: false });
 			}
+			let (image, _) = made.into_parts();
 			if let Err(err) = self.gpu_room(image.levels.iter().map(|level| level.len() as u64).sum()) {
 				return Err(LoadError::Uncached(err));
 			}
@@ -543,7 +523,7 @@ impl super::Renderer {
 			texture.proof = proof;
 			return Ok(LoadOutcome { value: texture, keep: verified, offline_fallback: false });
 		}
-		let kept = cacheable(uri).then(|| name(uri, usage, self.gpu.supports_bc()));
+		let kept = cacheable(uri).then(|| asset_name(uri, usage, self.gpu.supports_bc(), config));
 		if let Some(name) = kept.as_deref().filter(|_| !config.refresh) {
 			let own = dir.join(name);
 			if let Some(texture) = open(&own, uri).or_else(|| take_kept_for(state_dir, store_root, name, &own, uri)) {
@@ -551,23 +531,24 @@ impl super::Renderer {
 				return Ok(LoadOutcome { value: texture, keep: true, offline_fallback: false });
 			}
 		}
-		// an upload standing in for a transcode is drawn but never kept on disk: the transcode is drawn
-		// once it is there
-		let (image, stand_in) = self.texture_image(uri, usage).map_err(LoadError::Cached)?;
-		if stand_in.is_none()
-			&& let Some(name) = &kept
+		// what stands in (an upload for a transcode, an older transcode for the one asked for) is drawn
+		// but never kept on disk (texels::Made::kept): the right one is drawn once it is there
+		let made = self.texture_image(uri, usage).map_err(LoadError::Cached)?;
+		let offline_fallback = !made.exact() && self.assets.is_offline_view();
+		if let Some(name) = &kept
+			&& let Some(file) = made.kept(usage, self.gpu.supports_bc())
 		{
 			let own = dir.join(name);
-			if write(&own, &GpuTexture::uploadable(&self.gpu, &image), usage)
+			if keep(&own, &file)
 				&& let Some(texture) = open(&own, uri)
 			{
 				publish_to(&own, store_root);
 				return Ok(LoadOutcome { value: texture, keep: true, offline_fallback: false });
 			}
 		}
+		let (image, stand_in) = made.into_parts();
 		self.gpu_room(image.levels.iter().map(|level| level.len() as u64).sum()).map_err(LoadError::Cached)?;
 		let mut texture = GpuTexture::upload(&self.gpu, uri, &image, usage).map_err(LoadError::Cached)?;
-		let offline_fallback = stand_in.is_some() && self.assets.is_offline_view();
 		texture.stand_in = stand_in.map(std::sync::Arc::from);
 		Ok(LoadOutcome { value: texture, keep: true, offline_fallback })
 	}
@@ -665,7 +646,7 @@ mod tests {
 		// "normal-z"); a BC5 transcode would keep x and y alone and the shader rebuild z = 0.82 from them
 		let bytes = crate::output::encode_png(8, 8, &[200u8, 128, 64, 255].repeat(64), true).unwrap();
 		let editable = "file:///C:/state/editable-images/a/normal.png";
-		let image = decode_local(editable, &bytes, TextureUse::Normal, true).unwrap();
+		let image = local_image(editable, &bytes, TextureUse::Normal, true).unwrap();
 		assert_eq!(image.format, ror_image::PixelFormat::Rgba8);
 		assert_eq!(image.levels.len(), 4, "box mips down to 1 x 1");
 		for level in &image.levels {
@@ -675,9 +656,59 @@ mod tests {
 		assert!(!image.dxt5nm);
 		// any other local file stays a BC5 normal map, and the two are kept under different names
 		let other = "file:///C:/models/normal.png";
-		assert_eq!(decode_local(other, &bytes, TextureUse::Normal, true).unwrap().format, ror_image::PixelFormat::Bc5);
+		assert_eq!(local_image(other, &bytes, TextureUse::Normal, true).unwrap().format, ror_image::PixelFormat::Bc5);
 		assert_ne!(local_name(editable, &bytes, TextureUse::Normal, true), local_name(other, &bytes, TextureUse::Normal, true));
 		assert_eq!(local_name(editable, &bytes, TextureUse::Color, true), local_name(other, &bytes, TextureUse::Color, true));
+	}
+
+	/// The decoded local image, without its [`super::super::texels::Made`].
+	fn local_image(uri: &str, bytes: &[u8], usage: TextureUse, bc: bool) -> Result<ror_image::Image> {
+		super::super::texels::local_texture(uri, bytes, usage, bc).map(|made| made.into_parts().0)
+	}
+
+	/// An older transcode standing in for the version asked for is drawn, but nothing of it is kept: kept
+	/// under that version's name, it would be drawn for ever after, by every build and state dir that
+	/// shares the store.
+	#[test]
+	fn an_older_transcode_standing_in_is_never_kept() {
+		if !super::super::transcode::enabled() {
+			return;
+		}
+		let state = std::env::temp_dir().join(format!("ror-older-transcode-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&state);
+		std::fs::create_dir_all(&state).unwrap();
+		let uri = "rbxassetid://9393939";
+		// a cached pack, as the asset cache lays it out (ror_assets: FNV-1a 128 of the key); a PNG decodes as one
+		let seed = |version: &str, grey: u8| {
+			let key = format!("{uri}#ktx2/{version}/{}", ror_assets::Transcode::Image.fidelity(0));
+			let bytes = crate::output::encode_png(8, 8, &[grey, grey, grey, 255].repeat(64), true).unwrap();
+			let mut hash = 0x6c62272e07bb014262b821756295c58du128;
+			for byte in key.as_bytes() {
+				hash ^= *byte as u128;
+				hash = hash.wrapping_mul(0x0000000001000000000000000000013b);
+			}
+			let hex = format!("{hash:032x}");
+			let dir = state.join("assets").join(&hex[..2]);
+			std::fs::create_dir_all(&dir).unwrap();
+			std::fs::write(dir.join(format!("{hex}.bin")), &bytes).unwrap();
+			std::fs::write(dir.join(format!("{hex}.json")), serde_json::json!({"uri": key, "fetched_at": 1, "source_host": "test", "size": bytes.len(), "kind": "png"}).to_string()).unwrap();
+		};
+		let config = |version| ror_assets::AssetConfig { offline: true, studio_content: Some(state.join("no-studio")), transcode_version: version, ..ror_assets::AssetConfig::new(&state) };
+		let renderer = || super::super::Renderer::new(super::super::test_gpu(), ror_assets::Assets::new(config(ror_assets::TranscodeVersion::V8))).expect("a renderer");
+		let kept = || std::fs::read_dir(directory_for(&state)).map(|entries| entries.flatten().filter(|entry| entry.path().extension().is_some_and(|extension| extension == "tex")).count()).unwrap_or(0);
+		let key = super::super::transcode::layer_key(ror_assets::Transcode::Image, uri);
+		seed("7rdo", 100);
+		let texture = renderer().make_texture(&key, TextureUse::Color).expect("the older transcode");
+		assert!(texture.stand_in.is_none(), "a client draws it meanwhile: nothing to report");
+		assert_eq!(kept(), 0, "the older transcode was kept under the newer one's name");
+		seed("8", 200);
+		renderer().make_texture(&key, TextureUse::Color).expect("the transcode");
+		assert_eq!(kept(), 1);
+		let (new, old) = (config(ror_assets::TranscodeVersion::V8), config(ror_assets::TranscodeVersion::V7rdo));
+		let phone = ror_assets::AssetConfig { transcode_target: ror_assets::TranscodeTarget::Phone, ..new.clone() };
+		assert_ne!(asset_name(&key, TextureUse::Color, true, &new), asset_name(&key, TextureUse::Color, true, &old));
+		assert_ne!(asset_name(&key, TextureUse::Color, true, &new), asset_name(&key, TextureUse::Color, true, &phone));
+		let _ = std::fs::remove_dir_all(&state);
 	}
 
 	#[test]
@@ -823,7 +854,7 @@ mod tests {
 		let rgba: Vec<u8> = (0..32 * 32 * 4).map(|index| (index * 11 % 251) as u8).collect();
 		let mut image = ror_image::Image::from_rgba8(32, 32, rgba);
 		ror_image::generate_mips(&mut image);
-		let expected = super::super::texels::file_bytes(&image, TextureUse::Color).unwrap();
+		let expected = super::super::texels::Kept::of(&image, TextureUse::Color).unwrap().bytes().to_vec();
 		std::thread::scope(|scope| {
 			let handles: Vec<_> = (0..6)
 				.map(|_| {

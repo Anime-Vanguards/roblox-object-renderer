@@ -756,6 +756,13 @@ impl Assets {
 	/// offline, no such representation) is fetched at 7rdo instead, as a client asking `[8, 7rdo]` is
 	/// answered, and not waited for.
 	pub fn fetch_transcode(&self, uri: &str, transcode: Transcode, pack: u32) -> Result<Arc<Fetched>, AssetError> {
+		self.fetch_transcode_versioned(uri, transcode, pack).map(|(fetched, _)| fetched)
+	}
+
+	/// [`Assets::fetch_transcode`], with the version the pack is of: [`AssetConfig::transcode_version`],
+	/// or the older one standing in for it. Whoever keeps something made from the pack under a name
+	/// saying which version it is of must look at it.
+	pub fn fetch_transcode_versioned(&self, uri: &str, transcode: Transcode, pack: u32) -> Result<(Arc<Fetched>, TranscodeVersion), AssetError> {
 		let id = ContentId::parse(uri)?;
 		let ContentId::Asset { id: asset, version } = id else {
 			return Err(AssetError::NoTranscode(uri.to_string()));
@@ -774,17 +781,17 @@ impl Assets {
 			}
 		}
 		match (self.fetch_transcode_at(uri, &at, wanted), wanted.fallback()) {
-			(Err(error), Some(older)) if stands_in(&error) => self.fetch_transcode_at(uri, &at, older).or(Err(error)),
+			(Err(error), Some(older)) if stands_in(&error) => self.fetch_transcode_at(uri, &at, older).map(|fetched| (fetched, older)).or(Err(error)),
 			// no answer: the cached 7rdo pack, else the failure
 			(Err(error), Some(older)) if transient(&error) => {
 				self.remember_transient(&transcode.cache_key(&at.canonical, at.pack, at.target, wanted));
 				let key = transcode.cache_key(&at.canonical, at.pack, at.target, older);
 				match self.inner.disk.read(&key) {
-					Some(bytes) => Ok(Arc::new(Fetched { uri: uri.to_string(), bytes, source: Source::DiskCache })),
+					Some(bytes) => Ok((Arc::new(Fetched { uri: uri.to_string(), bytes, source: Source::DiskCache }), older)),
 					None => Err(error),
 				}
 			}
-			(result, _) => result,
+			(result, _) => result.map(|fetched| (fetched, wanted)),
 		}
 	}
 

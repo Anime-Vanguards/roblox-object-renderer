@@ -227,6 +227,7 @@ use gpu::Gpu;
 use materials::MaterialParams;
 use pipelines::{DEPTH_FORMAT, HDR_FORMAT, Key, Lazy, OPAQUE_SHARE_FORMAT, OUTPUT_FORMAT, Pipelines, SHADOW_FORMAT, SUN_ATLAS_FORMAT, SUN_MOMENTS_FORMAT};
 use resources::{Cache, GpuMesh, GpuTexture, TextureUse, Weighed};
+use texels::is_editable_image_uri;
 use texture_pack::TexturePack;
 
 /// What fills the pixels no part covers.
@@ -1195,11 +1196,6 @@ const TEX_ORGANIC: u32 = 4096;
 const TEX_EMISSIVE: u32 = 8192;
 const TEX_SRGB: u32 = 16384;
 
-/// A `file://` snapshot written for an `EditableImage` (which the client decodes with the square
-/// rather than the sRGB curve on a `SurfaceAppearance` colour map).
-fn is_editable_image_uri(uri: &str) -> bool {
-	uri.starts_with("file://") && (uri.contains("/editable-images/") || uri.contains("\\editable-images\\"))
-}
 const TEX_DECAL_MESH_UV: u32 = 32768;
 const TEX_DECAL_CENTERED: u32 = 65536;
 const TEX_NORMAL_RG: u32 = 131072;

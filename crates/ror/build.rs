@@ -1,7 +1,8 @@
 //! `ROR_TEXTURE_CODE`: a hash of the code that decides a kept texture file's bytes (render::texture_files
 //! keeps textures on disk under it, so another build's never stand in for this one's): render/texels.rs
 //! (which image a key draws, its mips and compression, how it goes up, the file layout),
-//! render/transcode.rs (a transcode's packs joined), ror-image's sources, the locked version and
+//! render/transcode.rs (a transcode's packs joined), ror-assets' transcode.rs (which representation
+//! of an asset is asked for), ror-image's sources, the locked version and
 //! checksum of each crate ror-image depends on (its decoders), and the workspace manifests' lines naming
 //! those crates (their features), line endings aside. Nothing else: a rebuild that changes the GPU
 //! caches, the residency's reads or an unrelated dependency keeps every texture (render::texels).
@@ -170,8 +171,14 @@ fn main() {
 	let packages = lock_packages(&read(&lock_file));
 	let image_crates = closure(&packages, "ror-image", &dependency_names(&read(&root.join("../ror-image/Cargo.toml"))));
 	let image = [root.join("../ror-image/src"), root.join("../ror-image/Cargo.toml")];
-	let texels = code(&root, &[&image[..], &[root.join("src/render/texels.rs"), root.join("src/render/transcode.rs")]].concat(), &image_crates, &manifests);
+	// the files beside ror-image's, relative to this crate; tests/texture_code.rs reads this list and
+	// fails when one of them uses code it leaves out
+	let making = ["src/render/texels.rs", "src/render/transcode.rs", "../ror-assets/src/transcode.rs"];
+	let texels = code(&root, &[&image[..], &making.map(|file| root.join(file))].concat(), &image_crates, &manifests);
 	println!("cargo:rustc-env=ROR_TEXTURE_CODE={texels:016x}");
+	println!("cargo:rustc-env=ROR_TEXTURE_SOURCES={}", making.join(";"));
+	let hashed: BTreeSet<&str> = image_crates.keys().filter_map(|key| key.split(' ').next()).collect();
+	println!("cargo:rustc-env=ROR_TEXTURE_CRATES={}", hashed.into_iter().collect::<Vec<_>>().join(";"));
 	// a GUI image file: its pixels' premultiplying (gui_files.rs, ror-image's) and its pieces'
 	// compression (zstd)
 	let mut gui_crates = image_crates.clone();

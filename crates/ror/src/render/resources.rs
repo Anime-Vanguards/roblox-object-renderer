@@ -273,25 +273,7 @@ impl Drop for GpuTexture {
 	}
 }
 
-/// What a texture is sampled as. All are uploaded raw (UNORM): the shader decodes colour itself (a
-/// square, or sRGB for material maps). Normal and single-channel maps from RGBA8 sources are
-/// compressed on upload (BC5 / BC4: 4x / 8x smaller, error under one fourteenth of a block's range),
-/// so large scenes' textures fit the cache.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TextureUse {
-	Color,
-	Data,
-	/// A normal map (BC5 of X and Y when compressible).
-	Normal,
-	/// A single-channel map read from red: roughness, metalness (BC4 when compressible).
-	Scalar,
-}
-
-impl TextureUse {
-	pub fn is_normal(self) -> bool {
-		self == TextureUse::Normal
-	}
-}
+pub use super::texels::TextureUse;
 
 impl GpuTexture {
 	/// `image` as [`GpuTexture::upload`] puts it on the GPU: block-compressed as it is where the device

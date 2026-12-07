@@ -14,7 +14,7 @@
 use anyhow::{Result, anyhow};
 use ror_assets::{Transcode, TranscodeTarget, TranscodeVersion};
 
-use super::resources::TextureUse;
+use super::texels::TextureUse;
 use super::{MaterialKey, Renderer};
 use crate::scene::{Geometry, Scene};
 
@@ -302,10 +302,17 @@ impl Renderer {
 	/// load, where a rayon worker could steal a render task waiting on that same load), joined.
 	/// Errors when the asset has none (not an asset id, not an image, still being made).
 	/// With `first_only`, its first pack alone (a client streaming the rest in: [`first_pack_key`]).
-	pub(super) fn transcode_chain(&self, uri: &str, transcode: Transcode, first_only: bool) -> Result<ror_image::Image> {
+	/// With the image, whether every pack is of the version asked for: `false` where an older one stood
+	/// in for any ([`ror_assets::Assets::fetch_transcode`]), which is drawn but never kept (render::texels).
+	pub(super) fn transcode_chain(&self, uri: &str, transcode: Transcode, first_only: bool) -> Result<(ror_image::Image, bool)> {
+		let wanted = self.assets.config().transcode_version;
+		let older = std::sync::atomic::AtomicBool::new(false);
 		let decode = |pack: u32| -> Result<ror_image::Image> {
 			// the asset error kept as it is: whether the upload stands in for it (stand_in_reason)
-			let fetched = self.assets.fetch_transcode(uri, transcode, pack).map_err(anyhow::Error::new)?;
+			let (fetched, version) = self.assets.fetch_transcode_versioned(uri, transcode, pack).map_err(anyhow::Error::new)?;
+			if version != wanted {
+				older.store(true, std::sync::atomic::Ordering::Relaxed);
+			}
 			ror_image::decode(&fetched.bytes).map_err(|error| anyhow!("{uri}: transcode pack {pack}: {error}"))
 		};
 		let first = decode(0)?;
@@ -325,7 +332,7 @@ impl Renderer {
 			image.dxt5nm = false;
 			image.has_alpha = image.meta("avgAlpha").and_then(|alpha| alpha.trim().parse::<u32>().ok()).is_none_or(|alpha| alpha < 255);
 		}
-		Ok(image)
+		Ok((image, !older.load(std::sync::atomic::Ordering::Relaxed)))
 	}
 
 	/// A SurfaceAppearance TexturePack's three transcoded layers as material textures (metalness and
@@ -461,17 +468,17 @@ mod tests {
 		// a ColorMap kept as the client's pack keeps its colour: the square root of linear light (grey 200:
 		// linear 0.578, stored 194), BC3 where the device takes BC
 		let colour = if renderer.gpu.supports_bc() { ror_image::PixelFormat::Bc3 } else { ror_image::PixelFormat::Rgba8 };
-		let (image, stand_in) = renderer.texture_image(&colour_map_key(full), TextureUse::Color).expect("the full-size upload");
+		let (image, stand_in) = renderer.texture_image(&colour_map_key(full), TextureUse::Color).expect("the full-size upload").into_parts();
 		assert_eq!((image.width, image.levels.len(), image.format, stand_in), (16, 5, colour, None));
 		assert!((ror_image::to_rgba8(&image).levels[0][0] as i32 - 194).abs() <= 1);
 		// another map (an EmissiveMask) keeps its stored values, uncompressed
-		let (image, stand_in) = renderer.texture_image(&map_key(full), TextureUse::Color).expect("the full-size upload");
+		let (image, stand_in) = renderer.texture_image(&map_key(full), TextureUse::Color).expect("the full-size upload").into_parts();
 		assert_eq!((image.width, image.levels.len(), image.format, stand_in), (16, 5, ror_image::PixelFormat::Rgba8, None));
 		assert_eq!(image.levels[0][0], 200);
-		let (image, stand_in) = renderer.texture_image(&colour_map_key(only), TextureUse::Color).expect("the download");
+		let (image, stand_in) = renderer.texture_image(&colour_map_key(only), TextureUse::Color).expect("the download").into_parts();
 		assert_eq!((image.width, image.format), (4, colour));
 		assert!(stand_in.is_some_and(|why| why.starts_with(only) && why.contains("not cached (offline)")));
-		let (image, stand_in) = renderer.texture_image(full, TextureUse::Color).expect("the download");
+		let (image, stand_in) = renderer.texture_image(full, TextureUse::Color).expect("the download").into_parts();
 		assert_eq!((image.width, image.format, stand_in), (4, ror_image::PixelFormat::Rgba8, None), "by its own URI: the download, RGBA8");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);

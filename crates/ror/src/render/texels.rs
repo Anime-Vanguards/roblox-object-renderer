@@ -3,18 +3,127 @@
 //! is, or expanded to RGBA8 where the device takes no block compression or its size is not whole
 //! blocks) and the `.tex` layout it is written in.
 //!
-//! The code deciding a kept file's bytes is this file, render/transcode.rs and ror-image, with the
-//! locked versions of ror-image's dependencies: build.rs hashes exactly those into
-//! `ROR_TEXTURE_CODE`, the folder the files are kept under, so a build whose texels could differ
+//! The code deciding a kept file's bytes is this file, render/transcode.rs, ror-assets' transcode.rs
+//! (which representations are asked for) and ror-image, with the locked versions of ror-image's
+//! dependencies: build.rs hashes exactly those into `ROR_TEXTURE_CODE` (tests/texture_code.rs fails
+//! when they use code it leaves out), the folder the files are kept under, so a build whose texels could differ
 //! never reads another's files, and a rebuild that changed none of them keeps every one (the hash took
 //! all of resources.rs, texture_files.rs and Cargo.lock before: each change to the GPU caches, the
 //! residency's reads or any dependency made every texture again, a map's first frame 10 s instead of
 //! 0.1). Keep anything that changes a texel or the layout here; code elsewhere only finds, reads and
-//! uploads the files.
+//! uploads the files: only this file makes a [`Kept`], and only of a texture made from the sources
+//! its name stands for ([`Made::kept`]).
 
 use anyhow::Result;
 
-use super::resources::TextureUse;
+/// What a texture is sampled as. All are uploaded raw (UNORM): the shader decodes colour itself (a
+/// square, or sRGB for material maps). Normal and single-channel maps from RGBA8 sources are
+/// compressed on upload (BC5 / BC4: 4x / 8x smaller, error under one fourteenth of a block's range),
+/// so large scenes' textures fit the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextureUse {
+	Color,
+	Data,
+	/// A normal map (BC5 of X and Y when compressible).
+	Normal,
+	/// A single-channel map read from red: roughness, metalness (BC4 when compressible).
+	Scalar,
+}
+
+impl TextureUse {
+	pub fn is_normal(self) -> bool {
+		self == TextureUse::Normal
+	}
+}
+
+/// A `.tex` file's bytes, as only [`Made::kept`] gives them: what texture_files keeps.
+pub(super) struct Kept(Vec<u8>);
+
+impl Kept {
+	pub(super) fn bytes(&self) -> &[u8] {
+		&self.0
+	}
+
+	/// The file of `image` (as uploaded, [`uploadable`]) drawn as `usage`, for tests.
+	#[cfg(test)]
+	pub(super) fn of(image: &ror_image::Image, usage: TextureUse) -> Option<Kept> {
+		file_bytes(image, usage).map(Kept)
+	}
+}
+
+/// A texture as made, before [`uploadable`].
+pub(super) struct Made {
+	image: ror_image::Image,
+	/// Why this is drawn in place of another, as a render reports it in `missing`.
+	stand_in: Option<String>,
+	/// Whether it is made from the sources its name stands for: nothing stood in, for the asset or for
+	/// the version of its transcode (which a client draws unremarked, so `stand_in` says nothing).
+	exact: bool,
+}
+
+impl Made {
+	/// `newest`: no older transcode stood in for the version asked for.
+	fn new(image: ror_image::Image, stand_in: Option<String>, newest: bool) -> Made {
+		let exact = newest && stand_in.is_none();
+		Made { image, stand_in, exact }
+	}
+
+	pub(super) fn exact(&self) -> bool {
+		self.exact
+	}
+
+	/// The file to keep of it, drawn as `usage` (`bc`: the device takes block-compressed formats);
+	/// `None` when it is never to be kept, or its levels are not whole (it is then made every time).
+	pub(super) fn kept(&self, usage: TextureUse, bc: bool) -> Option<Kept> {
+		if !self.exact {
+			return None;
+		}
+		file_bytes(&uploadable(&self.image, bc), usage).map(Kept)
+	}
+
+	/// Its image, and why it stands in for another.
+	pub(super) fn into_parts(self) -> (ror_image::Image, Option<String>) {
+		(self.image, self.stand_in)
+	}
+}
+
+/// A `file://` snapshot written for an `EditableImage` (which the client decodes with the square
+/// rather than the sRGB curve on a `SurfaceAppearance` colour map).
+pub(super) fn is_editable_image_uri(uri: &str) -> bool {
+	uri.starts_with("file://") && (uri.contains("/editable-images/") || uri.contains("\\editable-images\\"))
+}
+
+/// An EditableImage drawn as a normal map keeps its blue channel as the normal's z: a Roblox client lights such a map
+/// by (2 x - 1, 2 y - 1, 2 blue - 1) normalised, whatever its blue (0.747, fixtures/sky-reflections.luau "normal-z":
+/// blue 255 to 0 under x 200, 128 and 60), where a BC5 transcode keeps x and y alone and the shader rebuilds z from
+/// them. It stays RGBA8 with box mips of its stored values.
+pub(super) fn keeps_blue(uri: &str, usage: TextureUse) -> bool {
+	usage == TextureUse::Normal && is_editable_image_uri(uri)
+}
+
+/// A local image file's texture: its bytes decoded, with its mips and block compression.
+pub(super) fn local_texture(uri: &str, bytes: &[u8], usage: TextureUse, supports_bc: bool) -> Result<Made> {
+	let mut image = ror_image::decode(bytes).map_err(|error| anyhow::anyhow!("{uri}: {error}"))?;
+	if image.format == ror_image::PixelFormat::Rgba8 && image.levels.len() <= 1 {
+		let blue = keeps_blue(uri, usage);
+		match usage {
+			TextureUse::Color => ror_image::generate_mips_client(&mut image),
+			TextureUse::Normal if blue => ror_image::generate_mips(&mut image),
+			TextureUse::Normal => normal_mips(&mut image),
+			TextureUse::Data | TextureUse::Scalar => ror_image::generate_mips(&mut image),
+		}
+		let compressed = match usage {
+			TextureUse::Normal if blue => None,
+			TextureUse::Normal if !image.dxt5nm => ror_image::encode_bc5(&image),
+			TextureUse::Scalar => ror_image::encode_bc4(&image),
+			_ => None,
+		};
+		if let Some(compressed) = compressed.filter(|_| supports_bc) {
+			image = compressed;
+		}
+	}
+	Ok(Made::new(image, None, true))
+}
 
 /// A `.tex` file: this, then format, width, height, levels and flags (u32, little-endian), the bytes
 /// its levels hold unpadded and the bytes that follow (u64), then the levels.
@@ -89,7 +198,7 @@ fn image_flags(image: &ror_image::Image, usage: TextureUse) -> [bool; 3] {
 
 /// The `.tex` file of `image` (as uploaded, [`uploadable`]) drawn as `usage`; `None` when its levels
 /// are not whole (it is then made every time).
-pub(super) fn file_bytes(image: &ror_image::Image, usage: TextureUse) -> Option<Vec<u8>> {
+fn file_bytes(image: &ror_image::Image, usage: TextureUse) -> Option<Vec<u8>> {
 	if image.depth > 1 || image.layers > 1 || image.levels.is_empty() || image.width == 0 || image.height == 0 || image.format.block_bytes().is_none() && image.format != ror_image::PixelFormat::Rgba8 {
 		return None;
 	}
@@ -387,28 +496,29 @@ impl super::Renderer {
 	/// The image a texture key (a transcode layer's, else an image's URI) draws, before
 	/// [`uploadable`]: an image asset's transcode, else (none, or not an asset) its upload with ror's
 	/// own mips. With the upload drawn in place of a transcode that should be there (Roblox still
-	/// making it, none cached offline, not fetched now), why: a stand-in, reported and not kept.
-	pub(super) fn texture_image(&self, uri: &str, usage: TextureUse) -> Result<(ror_image::Image, Option<String>)> {
+	/// making it, none cached offline, not fetched now), why: a stand-in, reported and not kept. An
+	/// older transcode standing in for the version asked for is not kept either ([`Made::kept`]).
+	pub(super) fn texture_image(&self, uri: &str, usage: TextureUse) -> Result<Made> {
 		// an EmissiveMask image (mask_key): its transcode's level 0 (the upload where that is not to be had), its red
 		// box-filtered into the smaller levels
 		if let Some(mask) = uri.strip_prefix(MASK_PREFIX) {
-			let (image, stand_in) = match self.transcode_chain(mask, ror_assets::Transcode::Image, false) {
-				Ok(image) => (image, None),
+			let (image, stand_in, newest) = match self.transcode_chain(mask, ror_assets::Transcode::Image, false) {
+				Ok((image, newest)) => (image, None, newest),
 				Err(error) => {
 					let fetched = self.assets.fetch(mask).map_err(|e| anyhow::anyhow!("{e}"))?;
 					let image = ror_image::decode(&fetched.bytes).map_err(|e| anyhow::anyhow!("{mask}: {e}"))?;
-					(image, super::transcode::stand_in_reason(mask, &error))
+					(image, super::transcode::stand_in_reason(mask, &error), true)
 				}
 			};
-			return Ok((mask_layer(image, self.gpu.supports_bc()), stand_in));
+			return Ok(Made::new(mask_layer(image, self.gpu.supports_bc()), stand_in, newest));
 		}
 		match super::transcode::parse_layer_key(uri) {
 			Some((layer, asset)) => match self.transcode_chain(asset, layer, super::transcode::is_first_pack(uri)) {
-				Ok(image) => Ok((image, None)),
+				Ok((image, newest)) => Ok(Made::new(image, None, newest)),
 				// an image asset without a transcode draws its upload, as does one whose transcode is
 				// not to be had now; TexturePack layers are only keyed once they loaded
 				// (Renderer::pack_layers)
-				Err(error) if layer == ror_assets::Transcode::Image => Ok((self.source_image(asset, usage, false)?, super::transcode::stand_in_reason(asset, &error))),
+				Err(error) if layer == ror_assets::Transcode::Image => Ok(Made::new(self.source_image(asset, usage, false)?, super::transcode::stand_in_reason(asset, &error), true)),
 				Err(error) => Err(error),
 			},
 			None => match super::transcode::parse_map_key(uri) {
@@ -416,11 +526,11 @@ impl super::Renderer {
 				// (Renderer::map_upload), its ColorMap the pack's colour layer (colour_map_key)
 				Some((map, colour)) => {
 					let (fetched, stand_in) = self.map_upload(map)?;
-					Ok((self.upload_levels(map, &fetched.bytes, usage, if colour { Colour::Map } else { Colour::PackLayer })?, stand_in))
+					Ok(Made::new(self.upload_levels(map, &fetched.bytes, usage, if colour { Colour::Map } else { Colour::PackLayer })?, stand_in, true))
 				}
 				// an asset drawn by its own URI, not as an image transcode, stands in for a TexturePack's
 				// layer (a private pack's public maps, render::materials)
-				None => Ok((self.source_image(uri, usage, matches!(ror_assets::ContentId::parse(uri), Ok(ror_assets::ContentId::Asset { .. })))?, None)),
+				None => Ok(Made::new(self.source_image(uri, usage, matches!(ror_assets::ContentId::parse(uri), Ok(ror_assets::ContentId::Asset { .. })))?, None, true)),
 			},
 		}
 	}
@@ -588,7 +698,7 @@ mod tests {
 		assert!(key.ends_with(uri));
 		// content that is not an asset keeps its image key
 		assert_eq!(mask_key("rbxasset://textures/x.png"), super::super::transcode::image_key("rbxasset://textures/x.png"));
-		let (image, stand_in) = renderer.texture_image(&key, TextureUse::Color).expect("the upload");
+		let (image, stand_in) = renderer.texture_image(&key, TextureUse::Color).expect("the upload").into_parts();
 		assert!(stand_in.is_some(), "the upload stands in for the transcode");
 		let rgba = ror_image::to_rgba8(&image);
 		assert_eq!(rgba.levels.len(), 5);
