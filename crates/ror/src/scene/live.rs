@@ -1533,9 +1533,11 @@ mod tests {
 					// World (0) -> Body (1) -> Tip (2, Attachment), Sparks (3, ParticleEmitter with legacy ContentId Texture);
 					// World (0) -> TargetPart (4); ~Lighting -> SkyA (5) + BloomA (6) (two instances in one new folder);
 					// PlayerGui -> Hud (7) (filtered when !screen).
+					let leaf_color = rbx_dom_weak::types::Color3::new(0.23333, 0.40555, 0.21444);
 					let body = InstanceBuilder::new("Part")
 						.with_name("Body")
 						.with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+						.with_property("Color", leaf_color)
 						.with_property("CFrame", part_cf)
 						.with_child(InstanceBuilder::new("Attachment").with_name("Tip").with_property("CFrame", att_cf))
 						.with_child(
@@ -1581,7 +1583,7 @@ mod tests {
 							class_name: "Part".into(),
 							name: "Body".into(),
 							path: "World.Body".into(),
-							properties: vec![(ustr("Size"), Vector3::new(2.0, 2.0, 2.0).into()), (ustr("CFrame"), part_cf.into())],
+							properties: vec![(ustr("Size"), Vector3::new(2.0, 2.0, 2.0).into()), (ustr("Color"), leaf_color.into()), (ustr("CFrame"), part_cf.into())],
 							inline_refs: Vec::new(),
 						},
 						TypedDeltaInstance {

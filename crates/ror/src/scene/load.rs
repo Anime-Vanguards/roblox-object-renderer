@@ -137,6 +137,10 @@ fn archive_notes(report: &ror_archive::Report) -> Vec<String> {
 struct Reading {
 	database: ReflectionDatabase<'static>,
 	content_ids: HashMap<&'static str, Vec<(Ustr, PropertyMigration<'static>)>>,
+	/// Per class, canonical properties whose `rbx_binary` serialization converts `Color3` to `Color3uint8` (e.g. `BasePart.Color`).
+	color3uint8_props: HashMap<&'static str, Vec<Ustr>>,
+	/// Per class, `(serialized_alias, canonical_name)` pairs from `PropertySerialization::SerializesAs`.
+	serializes_as: HashMap<&'static str, Vec<(Ustr, Ustr)>>,
 }
 
 fn reading() -> &'static Reading {
@@ -164,14 +168,38 @@ fn reading() -> &'static Reading {
 		}
 		// each class with its superclasses' (a Texture's Decal.Texture, a Tool's BackpackItem.TextureId)
 		let mut content_ids: HashMap<&'static str, Vec<(Ustr, PropertyMigration<'static>)>> = HashMap::new();
+		let mut color3uint8_props: HashMap<&'static str, Vec<Ustr>> = HashMap::new();
+		let mut serializes_as: HashMap<&'static str, Vec<(Ustr, Ustr)>> = HashMap::new();
 		for (&class_name, class) in &shipped.classes {
 			let ancestry: Vec<&str> = shipped.superclasses_iter(class).map(|class| class.name).collect();
 			let migrations: Vec<_> = own.iter().filter(|(owner, ..)| ancestry.contains(owner)).map(|(_, name, migration)| (rbx_dom_weak::ustr(name), migration.clone())).collect();
 			if !migrations.is_empty() {
 				content_ids.insert(class_name, migrations);
 			}
+			let mut c3u8: Vec<Ustr> = Vec::new();
+			let mut aliases: Vec<(Ustr, Ustr)> = Vec::new();
+			for super_class in shipped.superclasses_iter(class) {
+				for (&name, property) in &super_class.properties {
+					if let PropertyKind::Canonical { serialization: PropertySerialization::SerializesAs(alias) } = &property.kind {
+						let canon_ustr = rbx_dom_weak::ustr(name);
+						let alias_ustr = rbx_dom_weak::ustr(alias);
+						if !aliases.iter().any(|&(a, _)| a == alias_ustr) {
+							aliases.push((alias_ustr, canon_ustr));
+						}
+						if super_class.properties.get(alias).is_some_and(|p| matches!(p.data_type, DataType::Value(VariantType::Color3uint8))) && !c3u8.contains(&canon_ustr) {
+							c3u8.push(canon_ustr);
+						}
+					}
+				}
+			}
+			if !c3u8.is_empty() {
+				color3uint8_props.insert(class_name, c3u8);
+			}
+			if !aliases.is_empty() {
+				serializes_as.insert(class_name, aliases);
+			}
 		}
-		Reading { database, content_ids }
+		Reading { database, content_ids, color3uint8_props, serializes_as }
 	})
 }
 
@@ -192,10 +220,47 @@ fn fold_content_ids(dom: &mut WeakDom, reading: &Reading) {
 	}
 }
 
-/// Folds legacy content ID properties into their Content counterparts on one newly inserted instance,
-/// matching [`read_bytes`] without walking the whole DOM.
-pub(crate) fn fold_instance_content_ids(instance: &mut rbx_dom_weak::Instance) {
-	fold_instance_content_ids_with(instance, reading());
+/// Normalizes one newly inserted typed-delta instance to match `rbx_binary::to_writer` + [`read_bytes`]
+/// bit-for-bit without `.rbxm` serialization: renames serialized aliases to canonical names, folds legacy
+/// `ContentId` properties into `Content`, quantizes `Color3uint8`-backed properties (`BasePart.Color`) to
+/// `Color3uint8`, and snaps axis-aligned `CFrame` orientations via `Matrix3::to_basic_rotation_id`.
+pub(crate) fn normalize_typed_instance(instance: &mut rbx_dom_weak::Instance) {
+	let reading = reading();
+	if let Some(aliases) = reading.serializes_as.get(instance.class.as_str()) {
+		for &(alias, canonical) in aliases {
+			if let Some(val) = instance.properties.remove(&alias) {
+				instance.properties.entry(canonical).or_insert(val);
+			}
+		}
+	}
+	fold_instance_content_ids_with(instance, reading);
+	if let Some(props) = reading.color3uint8_props.get(instance.class.as_str()) {
+		for prop in props {
+			if let Some(Variant::Color3(c)) = instance.properties.get(prop) {
+				let quantized: rbx_dom_weak::types::Color3uint8 = (*c).into();
+				instance.properties.insert(*prop, Variant::Color3uint8(quantized));
+			}
+		}
+	}
+	for value in instance.properties.values_mut() {
+		match value {
+			Variant::CFrame(cf) => {
+				if let Some(id) = cf.orientation.to_basic_rotation_id()
+					&& let Ok(snapped) = rbx_dom_weak::types::Matrix3::from_basic_rotation_id(id)
+				{
+					cf.orientation = snapped;
+				}
+			}
+			Variant::OptionalCFrame(Some(cf)) => {
+				if let Some(id) = cf.orientation.to_basic_rotation_id()
+					&& let Ok(snapped) = rbx_dom_weak::types::Matrix3::from_basic_rotation_id(id)
+				{
+					cf.orientation = snapped;
+				}
+			}
+			_ => {}
+		}
+	}
 }
 
 fn fold_instance_content_ids_with(instance: &mut rbx_dom_weak::Instance, reading: &Reading) {

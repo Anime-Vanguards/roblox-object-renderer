@@ -490,7 +490,13 @@ impl Resolved<'_> {
 				let p1 = self.tracks[track].pose(t + 1.0 / 120.0);
 				let p2 = self.tracks[track].pose(t - 1.0 / 120.0);
 				let cf = (p0 * inv) * cframe;
-				let vel = (Vec3::from(((p1 * inv) * cframe).translation) - Vec3::from(((p2 * inv) * cframe).translation)) * 60.0;
+				let vel = if affine_bits_eq(&p1, &p2) && cf.translation.is_finite() {
+					Vec3::ZERO
+				} else {
+					let t1 = Vec3::from((p1 * inv).transform_point3a(cframe.translation));
+					let t2 = Vec3::from((p2 * inv).transform_point3a(cframe.translation));
+					(t1 - t2) * 60.0
+				};
 				(cf, vel, Some([p0, p1, p2]))
 			} else {
 				(frame_at(t), velocity_at(t), None)
@@ -597,16 +603,30 @@ impl Resolved<'_> {
 						let p2 = self.tracks[track].pose(frame - 1.0 / 120.0);
 						poses[index] = [p0, p1, p2];
 						if !anchor_changed {
-							births[index].cframe = (p0 * inv) * cframe;
-							births[index].velocity = (Vec3::from(((p1 * inv) * cframe).translation) - Vec3::from(((p2 * inv) * cframe).translation)) * 60.0;
+							let cf = (p0 * inv) * cframe;
+							births[index].cframe = cf;
+							births[index].velocity = if affine_bits_eq(&p1, &p2) && cf.translation.is_finite() {
+								Vec3::ZERO
+							} else {
+								let t1 = Vec3::from((p1 * inv).transform_point3a(cframe.translation));
+								let t2 = Vec3::from((p2 * inv).transform_point3a(cframe.translation));
+								(t1 - t2) * 60.0
+							};
 						}
 					}
 				}
 			}
 			if anchor_changed {
 				for (birth, &[p0, p1, p2]) in births.iter_mut().zip(poses.iter()) {
-					birth.cframe = (p0 * inv) * cframe;
-					birth.velocity = (Vec3::from(((p1 * inv) * cframe).translation) - Vec3::from(((p2 * inv) * cframe).translation)) * 60.0;
+					let cf = (p0 * inv) * cframe;
+					birth.cframe = cf;
+					birth.velocity = if affine_bits_eq(&p1, &p2) && cf.translation.is_finite() {
+						Vec3::ZERO
+					} else {
+						let t1 = Vec3::from((p1 * inv).transform_point3a(cframe.translation));
+						let t2 = Vec3::from((p2 * inv).transform_point3a(cframe.translation));
+						(t1 - t2) * 60.0
+					};
 				}
 			}
 		} else if let Some(track) = worked.track

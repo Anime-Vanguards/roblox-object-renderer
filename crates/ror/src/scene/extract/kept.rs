@@ -629,8 +629,7 @@ impl KeptWalk {
 		let slot = &self.slots[index];
 		let plain_drawn = slot.part && slot.counts[PARTS] == 1;
 		let plain_invisible = !slot.part && slot.counts[PARTS] == 0;
-		if slot.skinned
-			|| slot.in_env
+		if slot.in_env
 			|| !(plain_drawn || plain_invisible)
 			|| slot.counts[LIGHTS] != 0
 			|| slot.counts[BEAMS] != 0
@@ -650,6 +649,9 @@ impl KeptWalk {
 		}
 		let _ = environment;
 		marks.cframe_only.insert(referent);
+		if slot.skinned && plain_drawn {
+			marks.skeleton_only.insert(referent);
+		}
 		// Slots in KeptWalk never sit inside a LayerCollector (`walk_order` stops at them), so no LayerCollector walk is needed.
 		framed_by_cframe(document, referent, marks);
 		// A Humanoid's name tag only reads its sibling `Head` part's CFrame for `tag.head` (plus viewer head).
@@ -700,11 +702,12 @@ impl KeptWalk {
 			return false;
 		}
 		let has_children = !instance.children().is_empty();
-		let has_light = if has_children {
-			framed_by_cframe(document, referent, marks);
-			attachment_has_light(document, referent)
+		let (only_bones_below, has_light) = if has_children {
+			let only_bones = framed_by_cframe(document, referent, marks);
+			let light = if only_bones { false } else { attachment_has_light(document, referent) };
+			(only_bones, light)
 		} else {
-			false
+			(true, false)
 		};
 		let is_bone = class == "Bone";
 		let in_slots = slot_idx.is_some();
@@ -750,7 +753,7 @@ impl KeptWalk {
 		let self_had_readers = self.read_by_cframe(document, referent, marks);
 		if can_cache_bone
 			&& is_bone
-			&& !has_children
+			&& only_bones_below
 			&& in_slots
 			&& !any_reader_hit
 			&& !self_had_readers
@@ -1022,11 +1025,9 @@ impl KeptWalk {
 			return false;
 		}
 		let joints = self.joints.get_or_insert_with(|| Joints::new(document));
-		if !joints.has_joined(referent)
-			&& self.scene.parts[part_idx].skeleton.as_ref().is_some_and(|s| s.face.is_none())
-		{
+		if self.scene.parts[part_idx].skeleton.as_ref().is_some_and(|s| s.face.is_none()) {
 			let mut next_skel = (**self.scene.parts[part_idx].skeleton.as_ref().expect("checked")).clone();
-			if super::super::bones::update_own_bones_in_place(document, referent, &mut next_skel) {
+			if super::super::bones::update_skeleton_in_place(document, joints, referent, &mut next_skel) {
 				let part = Arc::make_mut(&mut self.scene.parts[part_idx]);
 				part.skeleton = Some(Arc::new(next_skel));
 				return true;
@@ -1511,6 +1512,13 @@ impl KeptWalk {
 						marks.emitter_frame_only.insert(reader);
 					}
 					_ => {
+						if let Some(i) = self.index(reader) {
+							let slot = self.slots[i];
+							if slot.skinned && slot.part && slot.counts[PARTS] == 1 && slot.counts[LIGHTS] == 0 && !slot.in_env {
+								marks.skeleton_only.insert(reader);
+								continue;
+							}
+						}
 						marks.marked.insert(reader);
 					}
 				}
@@ -1732,9 +1740,10 @@ impl KeptWalk {
 			self.name_tags_dirty = true;
 		}
 		let slot = &mut self.slots[index];
-		let skinned_changed = slot.skinned || entries.skinned;
+		let old_bone_host_ok = slot.skinned && slot.part && slot.counts[PARTS] == 1 && !slot.in_env;
+		let new_bone_host_ok = entries.skinned && entries.part && counts[PARTS] == 1 && !slot.in_env;
 		(slot.part, slot.highlight, slot.skinned, slot.counts) = (entries.part, entries.highlight, entries.skinned, counts);
-		if skinned_changed {
+		if old_bone_host_ok != new_bone_host_ok {
 			self.bone_host.clear();
 		}
 		let start = |list: usize| (self.bases[list] + offsets[list]) as usize;
@@ -2121,27 +2130,34 @@ fn framed_by(document: &Document, referent: Ref, marked: &mut FastSet<Ref>) {
 }
 
 /// Like [`framed_by_split`], also routing pure `CFrame`-dependent `Beam`, `Trail`, and
-/// `ParticleEmitter` children into their O(1) in-place update sets.
-fn framed_by_cframe(document: &Document, referent: Ref, marks: &mut FastMarks) {
+/// `ParticleEmitter` children into their O(1) in-place update sets. Returns `true` when every
+/// visited descendant is a `Bone` (no emitters, lights, attachments, parts, or other classes),
+/// allowing non-leaf rig `Bone`s to be cached in `KeptWalk::bone_host`.
+fn framed_by_cframe(document: &Document, referent: Ref, marks: &mut FastMarks) -> bool {
 	thread_local! {
 		static STACK: std::cell::RefCell<Vec<Ref>> = const { std::cell::RefCell::new(Vec::new()) };
 	}
 	let Some(instance) = document.dom.get_by_ref(referent) else {
-		return;
+		return true;
 	};
 	if instance.children().is_empty() {
-		return;
+		return true;
 	}
 	STACK.with(|cell| {
 		let mut stack = cell.borrow_mut();
 		stack.clear();
 		stack.extend_from_slice(instance.children());
+		let mut only_bones = true;
 		while let Some(current) = stack.pop() {
 			let Some(instance) = document.dom.get_by_ref(current) else {
 				continue;
 			};
 			let class = instance.class.as_str();
+			if class != "Bone" {
+				only_bones = false;
+			}
 			if slot_can_emit(document, instance) {
+				only_bones = false;
 				match class {
 					"SurfaceGui" | "BillboardGui" => {
 						marks.gui_frame_only.insert(current);
@@ -2164,7 +2180,8 @@ fn framed_by_cframe(document: &Document, referent: Ref, marks: &mut FastMarks) {
 				stack.extend_from_slice(instance.children());
 			}
 		}
-	});
+		only_bones
+	})
 }
 
 /// Like [`framed_by`], routing pure world-GUI (`SurfaceGui` / `BillboardGui`) children into

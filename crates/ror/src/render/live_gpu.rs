@@ -855,6 +855,7 @@ pub(super) struct CachedSkin {
 	local: Affine3A,
 	source: Arc<super::skinning::SkinSource>,
 	vertex_buffer: wgpu::Buffer,
+	scratch_verts: Vec<super::geometry::Vertex>,
 	pose: Option<u64>,
 	mesh: Option<Arc<super::GpuMesh>>,
 }
@@ -1144,7 +1145,7 @@ pub(super) fn frustum_filter_particles(
 		}
 	};
 	let total_births: usize = scene.particles.iter().map(|emitter| emitter.births.as_ref().map_or(0, |births| births.len())).sum();
-	let out = if scene.particles.len() < 8 || total_births < 256 || !crate::par::spread(scene.particles.len(), crate::par::CLIP_EMITTERS) {
+	let out = if scene.live || scene.particles.len() < 8 || total_births < 256 || !crate::par::spread(scene.particles.len(), crate::par::CLIP_EMITTERS) {
 		scene.particles.iter().zip(groups).map(run).collect()
 	} else {
 		use rayon::prelude::*;
@@ -1191,26 +1192,28 @@ fn emitter_strictly_outside_frustums(emitter: &crate::scene::particles::Particle
 	let mut max_age = 0.0f32;
 	let mut last_bm: Option<glam::Mat3A> = None;
 	let mut last_fm: Option<glam::Mat3A> = None;
+	let mut last_origin: Option<Vec3A> = None;
+	let mut last_size: Option<Vec3> = None;
 	for birth in births.iter() {
 		let age = emitter.age(birth);
-		if age < 0.0 || !age.is_finite() || !birth.cframe.is_finite() || !birth.size.is_finite() {
+		if age < 0.0 || !age.is_finite() {
 			return false;
+		}
+		if age > max_age {
+			max_age = age;
 		}
 		let bm = birth.cframe.matrix3;
 		if !last_bm.is_some_and(|prev| mat3a_bits_eq(prev, bm)) {
-			if !mat3a_near_orthonormal(bm) {
+			if !bm.is_finite() || !mat3a_near_orthonormal(bm) {
 				return false;
 			}
 			last_bm = Some(bm);
 		}
 		let origin = if emitter.locked_to_part {
 			let follow = birth.follow.unwrap_or(emitter.cframe);
-			if !follow.is_finite() {
-				return false;
-			}
 			let fm = follow.matrix3;
 			if !last_fm.is_some_and(|prev| mat3a_bits_eq(prev, fm)) {
-				if !mat3a_near_orthonormal(fm) {
+				if !fm.is_finite() || !mat3a_near_orthonormal(fm) {
 					return false;
 				}
 				last_fm = Some(fm);
@@ -1219,10 +1222,21 @@ fn emitter_strictly_outside_frustums(emitter: &crate::scene::particles::Particle
 		} else {
 			birth.cframe.translation
 		};
-		min_pos = min_pos.min(origin);
-		max_pos = max_pos.max(origin);
-		max_size_sq = max_size_sq.max(birth.size.length_squared());
-		max_age = max_age.max(age);
+		if !last_origin.is_some_and(|prev| prev.x.to_bits() == origin.x.to_bits() && prev.y.to_bits() == origin.y.to_bits() && prev.z.to_bits() == origin.z.to_bits()) {
+			if !origin.is_finite() {
+				return false;
+			}
+			min_pos = min_pos.min(origin);
+			max_pos = max_pos.max(origin);
+			last_origin = Some(origin);
+		}
+		if !last_size.is_some_and(|prev| prev.x.to_bits() == birth.size.x.to_bits() && prev.y.to_bits() == birth.size.y.to_bits() && prev.z.to_bits() == birth.size.z.to_bits()) {
+			if !birth.size.is_finite() {
+				return false;
+			}
+			max_size_sq = max_size_sq.max(birth.size.length_squared());
+			last_size = Some(birth.size);
+		}
 	}
 	let max_half = max_size_sq.sqrt() * 0.5;
 	let max_age = max_age.min(20.0);
@@ -1722,7 +1736,8 @@ impl Renderer {
 									usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
 									mapped_at_creation: false,
 								});
-								cache.skinned_cache[pos] = Some(CachedSkin { uri: uri.clone(), bind, local, source, vertex_buffer, pose: None, mesh: None });
+								let scratch_verts = source.bind_vertices().to_vec();
+								cache.skinned_cache[pos] = Some(CachedSkin { uri: uri.clone(), bind, local, source, vertex_buffer, scratch_verts, pose: None, mesh: None });
 							}
 							_ => {
 								cache.skinned_cache[pos] = None;
@@ -1804,49 +1819,50 @@ impl Renderer {
 			};
 
 			if !cached_jobs.is_empty() {
-				let allow_par_verts = cached_jobs.len() < 4;
-				let skinned_ref = cache.skinned_cache.as_slice();
-				let run_job = |&(pos, cframe_changed): &(usize, bool)| {
-					let cached = skinned_ref[pos].as_ref().expect("populated above");
-					let part = &scene.parts[pos];
+				// Pure-CPU skinning into each `CachedSkin`'s persistent `scratch_verts` (single-pass
+				// write over LOD0 `used` vertices, zero unused-LOD copies), followed by serial
+				// `queue.write_buffer` on the main thread (eliminating cross-thread wgpu queue lock
+				// contention and Rayon wakeup stalls on small/medium live frames).
+				let mut total_used_verts = 0usize;
+				let mut job_skins: Vec<(usize, bool, CachedSkin)> = Vec::with_capacity(cached_jobs.len());
+				for &(pos, cframe_changed) in &cached_jobs {
+					let cached = cache.skinned_cache[pos].take().expect("populated above");
+					total_used_verts += cached.source.used_vertex_count();
+					job_skins.push((pos, cframe_changed, cached));
+				}
+				let skin_job = |(pos, _cframe_changed, cached): &mut (usize, bool, CachedSkin)| {
+					let part = &scene.parts[*pos];
 					let skel = part.skeleton.as_ref().expect("checked above");
-					let mut up_ns = 0u64;
-					let mut bytes_len = 0u64;
-					let out = super::skinning::skin_live_pose_tls(&cached.source, skel, &part.cframe, &cached.local, cached.pose, allow_par_verts, |verts| {
-						let bytes: &[u8] = bytemuck::cast_slice(verts);
-						bytes_len = bytes.len() as u64;
-						let t_up = Instant::now();
-						self.gpu.queue.write_buffer(&cached.vertex_buffer, 0, bytes);
-						up_ns = t_up.elapsed().as_nanos() as u64;
-					});
-					if let super::skinning::SkinLiveOutcome::Updated { skin_ns, .. } = out {
-						self.record_live_skin_stats(skin_ns, up_ns, bytes_len);
-					}
-					(pos, cframe_changed, out, bytes_len)
+					super::skinning::skin_live_pose_into(&cached.source, skel, &part.cframe, &cached.local, cached.pose, false, &mut cached.scratch_verts)
 				};
-				let outcomes: Vec<(usize, bool, super::skinning::SkinLiveOutcome, u64)> = if cached_jobs.len() >= 4 {
+				let outcomes: Vec<super::skinning::SkinLiveOutcome> = if job_skins.len() >= 4 && total_used_verts >= 16_384 {
 					use rayon::prelude::*;
-					cached_jobs.par_iter().map(run_job).collect()
+					job_skins.par_iter_mut().map(skin_job).collect()
 				} else {
-					cached_jobs.iter().map(run_job).collect()
+					job_skins.iter_mut().map(skin_job).collect()
 				};
-				for (pos, cframe_changed, outcome, bytes_len) in outcomes {
-					let cached = cache.skinned_cache[pos].as_mut().expect("populated above");
+				for ((pos, cframe_changed, mut cached), outcome) in job_skins.into_iter().zip(outcomes) {
 					let local = cached.local;
 					let new_mesh = match outcome {
 						super::skinning::SkinLiveOutcome::BindPose => {
 							cached.pose = None;
-							cached.bind.clone()
+							Some(cached.bind.clone())
 						}
 						super::skinning::SkinLiveOutcome::Unchanged => match &cached.mesh {
-							Some(existing) => existing.clone(),
+							Some(existing) => Some(existing.clone()),
 							None => {
 								cached.pose = None;
 								fallback_jobs.push((pos, cframe_changed));
-								continue;
+								None
 							}
 						},
-						super::skinning::SkinLiveOutcome::Updated { pose, drawn, .. } => {
+						super::skinning::SkinLiveOutcome::Updated { pose, drawn, skin_ns } => {
+							let bytes: &[u8] = bytemuck::cast_slice(&cached.scratch_verts);
+							let bytes_len = bytes.len() as u64;
+							let t_up = Instant::now();
+							self.gpu.queue.write_buffer(&cached.vertex_buffer, 0, bytes);
+							let up_ns = t_up.elapsed().as_nanos() as u64;
+							self.record_live_skin_stats(skin_ns, up_ns, bytes_len);
 							let bind = &cached.bind;
 							let mesh = Arc::new(super::GpuMesh {
 								vertex_buffer: cached.vertex_buffer.clone(),
@@ -1866,25 +1882,28 @@ impl Renderer {
 							});
 							cached.pose = Some(pose);
 							cached.mesh = Some(mesh.clone());
-							mesh
+							Some(mesh)
 						}
 					};
-					commit_skinned(
-						pos,
-						cframe_changed,
-						new_mesh,
-						local,
-						true,
-						&mut parts,
-						&mut draws,
-						&cache.offsets,
-						&mut cache.instances,
-						&mut cache.drawn,
-						&mut cache.gpu_scene,
-						&mut cache.reusable,
-						&mut cache.prev_parts,
-						&mut dirty_inst_indices,
-					);
+					cache.skinned_cache[pos] = Some(cached);
+					if let Some(new_mesh) = new_mesh {
+						commit_skinned(
+							pos,
+							cframe_changed,
+							new_mesh,
+							local,
+							true,
+							&mut parts,
+							&mut draws,
+							&cache.offsets,
+							&mut cache.instances,
+							&mut cache.drawn,
+							&mut cache.gpu_scene,
+							&mut cache.reusable,
+							&mut cache.prev_parts,
+							&mut dirty_inst_indices,
+						);
+					}
 				}
 			}
 
@@ -1895,7 +1914,7 @@ impl Renderer {
 						.map(|drawn| self.skinned_checked(&scene.parts[pos], drawn, scene.live.then_some(pos)));
 					(pos, cframe_changed, res)
 				};
-				let skinned_results: Vec<_> = if fallback_jobs.len() >= 4 {
+				let skinned_results: Vec<_> = if (!scene.live && fallback_jobs.len() >= 4) || fallback_jobs.len() >= 16 {
 					use rayon::prelude::*;
 					fallback_jobs.par_iter().map(skin_one).collect()
 				} else {
@@ -1938,7 +1957,7 @@ impl Renderer {
 			let dropped_before = dropped_now;
 			let context = PartContext { neon_share, viewport, surface_maps: surface_maps.is_some(), play: scene.play, stand_ins, local_keys: None };
 			let preloaded: Mutex<Vec<Arc<resources::GpuTexture>>> = Mutex::default();
-			let meshes: Vec<PartMesh> = if full_reprepare.len() >= 4 {
+			let meshes: Vec<PartMesh> = if (!scene.live && full_reprepare.len() >= 4) || full_reprepare.len() >= 16 {
 				use rayon::prelude::*;
 				full_reprepare
 					.par_iter()

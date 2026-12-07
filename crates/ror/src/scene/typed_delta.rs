@@ -277,7 +277,7 @@ impl RecordTable {
 			let props = std::mem::take(&mut inst.properties);
 			let r = document.dom.insert(parent, InstanceBuilder::new(inst.class_name.as_str()).with_name(inst.name.as_str()).with_properties(props));
 			if let Some(inserted) = document.dom.get_by_ref_mut(r) {
-				super::load::fold_instance_content_ids(inserted);
+				super::load::normalize_typed_instance(inserted);
 			}
 			if parent == root {
 				document.roots.push(r);
@@ -309,8 +309,16 @@ impl RecordTable {
 		for builder in frame.file_roots.drain(..) {
 			let r = document.dom.insert(root, builder);
 			document.roots.push(r);
-			if let Some(instance) = document.dom.get_by_ref_mut(r) {
-				super::load::fold_instance_content_ids(instance);
+			let mut stack = vec![r];
+			while let Some(cur) = stack.pop() {
+				if let Some(instance) = document.dom.get_by_ref(cur) {
+					stack.extend_from_slice(instance.children());
+				}
+				if let Some(instance) = document.dom.get_by_ref_mut(cur) {
+					super::load::normalize_typed_instance(instance);
+				}
+			}
+			if let Some(instance) = document.dom.get_by_ref(r) {
 				match instance.class.as_str() {
 					"Lighting" => document.lighting = Some(r),
 					"MaterialService" => document.material_service = Some(r),

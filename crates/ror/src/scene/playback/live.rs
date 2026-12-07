@@ -67,7 +67,7 @@ impl Extra {
 
 /// Frustum margin band (in studs) within which past frames of a `TrailAnchor::Dynamic` emitter are
 /// recorded as border frames and re-checked on ULP-level `(inv, cframe)` drift.
-const DYNAMIC_BORDER_BAND: f32 = 0.25;
+const DYNAMIC_BORDER_BAND: f32 = 1.0;
 
 /// Margin-verified incremental view state for a `TrailAnchor::Dynamic` emitter: proves all past frames
 /// outside [`DYNAMIC_BORDER_BAND`] keep the exact same visibility under ULP-level `(inv, cframe)` drift,
@@ -147,6 +147,17 @@ pub(crate) struct Changes {
 	pub(crate) came: Vec<Ref>,
 }
 
+/// Precomputed static/reparent-updated data parallel to [`Movers::list`] so `LiveState::apply`
+/// avoids per-frame DOM ancestor walks (`beams::parent_frame`, `track_of` RwLock) and redundant
+/// channel/ref/seed hash lookups for moving parts, models, and bones/attachments.
+#[derive(Clone, Copy)]
+struct MoverCache {
+	rest: Option<Affine3A>,
+	is_self: bool,
+	att_parent_track: Option<usize>,
+	has_override: bool,
+}
+
 /// A recording's resolution a live scene extends take by take (module docs).
 pub(crate) struct LiveState {
 	resolved: Resolved<'static>,
@@ -185,6 +196,13 @@ pub(crate) struct LiveState {
 	parent_track_atts: HashMap<usize, Vec<usize>>,
 	/// Each `Mover::Attachment` index's currently indexed `parent_track` in `parent_track_atts`.
 	att_parent_track: HashMap<usize, Option<usize>>,
+	/// Precomputed per-mover data parallel to [`Movers::list`].
+	mover_cache: Vec<MoverCache>,
+	/// Frame-stamped cache of `tracks[i].delta(time)` so shared parent tracks compute `pose * rest^-1` once per frame.
+	delta_cache: Vec<(u64, Affine3A)>,
+	apply_epoch: u64,
+	/// Reusable buffer for dirty mover indices in `LiveState::apply`.
+	scratch_dirty_movers: Vec<usize>,
 	/// Track indices whose last key timestamp was `>= resolved.time` at the end of the previous frame
 	/// (so `Track::pose(time)` can still change on the next frame even without new keys, e.g. leaving `between(..., 1.0)`).
 	unsettled_tracks: Vec<usize>,
@@ -238,6 +256,10 @@ impl LiveState {
 			track_movers: Vec::new(),
 			parent_track_atts: HashMap::new(),
 			att_parent_track: HashMap::new(),
+			mover_cache: Vec::new(),
+			delta_cache: Vec::new(),
+			apply_epoch: 0,
+			scratch_dirty_movers: Vec::new(),
 			unsettled_tracks: Vec::new(),
 			unsupported: (!playback.tweens.is_empty()).then_some("tweens"),
 		};
@@ -416,15 +438,39 @@ impl LiveState {
 		self.track_movers = vec![Vec::new(); r.tracks.len()];
 		self.parent_track_atts.clear();
 		self.att_parent_track.clear();
+		self.mover_cache.clear();
+		self.mover_cache.reserve(list.len());
 		let mut attachments: Vec<(usize, Ref, usize)> = Vec::new();
 		for (index, &mover) in list.iter().enumerate() {
-			match mover {
-				Mover::Part(_, track) | Mover::Model(_, track) => self.track_movers[track].push(index),
+			let entry = match mover {
+				Mover::Part(referent, track) => {
+					self.track_movers[track].push(index);
+					let rest = file.dom.get_by_ref(referent).and_then(|instance| props::cframe(instance, "CFrame"));
+					let is_self = r.tracks[track].referent == referent;
+					let has_override = r.channel_by_key.contains_key(&(referent, "CFrame"))
+						|| self.alias_of.contains_key(&(referent, "CFrame"))
+						|| self.ref_by_key.contains_key(&(referent, "CFrame"));
+					MoverCache { rest, is_self, att_parent_track: None, has_override }
+				}
+				Mover::Model(referent, track) => {
+					self.track_movers[track].push(index);
+					let rest = file.dom.get_by_ref(referent).and_then(|instance| props::cframe(instance, "WorldPivotData"));
+					let is_self = r.tracks[track].referent == referent;
+					let has_override = r.channel_by_key.contains_key(&(referent, "WorldPivotData"))
+						|| self.alias_of.contains_key(&(referent, "WorldPivotData"))
+						|| self.ref_by_key.contains_key(&(referent, "WorldPivotData"));
+					MoverCache { rest, is_self, att_parent_track: None, has_override }
+				}
 				Mover::Attachment(referent, track) => {
 					self.track_movers[track].push(index);
 					attachments.push((index, referent, track));
+					let has_override = r.channel_by_key.contains_key(&(referent, "CFrame"))
+						|| self.alias_of.contains_key(&(referent, "CFrame"))
+						|| self.ref_by_key.contains_key(&(referent, "CFrame"));
+					MoverCache { rest: None, is_self: false, att_parent_track: None, has_override }
 				}
-			}
+			};
+			self.mover_cache.push(entry);
 		}
 		r.movers = std::sync::OnceLock::from(Movers { list, at_rest: HashMap::new(), part_in_track });
 		for (index, referent, track) in attachments {
@@ -432,8 +478,8 @@ impl LiveState {
 		}
 	}
 
-	/// Updates `parent_track_atts` / `att_parent_track` for one `Mover::Attachment` so `LiveState::apply`
-	/// evaluates it whenever its parent's track moves, without scanning untouched attachments.
+	/// Updates `parent_track_atts`, `att_parent_track`, and `mover_cache[mover_idx]` for one
+	/// `Mover::Attachment` so `LiveState::apply` evaluates it in O(1) without DOM walks.
 	fn index_attachment_parent(&mut self, file: &Document, mover_idx: usize, referent: Ref, own_track: usize) {
 		let parent = self
 			.resolved
@@ -441,7 +487,12 @@ impl LiveState {
 			.get(&referent)
 			.map(|&pidx| self.targets[pidx])
 			.unwrap_or_else(|| file.dom.get_by_ref(referent).map_or(Ref::none(), |instance| instance.parent()));
-		let new_pt = self.resolved.track_of(file, parent).filter(|&pt| pt != own_track);
+		let raw_pt = self.resolved.track_of(file, parent);
+		if let Some(mc) = self.mover_cache.get_mut(mover_idx) {
+			mc.rest = crate::scene::beams::parent_frame(file, parent);
+			mc.att_parent_track = raw_pt;
+		}
+		let new_pt = raw_pt.filter(|&pt| pt != own_track);
 		let old_pt = self.att_parent_track.insert(mover_idx, new_pt).flatten();
 		if old_pt == new_pt {
 			return;
@@ -1078,13 +1129,35 @@ impl LiveState {
 				for mover in list {
 					let mover_idx = movers.list.len();
 					self.mover_index.insert(mover_ref(mover), mover_idx);
-					match mover {
-						Mover::Part(_, track) | Mover::Model(_, track) => self.track_movers[track].push(mover_idx),
+					let entry = match mover {
+						Mover::Part(referent, track) => {
+							self.track_movers[track].push(mover_idx);
+							let rest = file.dom.get_by_ref(referent).and_then(|instance| props::cframe(instance, "CFrame"));
+							let is_self = r.tracks[track].referent == referent;
+							let has_override = r.channel_by_key.contains_key(&(referent, "CFrame"))
+								|| self.alias_of.contains_key(&(referent, "CFrame"))
+								|| self.ref_by_key.contains_key(&(referent, "CFrame"));
+							MoverCache { rest, is_self, att_parent_track: None, has_override }
+						}
+						Mover::Model(referent, track) => {
+							self.track_movers[track].push(mover_idx);
+							let rest = file.dom.get_by_ref(referent).and_then(|instance| props::cframe(instance, "WorldPivotData"));
+							let is_self = r.tracks[track].referent == referent;
+							let has_override = r.channel_by_key.contains_key(&(referent, "WorldPivotData"))
+								|| self.alias_of.contains_key(&(referent, "WorldPivotData"))
+								|| self.ref_by_key.contains_key(&(referent, "WorldPivotData"));
+							MoverCache { rest, is_self, att_parent_track: None, has_override }
+						}
 						Mover::Attachment(referent, track) => {
 							self.track_movers[track].push(mover_idx);
 							new_attachments.push((mover_idx, referent, track));
+							let has_override = r.channel_by_key.contains_key(&(referent, "CFrame"))
+								|| self.alias_of.contains_key(&(referent, "CFrame"))
+								|| self.ref_by_key.contains_key(&(referent, "CFrame"));
+							MoverCache { rest: None, is_self: false, att_parent_track: None, has_override }
 						}
-					}
+					};
+					self.mover_cache.push(entry);
 					movers.list.push(mover);
 				}
 				movers.part_in_track.extend(part_in_track);
@@ -1122,6 +1195,7 @@ impl LiveState {
 		// Update attachment parent-track index when any moving attachment was reparented in this take.
 		let mut reparented_atts: Vec<usize> = Vec::new();
 		if !grown.parents.is_empty() && !grown.movers {
+			self.resolved.moving.get_mut().clear();
 			let mut updates: Vec<(usize, Ref, usize)> = Vec::new();
 			if let Some(movers) = self.resolved.movers.get() {
 				for &pidx in &grown.parents {
@@ -1138,52 +1212,114 @@ impl LiveState {
 				self.index_attachment_parent(file, mover_idx, referent, track);
 			}
 		}
-		let r = &self.resolved;
-		let time = r.time;
-		// what moves, and the keys to set (O(dirty) via track_movers + parent_track_atts when !grown.movers)
-		r.moving.write().clear();
-		let mut keys: Vec<(Ref, &'static str, Option<Variant>)> = Vec::new();
-		if let Some(movers) = r.movers.get() {
-			let eval_mover = |mover: Mover, keys: &mut Vec<(Ref, &'static str, Option<Variant>)>| match mover {
-				Mover::Part(referent, track) => {
-					if let Some(rest) = file.dom.get_by_ref(referent).and_then(|instance| props::cframe(instance, "CFrame")) {
-						let moving = &r.tracks[track];
-						let cframe = if moving.referent == referent { moving.pose(time) } else { moving.delta(time) * rest };
-						keys.push((referent, "CFrame", Some(crate::scene::build::cframe(cframe).into())));
-					}
-				}
-				Mover::Model(referent, track) => {
-					if let Some(rest) = file.dom.get_by_ref(referent).and_then(|instance| props::cframe(instance, "WorldPivotData")) {
-						let moving = &r.tracks[track];
-						let pivot = if moving.referent == referent { moving.pose(time) } else { moving.delta(time) * rest };
-						keys.push((referent, "WorldPivotData", Some(Variant::OptionalCFrame(Some(crate::scene::build::cframe(pivot))))));
-					}
-				}
-				Mover::Attachment(referent, track) => {
-					let parent = r
-						.parent_by_ref
-						.get(&referent)
-						.and_then(|&index| {
-							let events = &r.parents[index].1;
-							let pos = events.partition_point(|(at, _)| *at <= time + 1e-6);
-							(pos > 0).then(|| events[pos - 1].1)
-						})
-						.unwrap_or_else(|| file.dom.get_by_ref(referent).map(|instance| instance.parent()).unwrap_or_else(Ref::none));
-					let parent_now = match (crate::scene::beams::parent_frame(file, parent), r.track_of(file, parent)) {
-						(Some(rest), Some(moving)) => r.tracks[moving].delta(time) * rest,
-						(Some(rest), None) => rest,
-						_ => Affine3A::IDENTITY,
+		// Keep `MoverCache::has_override` accurate when any new channel, alias, or ref targets a mover's property.
+		if let Some(movers) = self.resolved.movers.get() {
+			for &index in &grown.channels {
+				let channel = &self.resolved.channels[index];
+				if (matches!(channel.property, "CFrame" | "WorldPivotData")
+					|| channel.alias.is_some_and(|a| matches!(a, "CFrame" | "WorldPivotData")))
+					&& let Some(&mover_idx) = self.mover_index.get(&channel.referent)
+				{
+					let want = match movers.list[mover_idx] {
+						Mover::Part(..) | Mover::Attachment(..) => "CFrame",
+						Mover::Model(..) => "WorldPivotData",
 					};
-					keys.push((referent, "CFrame", Some(crate::scene::build::cframe(parent_now.inverse() * r.tracks[track].pose(time)).into())));
+					if channel.property == want || channel.alias == Some(want) {
+						self.mover_cache[mover_idx].has_override = true;
+					}
+				}
+			}
+			for &index in &grown.refs {
+				let (referent, property, _) = self.resolved.refs[index];
+				if matches!(property, "CFrame" | "WorldPivotData")
+					&& let Some(&mover_idx) = self.mover_index.get(&referent)
+				{
+					let want = match movers.list[mover_idx] {
+						Mover::Part(..) | Mover::Attachment(..) => "CFrame",
+						Mover::Model(..) => "WorldPivotData",
+					};
+					if property == want {
+						self.mover_cache[mover_idx].has_override = true;
+					}
+				}
+			}
+		}
+		// Keep `r.moving` clean for `apply_history` (zero lock via `get_mut()`).
+		self.resolved.moving.get_mut().clear();
+		self.apply_epoch = self.apply_epoch.wrapping_add(1);
+		if self.apply_epoch == 0 {
+			self.delta_cache.clear();
+			self.apply_epoch = 1;
+		}
+		let epoch = self.apply_epoch;
+		if self.delta_cache.len() < self.resolved.tracks.len() {
+			self.delta_cache.resize(self.resolved.tracks.len(), (0, Affine3A::IDENTITY));
+		}
+		let cframe_ustr = rbx_dom_weak::ustr("CFrame");
+		let pivot_ustr = rbx_dom_weak::ustr("WorldPivotData");
+		let mut override_keys: Vec<(Ref, &'static str, Option<Variant>)> = Vec::new();
+		if let Some(movers) = self.resolved.movers.get() {
+			let r = &self.resolved;
+			let time = r.time;
+			let mover_cache = &self.mover_cache;
+			let delta_cache = &mut self.delta_cache;
+			let mut eval_and_apply = |mover_idx: usize| {
+				let mover = movers.list[mover_idx];
+				let mc = mover_cache[mover_idx];
+				let delta_of = |delta_cache: &mut [(u64, Affine3A)], track: usize| -> Affine3A {
+					let slot = &mut delta_cache[track];
+					if slot.0 != epoch {
+						slot.0 = epoch;
+						slot.1 = r.tracks[track].delta(time);
+					}
+					slot.1
+				};
+				let (referent, prop_str, prop_ustr, val, is_part) = match mover {
+					Mover::Part(referent, track) => {
+						let Some(rest) = mc.rest else { return };
+						let cframe = if mc.is_self { r.tracks[track].pose(time) } else { delta_of(delta_cache, track) * rest };
+						(referent, "CFrame", cframe_ustr, Variant::from(crate::scene::build::cframe(cframe)), true)
+					}
+					Mover::Model(referent, track) => {
+						let Some(rest) = mc.rest else { return };
+						let pivot = if mc.is_self { r.tracks[track].pose(time) } else { delta_of(delta_cache, track) * rest };
+						(referent, "WorldPivotData", pivot_ustr, Variant::OptionalCFrame(Some(crate::scene::build::cframe(pivot))), false)
+					}
+					Mover::Attachment(referent, track) => {
+						let parent_now = match (mc.rest, mc.att_parent_track) {
+							(Some(rest), Some(moving)) => delta_of(delta_cache, moving) * rest,
+							(Some(rest), None) => rest,
+							_ => Affine3A::IDENTITY,
+						};
+						let local = parent_now.inverse() * r.tracks[track].pose(time);
+						(referent, "CFrame", cframe_ustr, Variant::from(crate::scene::build::cframe(local)), false)
+					}
+				};
+				if mc.has_override {
+					override_keys.push((referent, prop_str, Some(val)));
+				} else if is_part {
+					if applied.dom.get_by_ref(referent).is_some_and(|instance| instance.properties.get(&prop_ustr) != Some(&val)) {
+						applied.keep_seed(referent);
+						if let Some(instance) = applied.dom.get_by_ref_mut(referent) {
+							instance.properties.insert(prop_ustr, val);
+						}
+						changes.props.push((referent, prop_ustr));
+					}
+				} else if let Some(instance) = applied.dom.get_by_ref_mut(referent)
+					&& instance.properties.get(&prop_ustr) != Some(&val)
+				{
+					instance.properties.insert(prop_ustr, val);
+					changes.props.push((referent, prop_ustr));
 				}
 			};
 			if grown.movers {
-				for &mover in &movers.list {
-					eval_mover(mover, &mut keys);
+				for mover_idx in 0..movers.list.len() {
+					eval_and_apply(mover_idx);
 				}
 			} else {
 				let first_new = movers.list.len() - grown.new_movers;
-				let mut dirty_movers: Vec<usize> = Vec::with_capacity(grown.tracks.len() * 2 + grown.settle_tracks.len() + grown.new_movers + reparented_atts.len());
+				let mut dirty_movers = std::mem::take(&mut self.scratch_dirty_movers);
+				dirty_movers.clear();
 				for &track in &grown.tracks {
 					if let Some(list) = self.track_movers.get(track) {
 						dirty_movers.extend_from_slice(list);
@@ -1211,35 +1347,38 @@ impl LiveState {
 				dirty_movers.extend(reparented_atts);
 				dirty_movers.sort_unstable();
 				dirty_movers.dedup();
-				for mover_idx in dirty_movers {
-					eval_mover(movers.list[mover_idx], &mut keys);
+				for &mover_idx in &dirty_movers {
+					eval_and_apply(mover_idx);
+				}
+				self.scratch_dirty_movers = dirty_movers;
+			}
+		}
+		if !override_keys.is_empty() || !grown.channels.is_empty() || !grown.refs.is_empty() || !grown.file_refs.is_empty() {
+			let mut settled: std::collections::HashSet<(Ref, &'static str), foldhash::fast::RandomState> = std::collections::HashSet::default();
+			for (referent, property, mover) in override_keys {
+				settled.insert((referent, property));
+				self.settle(file, applied, referent, property, mover, changes)?;
+			}
+			for &index in &grown.channels {
+				let channel = &self.resolved.channels[index];
+				let (referent, property, alias) = (channel.referent, channel.property, channel.alias);
+				for name in std::iter::once(property).chain(alias) {
+					if settled.insert((referent, name)) {
+						let mover = self.mover_value(file, referent, name);
+						self.settle(file, applied, referent, name, mover, changes)?;
+					}
 				}
 			}
-		}
-		let mut settled: std::collections::HashSet<(Ref, &'static str), foldhash::fast::RandomState> = std::collections::HashSet::default();
-		for (referent, property, mover) in keys {
-			settled.insert((referent, property));
-			self.settle(file, applied, referent, property, mover, changes)?;
-		}
-		for &index in &grown.channels {
-			let channel = &self.resolved.channels[index];
-			let (referent, property, alias) = (channel.referent, channel.property, channel.alias);
-			for name in std::iter::once(property).chain(alias) {
-				if settled.insert((referent, name)) {
-					let mover = self.mover_value(file, referent, name);
-					self.settle(file, applied, referent, name, mover, changes)?;
+			for &index in &grown.refs {
+				let (referent, property, _) = self.resolved.refs[index];
+				if settled.insert((referent, property)) {
+					self.settle(file, applied, referent, property, None, changes)?;
 				}
 			}
-		}
-		for &index in &grown.refs {
-			let (referent, property, _) = self.resolved.refs[index];
-			if settled.insert((referent, property)) {
-				self.settle(file, applied, referent, property, None, changes)?;
-			}
-		}
-		for &(referent, property) in &grown.file_refs {
-			if settled.insert((referent, property)) {
-				self.settle(file, applied, referent, property, None, changes)?;
+			for &(referent, property) in &grown.file_refs {
+				if settled.insert((referent, property)) {
+					self.settle(file, applied, referent, property, None, changes)?;
+				}
 			}
 		}
 		// the parents, in the order resolving keeps them
@@ -1729,7 +1868,7 @@ impl ViewScan {
 				&& dyn_state.base_key == base_key
 			{
 				let local_diff = (cur_local - dyn_state.ref_local).length();
-				let fp_slack = 1e-4 * (1.0 + dyn_state.max_p_mat_norm * (cur_cf_scale + dyn_state.max_cf_scale) + dyn_state.max_p_trans_norm);
+				let fp_slack = 5e-6 * (1.0 + dyn_state.max_p_mat_norm * (cur_cf_scale + dyn_state.max_cf_scale) + dyn_state.max_p_trans_norm);
 				let delta_bound = dyn_state.max_p_mat_norm * (local_diff + dyn_state.max_local_drift) + fp_slack;
 				if delta_bound.is_finite() && delta_bound < DYNAMIC_BORDER_BAND {
 					let mut all_borders_hold = true;

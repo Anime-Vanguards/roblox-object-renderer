@@ -751,10 +751,15 @@ impl Track {
 		if t <= first.0 {
 			return first.1;
 		}
-		let index = self.keys.partition_point(|key| key.0 < t);
-		if index >= self.keys.len() {
-			return self.keys[self.keys.len() - 1].1;
+		let len = self.keys.len();
+		if t > self.keys[len - 1].0 {
+			return self.keys[len - 1].1;
 		}
+		let index = if len >= 2 && self.keys[len - 2].0 < t {
+			len - 1
+		} else {
+			self.keys.partition_point(|key| key.0 < t)
+		};
 		let ((t0, a, ..), (t1, b, easing, direction)) = (&self.keys[index - 1], &self.keys[index]);
 		// a key held (a recording leaves out the frames a part stood still in) stays put: a lerp of
 		// a key with itself lands a last bit off it at some moments, and the rotation rebuilt from

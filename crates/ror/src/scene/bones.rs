@@ -182,11 +182,6 @@ impl Joints {
 		self.joined.get(&part).into_iter().flatten().map(|joined| joined.part)
 	}
 
-	/// Whether `part` is joined to any other part by a Motor6D, Weld, or WeldConstraint.
-	pub(crate) fn has_joined(&self, part: Ref) -> bool {
-		self.joined.get(&part).is_some_and(|list| !list.is_empty())
-	}
-
 	/// Whether the document with a moment's `changes` (scene::playback::Undo::changes) joins the parts this one
 	/// found, in the same order.
 	pub fn hold(&self, changes: impl Iterator<Item = super::playback::Change>) -> bool {
@@ -324,53 +319,77 @@ fn collect(document: &Document, part: Ref) -> Option<Skeleton> {
 	(!skeleton.bones.is_empty()).then_some(skeleton)
 }
 
-/// Fast in-place update of a standalone skinned `MeshPart`'s own `Bone` world CFrames (no joined
-/// partner parts, no `FaceControls`, unique bone names). Returns `false` to fall back to `for_part`.
-pub(crate) fn update_own_bones_in_place(document: &Document, part: Ref, skeleton: &mut Skeleton) -> bool {
+/// Fast in-place update of a skinned `MeshPart`'s `Bone` world CFrames (including joined partner
+/// parts in the same nearest `Model` when all bone names across sources are unique and there is no
+/// `FaceControls`). Returns `false` to fall back to `Skeletons::for_part`.
+pub(crate) fn update_skeleton_in_place(document: &Document, joints: &Joints, part: Ref, skeleton: &mut Skeleton) -> bool {
 	thread_local! {
 		static STACK: std::cell::RefCell<Vec<(Ref, Affine3A)>> = const { std::cell::RefCell::new(Vec::new()) };
+		static SOURCES: std::cell::RefCell<Vec<Ref>> = const { std::cell::RefCell::new(Vec::new()) };
 	}
-	let Some(instance) = document.dom.get_by_ref(part) else {
-		return false;
-	};
-	let Some(frame) = props::cframe(instance, "CFrame") else {
-		return false;
-	};
 	let expected = skeleton.bones.len();
 	if expected == 0 {
 		return false;
 	}
-	STACK.with(|cell| {
-		let mut stack = cell.borrow_mut();
-		stack.clear();
-		let mut seen = 0usize;
-		for &child in instance.children().iter().rev() {
-			stack.push((child, frame));
+	let Some(part_inst) = document.dom.get_by_ref(part) else {
+		return false;
+	};
+	for &child in part_inst.children() {
+		if document.dom.get_by_ref(child).is_some_and(|c| c.class == "FaceControls") {
+			return false;
 		}
-		while let Some((referent, parent)) = stack.pop() {
-			let Some(inst) = document.dom.get_by_ref(referent) else {
-				continue;
-			};
-			if inst.class == "FaceControls" {
-				return false;
-			}
-			if inst.class != "Bone" {
-				continue;
-			}
-			seen += 1;
-			if seen > expected {
-				return false;
-			}
-			let world = parent * props::cframe(inst, "CFrame").unwrap_or(Affine3A::IDENTITY);
-			let Some(slot) = skeleton.bones.get_mut(inst.name.as_str()) else {
-				return false;
-			};
-			*slot = world;
-			for &child in inst.children().iter().rev() {
-				stack.push((child, world));
+	}
+	SOURCES.with(|sources_cell| {
+		let mut sources = sources_cell.borrow_mut();
+		sources.clear();
+		sources.push(part);
+		if let Some(others) = joints.joined.get(&part)
+			&& !others.is_empty()
+		{
+			let model = nearest_model(document, part);
+			let mut joined_same: Vec<Joined> = others.iter().copied().filter(|other| other.part != part && nearest_model(document, other.part) == model).collect();
+			joined_same.sort_by_key(|other| (other.rank, other.order));
+			for other in joined_same {
+				sources.push(other.part);
 			}
 		}
-		seen == expected
+		STACK.with(|cell| {
+			let mut stack = cell.borrow_mut();
+			let mut seen = 0usize;
+			for &source in sources.iter() {
+				let Some(instance) = document.dom.get_by_ref(source) else {
+					continue;
+				};
+				let Some(frame) = props::cframe(instance, "CFrame") else {
+					continue;
+				};
+				stack.clear();
+				for &child in instance.children().iter().rev() {
+					stack.push((child, frame));
+				}
+				while let Some((referent, parent)) = stack.pop() {
+					let Some(inst) = document.dom.get_by_ref(referent) else {
+						continue;
+					};
+					if inst.class != "Bone" {
+						continue;
+					}
+					seen += 1;
+					if seen > expected {
+						return false;
+					}
+					let world = parent * props::cframe(inst, "CFrame").unwrap_or(Affine3A::IDENTITY);
+					let Some(slot) = skeleton.bones.get_mut(inst.name.as_str()) else {
+						return false;
+					};
+					*slot = world;
+					for &child in inst.children().iter().rev() {
+						stack.push((child, world));
+					}
+				}
+			}
+			seen == expected
+		})
 	})
 }
 
