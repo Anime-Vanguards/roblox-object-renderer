@@ -1726,7 +1726,7 @@ struct EffectBindings {
 	hash: u64,
 	/// The textures, and the views their groups bind
 	held: Vec<(Arc<GpuTexture>, wgpu::TextureView)>,
-	particles: Vec<(Arc<wgpu::BindGroup>, bool)>,
+	particles: Vec<particles::ParticleGroup>,
 	beams: Vec<Option<Arc<wgpu::BindGroup>>>,
 	trails: Vec<Option<Arc<wgpu::BindGroup>>>,
 	/// Missing/stand-in reports replayed when these bindings are reused
@@ -1768,6 +1768,10 @@ fn effect_hash(scene: &Scene) -> (u64, HashMap<String, String>, usize) {
 	scene.particles.len().hash(&mut hasher);
 	for emitter in &scene.particles {
 		hash_uri(emitter.texture.as_deref(), &mut hasher);
+		// each layer in its own slot: a texture as the detail binds otherwise than as the warp
+		let (detail, warp) = emitter.layer_textures();
+		hash_uri(detail, &mut hasher);
+		hash_uri(warp, &mut hasher);
 		emitter.first_pack.hash(&mut hasher);
 	}
 	scene.beams.len().hash(&mut hasher);
@@ -4997,11 +5001,17 @@ impl Renderer {
 			.iter()
 			.flat_map(|part| part.decals.iter().map(|decal| transcode::image_key(&decal.texture)))
 			.chain(scene.particles.iter().filter_map(transcode::emitter_key))
+			.chain(scene.particles.iter().filter_map(|emitter| emitter.layer_textures().0).map(transcode::image_key))
 			.collect::<std::collections::HashSet<_>>()
 			.into_iter()
 			.collect();
 		images.par_iter().for_each(|uri| {
 			let _ = self.load_texture(uri, TextureUse::Color);
+		});
+		// the particles' warps, read as data
+		let warps: Vec<String> = scene.particles.iter().filter_map(|emitter| emitter.layer_textures().1).map(transcode::image_key).collect::<std::collections::HashSet<_>>().into_iter().collect();
+		warps.par_iter().for_each(|uri| {
+			let _ = self.load_texture(uri, TextureUse::Data);
 		});
 		let mut missing = Vec::new();
 		let _ = self.beam_textures(scene, &mut missing);
@@ -5263,21 +5273,15 @@ impl Renderer {
 		// the effects' textures loaded on every core first (as the parts' are, prepare_geometry), held
 		// until their bind groups hold them; one after another, a recorded fight's 145 particle and beam
 		// textures took 160 ms of its first frame. A failed one fails again below, where it is reported
-		let loaded_by_uri: HashMap<String, Arc<GpuTexture>> = {
-			let uris: std::collections::HashSet<String> = scene
-				.particles
-				.iter()
-				.filter_map(transcode::emitter_key)
-				.chain(scene.beams.iter().filter_map(|beam| beam.texture.as_deref()).chain(scene.trails.iter().filter_map(|trail| trail.texture.as_deref())).map(transcode::image_key))
-				.collect();
+		let preload = |uris: std::collections::HashSet<String>, usage: TextureUse| -> HashMap<String, Arc<GpuTexture>> {
 			// those already loaded found here, the rest loaded together (a clip's frames find them all)
 			let mut found: Vec<(String, Arc<GpuTexture>)> = Vec::new();
 			let wanted: Vec<&String> = uris
 				.iter()
 				.filter(|uri| {
 					let lookup = local_keys.get(uri.as_str()).cloned().unwrap_or_else(|| content_key(uri));
-					let hit = self.textures.get(&(lookup.clone(), TextureUse::Color)).or_else(|| {
-						offline_view.then(|| stand_ins.and_then(|s| s.0.lock().get(&(lookup, TextureUse::Color)).cloned())).flatten()
+					let hit = self.textures.get(&(lookup.clone(), usage)).or_else(|| {
+						offline_view.then(|| stand_ins.and_then(|s| s.0.lock().get(&(lookup, usage)).cloned())).flatten()
 					});
 					match hit.filter(|texture| texture.held().is_some_and(|held| held.base == 0)) {
 						Some(texture) => {
@@ -5288,7 +5292,7 @@ impl Renderer {
 					}
 				})
 				.collect();
-			let load = |uri: &&String| self.load_whole_in(uri, TextureUse::Color, stand_ins).ok().map(|texture| ((*uri).clone(), texture));
+			let load = |uri: &&String| self.load_whole_in(uri, usage, stand_ins).ok().map(|texture| ((*uri).clone(), texture));
 			if live_serial(scene, wanted.len()) || wanted.len() < 2 || !crate::par::spread(wanted.len(), 8) {
 				found.extend(wanted.iter().filter_map(load));
 			} else {
@@ -5299,12 +5303,24 @@ impl Renderer {
 			}
 			found.into_iter().collect()
 		};
-		let all_stable = loaded_by_uri.iter().all(|(uri, texture)| proof_matches(uri, &texture.proof, &local_keys));
-		let has_offline_stand_in = offline_view && loaded_by_uri.values().any(|texture| texture.stand_in.is_some());
+		let loaded_by_uri = preload(
+			scene
+				.particles
+				.iter()
+				.filter_map(transcode::emitter_key)
+				.chain(scene.particles.iter().filter_map(|emitter| emitter.layer_textures().0).map(transcode::image_key))
+				.chain(scene.beams.iter().filter_map(|beam| beam.texture.as_deref()).chain(scene.trails.iter().filter_map(|trail| trail.texture.as_deref())).map(transcode::image_key))
+				.collect(),
+			TextureUse::Color,
+		);
+		// the particles' warps, read as data
+		let warps_by_uri = preload(scene.particles.iter().filter_map(|emitter| emitter.layer_textures().1).map(transcode::image_key).collect(), TextureUse::Data);
+		let all_stable = loaded_by_uri.iter().chain(&warps_by_uri).all(|(uri, texture)| proof_matches(uri, &texture.proof, &local_keys));
+		let has_offline_stand_in = offline_view && loaded_by_uri.values().chain(warps_by_uri.values()).any(|texture| texture.stand_in.is_some());
 		let beams = self.beam_textures_with(scene, &loaded_by_uri, missing);
 		let trails = self.trail_textures_with(scene, &loaded_by_uri, missing);
-		let particles = self.particle_groups_with(scene, &loaded_by_uri, missing);
-		let held = loaded_by_uri.values().filter_map(|texture| texture.held().map(|held| (texture.clone(), held.view))).collect();
+		let particles = self.particle_groups_with(scene, &loaded_by_uri, &warps_by_uri, missing);
+		let held = loaded_by_uri.values().chain(warps_by_uri.values()).filter_map(|texture| texture.held().map(|held| (texture.clone(), held.view))).collect();
 		let effect_missing = missing[failed_before..].to_vec();
 		let offline_fallback = offline_errors_before.is_some_and(|before| self.offline_errors() > before) || has_offline_stand_in;
 		let had_failures = !effect_missing.is_empty() || offline_fallback;
@@ -8036,7 +8052,7 @@ impl Renderer {
 		let mut particle_missing = Vec::new();
 		let aspect = width as f32 / height as f32;
 		let (mut particle_view, mut beam_view) = if indirect::gpu_particles_enabled() {
-			let pv = self.particle_geometry_fast(scene, &prepared.particles, indirect_scene, &camera, aspect, quality.particle_rate, &mut particle_missing);
+			let pv = self.particle_geometry_fast(scene, &prepared.particles, indirect_scene, &camera, aspect, quality.particle_rate, &mut particle_missing, lease);
 			spans.mark("particles");
 			let bv = self.beam_geometry_fast(scene, indirect_scene, &camera, aspect);
 			spans.mark("beams");
@@ -8120,6 +8136,9 @@ impl Renderer {
 						let cap_slot = if draw.adds && !scene.particles[draw.emitter].linear { push_cap(draw.screen) } else { None };
 						let (first_or_base, count, occ_slot_flags) = if draw.indexed {
 							(draw.base_vertex as u32, draw.index_count, (occ_pos as u32) | indirect::GATE_INDEXED_FLAG)
+						} else if draw.layers.is_some() {
+							// counted from the emitter's first vertex, as its buffers are bound (particles::draw_particles)
+							(0, draw.vertices.end - draw.vertices.start, occ_pos as u32)
 						} else {
 							(draw.vertices.start, draw.vertices.end - draw.vertices.start, occ_pos as u32)
 						};
@@ -9178,11 +9197,16 @@ impl Renderer {
 						cur_bg1 = 0;
 						self.draw_trail(pass, &trail_view, draw, &prepared.trail_textures, samples);
 					}
+					Blended::Particles(draw) if draw.layers.is_some() => {
+						trans_state = TransState::None;
+						cur_bg1 = 0;
+						self.draw_particles(pass, &particle_view, draw, &prepared.particles, samples, false, gated_effects.as_ref());
+					}
 					Blended::Particles(draw) => {
 						if let Some(buffer) = &particle_view.buffer {
 							let wanted = TransState::Particle(draw.cross_fades, draw.indexed);
 							if trans_state != wanted {
-								pass.set_pipeline(self.particles.pipeline(samples, draw.cross_fades));
+								pass.set_pipeline(self.particles.pipeline(samples, draw.cross_fades, false));
 								if !matches!(trans_state, TransState::Particle(_, _)) {
 									pass.set_vertex_buffer(0, buffer.slice(..));
 								}

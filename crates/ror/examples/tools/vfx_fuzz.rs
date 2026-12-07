@@ -206,6 +206,29 @@ fn particles(rng: &mut Rng, model: &mut ModelBuilder, parent: Ref, name: &str) {
 	if let Some(texture) = texture(rng) {
 		emitter = emitter.with_property("TextureContent", texture);
 	}
+	// Studio 0.749's beta layers (docs/particles.md), each on now and then
+	for layer in ["Detail", "Warp"] {
+		if rng.chance(0.4) {
+			emitter = emitter
+				.with_property(format!("{layer}Enabled"), rng.on(0.9))
+				.with_property(format!("{layer}Size"), number_sequence(rng, 0.0, 3.0))
+				.with_property(format!("{layer}Squash"), number_sequence(rng, -3.0, 3.0))
+				.with_property(format!("{layer}Rotation"), range(rng, -360.0, 360.0))
+				.with_property(format!("{layer}RotSpeed"), range(rng, -360.0, 360.0))
+				.with_property(format!("{layer}ScrollSpeedX"), number_sequence(rng, -2.0, 2.0))
+				.with_property(format!("{layer}ScrollSpeedY"), number_sequence(rng, -2.0, 2.0));
+			if let Some(texture) = texture(rng) {
+				emitter = emitter.with_property(format!("{layer}Content"), texture);
+			}
+		}
+	}
+	if rng.chance(0.4) {
+		emitter = emitter.with_property("BaseWarpStrength", number_sequence(rng, -2.0, 4.0)).with_property("DetailWarpStrength", number_sequence(rng, -2.0, 4.0));
+	}
+	// erosion apart from the layers, so some emitters erode with none
+	if rng.chance(0.3) {
+		emitter = emitter.with_property("AlphaErosion", number_sequence(rng, 0.0, 1.0));
+	}
 	model.child(parent, emitter);
 }
 

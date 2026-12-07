@@ -260,6 +260,12 @@ pub fn downloads(scene: &Scene) -> Vec<ror_assets::Download> {
 	for texture in effects.flatten() {
 		image(texture, &mut out);
 	}
+	for texture in scene.particles.iter().flat_map(|emitter| {
+		let (detail, warp) = emitter.layer_textures();
+		detail.into_iter().chain(warp)
+	}) {
+		image(texture, &mut out);
+	}
 	let mut seen = std::collections::HashSet::new();
 	out.retain(|download| seen.insert(download.clone()));
 	out
@@ -469,6 +475,29 @@ mod tests {
 		assert_eq!((image.width, image.format, stand_in), (4, ror_image::PixelFormat::Rgba8, None), "by its own URI: the download, RGBA8");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A particle's detail and warp download ahead with its texture, as the images `Renderer::particle_groups_with`
+	/// loads them as
+	#[test]
+	fn particle_layers_download_ahead() {
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::{Content, ContentId};
+		let mut model = ModelBuilder::new("Layers");
+		let part = model.part(&PartSpec { name: "Emitter".into(), ..Default::default() });
+		let emitter = InstanceBuilder::new("ParticleEmitter")
+			.with_property("Texture", ContentId::from("rbxassetid://10"))
+			.with_property("DetailEnabled", true)
+			.with_property("DetailContent", Content::from_uri("rbxassetid://11"))
+			.with_property("WarpEnabled", true)
+			.with_property("WarpContent", Content::from_uri("rbxassetid://12"));
+		model.child(part, emitter);
+		let downloads = downloads(&crate::scene::extract::extract(&model.into_document()));
+		let image = |uri: &str| if enabled() { ror_assets::Download::Transcode(uri.into(), Transcode::Image) } else { ror_assets::Download::Asset(uri.into()) };
+		for uri in ["rbxassetid://10", "rbxassetid://11", "rbxassetid://12"] {
+			assert!(downloads.contains(&image(uri)), "{uri}: {downloads:?}");
+		}
 	}
 
 	#[test]
