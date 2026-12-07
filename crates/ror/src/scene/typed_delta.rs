@@ -184,12 +184,14 @@ pub struct TypedDeltaFrame {
 	pub frames: Vec<f64>,
 }
 
-/// O(1) mapping from stable recorder `record_id`s to live `WeakDom` referents and scene paths.
+/// O(1) mapping from stable recorder `record_id`s to live `WeakDom` referents, scene paths, and motion track indices.
 #[derive(Default)]
 pub struct RecordTable {
 	/// Indexed by `record_id`; `None` if omitted (e.g. `PlayerGui` when `screen == false`).
 	refs: Vec<Option<Ref>>,
 	paths: Vec<String>,
+	/// Cached index in `Playback::motion`, indexed by `record_id`, for O(1) motion ingestion.
+	motion: Vec<Option<usize>>,
 	folders: HashMap<&'static str, Ref>,
 }
 
@@ -213,6 +215,22 @@ impl RecordTable {
 		self.paths.get(record_id as usize).map(String::as_str)
 	}
 
+	/// Returns the cached `Playback::motion` index for `record_id`, if already registered.
+	#[inline]
+	pub fn motion_index(&self, record_id: u32) -> Option<usize> {
+		self.motion.get(record_id as usize).copied().flatten()
+	}
+
+	/// Caches the `Playback::motion` index for `record_id`.
+	#[inline]
+	pub fn set_motion_index(&mut self, record_id: u32, index: usize) {
+		let slot = record_id as usize;
+		if slot >= self.motion.len() {
+			self.motion.resize(slot + 1, None);
+		}
+		self.motion[slot] = Some(index);
+	}
+
 	/// Directly inserts `frame`'s new instances, file roots, and completed file refs into
 	/// `document.dom` with zero `.rbxm` serialization/deserialization and zero path lookups.
 	/// Returns `(grafted_tops, completed_file_refs)` matching `Live::push`'s bookkeeping.
@@ -220,6 +238,7 @@ impl RecordTable {
 		let root = document.dom.root_ref();
 		let mut grafted_tops: Vec<Ref> = Vec::new();
 		let mut file_refs: Vec<(Ref, &'static str)> = Vec::new();
+		let mut folders_created_this_take: Vec<&'static str> = Vec::new();
 		let base = self.refs.len();
 		for inst in &mut frame.instances {
 			let record_id = inst.record_id as usize;
@@ -231,7 +250,6 @@ impl RecordTable {
 			if !screen && (inst.parent_folder == Some("PlayerGui") || in_player_gui(&inst.path)) {
 				continue;
 			}
-			let mut folder_created_top = false;
 			if let Some(folder) = inst.create_folder
 				&& (screen || folder.name != "PlayerGui")
 			{
@@ -239,7 +257,7 @@ impl RecordTable {
 				document.roots.push(fref);
 				self.folders.insert(folder.name, fref);
 				grafted_tops.push(fref);
-				folder_created_top = true;
+				folders_created_this_take.push(folder.name);
 			}
 			let (parent, is_top_graft) = match (inst.parent_record, inst.parent_folder) {
 				(Some(p), _) => {
@@ -252,12 +270,15 @@ impl RecordTable {
 					let Some(&fref) = self.folders.get(folder) else {
 						continue;
 					};
-					(fref, !folder_created_top)
+					(fref, !folders_created_this_take.contains(&folder))
 				}
 				(None, None) => (root, true),
 			};
 			let props = std::mem::take(&mut inst.properties);
 			let r = document.dom.insert(parent, InstanceBuilder::new(inst.class_name.as_str()).with_name(inst.name.as_str()).with_properties(props));
+			if let Some(inserted) = document.dom.get_by_ref_mut(r) {
+				super::load::fold_instance_content_ids(inserted);
+			}
 			if parent == root {
 				document.roots.push(r);
 				match inst.class_name.as_str() {
@@ -288,7 +309,8 @@ impl RecordTable {
 		for builder in frame.file_roots.drain(..) {
 			let r = document.dom.insert(root, builder);
 			document.roots.push(r);
-			if let Some(instance) = document.dom.get_by_ref(r) {
+			if let Some(instance) = document.dom.get_by_ref_mut(r) {
+				super::load::fold_instance_content_ids(instance);
 				match instance.class.as_str() {
 					"Lighting" => document.lighting = Some(r),
 					"MaterialService" => document.material_service = Some(r),
@@ -323,7 +345,7 @@ impl RecordTable {
 							self.path(*id).unwrap_or("").to_string()
 						}
 						TypedDeltaTarget::Lighting => "Lighting".to_string(),
-						TypedDeltaTarget::Clouds => "~TerrainClouds".to_string(),
+						TypedDeltaTarget::Clouds => "Workspace.Terrain.Clouds".to_string(),
 						TypedDeltaTarget::StarterGui => "~StarterGui".to_string(),
 					};
 					if !screen && in_player_gui(&target_path) {
@@ -397,7 +419,7 @@ impl RecordTable {
 					}
 					out.push(Action { at: *at as f32, target: target_path, class: Some(class.to_string()), clear: true, ..Default::default() });
 				}
-				TypedDeltaAction::Parent { at, record_id, parent_record, parent_path } => {
+				TypedDeltaAction::Parent { at, record_id, parent_record: _, parent_path } => {
 					if !screen && self.referent(*record_id).is_none() {
 						continue;
 					}
@@ -405,8 +427,7 @@ impl RecordTable {
 					if !screen && in_player_gui(&target_path) {
 						continue;
 					}
-					let parent = parent_record.and_then(|p| self.path(p).map(str::to_string)).unwrap_or_else(|| parent_path.clone());
-					out.push(Action { at: *at as f32, target: target_path, parent: Some(parent), ..Default::default() });
+					out.push(Action { at: *at as f32, target: target_path, parent: Some(parent_path.clone()), ..Default::default() });
 				}
 				TypedDeltaAction::Stage { at, class, shown } => {
 					out.push(Action {

@@ -487,6 +487,7 @@ const DRAG_STEP: f32 = 1.0 / 60.0;
 /// 2.87 / 5.19 / 8.61 / 13.67 and 10.91 / 18.01 / 26.03 / 33.77, the smooth law's 2.92 / 5.28 / 8.73 /
 /// 13.83; none at Drag 0 or without WindAffectsDrag; one leaving upwards at 5 studs a second and one
 /// pulled up at 4 studs a second² rise as without wind and drift as one at rest).
+#[cfg(test)]
 fn motion(start: Vec3, velocity: Vec3, acceleration: Vec3, drag: f32, wind: Vec3, age: f32, stepped: bool) -> (Vec3, Vec3) {
 	let k = drag * std::f32::consts::LN_2;
 	if k.abs() < 1e-5 {
@@ -602,94 +603,10 @@ fn flipbook(emitter: &ParticleEmitter, age: f32, lifetime: f32, index: u64, rng:
 /// freezing frame's step counts for dying, not ageing, and a spawning clock exactly at the Lifetime keeps
 /// the particle: sheets of 3 and 6 frames' Lifetime frozen 3 and 6 frames after their emission still
 /// draw, 2 and 5 frames old ("edges"; ror dropped the 3-frame one, its lived time a hair over 0.05 s).
+#[cfg(test)]
 fn particle(emitter: &ParticleEmitter, frame: &glam::Affine3A, size: Vec3, inherited: Vec3, age: f32, lived: f32, index: u64, rng: &mut Rng) -> Option<Particle> {
-	let lifetime = rng.range(emitter.lifetime).min(LONGEST_LIFE);
-	if lifetime <= 0.0 || age >= lifetime - AGE_EDGE || lived > lifetime + LIFE_EDGE {
-		return None;
-	}
-	let speed = rng.range(emitter.speed);
-	let (local, direction) = spawn(emitter, size, rng);
-	let direction = spread(direction, emitter.spread_angle, rng);
-	let rotation = frame.matrix3;
-	let start = Vec3::from(frame.translation) + Vec3::from(rotation * glam::Vec3A::from(local));
-	let velocity = Vec3::from(rotation * glam::Vec3A::from(direction)).normalize_or_zero() * speed + inherited;
-	// a LockedToPart particle is pulled in its emitter's frame, as it moves with it (particle-locked-
-	// accel: pulled at 20 studs a second² along Y from an attachment whose up is the world's -X, Studio's
-	// locked particles went 2.33 studs along -X, its free ones 2.34 up; the same in a turned part and
-	// with a dragon fire's turn, where Acceleration (0, 1000, 0) lays its flames along the flight)
-	let acceleration = if emitter.locked_to_part { Vec3::from(rotation * glam::Vec3A::from(emitter.acceleration)) } else { emitter.acceleration };
-	// a ParticleEmitter has no mount; a legacy effect's system does. The wind stays the world's, locked
-	// or not (a Roblox client: a LockedToPart emitter on an attachment whose up is the world's -X drifts
-	// along GlobalWind as an unlocked one does)
-	let (position, velocity) = motion(start, velocity, acceleration, emitter.drag, emitter.wind, age, emitter.mount.is_none());
-	// RotSpeed turns a particle by the life it has left, by its own drawn values: born at Rotation +
-	// RotSpeed · Lifetime, it turns clockwise for a positive RotSpeed (Rotation turns counterclockwise)
-	// and lies at Rotation when it dies (measured in a client: RotSpeed 180 over a 1 s life born at -179°
-	// and dying at 0.5°; Rotation 40, RotSpeed 90 born at 131°; RotSpeed 800 over 0.3 s born at -118.5°;
-	// with RotSpeed -200..200 five particles dying within 0.3° of their Rotation; flipbooks, flat and
-	// tilted alike). A legacy effect's systems keep turning by their age: their Rotation is drawn over the
-	// whole turn and their spin both ways alike, so the two give the same spread of angles.
-	let turned = if emitter.mount.is_none() { lifetime - age } else { age };
-	let spin = rng.range(emitter.rotation) + rng.range(emitter.rot_speed) * turned;
-	// envelopes: one random share per particle and sequence places every keypoint at that share of
-	// its range, value ± envelope cut to the property's own range (particle-envelope: at half life the
-	// sizes spread as widely as when young, where a share per keypoint would narrow them; Size 1 ± 1.5
-	// spreads evenly over 0..2.5, none vanish)
-	let size_share = rng.unit();
-	let transparency_share = rng.unit();
-	let squash_share = rng.unit();
-	let life = (age / lifetime).clamp(0.0, 1.0);
-	let frames = flipbook(emitter, age, lifetime, index, rng);
-	// sequences sampled at 32 points (k / 31) and interpolated, as for beams (particle-age: a Size
-	// peak at half life shows 2.95 of 3 studs, 2.94 predicted); stack-buffered for <= 24 keypoints
-	// so particle simulation does zero heap allocations per particle
-	let position_seq = life * (SEQUENCE_SAMPLES - 1) as f32;
-	let seq_index = (position_seq.floor() as usize).min(SEQUENCE_SAMPLES - 2);
-	let seq_frac = position_seq - seq_index as f32;
-	let t0 = seq_index as f32 / (SEQUENCE_SAMPLES - 1) as f32;
-	let t1 = (seq_index + 1) as f32 / (SEQUENCE_SAMPLES - 1) as f32;
-	let sample_seq = |keys: &[(f32, f32, f32)], low: f32, high: f32, share: f32| -> f32 {
-		let mut stack = [0.0f32; 24];
-		let mut heap = Vec::new();
-		let offsets: &[f32] = if keys.len() <= stack.len() {
-			for (dst, &(_, value, envelope)) in stack.iter_mut().zip(keys.iter()) {
-				let envelope = envelope.abs();
-				let (from, to) = ((value - envelope).max(low), (value + envelope).min(high));
-				*dst = from + (to - from) * share - value;
-			}
-			&stack[..keys.len()]
-		} else {
-			heap.extend(keys.iter().map(|&(_, value, envelope)| {
-				let envelope = envelope.abs();
-				let (from, to) = ((value - envelope).max(low), (value + envelope).min(high));
-				from + (to - from) * share - value
-			}));
-			&heap
-		};
-		let a = number_at(keys, t0, offsets);
-		let b = number_at(keys, t1, offsets);
-		a + (b - a) * seq_frac
-	};
-	let color = color_at(&emitter.color, t0).lerp(color_at(&emitter.color, t1), seq_frac);
-	Some(Particle {
-		position,
-		moved: position - start,
-		velocity,
-		age,
-		size: match emitter.size_seconds {
-			// a legacy effect's sizes by age (`size_seconds`), without envelopes
-			Some(span) => number_at(&emitter.size_keys, (age / span).clamp(0.0, 1.0), &[]),
-			None => sample_seq(&emitter.size_keys, 0.0, f32::INFINITY, size_share),
-		}
-		.max(0.0),
-		squash: sample_seq(&emitter.squash, f32::NEG_INFINITY, f32::INFINITY, squash_share),
-		rotation: spin,
-		color,
-		opacity: whole_255ths(emitter, 1.0 - sample_seq(&emitter.transparency, 0.0, 1.0, transparency_share).clamp(0.0, 1.0)),
-		frames,
-		rate: false,
-		stream: 0,
-	})
+	let sim = EmitterSim::new(emitter, false);
+	particle_with(emitter, &sim, SpawnSample { frame, size, inherited, age, lived, index }, rng)
 }
 
 /// A ParticleEmitter's particle keeps its opacity (1 - Transparency) in whole 255ths, cut down
@@ -722,14 +639,156 @@ pub fn simulate_all(scene: &Scene) -> Vec<Vec<Particle>> {
 /// An emitter's particles in the snapshot, oldest first: a playback's (each where and when it was
 /// emitted), or its steady state (one particle every 1 / Rate seconds of particle time, at a phase
 /// from its seed) and the calibration bursts.
+/// Emitter-constant simulation state hoisted out of per-particle loops while keeping bit-identical `f32` results.
+struct EmitterSim {
+	k: f32,
+	has_drag: bool,
+	steps: f32,
+	terminal_world: Vec3,
+	size_lut: Option<[f32; SEQUENCE_SAMPLES]>,
+	squash_lut: Option<[f32; SEQUENCE_SAMPLES]>,
+	transparency_lut: Option<[f32; SEQUENCE_SAMPLES]>,
+	color_lut: Option<[Vec3; SEQUENCE_SAMPLES]>,
+}
+
+impl EmitterSim {
+	fn new(emitter: &ParticleEmitter, use_luts: bool) -> Self {
+		let k = emitter.drag * std::f32::consts::LN_2;
+		let has_drag = k.abs() >= 1e-5;
+		let steps = if has_drag && emitter.mount.is_none() { k * DRAG_STEP / (1.0 - (-k * DRAG_STEP).exp()) } else { 1.0 };
+		let terminal_world = if has_drag && !emitter.locked_to_part { emitter.acceleration / k } else { Vec3::ZERO };
+		let make_lut = |keys: &[(f32, f32, f32)], low: f32, high: f32| -> Option<[f32; SEQUENCE_SAMPLES]> {
+			if !use_luts || keys.len() > 24 || !keys.iter().all(|&(_, value, envelope)| envelope == 0.0 && value >= low && value <= high) {
+				return None;
+			}
+			let zeros = [0.0f32; 24];
+			let offsets = &zeros[..keys.len()];
+			Some(std::array::from_fn(|index| number_at(keys, index as f32 / (SEQUENCE_SAMPLES - 1) as f32, offsets)))
+		};
+		let size_lut = if emitter.size_seconds.is_none() { make_lut(&emitter.size_keys, 0.0, f32::INFINITY) } else { None };
+		let squash_lut = make_lut(&emitter.squash, f32::NEG_INFINITY, f32::INFINITY);
+		let transparency_lut = make_lut(&emitter.transparency, 0.0, 1.0);
+		let color_lut = use_luts.then(|| std::array::from_fn(|index| color_at(&emitter.color, index as f32 / (SEQUENCE_SAMPLES - 1) as f32)));
+		Self { k, has_drag, steps, terminal_world, size_lut, squash_lut, transparency_lut, color_lut }
+	}
+
+	#[inline]
+	fn motion(&self, start: Vec3, velocity: Vec3, acceleration: Vec3, wind: Vec3, age: f32, locked_to_part: bool) -> (Vec3, Vec3) {
+		if !self.has_drag {
+			return (start + velocity * age + acceleration * (0.5 * age * age), velocity + acceleration * age);
+		}
+		let k = self.k;
+		let terminal = if locked_to_part { acceleration / k } else { self.terminal_world };
+		let decay = (-k * age).exp();
+		let position = start + wind * age + terminal * (age - (1.0 - decay) / k) + (velocity - wind) * ((1.0 - decay) / k * self.steps);
+		(position, wind + terminal + (velocity - wind - terminal) * decay)
+	}
+}
+
+struct SpawnSample<'a> {
+	frame: &'a glam::Affine3A,
+	size: Vec3,
+	inherited: Vec3,
+	age: f32,
+	lived: f32,
+	index: u64,
+}
+
+fn particle_with(emitter: &ParticleEmitter, sim: &EmitterSim, sample: SpawnSample<'_>, rng: &mut Rng) -> Option<Particle> {
+	let SpawnSample { frame, size, inherited, age, lived, index } = sample;
+	let lifetime = rng.range(emitter.lifetime).min(LONGEST_LIFE);
+	if lifetime <= 0.0 || age >= lifetime - AGE_EDGE || lived > lifetime + LIFE_EDGE {
+		return None;
+	}
+	let speed = rng.range(emitter.speed);
+	let (local, direction) = spawn(emitter, size, rng);
+	let direction = spread(direction, emitter.spread_angle, rng);
+	let rotation = frame.matrix3;
+	let start = Vec3::from(frame.translation) + Vec3::from(rotation * glam::Vec3A::from(local));
+	let velocity = Vec3::from(rotation * glam::Vec3A::from(direction)).normalize_or_zero() * speed + inherited;
+	let acceleration = if emitter.locked_to_part { Vec3::from(rotation * glam::Vec3A::from(emitter.acceleration)) } else { emitter.acceleration };
+	let (position, velocity) = sim.motion(start, velocity, acceleration, emitter.wind, age, emitter.locked_to_part);
+	let turned = if emitter.mount.is_none() { lifetime - age } else { age };
+	let spin = rng.range(emitter.rotation) + rng.range(emitter.rot_speed) * turned;
+	let size_share = rng.unit();
+	let transparency_share = rng.unit();
+	let squash_share = rng.unit();
+	let life = (age / lifetime).clamp(0.0, 1.0);
+	let frames = flipbook(emitter, age, lifetime, index, rng);
+	let position_seq = life * (SEQUENCE_SAMPLES - 1) as f32;
+	let seq_index = (position_seq.floor() as usize).min(SEQUENCE_SAMPLES - 2);
+	let seq_frac = position_seq - seq_index as f32;
+	let t0 = seq_index as f32 / (SEQUENCE_SAMPLES - 1) as f32;
+	let t1 = (seq_index + 1) as f32 / (SEQUENCE_SAMPLES - 1) as f32;
+	let sample_seq = |keys: &[(f32, f32, f32)], lut: &Option<[f32; SEQUENCE_SAMPLES]>, low: f32, high: f32, share: f32| -> f32 {
+		if let Some(table) = lut {
+			let a = table[seq_index];
+			let b = table[seq_index + 1];
+			return a + (b - a) * seq_frac;
+		}
+		let mut stack = [0.0f32; 24];
+		let mut heap = Vec::new();
+		let offsets: &[f32] = if keys.len() <= stack.len() {
+			for (dst, &(_, value, envelope)) in stack.iter_mut().zip(keys.iter()) {
+				let envelope = envelope.abs();
+				let (from, to) = ((value - envelope).max(low), (value + envelope).min(high));
+				*dst = from + (to - from) * share - value;
+			}
+			&stack[..keys.len()]
+		} else {
+			heap.extend(keys.iter().map(|&(_, value, envelope)| {
+				let envelope = envelope.abs();
+				let (from, to) = ((value - envelope).max(low), (value + envelope).min(high));
+				from + (to - from) * share - value
+			}));
+			&heap
+		};
+		let a = number_at(keys, t0, offsets);
+		let b = number_at(keys, t1, offsets);
+		a + (b - a) * seq_frac
+	};
+	let color = match &sim.color_lut {
+		Some(table) => table[seq_index].lerp(table[seq_index + 1], seq_frac),
+		None => color_at(&emitter.color, t0).lerp(color_at(&emitter.color, t1), seq_frac),
+	};
+	Some(Particle {
+		position,
+		moved: position - start,
+		velocity,
+		age,
+		size: match emitter.size_seconds {
+			Some(span) => number_at(&emitter.size_keys, (age / span).clamp(0.0, 1.0), &[]),
+			None => sample_seq(&emitter.size_keys, &sim.size_lut, 0.0, f32::INFINITY, size_share),
+		}
+		.max(0.0),
+		squash: sample_seq(&emitter.squash, &sim.squash_lut, f32::NEG_INFINITY, f32::INFINITY, squash_share),
+		rotation: spin,
+		color,
+		opacity: whole_255ths(emitter, 1.0 - sample_seq(&emitter.transparency, &sim.transparency_lut, 0.0, 1.0, transparency_share).clamp(0.0, 1.0)),
+		frames,
+		rate: false,
+		stream: 0,
+	})
+}
+
 pub fn simulate(emitter: &ParticleEmitter) -> Vec<Particle> {
 	let mut particles = Vec::new();
 	if let Some(births) = &emitter.births {
+		if births.is_empty() {
+			return particles;
+		}
+		let sim = EmitterSim::new(emitter, births.len() >= 4);
+		particles.reserve(births.len().min(MAX_PARTICLES));
 		for birth in births.iter() {
 			let mut rng = Rng::new(emitter.seed, birth.stream);
 			// a part moved by its CFrame lends its particles no velocity, whatever VelocityInheritance
 			// (particle-moving inherit: the same still line as without it)
-			let Some(mut particle) = particle(emitter, &birth.cframe, birth.size, Vec3::ZERO, emitter.age(birth), emitter.lived(birth), birth.index, &mut rng) else {
+			let Some(mut particle) = particle_with(
+				emitter,
+				&sim,
+				SpawnSample { frame: &birth.cframe, size: birth.size, inherited: Vec3::ZERO, age: emitter.age(birth), lived: emitter.lived(birth), index: birth.index },
+				&mut rng,
+			) else {
 				continue;
 			};
 			// a burst's streams start at 2^40 (scene::playback), Rate's count up from 1
@@ -746,9 +805,12 @@ pub fn simulate(emitter: &ParticleEmitter) -> Vec<Particle> {
 				break;
 			}
 		}
-		particles.sort_by(|a, b| b.age.total_cmp(&a.age));
+		if !particles.windows(2).all(|pair| pair[0].age.total_cmp(&pair[1].age) != std::cmp::Ordering::Less) {
+			particles.sort_by(|a, b| b.age.total_cmp(&a.age));
+		}
 		return particles;
 	}
+	let sim = EmitterSim::new(emitter, true);
 	// each burst's particles' places among the emitter's spawns, the oldest burst's first
 	let mut oldest_first: Vec<usize> = (0..emitter.bursts.len()).collect();
 	oldest_first.sort_by(|&a, &b| emitter.bursts[b].0.total_cmp(&emitter.bursts[a].0));
@@ -762,7 +824,12 @@ pub fn simulate(emitter: &ParticleEmitter) -> Vec<Particle> {
 		for index in 0..count {
 			let stream = (1 << 40) + ((burst as u64) << 20) + index as u64;
 			let mut rng = Rng::new(emitter.seed, stream);
-			if let Some(particle) = particle(emitter, &emitter.cframe, emitter.size, Vec3::ZERO, age, age, first_index[burst] + index as u64, &mut rng) {
+			if let Some(particle) = particle_with(
+				emitter,
+				&sim,
+				SpawnSample { frame: &emitter.cframe, size: emitter.size, inherited: Vec3::ZERO, age, lived: age, index: first_index[burst] + index as u64 },
+				&mut rng,
+			) {
 				particles.push(Particle { stream, ..particle });
 			}
 		}
@@ -778,13 +845,20 @@ pub fn simulate(emitter: &ParticleEmitter) -> Vec<Particle> {
 			}
 			let mut rng = Rng::new(emitter.seed, index + 1);
 			// (a steady emitter's history is not known: its particles counted from the youngest)
-			if let Some(particle) = particle(emitter, &emitter.cframe, emitter.size, Vec3::ZERO, age, age, index, &mut rng) {
+			if let Some(particle) = particle_with(
+				emitter,
+				&sim,
+				SpawnSample { frame: &emitter.cframe, size: emitter.size, inherited: Vec3::ZERO, age, lived: age, index },
+				&mut rng,
+			) {
 				particles.push(Particle { rate: true, stream: index + 1, ..particle });
 			}
 			index += 1;
 		}
 	}
-	particles.sort_by(|a, b| b.age.total_cmp(&a.age));
+	if !particles.windows(2).all(|pair| pair[0].age.total_cmp(&pair[1].age) != std::cmp::Ordering::Less) {
+		particles.sort_by(|a, b| b.age.total_cmp(&a.age));
+	}
 	particles
 }
 

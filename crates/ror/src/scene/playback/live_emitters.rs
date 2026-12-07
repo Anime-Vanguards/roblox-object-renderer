@@ -18,7 +18,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use glam::Vec3;
+use glam::{Affine3A, Vec3};
 use rbx_dom_weak::types::Ref;
 
 use super::{BeamScan, TrailScan, Birth, Births, ChannelState, Document, EmitterPlace, RateScan, Resolved, Timeline, TrailAnchor, affine_bits_eq, live, path_key, reach_terms};
@@ -113,6 +113,8 @@ pub(super) struct Worked {
 	pub(super) burst_next: usize,
 	/// Each birth's frame
 	pub(super) frames: VecDeque<f32>,
+	/// Cached track poses `[pose(f), pose(f + 1/120), pose(f - 1/120)]` parallel to `frames` for `TrailAnchor::Dynamic`.
+	pub(super) poses: VecDeque<[Affine3A; 3]>,
 	/// The burst particles before each burst
 	pub(super) bursts_before: Vec<u64>,
 	/// The Rate spawns so far
@@ -173,7 +175,9 @@ impl Slot {
 	}
 
 	fn is(&self, emitter: &ParticleEmitter) -> bool {
-		self.referent == emitter.referent && self.seed == emitter.seed && self.path == emitter.path
+		self.referent == emitter.referent
+			&& self.seed == emitter.seed
+			&& (emitter.births.as_ref().is_some_and(|births| Arc::ptr_eq(births, &self.births)) || self.path == emitter.path)
 	}
 }
 
@@ -404,19 +408,24 @@ impl Resolved<'_> {
 		// where it emits from now, as [`Resolved::emitter_place`] works it out (its parent's frame read again, not the
 		// one the scene read it with: an attachment's is worked out another way, an ulp apart), and set so as
 		// [`Resolved::emitter_history`] sets it
-		let parent_now = if live.places || (!live.place_refs.is_empty() && worked.chain.iter().any(|referent| live.place_refs.contains(referent))) {
+		let (parent_now, anchor) = if live.places || (!live.place_refs.is_empty() && worked.chain.iter().any(|referent| live.place_refs.contains(referent))) {
 			let EmitterPlace { parent, parent_now, track, anchor, fixed } = self.emitter_place(document, emitter, referent)?;
 			let size_index = self.channel_by_key.get(&(parent, "Size")).copied();
-			if parent != worked.parent || fixed != worked.fixed || track != worked.track || !anchor.bits_eq(&worked.anchor) || size_index != worked.size_index {
+			let anchor_ok = matches!((anchor, worked.anchor), (TrailAnchor::Dynamic { track: a, .. }, TrailAnchor::Dynamic { track: b, .. }) if a == b) || anchor.bits_eq(&worked.anchor);
+			if parent != worked.parent || fixed != worked.fixed || track != worked.track || !anchor_ok || size_index != worked.size_index {
 				return None;
 			}
-			parent_now
+			(parent_now, anchor)
+		} else if let TrailAnchor::Dynamic { track, .. } = worked.anchor {
+			let parent_now = if worked.fixed { emitter.cframe } else { super::rest_cframe(document, worked.parent)? };
+			let anchor = TrailAnchor::Dynamic { track, inv: self.tracks[track].pose(time).inverse(), cframe: parent_now };
+			(parent_now, anchor)
 		} else if worked.fixed || !read_anew {
 			// (one the walk kept holds the frame set last frame: the walk reads it again when anything that frame is
 			// worked out from changes, its attachment's chain up to the part or its Model's parts: extract::kept)
-			emitter.cframe
+			(emitter.cframe, worked.anchor)
 		} else {
-			super::rest_cframe(document, worked.parent)?
+			(super::rest_cframe(document, worked.parent)?, worked.anchor)
 		};
 		// a frame that stands still: where it stood
 		if let TrailAnchor::Static { cframe } = worked.anchor
@@ -441,7 +450,7 @@ impl Resolved<'_> {
 			None
 		} else {
 			let view = slot.kept.view.as_mut()?;
-			Some(view.advance(self, live, || self.timelines.get(&referent).unwrap_or(&empty), emitter, &worked.anchor, size_channel, None, worked.version))
+			Some(view.advance(self, live, || self.timelines.get(&referent).unwrap_or(&empty), emitter, &anchor, size_channel, None, worked.version))
 		};
 		let timeline = match &watched {
 			Some(watched) => &**watched,
@@ -472,13 +481,27 @@ impl Resolved<'_> {
 			rate.time = time;
 			scan = Some(&*rate);
 		}
-		let anchor = worked.anchor;
 		let frame_at = |t: f32| anchor.sample(&self.tracks, t);
 		let velocity_at = |t: f32| (Vec3::from(frame_at(t + 1.0 / 120.0).translation) - Vec3::from(frame_at(t - 1.0 / 120.0).translation)) * 60.0;
 		let size_at = |t: f32| -> Vec3 { size_channel.and_then(|channel| channel.at_vec3(t)).unwrap_or(emitter.size) };
+		let sample_birth = |t: f32| -> (Affine3A, Vec3, Option<[Affine3A; 3]>) {
+			if let TrailAnchor::Dynamic { track, inv, cframe } = anchor {
+				let p0 = self.tracks[track].pose(t);
+				let p1 = self.tracks[track].pose(t + 1.0 / 120.0);
+				let p2 = self.tracks[track].pose(t - 1.0 / 120.0);
+				let cf = (p0 * inv) * cframe;
+				let vel = (Vec3::from(((p1 * inv) * cframe).translation) - Vec3::from(((p2 * inv) * cframe).translation)) * 60.0;
+				(cf, vel, Some([p0, p1, p2]))
+			} else {
+				(frame_at(t), velocity_at(t), None)
+			}
+		};
+		let is_dynamic = matches!(anchor, TrailAnchor::Dynamic { .. });
 		let births = Arc::make_mut(&mut slot.births);
 		let frames = &mut worked.frames;
+		let poses = &mut worked.poses;
 		debug_assert_eq!(births.len(), frames.len());
+		debug_assert!(!is_dynamic || poses.len() == frames.len());
 		// the bursts come since (those gone stay, as working its history out again keeps them: they take room under the
 		// cap on births)
 		let emits = &timeline.emits;
@@ -492,12 +515,15 @@ impl Resolved<'_> {
 			}
 			let pt = timeline.particle_time(start, at);
 			let spawned = timeline.spawn_time(start, at);
-			let cframe = frame_at(at);
-			let (velocity, size) = (velocity_at(at), size_at(at));
+			let (cframe, velocity, birth_poses) = sample_birth(at);
+			let size = size_at(at);
 			for index in 0..count * emitter.emit_count.unwrap_or(1) {
 				let index_in = worked.bursts;
 				births.insert(index_in, Birth { born: pt, spawned, cframe, velocity, stream: (1 << 40) + ((burst as u64) << 20) + index as u64, index: worked.bursts_before[burst] + index as u64, size, follow: None });
 				frames.insert(index_in, at);
+				if let Some(p) = birth_poses {
+					poses.insert(index_in, p);
+				}
 				worked.bursts += 1;
 			}
 			new_bursts = true;
@@ -513,26 +539,36 @@ impl Resolved<'_> {
 			if dead > 0 {
 				births.drain(ring..ring + dead);
 				frames.drain(ring..ring + dead);
+				if is_dynamic {
+					poses.drain(ring..ring + dead);
+				}
 			}
 			let want = if ring < 4096 { scan.live.len().min(4096 - ring) } else { 0 };
 			let have = births.len() - ring;
 			if have > want {
 				births.truncate(ring + want);
 				frames.truncate(ring + want);
+				if is_dynamic {
+					poses.truncate(ring + want);
+				}
 			}
 			let through = |frame: f32| worked.bursts_before[emits.partition_point(|emitted| emitted.at <= frame + 1e-6)];
 			for birth in scan.live.range(have.min(want)..want) {
+				let (cframe, velocity, birth_poses) = sample_birth(birth.frame);
 				births.push_back(Birth {
 					born: birth.pt,
 					spawned: birth.cur_s,
-					cframe: frame_at(birth.frame),
-					velocity: velocity_at(birth.frame),
+					cframe,
+					velocity,
 					stream: birth.stream,
 					index: birth.stream - 1 + through(birth.frame),
 					size: size_at(birth.frame),
 					follow: None,
 				});
 				frames.push_back(birth.frame);
+				if let Some(p) = birth_poses {
+					poses.push_back(p);
+				}
 			}
 			// a burst's place comes after the Rate spawns before it, all so far where the scan has not passed it
 			if ring > 0 && (new_bursts || scan.stream != worked.stream) {
@@ -544,8 +580,36 @@ impl Resolved<'_> {
 			}
 			worked.stream = scan.stream;
 		}
-		// where the take's new keys may have moved its part: from then on
-		if let Some(track) = worked.track
+		// where the take's new keys may have moved its part (and for Dynamic anchors, exact `(pose * inv) * cframe`
+		// refresh over all living births using cached per-birth track poses)
+		if let TrailAnchor::Dynamic { track, inv, cframe } = anchor {
+			let anchor_changed = !anchor.bits_eq(&worked.anchor);
+			worked.anchor = anchor;
+			if let Some(&from) = live.track_from.get(&track) {
+				for range in [0..worked.bursts, worked.bursts..births.len()] {
+					for index in range.rev() {
+						let frame = frames[index];
+						if frame + 1.0 / 120.0 < from {
+							break;
+						}
+						let p0 = self.tracks[track].pose(frame);
+						let p1 = self.tracks[track].pose(frame + 1.0 / 120.0);
+						let p2 = self.tracks[track].pose(frame - 1.0 / 120.0);
+						poses[index] = [p0, p1, p2];
+						if !anchor_changed {
+							births[index].cframe = (p0 * inv) * cframe;
+							births[index].velocity = (Vec3::from(((p1 * inv) * cframe).translation) - Vec3::from(((p2 * inv) * cframe).translation)) * 60.0;
+						}
+					}
+				}
+			}
+			if anchor_changed {
+				for (birth, &[p0, p1, p2]) in births.iter_mut().zip(poses.iter()) {
+					birth.cframe = (p0 * inv) * cframe;
+					birth.velocity = (Vec3::from(((p1 * inv) * cframe).translation) - Vec3::from(((p2 * inv) * cframe).translation)) * 60.0;
+				}
+			}
+		} else if let Some(track) = worked.track
 			&& let Some(&from) = live.track_from.get(&track)
 		{
 			for range in [0..worked.bursts, worked.bursts..births.len()] {

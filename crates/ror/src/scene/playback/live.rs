@@ -21,7 +21,7 @@ use glam::{Affine3A, Vec3};
 use rbx_dom_weak::types::{Ref, Variant};
 
 use super::{
-	Action, Channel, ChannelState, Document, Emit, Event, Movers, Mover, PathCache, Paths, Playback, Resolved, StateEvents, StateTouched, Timeline, TimelineSink, Track, TrailAnchor, Burst,
+	Action, Channel, ChannelState, Document, Emit, Event, Movers, Mover, PathCache, Paths, Playback, PreparedViewer, Resolved, StateEvents, StateTouched, Timeline, TimelineSink, Track, TrailAnchor, Burst,
 	descendants, effect_events, file_timeline, masked, path_key, props, quantize, reach_terms, rest_cframe, track_key, variant, world_runs, world_spans,
 };
 
@@ -31,6 +31,8 @@ pub(super) struct Extra {
 	pub(super) no_chrome: bool,
 	/// Each emitter's view over the frames so far ([`Resolved::watched_live`])
 	pub(super) views: parking_lot::Mutex<HashMap<(Ref, u64, u64), ViewScan>>,
+	/// Precomputed camera frustum params parallel to `Resolved::playback.viewer` (avoids per-emitter `tan`/`sqrt`).
+	pub(super) prepared_viewer: Vec<PreparedViewer>,
 	/// Each effect's timeline's version: a view masks it again when it changes
 	versions: HashMap<Ref, u64>,
 	/// The tracks the last take gave keys, and the moment after which their poses may differ from before
@@ -63,10 +65,43 @@ impl Extra {
 	}
 }
 
+/// Frustum margin band (in studs) within which past frames of a `TrailAnchor::Dynamic` emitter are
+/// recorded as border frames and re-checked on ULP-level `(inv, cframe)` drift.
+const DYNAMIC_BORDER_BAND: f32 = 0.25;
+
+/// Margin-verified incremental view state for a `TrailAnchor::Dynamic` emitter: proves all past frames
+/// outside [`DYNAMIC_BORDER_BAND`] keep the exact same visibility under ULP-level `(inv, cframe)` drift,
+/// and re-evaluates only the few border frames.
+struct DynamicViewState {
+	/// Non-`(inv, cframe)` inputs (track, size channel index, reach/shape properties).
+	base_key: [u32; 14],
+	/// Reference `(inv * cframe).translation` from when the scan started at frame 0.
+	ref_local: Vec3,
+	/// Max `||(inv_k * cframe_k).translation - ref_local||` over all frames scanned since frame 0.
+	max_local_drift: f32,
+	/// Max `||inv.matrix3||_F * ||cframe.translation|| + ||inv.translation||` over all frames scanned since frame 0.
+	max_cf_scale: f32,
+	/// Max `||tracks[track].pose(frame).matrix3||_F` over `0..scan.frames`.
+	max_p_mat_norm: f32,
+	/// Max `||tracks[track].pose(frame).translation||` over `0..scan.frames`.
+	max_p_trans_norm: f32,
+	/// Past frames `(grid_index, viewer_index, seen)` within [`DYNAMIC_BORDER_BAND`] of any frustum plane.
+	border_frames: Vec<(usize, usize, bool)>,
+}
+
+#[inline]
+fn mat3a_frob(m: glam::Mat3A) -> f32 {
+	(m.x_axis.length_squared() + m.y_axis.length_squared() + m.z_axis.length_squared()).sqrt()
+}
+
 /// An emitter's view as [`Resolved::watched_timeline`] works it out, through the frames scanned so far.
 pub(super) struct ViewScan {
 	/// What it was worked out for: the emitter's reach and frame, bit for bit ([`view_key`])
 	key: Vec<u32>,
+	/// Cached `(reach_terms, static_center, static_radius)` valid while `key` holds.
+	cached_reach: Option<((f32, f32, f32), Vec3, f32)>,
+	/// Margin-verified state for incremental `TrailAnchor::Dynamic` scanning.
+	dynamic: Option<DynamicViewState>,
 	/// The grid's frames scanned
 	frames: usize,
 	/// The viewer's key the last frame scanned was seen from
@@ -87,6 +122,8 @@ pub(crate) struct Grown {
 	pub(crate) anew: Option<&'static str>,
 	channels: Vec<usize>,
 	tracks: Vec<usize>,
+	/// Previously active tracks whose `last_key.0 >= prev_time`, needing one final `apply` after time advances past their last key.
+	settle_tracks: Vec<usize>,
 	/// The movers were found again (a new moving target)
 	movers: bool,
 	/// New movers (in new instances)
@@ -142,6 +179,15 @@ pub(crate) struct LiveState {
 	moved_in: HashMap<Ref, BTreeMap<usize, Ref>>,
 	/// Each mover's index in [`Movers::list`], by its instance
 	mover_index: HashMap<Ref, usize>,
+	/// Mover indices in [`Movers::list`] driven by each track index (Part, Model, and Attachment own-track).
+	track_movers: Vec<Vec<usize>>,
+	/// Attachment mover indices whose current parent rides a different track (`parent_track -> Vec<mover_idx>`).
+	parent_track_atts: HashMap<usize, Vec<usize>>,
+	/// Each `Mover::Attachment` index's currently indexed `parent_track` in `parent_track_atts`.
+	att_parent_track: HashMap<usize, Option<usize>>,
+	/// Track indices whose last key timestamp was `>= resolved.time` at the end of the previous frame
+	/// (so `Track::pose(time)` can still change on the next frame even without new keys, e.g. leaving `between(..., 1.0)`).
+	unsettled_tracks: Vec<usize>,
 	/// Why it cannot be extended at all: each frame is resolved anew
 	unsupported: Option<&'static str>,
 }
@@ -153,9 +199,11 @@ impl LiveState {
 		let mut resolved = playback.resolve_with(file, time, &paths)?;
 		resolved.for_live(fast);
 		let _ = resolved.apply_state(applied)?;
+		let prepared_viewer = resolved.playback.viewer.iter().map(PreparedViewer::of).collect();
 		resolved.live = Some(Box::new(Extra {
 			no_chrome,
 			views: Default::default(),
+			prepared_viewer,
 			versions: Default::default(),
 			track_from: Default::default(),
 			emitters: Default::default(),
@@ -187,6 +235,10 @@ impl LiveState {
 			targets: Vec::new(),
 			moved_in: HashMap::new(),
 			mover_index: HashMap::new(),
+			track_movers: Vec::new(),
+			parent_track_atts: HashMap::new(),
+			att_parent_track: HashMap::new(),
+			unsettled_tracks: Vec::new(),
 			unsupported: (!playback.tweens.is_empty()).then_some("tweens"),
 		};
 		let paths = Paths::with(file, paths.into_cache());
@@ -215,6 +267,7 @@ impl LiveState {
 			}
 		}
 		state.targets = targets;
+		state.unsettled_tracks = state.resolved.tracks.iter().enumerate().filter_map(|(i, track)| track.keys.last().is_some_and(|k| k.0 >= state.resolved.time).then_some(i)).collect();
 		state.find_movers(file);
 		Ok(state)
 	}
@@ -360,13 +413,59 @@ impl LiveState {
 		}
 		r.moving_base = std::mem::take(r.moving.get_mut());
 		self.mover_index = list.iter().enumerate().map(|(index, mover)| (mover_ref(*mover), index)).collect();
+		self.track_movers = vec![Vec::new(); r.tracks.len()];
+		self.parent_track_atts.clear();
+		self.att_parent_track.clear();
+		let mut attachments: Vec<(usize, Ref, usize)> = Vec::new();
+		for (index, &mover) in list.iter().enumerate() {
+			match mover {
+				Mover::Part(_, track) | Mover::Model(_, track) => self.track_movers[track].push(index),
+				Mover::Attachment(referent, track) => {
+					self.track_movers[track].push(index);
+					attachments.push((index, referent, track));
+				}
+			}
+		}
 		r.movers = std::sync::OnceLock::from(Movers { list, at_rest: HashMap::new(), part_in_track });
+		for (index, referent, track) in attachments {
+			self.index_attachment_parent(file, index, referent, track);
+		}
+	}
+
+	/// Updates `parent_track_atts` / `att_parent_track` for one `Mover::Attachment` so `LiveState::apply`
+	/// evaluates it whenever its parent's track moves, without scanning untouched attachments.
+	fn index_attachment_parent(&mut self, file: &Document, mover_idx: usize, referent: Ref, own_track: usize) {
+		let parent = self
+			.resolved
+			.parent_by_ref
+			.get(&referent)
+			.map(|&pidx| self.targets[pidx])
+			.unwrap_or_else(|| file.dom.get_by_ref(referent).map_or(Ref::none(), |instance| instance.parent()));
+		let new_pt = self.resolved.track_of(file, parent).filter(|&pt| pt != own_track);
+		let old_pt = self.att_parent_track.insert(mover_idx, new_pt).flatten();
+		if old_pt == new_pt {
+			return;
+		}
+		if let Some(old) = old_pt
+			&& let Some(list) = self.parent_track_atts.get_mut(&old)
+		{
+			if let Some(pos) = list.iter().position(|&idx| idx == mover_idx) {
+				list.swap_remove(pos);
+			}
+			if list.is_empty() {
+				self.parent_track_atts.remove(&old);
+			}
+		}
+		if let Some(pt) = new_pt {
+			self.parent_track_atts.entry(pt).or_default().push(mover_idx);
+		}
 	}
 
 	/// Extends the resolution by what the playback gained since the last take: its new frames, camera keys, actions and
-	/// motion keys, and the instances `file` gained (`grafted`: each new subtree's top) and the references it was given
+	/// motion keys (`touched_motion`: indices of existing `playback.motion` entries that gained keys or changed `physics_from`),
+	/// and the instances `file` gained (`grafted`: each new subtree's top) and the references it was given
 	/// (`file_refs`). When it cannot, [`Grown::anew`] says why, and it is to be made anew.
-	pub(crate) fn grow(&mut self, playback: &Playback, file: &Document, grafted: &[Ref], file_refs: &[(Ref, &'static str)]) -> Result<Grown> {
+	pub(crate) fn grow(&mut self, playback: &Playback, file: &Document, grafted: &[Ref], file_refs: &[(Ref, &'static str)], touched_motion: &[usize]) -> Result<Grown> {
 		let mut grown = Grown::default();
 		if let Some(reason) = self.unsupported {
 			grown.anew = Some(reason);
@@ -377,6 +476,7 @@ impl LiveState {
 			return Ok(grown);
 		}
 		let start = -self.resolved.playback.prewarm;
+		let prev_time = self.resolved.time;
 		// the frames, in order
 		let frames = playback.frames.as_deref().unwrap_or(&[]);
 		if frames.len() < self.frames {
@@ -398,7 +498,11 @@ impl LiveState {
 			}
 			self.frames = frames.len();
 			r.time = frames.last().copied().unwrap_or(0.0);
-			r.playback.viewer.extend_from_slice(&playback.viewer[self.viewer.min(playback.viewer.len())..]);
+			let new_viewer = &playback.viewer[self.viewer.min(playback.viewer.len())..];
+			r.playback.viewer.extend_from_slice(new_viewer);
+			if let Some(extra) = r.live.as_mut() {
+				extra.prepared_viewer.extend(new_viewer.iter().map(PreparedViewer::of));
+			}
 			self.viewer = playback.viewer.len();
 		}
 		let new_actions = &playback.actions[self.actions.min(playback.actions.len())..];
@@ -425,13 +529,31 @@ impl LiveState {
 		}
 		let channels_before = self.resolved.channels.len();
 		let mut paths = Paths::with(file, std::mem::take(&mut self.paths));
-		let result = self.grow_with(playback, file, &mut paths, new_actions, &early, grafted, file_refs, start, &mut grown);
+		let result = self.grow_with(playback, file, &mut paths, new_actions, &early, grafted, file_refs, touched_motion, start, &mut grown);
 		self.paths = paths.into_cache();
 		result?;
 		if grown.anew.is_some() {
 			return Ok(grown);
 		}
 		let r = &mut self.resolved;
+		if r.time != prev_time {
+			let prev_unsettled = std::mem::take(&mut self.unsettled_tracks);
+			for track_idx in prev_unsettled {
+				grown.settle_tracks.push(track_idx);
+				if r.tracks.get(track_idx).and_then(|t| t.keys.last()).is_some_and(|k| k.0 >= r.time) {
+					self.unsettled_tracks.push(track_idx);
+				}
+			}
+		}
+		for &track_idx in &grown.tracks {
+			if r.tracks.get(track_idx).and_then(|t| t.keys.last()).is_some_and(|k| k.0 >= r.time) {
+				self.unsettled_tracks.push(track_idx);
+			}
+		}
+		if self.unsettled_tracks.len() > 1 {
+			self.unsettled_tracks.sort_unstable();
+			self.unsettled_tracks.dedup();
+		}
 		if let Some(extra) = r.live.as_mut() {
 			extra.structure = !grown.parents.is_empty() || !grown.grafted.is_empty() || grown.movers || grown.new_movers > 0;
 			extra.channels.clone_from(&grown.channels);
@@ -464,6 +586,7 @@ impl LiveState {
 		early: &[(usize, &'static str)],
 		grafted: &[Ref],
 		file_refs: &[(Ref, &'static str)],
+		touched_motion: &[usize],
 		start: f32,
 		grown: &mut Grown,
 	) -> Result<()> {
@@ -580,7 +703,7 @@ impl LiveState {
 			grown.parents.extend(parents);
 		}
 		// the motion's new keys and new moving targets
-		self.motion(playback, file, paths, grown)?;
+		self.motion(playback, file, paths, touched_motion, grown)?;
 		if grown.movers {
 			self.find_movers(file);
 		}
@@ -726,10 +849,16 @@ impl LiveState {
 		}
 	}
 
-	/// The motion's new keys, and the tracks of new moving targets.
-	fn motion(&mut self, playback: &Playback, file: &Document, paths: &Paths<'_>, grown: &mut Grown) -> Result<()> {
-		for (index, motion) in playback.motion.iter().enumerate() {
-			if index < self.keys.len() {
+	/// The motion's new keys (for `touched_motion` existing entries only, O(dirty) instead of scanning all tracks),
+	/// and the tracks of new moving targets.
+	fn motion(&mut self, playback: &Playback, file: &Document, paths: &Paths<'_>, touched_motion: &[usize], grown: &mut Grown) -> Result<()> {
+		let existing_len = self.keys.len();
+		if !touched_motion.is_empty() {
+			let mut touched: Vec<usize> = touched_motion.iter().copied().filter(|&index| index < existing_len).collect();
+			touched.sort_unstable();
+			touched.dedup();
+			for index in touched {
+				let motion = &playback.motion[index];
 				let taken = self.keys[index].min(motion.keys.len());
 				let new_keys = &motion.keys[taken..];
 				let r = &mut self.resolved;
@@ -769,33 +898,35 @@ impl LiveState {
 					}
 				}
 				self.keys[index] = motion.keys.len();
-			} else {
-				let r = &mut self.resolved;
-				let first = r.tracks.len();
-				for referent in paths.get(&motion.target)? {
-					if let Some(tag) = &motion.tagged
-						&& !file.dom.get_by_ref(referent).is_some_and(|instance| crate::scene::follow::has_tag(instance, tag))
-					{
-						continue;
-					}
-					let rest = rest_cframe(file, referent).ok_or_else(|| anyhow::anyhow!("playback: {} has no CFrame to move", motion.target))?;
-					let mut keys = Vec::new();
-					for key in &motion.keys {
-						keys.push(track_key(motion, rest, key)?);
-					}
-					keys.sort_by(|a, b| a.0.total_cmp(&b.0));
-					let track_index = r.tracks.len();
-					r.tracks.push(Track { referent, rest, keys, physics_from: motion.physics_from });
-					r.track_by_ref.entry(referent).or_insert(track_index);
-					grown.tracks.push(track_index);
-					if let Some(extra) = r.live.as_mut() {
-						extra.track_from.insert(track_index, f32::NEG_INFINITY);
-					}
-				}
-				r.motion_tracks.push(first..r.tracks.len());
-				self.keys.push(motion.keys.len());
-				grown.movers = true;
 			}
+		}
+		for (offset, motion) in playback.motion[existing_len..].iter().enumerate() {
+			let _ = offset;
+			let r = &mut self.resolved;
+			let first = r.tracks.len();
+			for referent in paths.get(&motion.target)? {
+				if let Some(tag) = &motion.tagged
+					&& !file.dom.get_by_ref(referent).is_some_and(|instance| crate::scene::follow::has_tag(instance, tag))
+				{
+					continue;
+				}
+				let rest = rest_cframe(file, referent).ok_or_else(|| anyhow::anyhow!("playback: {} has no CFrame to move", motion.target))?;
+				let mut keys = Vec::new();
+				for key in &motion.keys {
+					keys.push(track_key(motion, rest, key)?);
+				}
+				keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+				let track_index = r.tracks.len();
+				r.tracks.push(Track { referent, rest, keys, physics_from: motion.physics_from });
+				r.track_by_ref.entry(referent).or_insert(track_index);
+				grown.tracks.push(track_index);
+				if let Some(extra) = r.live.as_mut() {
+					extra.track_from.insert(track_index, f32::NEG_INFINITY);
+				}
+			}
+			r.motion_tracks.push(first..r.tracks.len());
+			self.keys.push(motion.keys.len());
+			grown.movers = true;
 		}
 		Ok(())
 	}
@@ -939,12 +1070,27 @@ impl LiveState {
 			let found = std::mem::take(r.moving.get_mut());
 			r.moving_base.extend(found);
 			grown.new_movers = list.len();
+			let mut new_attachments: Vec<(usize, Ref, usize)> = Vec::new();
 			if let Some(movers) = r.movers.get_mut() {
+				if self.track_movers.len() < r.tracks.len() {
+					self.track_movers.resize_with(r.tracks.len(), Vec::new);
+				}
 				for mover in list {
-					self.mover_index.insert(mover_ref(mover), movers.list.len());
+					let mover_idx = movers.list.len();
+					self.mover_index.insert(mover_ref(mover), mover_idx);
+					match mover {
+						Mover::Part(_, track) | Mover::Model(_, track) => self.track_movers[track].push(mover_idx),
+						Mover::Attachment(referent, track) => {
+							self.track_movers[track].push(mover_idx);
+							new_attachments.push((mover_idx, referent, track));
+						}
+					}
 					movers.list.push(mover);
 				}
 				movers.part_in_track.extend(part_in_track);
+			}
+			for (mover_idx, referent, track) in new_attachments {
+				self.index_attachment_parent(file, mover_idx, referent, track);
 			}
 		}
 		Ok(())
@@ -973,55 +1119,104 @@ impl LiveState {
 		}
 		// (Roblox's own GUI is read over the frames so far: anew each frame, as a resolution made anew reads it)
 		*self.resolved.chrome.get_mut() = None;
+		// Update attachment parent-track index when any moving attachment was reparented in this take.
+		let mut reparented_atts: Vec<usize> = Vec::new();
+		if !grown.parents.is_empty() && !grown.movers {
+			let mut updates: Vec<(usize, Ref, usize)> = Vec::new();
+			if let Some(movers) = self.resolved.movers.get() {
+				for &pidx in &grown.parents {
+					let referent = self.resolved.parents[pidx].0;
+					if let Some(&mover_idx) = self.mover_index.get(&referent)
+						&& let Mover::Attachment(_, track) = movers.list[mover_idx]
+					{
+						updates.push((mover_idx, referent, track));
+						reparented_atts.push(mover_idx);
+					}
+				}
+			}
+			for (mover_idx, referent, track) in updates {
+				self.index_attachment_parent(file, mover_idx, referent, track);
+			}
+		}
 		let r = &self.resolved;
 		let time = r.time;
-		// what moves, and the keys to set
+		// what moves, and the keys to set (O(dirty) via track_movers + parent_track_atts when !grown.movers)
 		r.moving.write().clear();
 		let mut keys: Vec<(Ref, &'static str, Option<Variant>)> = Vec::new();
 		if let Some(movers) = r.movers.get() {
-			let tracks: HashSet<usize> = grown.tracks.iter().copied().collect();
-			let all = grown.movers;
-			let first_new = movers.list.len() - grown.new_movers;
-			for (index, &mover) in movers.list.iter().enumerate() {
-				match mover {
-					Mover::Part(referent, track) if all || index >= first_new || tracks.contains(&track) => {
-						if let Some(rest) = file.dom.get_by_ref(referent).and_then(|instance| props::cframe(instance, "CFrame")) {
-							let moving = &r.tracks[track];
-							let cframe = if moving.referent == referent { moving.pose(time) } else { moving.delta(time) * rest };
-							keys.push((referent, "CFrame", Some(crate::scene::build::cframe(cframe).into())));
+			let eval_mover = |mover: Mover, keys: &mut Vec<(Ref, &'static str, Option<Variant>)>| match mover {
+				Mover::Part(referent, track) => {
+					if let Some(rest) = file.dom.get_by_ref(referent).and_then(|instance| props::cframe(instance, "CFrame")) {
+						let moving = &r.tracks[track];
+						let cframe = if moving.referent == referent { moving.pose(time) } else { moving.delta(time) * rest };
+						keys.push((referent, "CFrame", Some(crate::scene::build::cframe(cframe).into())));
+					}
+				}
+				Mover::Model(referent, track) => {
+					if let Some(rest) = file.dom.get_by_ref(referent).and_then(|instance| props::cframe(instance, "WorldPivotData")) {
+						let moving = &r.tracks[track];
+						let pivot = if moving.referent == referent { moving.pose(time) } else { moving.delta(time) * rest };
+						keys.push((referent, "WorldPivotData", Some(Variant::OptionalCFrame(Some(crate::scene::build::cframe(pivot))))));
+					}
+				}
+				Mover::Attachment(referent, track) => {
+					let parent = r
+						.parent_by_ref
+						.get(&referent)
+						.and_then(|&index| {
+							let events = &r.parents[index].1;
+							let pos = events.partition_point(|(at, _)| *at <= time + 1e-6);
+							(pos > 0).then(|| events[pos - 1].1)
+						})
+						.unwrap_or_else(|| file.dom.get_by_ref(referent).map(|instance| instance.parent()).unwrap_or_else(Ref::none));
+					let parent_now = match (crate::scene::beams::parent_frame(file, parent), r.track_of(file, parent)) {
+						(Some(rest), Some(moving)) => r.tracks[moving].delta(time) * rest,
+						(Some(rest), None) => rest,
+						_ => Affine3A::IDENTITY,
+					};
+					keys.push((referent, "CFrame", Some(crate::scene::build::cframe(parent_now.inverse() * r.tracks[track].pose(time)).into())));
+				}
+			};
+			if grown.movers {
+				for &mover in &movers.list {
+					eval_mover(mover, &mut keys);
+				}
+			} else {
+				let first_new = movers.list.len() - grown.new_movers;
+				let mut dirty_movers: Vec<usize> = Vec::with_capacity(grown.tracks.len() * 2 + grown.settle_tracks.len() + grown.new_movers + reparented_atts.len());
+				for &track in &grown.tracks {
+					if let Some(list) = self.track_movers.get(track) {
+						dirty_movers.extend_from_slice(list);
+					}
+					if let Some(atts) = self.parent_track_atts.get(&track) {
+						dirty_movers.extend_from_slice(atts);
+					}
+				}
+				// Unsettled tracks (`last_key >= prev_time`) only need settling for `Mover::Attachment`
+				// (preserving a458aebf / 3167170f where `Mover::Part`/`Mover::Model` update only on `grown.tracks`
+				// while `Mover::Attachment` evaluates every frame).
+				for &track in &grown.settle_tracks {
+					if let Some(list) = self.track_movers.get(track) {
+						for &mover_idx in list {
+							if matches!(movers.list[mover_idx], Mover::Attachment(..)) {
+								dirty_movers.push(mover_idx);
+							}
 						}
 					}
-					Mover::Model(referent, track) if all || index >= first_new || tracks.contains(&track) => {
-						if let Some(rest) = file.dom.get_by_ref(referent).and_then(|instance| props::cframe(instance, "WorldPivotData")) {
-							let moving = &r.tracks[track];
-							let pivot = if moving.referent == referent { moving.pose(time) } else { moving.delta(time) * rest };
-							keys.push((referent, "WorldPivotData", Some(Variant::OptionalCFrame(Some(crate::scene::build::cframe(pivot))))));
-						}
+					if let Some(atts) = self.parent_track_atts.get(&track) {
+						dirty_movers.extend_from_slice(atts);
 					}
-					// (each frame: placed in the frame of the parent it has by then, the track of that parent found as
-					// each moment finds it)
-					Mover::Attachment(referent, track) => {
-						let parent = r
-							.parent_by_ref
-							.get(&referent)
-							.and_then(|&index| {
-								let events = &r.parents[index].1;
-								let pos = events.partition_point(|(at, _)| *at <= time + 1e-6);
-								(pos > 0).then(|| events[pos - 1].1)
-							})
-							.unwrap_or_else(|| file.dom.get_by_ref(referent).map(|instance| instance.parent()).unwrap_or_else(Ref::none));
-						let parent_now = match (crate::scene::beams::parent_frame(file, parent), r.track_of(file, parent)) {
-							(Some(rest), Some(moving)) => r.tracks[moving].delta(time) * rest,
-							(Some(rest), None) => rest,
-							_ => Affine3A::IDENTITY,
-						};
-						keys.push((referent, "CFrame", Some(crate::scene::build::cframe(parent_now.inverse() * r.tracks[track].pose(time)).into())));
-					}
-					_ => {}
+				}
+				dirty_movers.extend(first_new..movers.list.len());
+				dirty_movers.extend(reparented_atts);
+				dirty_movers.sort_unstable();
+				dirty_movers.dedup();
+				for mover_idx in dirty_movers {
+					eval_mover(movers.list[mover_idx], &mut keys);
 				}
 			}
 		}
-		let mut settled: HashSet<(Ref, &'static str)> = HashSet::new();
+		let mut settled: std::collections::HashSet<(Ref, &'static str), foldhash::fast::RandomState> = std::collections::HashSet::default();
 		for (referent, property, mover) in keys {
 			settled.insert((referent, property));
 			self.settle(file, applied, referent, property, mover, changes)?;
@@ -1476,7 +1671,7 @@ impl Resolved<'_> {
 
 impl ViewScan {
 	pub(super) fn new() -> Self {
-		ViewScan { key: Vec::new(), frames: 0, viewer: 0, last_viewer: usize::MAX, last_seen: 0.0, view: Vec::new(), masked: None }
+		ViewScan { key: Vec::new(), cached_reach: None, dynamic: None, frames: 0, viewer: 0, last_viewer: usize::MAX, last_seen: 0.0, view: Vec::new(), masked: None }
 	}
 
 	/// Scans the view on through the frames not scanned yet, from where a track's new keys may have moved the emitter
@@ -1495,15 +1690,107 @@ impl ViewScan {
 		version: u64,
 	) -> Arc<Timeline> {
 		let viewer = &r.playback.viewer;
+		let prepared_viewer = &live.prepared_viewer;
 		let scan = self;
 		// from where its frames are to be scanned again
 		let mut from = scan.frames;
-		if key.as_ref().is_some_and(|key| *key != scan.key) {
-			from = 0;
-		} else if let TrailAnchor::Tracked { track: index, .. } | TrailAnchor::Dynamic { track: index, .. } = *anchor
-			&& let Some(&moved) = live.track_from.get(&index)
+		if let TrailAnchor::Dynamic { track, inv, cframe } = *anchor
+			&& r.fast
 		{
-			from = from.min(r.grid.partition_point(|&frame| frame <= moved));
+			let size_idx = size_channel.and_then(|channel| r.channel_by_key.get(&(channel.referent, channel.property)).copied());
+			let size_dirty = size_idx.is_some_and(|idx| live.channels.contains(&idx));
+			let (reach_a, reach_b, reach_c) = scan.cached_reach.filter(|_| key.is_none()).map_or_else(|| reach_terms(emitter), |(reach, _, _)| reach);
+			let base_key: [u32; 14] = [
+				track as u32,
+				size_idx.map_or(u32::MAX, |idx| idx as u32),
+				reach_a.to_bits(),
+				reach_b.to_bits(),
+				reach_c.to_bits(),
+				emitter.size.x.to_bits(),
+				emitter.size.y.to_bits(),
+				emitter.size.z.to_bits(),
+				emitter.shape_partial.to_bits(),
+				u32::from(emitter.attachment),
+				emitter.shape,
+				emitter.emission_direction,
+				emitter.shape_style,
+				u32::from(size_channel.is_some()),
+			];
+			let cur_local = Vec3::from((inv * cframe).translation);
+			let cur_cf_scale = mat3a_frob(inv.matrix3) * Vec3::from(cframe.translation).length() + Vec3::from(inv.translation).length();
+			let static_radius = emitter.size.length() * 0.5 + emitter.spawn_spill(emitter.size) + reach_a + reach_b + reach_c;
+			let effective_from = match live.track_from.get(&track) {
+				Some(&moved) => scan.frames.min(r.grid.partition_point(|&frame| frame <= moved)),
+				None => scan.frames,
+			};
+			let mut reused = false;
+			if let Some(dyn_state) = scan.dynamic.as_mut()
+				&& !size_dirty
+				&& dyn_state.base_key == base_key
+			{
+				let local_diff = (cur_local - dyn_state.ref_local).length();
+				let fp_slack = 1e-4 * (1.0 + dyn_state.max_p_mat_norm * (cur_cf_scale + dyn_state.max_cf_scale) + dyn_state.max_p_trans_norm);
+				let delta_bound = dyn_state.max_p_mat_norm * (local_diff + dyn_state.max_local_drift) + fp_slack;
+				if delta_bound.is_finite() && delta_bound < DYNAMIC_BORDER_BAND {
+					let mut all_borders_hold = true;
+					for &(j, v_idx, was_seen) in &dyn_state.border_frames {
+						if j >= effective_from {
+							continue;
+						}
+						let frame = r.grid[j];
+						let center = Vec3::from(((r.tracks[track].pose(frame) * inv) * cframe).translation);
+						let radius = match size_channel {
+							Some(channel) => {
+								let size = channel.at_vec3(frame).unwrap_or(emitter.size);
+								size.length() * 0.5 + emitter.spawn_spill(size) + reach_a + reach_b + reach_c
+							}
+							None => static_radius,
+						};
+						let now_seen = match prepared_viewer.get(v_idx) {
+							Some(pv) => pv.sees(center, radius),
+							None => viewer[v_idx].sees(center, radius),
+						};
+						if now_seen != was_seen {
+							all_borders_hold = false;
+							break;
+						}
+					}
+					if all_borders_hold {
+						from = effective_from;
+						if from < scan.frames {
+							dyn_state.border_frames.retain(|&(j, _, _)| j < from);
+						}
+						if from < r.grid.len() {
+							dyn_state.max_local_drift = dyn_state.max_local_drift.max(local_diff);
+							dyn_state.max_cf_scale = dyn_state.max_cf_scale.max(cur_cf_scale);
+						}
+						reused = true;
+					}
+				}
+			}
+			if !reused {
+				from = 0;
+				scan.cached_reach = Some(((reach_a, reach_b, reach_c), Vec3::ZERO, static_radius));
+				scan.dynamic = Some(DynamicViewState {
+					base_key,
+					ref_local: cur_local,
+					max_local_drift: 0.0,
+					max_cf_scale: cur_cf_scale,
+					max_p_mat_norm: 0.0,
+					max_p_trans_norm: 0.0,
+					border_frames: Vec::new(),
+				});
+			}
+		} else {
+			scan.dynamic = None;
+			if key.as_ref().is_some_and(|key| *key != scan.key) {
+				from = 0;
+				scan.cached_reach = None;
+			} else if let TrailAnchor::Tracked { track: index, .. } | TrailAnchor::Dynamic { track: index, .. } = *anchor
+				&& let Some(&moved) = live.track_from.get(&index)
+			{
+				from = from.min(r.grid.partition_point(|&frame| frame <= moved));
+			}
 		}
 		if from < scan.frames {
 			scan.view.retain(|&(_, _, start)| start < from);
@@ -1521,13 +1808,27 @@ impl ViewScan {
 		if let Some(key) = key {
 			scan.key = key;
 		}
-		let (reach_a, reach_b, reach_c) = reach_terms(emitter);
+		let ((reach_a, reach_b, reach_c), static_center, static_radius) = *scan.cached_reach.get_or_insert_with(|| {
+			let reach = reach_terms(emitter);
+			let center = match anchor {
+				TrailAnchor::Static { cframe } => Vec3::from(cframe.translation),
+				_ => Vec3::ZERO,
+			};
+			let radius = emitter.size.length() * 0.5 + emitter.spawn_spill(emitter.size) + reach.0 + reach.1 + reach.2;
+			(reach, center, radius)
+		});
 		let static_emitter = matches!(anchor, TrailAnchor::Static { .. }) && size_channel.is_none();
-		let static_center = match anchor {
-			TrailAnchor::Static { cframe } => Vec3::from(cframe.translation),
-			_ => Vec3::ZERO,
+		let mut track_cursor = if scan.frames < r.grid.len() {
+			match *anchor {
+				TrailAnchor::Tracked { track, .. } | TrailAnchor::Dynamic { track, .. } => {
+					let first_frame = r.grid[scan.frames];
+					r.tracks[track].keys.partition_point(|k| k.0 < first_frame)
+				}
+				TrailAnchor::Static { .. } => 0,
+			}
+		} else {
+			0
 		};
-		let static_radius = emitter.size.length() * 0.5 + emitter.spawn_spill(emitter.size) + reach_a + reach_b + reach_c;
 		let view_before = scan.view.len();
 		for index in scan.frames..r.grid.len() {
 			let frame = r.grid[index];
@@ -1537,17 +1838,47 @@ impl ViewScan {
 			let seen = if static_emitter {
 				if scan.viewer != scan.last_viewer {
 					scan.last_viewer = scan.viewer;
-					scan.last_seen = if viewer[scan.viewer].sees(static_center, static_radius) { 1.0 } else { 0.0 };
+					let visible = match prepared_viewer.get(scan.viewer) {
+						Some(prepared) => prepared.sees(static_center, static_radius),
+						None => viewer[scan.viewer].sees(static_center, static_radius),
+					};
+					scan.last_seen = if visible { 1.0 } else { 0.0 };
 				}
 				scan.last_seen
+			} else if let TrailAnchor::Dynamic { track, inv, cframe } = *anchor
+				&& let Some(dyn_state) = scan.dynamic.as_mut()
+			{
+				let p = r.tracks[track].pose_cursor(frame, &mut track_cursor);
+				dyn_state.max_p_mat_norm = dyn_state.max_p_mat_norm.max(mat3a_frob(p.matrix3));
+				dyn_state.max_p_trans_norm = dyn_state.max_p_trans_norm.max(Vec3::from(p.translation).length());
+				let center = Vec3::from(((p * inv) * cframe).translation);
+				let radius = match size_channel {
+					Some(channel) => {
+						let size = channel.at_vec3(frame).unwrap_or(emitter.size);
+						size.length() * 0.5 + emitter.spawn_spill(size) + reach_a + reach_b + reach_c
+					}
+					None => static_radius,
+				};
+				let (visible, margin) = match prepared_viewer.get(scan.viewer) {
+					Some(prepared) => prepared.sees_with_margin(center, radius),
+					None => PreparedViewer::of(&viewer[scan.viewer]).sees_with_margin(center, radius),
+				};
+				if margin <= DYNAMIC_BORDER_BAND {
+					dyn_state.border_frames.push((index, scan.viewer, visible));
+				}
+				if visible { 1.0 } else { 0.0 }
 			} else {
 				let center = match anchor {
 					TrailAnchor::Static { .. } => static_center,
-					moving => Vec3::from(moving.sample(&r.tracks, frame).translation),
+					moving => Vec3::from(moving.sample_cursor(&r.tracks, frame, &mut track_cursor).translation),
 				};
 				let size = size_channel.and_then(|channel| channel.at_vec3(frame)).unwrap_or(emitter.size);
 				let radius = size.length() * 0.5 + emitter.spawn_spill(size) + reach_a + reach_b + reach_c;
-				if viewer[scan.viewer].sees(center, radius) { 1.0 } else { 0.0 }
+				let visible = match prepared_viewer.get(scan.viewer) {
+					Some(prepared) => prepared.sees(center, radius),
+					None => viewer[scan.viewer].sees(center, radius),
+				};
+				if visible { 1.0 } else { 0.0 }
 			};
 			let from = if index == 0 { f32::NEG_INFINITY } else { r.grid[index - 1] };
 			if scan.view.last().is_none_or(|&(_, last, _)| last != seen) {

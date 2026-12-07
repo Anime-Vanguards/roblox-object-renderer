@@ -188,25 +188,35 @@ fn fold_content_ids(dom: &mut WeakDom, reading: &Reading) {
 		let Some(instance) = dom.get_by_ref_mut(referent) else {
 			continue;
 		};
-		let Some(migrations) = reading.content_ids.get(instance.class.as_str()) else {
+		fold_instance_content_ids_with(instance, reading);
+	}
+}
+
+/// Folds legacy content ID properties into their Content counterparts on one newly inserted instance,
+/// matching [`read_bytes`] without walking the whole DOM.
+pub(crate) fn fold_instance_content_ids(instance: &mut rbx_dom_weak::Instance) {
+	fold_instance_content_ids_with(instance, reading());
+}
+
+fn fold_instance_content_ids_with(instance: &mut rbx_dom_weak::Instance, reading: &Reading) {
+	let Some(migrations) = reading.content_ids.get(instance.class.as_str()) else {
+		return;
+	};
+	for (old, migration) in migrations {
+		let Some(value) = instance.properties.remove(old) else {
 			continue;
 		};
-		for (old, migration) in migrations {
-			let Some(value) = instance.properties.remove(old) else {
-				continue;
+		let Ok(migrated) = migration.perform(&value) else {
+			continue;
+		};
+		for &new in migration.new_property_names() {
+			let new = rbx_dom_weak::ustr(new);
+			let replace = match instance.properties.get(&new) {
+				None => true,
+				Some(current) => !holds_content(current) && holds_content(&migrated),
 			};
-			let Ok(migrated) = migration.perform(&value) else {
-				continue;
-			};
-			for &new in migration.new_property_names() {
-				let new = rbx_dom_weak::ustr(new);
-				let replace = match instance.properties.get(&new) {
-					None => true,
-					Some(current) => !holds_content(current) && holds_content(&migrated),
-				};
-				if replace {
-					instance.properties.insert(new, migrated.clone());
-				}
+			if replace {
+				instance.properties.insert(new, migrated.clone());
 			}
 		}
 	}

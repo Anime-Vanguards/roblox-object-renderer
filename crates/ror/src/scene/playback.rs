@@ -143,25 +143,88 @@ pub struct ViewerKey {
 	pub aspect: f32,
 }
 
-impl ViewerKey {
-	/// Whether a ball reaches into this camera's view (its four sides and its near plane).
-	fn sees(&self, center: Vec3, radius: f32) -> bool {
-		let c = &self.cframe;
+/// Precomputed camera frustum parameters for [`ViewerKey::sees`], preserving exact `f32` arithmetic
+/// while hoisting `tan()` and `sqrt()` out of per-emitter loops.
+#[derive(Clone, Copy, Debug)]
+struct PreparedViewer {
+	eye: Vec3,
+	right: Vec3,
+	up: Vec3,
+	back: Vec3,
+	half_width: f32,
+	half_height: f32,
+	norm_x: f32,
+	norm_y: f32,
+	lipschitz: f32,
+}
+
+impl PreparedViewer {
+	fn of(key: &ViewerKey) -> Self {
+		let c = &key.cframe;
 		let eye = Vec3::new(c[0], c[1], c[2]);
 		let right = Vec3::new(c[3], c[6], c[9]);
 		let up = Vec3::new(c[4], c[7], c[10]);
 		let back = Vec3::new(c[5], c[8], c[11]);
-		let offset = center - eye;
-		let (x, y, depth) = (offset.dot(right), offset.dot(up), -offset.dot(back));
+		let half_height = (key.fov.clamp(1.0, 179.0).to_radians() * 0.5).tan();
+		let half_width = half_height * key.aspect.max(1e-3);
+		let norm_x = (1.0 + half_width * half_width).sqrt();
+		let norm_y = (1.0 + half_height * half_height).sqrt();
+		let r_len = right.length();
+		let u_len = up.length();
+		let b_len = back.length();
+		let lipschitz = b_len.max((half_width * b_len + r_len) / norm_x).max((half_height * b_len + u_len) / norm_y).max(1e-6);
+		Self { eye, right, up, back, half_width, half_height, norm_x, norm_y, lipschitz }
+	}
+
+	#[inline]
+	fn sees(&self, center: Vec3, radius: f32) -> bool {
+		let offset = center - self.eye;
+		let (x, y, depth) = (offset.dot(self.right), offset.dot(self.up), -offset.dot(self.back));
 		if depth < -radius {
 			return false;
 		}
-		let half_height = (self.fov.clamp(1.0, 179.0).to_radians() * 0.5).tan();
-		let half_width = half_height * self.aspect.max(1e-3);
-		// a side plane through the eye with the inward normal (-1, 0, slope) normalised, in the camera's
-		// right / depth plane (and its up / depth plane)
-		let inside = |across: f32, slope: f32| (slope * depth - across.abs()) / (1.0 + slope * slope).sqrt() > -radius;
-		inside(x, half_width) && inside(y, half_height)
+		(self.half_width * depth - x.abs()) / self.norm_x > -radius && (self.half_height * depth - y.abs()) / self.norm_y > -radius
+	}
+
+	/// Returns `(sees, margin_studs)` where `sees` is bit-identical to [`ViewerKey::sees`] and
+	/// `margin_studs` is a conservative lower bound on `||center' - center||` required to flip `sees`.
+	#[inline]
+	fn sees_with_margin(&self, center: Vec3, radius: f32) -> (bool, f32) {
+		let offset = center - self.eye;
+		let (x, y, depth) = (offset.dot(self.right), offset.dot(self.up), -offset.dot(self.back));
+		let sx = (self.half_width * depth - x.abs()) / self.norm_x;
+		let sy = (self.half_height * depth - y.abs()) / self.norm_y;
+		let inside0 = depth >= -radius;
+		let inside1 = sx > -radius;
+		let inside2 = sy > -radius;
+		let seen = inside0 && inside1 && inside2;
+		let d0 = (depth + radius).abs();
+		let d1 = (sx + radius).abs();
+		let d2 = (sy + radius).abs();
+		let dist = if seen {
+			d0.min(d1).min(d2)
+		} else {
+			let mut worst = 0.0f32;
+			if !inside0 {
+				worst = worst.max(d0);
+			}
+			if !inside1 {
+				worst = worst.max(d1);
+			}
+			if !inside2 {
+				worst = worst.max(d2);
+			}
+			worst
+		};
+		let margin = if dist.is_finite() && self.lipschitz.is_finite() { dist / self.lipschitz } else { 0.0 };
+		(seen, margin)
+	}
+}
+
+impl ViewerKey {
+	/// Whether a ball reaches into this camera's view (its four sides and its near plane).
+	fn sees(&self, center: Vec3, radius: f32) -> bool {
+		PreparedViewer::of(self).sees(center, radius)
 	}
 }
 
@@ -697,6 +760,29 @@ impl Track {
 		// a key with itself lands a last bit off it at some moments, and the rotation rebuilt from
 		// its quaternion a little off the key's own (rock unions held still for a second shaded a
 		// few hundred pixels 1-6 levels differently from frame to frame, an edge pixel 171)
+		if a == b {
+			return *a;
+		}
+		let alpha = if t1 - t0 > 1e-6 { ease((t - t0) / (t1 - t0), easing.as_deref(), direction.as_deref()) } else { 1.0 };
+		between(a, b, alpha)
+	}
+
+	/// Like [`Track::pose`], advancing a monotonic key cursor in O(1) amortized across sorted `t`.
+	fn pose_cursor(&self, t: f32, cursor: &mut usize) -> Affine3A {
+		let Some(first) = self.keys.first() else {
+			return self.rest;
+		};
+		if t <= first.0 {
+			return first.1;
+		}
+		while *cursor < self.keys.len() && self.keys[*cursor].0 < t {
+			*cursor += 1;
+		}
+		let index = *cursor;
+		if index >= self.keys.len() {
+			return self.keys[self.keys.len() - 1].1;
+		}
+		let ((t0, a, ..), (t1, b, easing, direction)) = (&self.keys[index - 1], &self.keys[index]);
 		if a == b {
 			return *a;
 		}
@@ -1990,6 +2076,10 @@ fn effect_events(action: &Action, document: &Document, paths: &Paths<'_>, grid: 
 		Some(components) if components.len() != 12 => bail!("playback: {}: an emit's cframe has 12 numbers, not {}", action.target, components.len()),
 		_ => {}
 	}
+	// A set-only or parent-only action touches no effect timeline; skip the path lookup and subtree walk.
+	if action.enabled.is_none() && action.time_scale.is_none() && action.emit.is_none() && !action.clear {
+		return Ok(());
+	}
 	for target in paths.get(&action.target)? {
 		for &referent in reached(document, target, reach).iter() {
 			let Some(instance) = document.dom.get_by_ref(referent) else {
@@ -1998,25 +2088,33 @@ fn effect_events(action: &Action, document: &Document, paths: &Paths<'_>, grid: 
 			if action.class.as_deref().is_some_and(|class| !props::is_a(instance, class)) {
 				continue;
 			}
+			let class = instance.class.as_str();
+			let does_enabled = action.enabled.is_some() && switchable(class);
+			let does_scale = action.time_scale.is_some() && timed(class);
+			let does_emit = (class == "Explosion" && action.emit.is_some())
+				|| (class == "ParticleEmitter" && (matches!(action.emit, Some(Emit::Count(_))) || by_attributes.is_some()));
+			if !does_enabled && !does_scale && !does_emit && !action.clear {
+				continue;
+			}
 			let Some(timeline) = sink.get(referent) else {
 				continue;
 			};
 			if let Some(enabled) = action.enabled
-				&& switchable(instance.class.as_str())
+				&& does_enabled
 			{
 				timeline.enabled.push((at, enabled));
 			}
 			if let Some(scale) = action.time_scale
-				&& timed(instance.class.as_str())
+				&& does_scale
 			{
 				timeline.time_scale.push((quantize_step(grid, action.at), scale));
 				timeline.spawn_scale.push((at, scale));
 			}
 			// an Explosion goes off at each emit (a copy of it parented then)
-			if instance.class == "Explosion" && action.emit.is_some() {
+			if class == "Explosion" && action.emit.is_some() {
 				timeline.emits.push(Burst::at(at, 1));
 			}
-			if instance.class == "ParticleEmitter" {
+			if class == "ParticleEmitter" {
 				match (&action.emit, by_attributes) {
 					(Some(Emit::Count(count)), _) => timeline.emits.push(Burst::at(at, *count)),
 					(_, Some(by_attributes)) => by_attributes.schedule(instance, grid, action.at, timeline),
@@ -2072,11 +2170,12 @@ impl StateEvents {
 	/// An action's sets, switches, new parents and references (to those of `reach` only when it is given: [`reached`]).
 	fn add(&mut self, action: &Action, document: &Document, paths: &Paths<'_>, grid: &[f32], reach: Option<&[Ref]>, mut touched: Option<&mut StateTouched>) -> Result<()> {
 		let at = quantize(grid, action.at);
-		let targets = paths.get(&action.target)?;
+		let mut targets = paths.get(&action.target)?;
 		let own = if action.set.is_empty() && action.parent.is_none() {
 			Vec::new()
 		} else {
 			match (reach, action.class.as_deref()) {
+				(None, class) if action.enabled.is_none() => of_class(document, std::mem::take(&mut targets), class),
 				(None, class) => of_class(document, targets.clone(), class),
 				(Some(_), None) => Vec::new(),
 				(Some(reach), Some(class)) => reach.iter().copied().filter(|&referent| document.dom.get_by_ref(referent).is_some_and(|instance| props::is_a(instance, class))).collect(),
@@ -2472,6 +2571,15 @@ impl TrailAnchor {
 		}
 	}
 
+	/// Like [`TrailAnchor::sample`], using a monotonic track key cursor across sorted `t`.
+	fn sample_cursor(&self, tracks: &[Track], t: f32, cursor: &mut usize) -> Affine3A {
+		match *self {
+			Self::Tracked { track, local } => tracks[track].pose_cursor(t, cursor) * local,
+			Self::Dynamic { track, inv, cframe } => (tracks[track].pose_cursor(t, cursor) * inv) * cframe,
+			Self::Static { cframe } => cframe,
+		}
+	}
+
 	fn bits_eq(&self, other: &Self) -> bool {
 		match (self, other) {
 			(Self::Tracked { track: t1, local: l1 }, Self::Tracked { track: t2, local: l2 }) => t1 == t2 && affine_bits_eq(l1, l2),
@@ -2638,10 +2746,19 @@ impl Playback {
 
 	/// Whether it names the Lighting or the Terrain's Clouds (a target or a new parent under either): a
 	/// model file is then given them for it to change ([`super::load::Document::give_lighting`]).
-	pub fn touches_lighting(&self) -> bool {
+	/// Whether one path names Lighting, a child of Lighting, or Workspace.Terrain.Clouds.
+	pub(crate) fn path_touches_lighting(path: &str) -> bool {
 		let clouds = |segments: &[String]| segments.len() >= super::load::CLOUDS_PATH.len() && segments.iter().zip(super::load::CLOUDS_PATH).all(|(segment, name)| segment == name);
-		let lighting = |path: &str| super::load::split_path(path).is_ok_and(|segments| segments.first().is_some_and(|first| first == "Lighting") || clouds(&segments));
-		self.actions.iter().any(|action| lighting(&action.target) || action.parent.as_deref().is_some_and(lighting)) || self.tweens.iter().any(|tween| lighting(&tween.target))
+		super::load::split_path(path).is_ok_and(|segments| segments.first().is_some_and(|first| first == "Lighting") || clouds(&segments))
+	}
+
+	/// Whether one action touches Lighting or Workspace.Terrain.Clouds.
+	pub(crate) fn action_touches_lighting(action: &Action) -> bool {
+		Self::path_touches_lighting(&action.target) || action.parent.as_deref().is_some_and(Self::path_touches_lighting)
+	}
+
+	pub fn touches_lighting(&self) -> bool {
+		self.actions.iter().any(Self::action_touches_lighting) || self.tweens.iter().any(|tween| Self::path_touches_lighting(&tween.target))
 	}
 
 	/// Resolves targets and events against `document` (before [`Playback::apply_state`]).
@@ -3978,9 +4095,23 @@ impl Resolved<'_> {
 		let cleared = timeline.last_clear(time).unwrap_or(f32::NEG_INFINITY);
 		let longest = emitter.lifetime.0.max(emitter.lifetime.1);
 		let mut births = Vec::new();
-		// (each birth's frame, for a kept emitter: [`live_emitters::Worked::frames`])
+		// (each birth's frame, and for Dynamic anchors its cached track poses [t, t+1/120, t-1/120], for a kept emitter)
 		let mut birth_frames: Vec<f32> = Vec::new();
+		let mut birth_poses: Vec<[Affine3A; 3]> = Vec::new();
 		let keeping = kept.is_some();
+		let keeping_dynamic = keeping && matches!(anchor, TrailAnchor::Dynamic { .. });
+		let sample_birth = |at: f32| -> (Affine3A, Vec3, Option<[Affine3A; 3]>) {
+			if keeping_dynamic && let TrailAnchor::Dynamic { track, inv, cframe } = anchor {
+				let p0 = self.tracks[track].pose(at);
+				let p1 = self.tracks[track].pose(at + 1.0 / 120.0);
+				let p2 = self.tracks[track].pose(at - 1.0 / 120.0);
+				let cf = (p0 * inv) * cframe;
+				let vel = (Vec3::from(((p1 * inv) * cframe).translation) - Vec3::from(((p2 * inv) * cframe).translation)) * 60.0;
+				(cf, vel, Some([p0, p1, p2]))
+			} else {
+				(frame_at(at), velocity_at(at), None)
+			}
+		};
 		// each particle's place among the emitter's spawns: the burst particles before a burst, and (once
 		// Rate's scan has passed it) the Rate spawns before it
 		let per_burst = emitter.emit_count.unwrap_or(1) as u64;
@@ -4000,13 +4131,16 @@ impl Resolved<'_> {
 			// where its part or attachment is at the burst's frame, whatever moved it between Emit calls
 			// in that frame: a Roblox client spawns an Emit's particles at its next particle step
 			// ([`Action::cframe`])
-			let cframe = frame_at(at);
-			let (velocity, size) = (velocity_at(at), size_at(at));
+			let (cframe, velocity, poses) = sample_birth(at);
+			let size = size_at(at);
 			for index in 0..count * emitter.emit_count.unwrap_or(1) {
 				burst_births.push((births.len(), burst));
 				births.push(Birth { born: pt, spawned, cframe, velocity, stream: (1 << 40) + ((burst as u64) << 20) + index as u64, index: bursts_before[burst] + index as u64, size, follow: follow_of(at) });
 				if keeping {
 					birth_frames.push(at);
+					if let Some(p) = poses {
+						birth_poses.push(p);
+					}
 				}
 			}
 		}
@@ -4076,11 +4210,12 @@ impl Resolved<'_> {
 					if births.len() >= 4096 {
 						break;
 					}
+					let (cframe, velocity, poses) = sample_birth(birth.frame);
 					births.push(Birth {
 						born: birth.pt,
 						spawned: birth.cur_s,
-						cframe: frame_at(birth.frame),
-						velocity: velocity_at(birth.frame),
+						cframe,
+						velocity,
 						stream: birth.stream,
 						index: birth.stream - 1 + through(birth.frame),
 						size: size_at(birth.frame),
@@ -4088,6 +4223,9 @@ impl Resolved<'_> {
 					});
 					if keeping {
 						birth_frames.push(birth.frame);
+						if let Some(p) = poses {
+							birth_poses.push(p);
+						}
 					}
 				}
 			}
@@ -4110,11 +4248,10 @@ impl Resolved<'_> {
 		emitter.cframe = parent_now;
 		emitter.clocks = (now, spawn_now);
 		if let Some(kept) = kept {
-			// (it goes on from here next frame only where its history is worked out as it was: a frame that stands
-			// still, Rate's scan going on, a clock that never runs back)
+			// (it goes on from here next frame whenever Rate's scan goes on and the clock never runs back,
+			// including Dynamic moving emitters which refresh living births with exact `(pose * inv) * cframe` arithmetic)
 			let incremental = self.fast
 				&& emitter.mount.is_none()
-				&& !matches!(anchor, TrailAnchor::Dynamic { .. })
 				&& physics.is_none()
 				&& scanned.is_none_or(|(monotonic, capped)| monotonic && !capped)
 				&& timeline.time_curve.valid_for(start)
@@ -4134,6 +4271,7 @@ impl Resolved<'_> {
 				bursts: burst_count,
 				burst_next: timeline.emits.partition_point(|emitted| emitted.at <= time + 1e-6),
 				frames: birth_frames.into(),
+				poses: birth_poses.into(),
 				bursts_before,
 				stream: kept.rate.as_ref().map_or(0, |scan| scan.stream),
 			});

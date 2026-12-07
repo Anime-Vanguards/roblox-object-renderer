@@ -72,6 +72,10 @@ pub struct Live {
 	playback: Playback,
 	/// Each moving target's entry in the playback's motion, by its path: the takes' keys go on its keys
 	motion: HashMap<String, usize>,
+	/// O(1) mapping from stable streaming recorder IDs to live DOM referents, paths, and motion indices.
+	records: super::typed_delta::RecordTable,
+	/// Indices of existing `playback.motion` entries that received new keys or `physics_from` updates since the last frame.
+	touched_motion: Vec<usize>,
 	camera: Vec<CameraKey>,
 	/// The width over the height of the view the frames are drawn at: the emitters a client updates are those its camera
 	/// could draw ([`ViewerKey`])
@@ -161,6 +165,8 @@ impl Live {
 			document,
 			playback,
 			motion: HashMap::new(),
+			records: super::typed_delta::RecordTable::new(),
+			touched_motion: Vec::new(),
 			camera: Vec::new(),
 			aspect: 16.0 / 9.0,
 			scans: None,
@@ -261,6 +267,7 @@ impl Live {
 			}
 		}
 		let entries: Entries = if frame.playback.is_empty() { Entries::default() } else { serde_json::from_slice(frame.playback).context("a live frame's playback")? };
+		let actions_before = self.playback.actions.len();
 		for action in entries.actions.into_iter().filter(|action| screen || !in_player_gui(&action.target)) {
 			self.dirty_since_draw = true;
 			self.max_event_at = self.max_event_at.max(action.at);
@@ -277,9 +284,11 @@ impl Live {
 					let kept = &mut self.playback.motion[index];
 					kept.keys.extend(motion.keys);
 					kept.physics_from = motion.physics_from;
+					self.touched_motion.push(index);
 				}
 				None => {
-					self.motion.insert(motion.target.clone(), self.playback.motion.len());
+					let index = self.playback.motion.len();
+					self.motion.insert(motion.target.clone(), index);
 					self.playback.motion.push(motion);
 				}
 			}
@@ -295,8 +304,97 @@ impl Live {
 			}
 		}
 		// (a playback that changes the Lighting or the Terrain's Clouds draws them from the recording's own, else ror's default:
-		// job::SceneCache::give_lighting without another place's)
-		if !self.lit && self.playback.touches_lighting() {
+		// job::SceneCache::give_lighting without another place's; only check the actions added in this take)
+		if !self.lit && self.playback.actions[actions_before..].iter().any(Playback::action_touches_lighting) {
+			self.document.give_lighting(None);
+			self.lit = true;
+			self.grafts += 1;
+			self.anew = true;
+			self.dirty_since_draw = true;
+		}
+		Ok(())
+	}
+
+	/// Adds a typed streaming take directly into the live document and playback without `.rbxm` or JSON
+	/// serialization/deserialization ([`super::typed_delta::TypedDeltaFrame`]).
+	pub fn push_typed(&mut self, mut frame: super::typed_delta::TypedDeltaFrame) -> Result<()> {
+		let screen = self.screen;
+		if !frame.instances.is_empty() || !frame.file_roots.is_empty() || !frame.refs.is_empty() {
+			let (tops, refs) = self.records.apply_instances(&mut self.document, &mut frame, screen)?;
+			if !tops.is_empty() {
+				self.grafted.extend(tops);
+				self.grafts += 1;
+				self.dirty_since_draw = true;
+			}
+			if !refs.is_empty() {
+				self.file_refs.extend(refs);
+				self.grafts += 1;
+				self.dirty_since_draw = true;
+			}
+		}
+		let actions_before = self.playback.actions.len();
+		if !frame.actions.is_empty() {
+			self.records.convert_actions(&frame, screen, &mut self.playback.actions);
+			for action in &self.playback.actions[actions_before..] {
+				self.dirty_since_draw = true;
+				self.max_event_at = self.max_event_at.max(action.at);
+			}
+		}
+		for entry in &frame.motion {
+			if !screen && self.records.referent(entry.record_id).is_none() {
+				continue;
+			}
+			let keys = self.records.motion_keys(&frame, entry);
+			let physics_from = entry.physics_from.map(|v| v as f32);
+			if let Some(index) = self.records.motion_index(entry.record_id) {
+				self.dirty_since_draw = true;
+				for key in &keys {
+					self.max_event_at = self.max_event_at.max(key.at);
+				}
+				let kept = &mut self.playback.motion[index];
+				kept.keys.extend(keys);
+				kept.physics_from = physics_from;
+				self.touched_motion.push(index);
+				continue;
+			}
+			let Some(path) = self.records.path(entry.record_id) else {
+				continue;
+			};
+			if !screen && in_player_gui(path) {
+				continue;
+			}
+			self.dirty_since_draw = true;
+			for key in &keys {
+				self.max_event_at = self.max_event_at.max(key.at);
+			}
+			let index = match self.motion.get(path) {
+				Some(&index) => {
+					let kept = &mut self.playback.motion[index];
+					kept.keys.extend(keys);
+					kept.physics_from = physics_from;
+					self.touched_motion.push(index);
+					index
+				}
+				None => {
+					let index = self.playback.motion.len();
+					let target = path.to_string();
+					self.motion.insert(target.clone(), index);
+					self.playback.motion.push(Motion { target, tagged: None, relative: false, keys, physics_from });
+					index
+				}
+			};
+			self.records.set_motion_index(entry.record_id, index);
+		}
+		if let Some(frames) = self.playback.frames.as_mut() {
+			frames.extend(frame.frames.iter().map(|&t| t as f32));
+		}
+		if !frame.camera.is_empty() {
+			for key in super::typed_delta::RecordTable::camera_keys(&frame) {
+				self.playback.viewer.push(ViewerKey { at: key.at, cframe: key.cframe, fov: key.fov, aspect: self.aspect });
+				self.camera.push(key);
+			}
+		}
+		if !self.lit && self.playback.actions[actions_before..].iter().any(Playback::action_touches_lighting) {
 			self.document.give_lighting(None);
 			self.lit = true;
 			self.grafts += 1;
@@ -445,9 +543,10 @@ impl Live {
 		let started = std::time::Instant::now();
 		let grafted = std::mem::take(&mut self.grafted);
 		let file_refs = std::mem::take(&mut self.file_refs);
+		let touched_motion = std::mem::take(&mut self.touched_motion);
 		let mut changes = Changes::default();
 		let (grown, reason) = match (self.kept.as_mut(), self.anew) {
-			(Some((state, _, _)), false) => match state.grow(&self.playback, &self.document, &grafted, &file_refs) {
+			(Some((state, _, _)), false) => match state.grow(&self.playback, &self.document, &grafted, &file_refs, &touched_motion) {
 				Ok(grown) => {
 					let reason = grown.anew;
 					(reason.is_none().then_some(grown), reason)
@@ -1334,8 +1433,10 @@ mod tests {
 				by_take.entry(take_of(key["at"].as_f64().unwrap_or(0.0))).or_default().push(key.clone());
 			}
 			let physics_from = entry.get("physics_from").and_then(serde_json::Value::as_f64);
+			let mut template = entry.clone();
+			template["keys"] = serde_json::Value::Array(Vec::new());
 			for (take, keys) in by_take.into_iter().filter(|(take, _)| *take < frames.len()) {
-				let mut part = entry.clone();
+				let mut part = template.clone();
 				part["keys"] = serde_json::Value::Array(keys);
 				// (physics takes the part over from its moment on)
 				if physics_from.is_some_and(|from| frames[take] < from) {
@@ -1388,5 +1489,360 @@ mod tests {
 			live.documents_differed,
 			live.remade
 		);
+	}
+
+	/// Differential proof: identical multi-frame streams fed through `Live::push` (.rbxm + JSON)
+	/// and `Live::push_typed` (`TypedDeltaFrame`) must yield identical scenes, histories, and cameras
+	/// on every single frame (including multi-root folders, ContentId folding, inline/cross-take refs,
+	/// `Set`/`SetRef`/`Enabled`/`TimeScale`/`Emit`/`Clear`/`Parent`/`Stage`, `Lighting`, `PlayerGui`
+	/// filtering, and moving/reparented attachments).
+	#[test]
+	fn typed_delta_matches_rbxm_live_scene_every_frame() {
+		use crate::scene::typed_delta::{
+			TypedDeltaAction, TypedDeltaCameraKey, TypedDeltaFolder, TypedDeltaFrame, TypedDeltaInstance, TypedDeltaMotion, TypedDeltaMotionKey, TypedDeltaRef, TypedDeltaTarget, TypedDeltaValue,
+		};
+		use rbx_dom_weak::types::{ContentId, Variant};
+		use rbx_dom_weak::ustr;
+
+		for screen in [false, true] {
+			let mut rbxm_live = if screen { Live::new() } else { Live::new().without_screen() };
+			let mut typed_live = if screen { Live::new() } else { Live::new().without_screen() };
+			rbxm_live.set_aspect(16.0 / 9.0);
+			typed_live.set_aspect(16.0 / 9.0);
+
+			for frame in 0u32..16 {
+				let t = at(frame);
+				let cam_cf = [frame as f64 * 0.25, 6.0, 14.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+				let mut typed = TypedDeltaFrame {
+					frame,
+					time: t,
+					frames: vec![t],
+					camera: vec![TypedDeltaCameraKey { at: t, cframe: cam_cf, fov: 70.0 }],
+					..Default::default()
+				};
+				let mut rbxm_roots: Vec<(InstanceBuilder, String)> = Vec::new();
+				let mut rbxm_refs: Vec<(String, String, String)> = Vec::new();
+				let mut rbxm_actions: Vec<serde_json::Value> = Vec::new();
+				let mut rbxm_motion: Vec<serde_json::Value> = Vec::new();
+
+				if frame == 0 {
+					let part_cf = CFrame::new(Vector3::new(0.0, 3.0, 0.0), Matrix3::identity());
+					let part2_cf = CFrame::new(Vector3::new(5.0, 3.0, 0.0), Matrix3::identity());
+					let att_cf = CFrame::new(Vector3::new(0.0, 1.0, 0.0), Matrix3::identity());
+
+					// World (0) -> Body (1) -> Tip (2, Attachment), Sparks (3, ParticleEmitter with legacy ContentId Texture);
+					// World (0) -> TargetPart (4); ~Lighting -> SkyA (5) + BloomA (6) (two instances in one new folder);
+					// PlayerGui -> Hud (7) (filtered when !screen).
+					let body = InstanceBuilder::new("Part")
+						.with_name("Body")
+						.with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+						.with_property("CFrame", part_cf)
+						.with_child(InstanceBuilder::new("Attachment").with_name("Tip").with_property("CFrame", att_cf))
+						.with_child(
+							InstanceBuilder::new("ParticleEmitter")
+								.with_name("Sparks")
+								.with_property("Enabled", false)
+								.with_property("Rate", 20.0f32)
+								.with_property("Texture", Variant::ContentId(ContentId::from("rbxasset://textures/particles/sparkles_main.dds"))),
+						);
+					let target_part = InstanceBuilder::new("Part")
+						.with_name("TargetPart")
+						.with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+						.with_property("CFrame", part2_cf);
+					let world = InstanceBuilder::new("Folder").with_name("World").with_child(body).with_child(target_part);
+					let lighting_folder = InstanceBuilder::new("Folder")
+						.with_name("~Lighting")
+						.with_child(InstanceBuilder::new("BloomEffect").with_name("BloomA").with_property("Enabled", true))
+						.with_child(InstanceBuilder::new("BlurEffect").with_name("BlurA").with_property("Enabled", false));
+					let player_gui = InstanceBuilder::new("PlayerGui").with_name("PlayerGui").with_child(InstanceBuilder::new("ScreenGui").with_name("Hud"));
+					let starter_gui = InstanceBuilder::new("StarterGui").with_name("~StarterGui").with_property("TopbarEnabled", true);
+					rbxm_roots.push((world, String::new()));
+					rbxm_roots.push((lighting_folder, String::new()));
+					rbxm_roots.push((player_gui, String::new()));
+					rbxm_roots.push((starter_gui, String::new()));
+
+					typed.instances = vec![
+						TypedDeltaInstance {
+							record_id: 0,
+							parent_record: None,
+							parent_folder: None,
+							create_folder: None,
+							class_name: "Folder".into(),
+							name: "World".into(),
+							path: "World".into(),
+							properties: Vec::new(),
+							inline_refs: Vec::new(),
+						},
+						TypedDeltaInstance {
+							record_id: 1,
+							parent_record: Some(0),
+							parent_folder: None,
+							create_folder: None,
+							class_name: "Part".into(),
+							name: "Body".into(),
+							path: "World.Body".into(),
+							properties: vec![(ustr("Size"), Vector3::new(2.0, 2.0, 2.0).into()), (ustr("CFrame"), part_cf.into())],
+							inline_refs: Vec::new(),
+						},
+						TypedDeltaInstance {
+							record_id: 2,
+							parent_record: Some(1),
+							parent_folder: None,
+							create_folder: None,
+							class_name: "Attachment".into(),
+							name: "Tip".into(),
+							path: "World.Body.Tip".into(),
+							properties: vec![(ustr("CFrame"), att_cf.into())],
+							inline_refs: Vec::new(),
+						},
+						TypedDeltaInstance {
+							record_id: 3,
+							parent_record: Some(1),
+							parent_folder: None,
+							create_folder: None,
+							class_name: "ParticleEmitter".into(),
+							name: "Sparks".into(),
+							path: "World.Body.Sparks".into(),
+							properties: vec![
+								(ustr("Enabled"), false.into()),
+								(ustr("Rate"), 20.0f32.into()),
+								(ustr("Texture"), Variant::ContentId(ContentId::from("rbxasset://textures/particles/sparkles_main.dds"))),
+							],
+							inline_refs: Vec::new(),
+						},
+						TypedDeltaInstance {
+							record_id: 4,
+							parent_record: Some(0),
+							parent_folder: None,
+							create_folder: None,
+							class_name: "Part".into(),
+							name: "TargetPart".into(),
+							path: "World.TargetPart".into(),
+							properties: vec![(ustr("Size"), Vector3::new(2.0, 2.0, 2.0).into()), (ustr("CFrame"), part2_cf.into())],
+							inline_refs: Vec::new(),
+						},
+						TypedDeltaInstance {
+							record_id: 5,
+							parent_record: None,
+							parent_folder: Some("~Lighting"),
+							create_folder: Some(TypedDeltaFolder { class_name: "Folder", name: "~Lighting" }),
+							class_name: "BloomEffect".into(),
+							name: "BloomA".into(),
+							path: "~Lighting.BloomA".into(),
+							properties: vec![(ustr("Enabled"), true.into())],
+							inline_refs: Vec::new(),
+						},
+						TypedDeltaInstance {
+							record_id: 6,
+							parent_record: None,
+							parent_folder: Some("~Lighting"),
+							create_folder: None,
+							class_name: "BlurEffect".into(),
+							name: "BlurA".into(),
+							path: "~Lighting.BlurA".into(),
+							properties: vec![(ustr("Enabled"), false.into())],
+							inline_refs: Vec::new(),
+						},
+						TypedDeltaInstance {
+							record_id: 7,
+							parent_record: None,
+							parent_folder: Some("PlayerGui"),
+							create_folder: Some(TypedDeltaFolder { class_name: "PlayerGui", name: "PlayerGui" }),
+							class_name: "ScreenGui".into(),
+							name: "Hud".into(),
+							path: "PlayerGui.Hud".into(),
+							properties: Vec::new(),
+							inline_refs: Vec::new(),
+						},
+					];
+					typed.file_roots = vec![InstanceBuilder::new("StarterGui").with_name("~StarterGui").with_property("TopbarEnabled", true)];
+				}
+
+				// Frame 1+: move Body and its Attachment Tip; verify Mover::Attachment updates when either Body or Tip moves.
+				if (1..=10).contains(&frame) {
+					let x = frame as f64 * 0.4;
+					let body_cf = [x, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+					let start = typed.motion_keys.len() as u32;
+					typed.motion_keys.push(TypedDeltaMotionKey { at: t, cframe: body_cf });
+					typed.motion.push(TypedDeltaMotion { record_id: 1, physics_from: None, keys_start: start, keys_len: 1 });
+					rbxm_motion.push(serde_json::json!({"keys": [{"at": t, "cframe": body_cf}], "target": "World.Body"}));
+				}
+				if frame == 1 || frame == 4 || frame == 9 {
+					let tip_cf = [frame as f64 * 0.5, 4.5, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+					let start = typed.motion_keys.len() as u32;
+					typed.motion_keys.push(TypedDeltaMotionKey { at: t, cframe: tip_cf });
+					typed.motion.push(TypedDeltaMotion { record_id: 2, physics_from: None, keys_start: start, keys_len: 1 });
+					rbxm_motion.push(serde_json::json!({"keys": [{"at": t, "cframe": tip_cf}], "target": "World.Body.Tip"}));
+				}
+				// Frame 2: enable emitter, burst, PlayerGui action (filtered when !screen), and Lighting change.
+				if frame == 2 {
+					typed.actions.push(TypedDeltaAction::Enabled { at: t, record_id: 3, class: ustr("ParticleEmitter"), enabled: true });
+					typed.actions.push(TypedDeltaAction::Emit { at: t, record_id: 3, class: ustr("ParticleEmitter"), emit: 3, cframe: None, part_size: None });
+					typed.actions.push(TypedDeltaAction::Set { at: t, target: TypedDeltaTarget::Record(7), property: ustr("Enabled"), value: TypedDeltaValue::Bool(false) });
+					typed.actions.push(TypedDeltaAction::Set { at: t, target: TypedDeltaTarget::Lighting, property: ustr("Brightness"), value: TypedDeltaValue::Float(2.5) });
+					rbxm_actions.push(serde_json::json!({"at": t, "class": "ParticleEmitter", "enabled": true, "target": "World.Body.Sparks"}));
+					rbxm_actions.push(serde_json::json!({"at": t, "class": "ParticleEmitter", "emit": 3, "target": "World.Body.Sparks"}));
+					rbxm_actions.push(serde_json::json!({"at": t, "set": {"Enabled": false}, "target": "PlayerGui.Hud"}));
+					rbxm_actions.push(serde_json::json!({"at": t, "set": {"Brightness": 2.5}, "target": "Lighting"}));
+				}
+				// Frame 5: graft a Beam with a cross-take ref and a SetRef, plus TimeScale.
+				if frame == 5 {
+					rbxm_roots.push((InstanceBuilder::new("Beam").with_name("Ray").with_property("Width0", 0.5f32).with_property("Width1", 0.5f32), "World.Body".into()));
+					rbxm_refs.push(("World.Body.Ray".into(), "Attachment0".into(), "World.Body.Tip".into()));
+					rbxm_actions.push(serde_json::json!({"at": t, "set": {"Attachment1": "World.TargetPart"}, "target": "World.Body.Ray"}));
+					rbxm_actions.push(serde_json::json!({"at": t, "class": "ParticleEmitter", "timeScale": 0.5, "target": "World.Body.Sparks"}));
+
+					typed.instances.push(TypedDeltaInstance {
+						record_id: 8,
+						parent_record: Some(1),
+						parent_folder: None,
+						create_folder: None,
+						class_name: "Beam".into(),
+						name: "Ray".into(),
+						path: "World.Body.Ray".into(),
+						properties: vec![(ustr("Width0"), 0.5f32.into()), (ustr("Width1"), 0.5f32.into())],
+						inline_refs: Vec::new(),
+					});
+					typed.refs.push(TypedDeltaRef { source_record: 8, property: ustr("Attachment0"), target_record: 2 });
+					typed.actions.push(TypedDeltaAction::SetRef { at: t, record_id: 8, property: ustr("Attachment1"), target_record: Some(4) });
+					typed.actions.push(TypedDeltaAction::TimeScale { at: t, record_id: 3, class: ustr("ParticleEmitter"), time_scale: 0.5 });
+				}
+				// Frame 7: reparent moving Attachment Tip onto TargetPart, then move TargetPart on frame 8+!
+				if frame == 7 {
+					typed.actions.push(TypedDeltaAction::Parent { at: t, record_id: 2, parent_record: Some(4), parent_path: "World.TargetPart".into() });
+					typed.actions.push(TypedDeltaAction::Clear { at: t, record_id: 3, class: ustr("ParticleEmitter") });
+					typed.actions.push(TypedDeltaAction::Set { at: t, target: TypedDeltaTarget::Clouds, property: ustr("Cover"), value: TypedDeltaValue::Float(0.4) });
+					rbxm_actions.push(serde_json::json!({"at": t, "parent": "World.TargetPart", "target": "World.Body.Tip"}));
+					rbxm_actions.push(serde_json::json!({"at": t, "class": "ParticleEmitter", "clear": true, "target": "World.Body.Sparks"}));
+					rbxm_actions.push(serde_json::json!({"at": t, "set": {"Cover": 0.4}, "target": "Workspace.Terrain.Clouds"}));
+				}
+				if (8..=12).contains(&frame) {
+					let tcf = [5.0, 3.0 + (frame - 7) as f64 * 0.3, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+					let start = typed.motion_keys.len() as u32;
+					typed.motion_keys.push(TypedDeltaMotionKey { at: t, cframe: tcf });
+					typed.motion.push(TypedDeltaMotion { record_id: 4, physics_from: None, keys_start: start, keys_len: 1 });
+					rbxm_motion.push(serde_json::json!({"keys": [{"at": t, "cframe": tcf}], "target": "World.TargetPart"}));
+				}
+
+				let parents: Vec<String> = rbxm_roots.iter().map(|(_, parent)| parent.clone()).collect();
+				let scene_bytes = (!rbxm_roots.is_empty()).then(|| model(rbxm_roots.into_iter().map(|(root, _)| root).collect()));
+				let playback_bytes = serde_json::to_vec(&serde_json::json!({"actions": rbxm_actions, "motion": rbxm_motion, "frames": [t]})).unwrap();
+				let camera_bytes = serde_json::to_vec(&serde_json::json!([{"at": t, "cframe": cam_cf, "fov": 70.0}])).unwrap();
+
+				rbxm_live
+					.push(LiveFrame { scene: scene_bytes.as_deref(), parents: &parents, refs: &rbxm_refs, playback: &playback_bytes, camera: &camera_bytes })
+					.unwrap();
+				typed_live.push_typed(typed).unwrap();
+
+				let a_cam = rbxm_live.camera();
+				let b_cam = typed_live.camera();
+				assert_eq!(format!("{a_cam:?}"), format!("{b_cam:?}"), "screen={screen} frame={frame}: camera mismatch");
+
+				let a_scene = rbxm_live.frame().unwrap();
+				let b_scene = typed_live.frame().unwrap();
+				assert_eq!(history_hash(a_scene), history_hash(b_scene), "screen={screen} frame={frame}: history_hash mismatch: {}", history_difference(a_scene, b_scene));
+				let (a_txt, b_txt) = (without_referents(&super::compared(a_scene)), without_referents(&super::compared(b_scene)));
+				if a_txt != b_txt {
+					let at = a_txt.bytes().zip(b_txt.bytes()).take_while(|(x, y)| x == y).count();
+					let near = |s: &str| String::from_utf8_lossy(&s.as_bytes()[at.saturating_sub(200)..(at + 200).min(s.len())]).into_owned();
+					panic!("screen={screen} frame={frame}: scene mismatch at byte {at}:\n  rbxm:  {}\n  typed: {}", near(&a_txt), near(&b_txt));
+				}
+			}
+		}
+	}
+
+	/// A track whose last key lands on frame `k` leaves `between(..., 1.0)` for its raw last key on frame `k + 1`
+	/// even when it receives no new keys: `Mover::Attachment` (including attachments under moving parents) must
+	/// settle identically to a fresh `Resolved::apply_state`, and `fast=true` must match `fast=false` bit-for-bit
+	/// across both `BasePart` and `Attachment` movers.
+	#[test]
+	fn live_settles_part_and_attachment_tracks_when_keys_stop() {
+		let mut fast = Live::new().with_mode(super::Mode::Kept).with_history_fast(true);
+		let mut before = Live::new().with_mode(super::Mode::Kept).with_history_fast(false);
+		let mut att_check = Live::new().with_mode(super::Mode::Check).with_history_fast(true);
+		// Rounded 5-decimal rotation where `between(..., 1.0)` re-normalizes by ~1e-6 vs the raw key.
+		let rot_a = [-0.38766f32, 0.0, 0.9218, 0.0, 1.0, 0.0, -0.9218, 0.0, -0.38766];
+		let rot_b = [-0.29059f32, 0.15142, -0.94479, 0.46211, 0.88682, 0.0, 0.83786, -0.4366, -0.32767];
+		let cf = |x: f32, y: f32, z: f32, r: [f32; 9]| [x, y, z, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]];
+		let id_cf = CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity());
+
+		let cam = serde_json::to_vec(&serde_json::json!([{"at": 0.0, "cframe": [0.0, 5.0, 20.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], "fov": 70.0}])).unwrap();
+		let scene0 = model(vec![
+			InstanceBuilder::new("Folder").with_name("World").with_children([
+				InstanceBuilder::new("Part")
+					.with_name("Eyes")
+					.with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+					.with_property("CFrame", id_cf),
+				InstanceBuilder::new("Part")
+					.with_name("Core")
+					.with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+					.with_property("CFrame", id_cf)
+					.with_children([
+						InstanceBuilder::new("Attachment")
+							.with_name("Arc")
+							.with_property("CFrame", id_cf)
+							.with_children([
+								InstanceBuilder::new("ParticleEmitter")
+									.with_name("Spark")
+									.with_property("Rate", 20.0f32)
+									.with_property("Enabled", true)
+									.with_property("Lifetime", rbx_dom_weak::types::NumberRange::new(0.5, 0.8))
+									.with_property("Speed", rbx_dom_weak::types::NumberRange::new(2.0, 4.0)),
+							]),
+					]),
+			]),
+		]);
+		let pb0 = serde_json::to_vec(&serde_json::json!({
+			"frames": [0.0],
+			"motion": [
+				{"target": "World.Eyes", "keys": [{"at": 0.0, "cframe": cf(1.0, 2.0, 3.0, rot_a)}]},
+				{"target": "World.Core", "keys": [{"at": 0.0, "cframe": cf(0.0, 0.0, 0.0, rot_a)}]},
+				{"target": "World.Core.Arc", "keys": [{"at": 0.0, "cframe": cf(0.0, 1.0, 0.0, rot_b)}]},
+			]
+		}))
+		.unwrap();
+		let att_pb0 = serde_json::to_vec(&serde_json::json!({
+			"frames": [0.0],
+			"motion": [
+				{"target": "World.Core.Arc", "keys": [{"at": 0.0, "cframe": cf(0.0, 1.0, 0.0, rot_b)}]},
+			]
+		}))
+		.unwrap();
+		for live in [&mut fast, &mut before] {
+			live.push(LiveFrame { scene: Some(&scene0), parents: &[String::new()], refs: &[], playback: &pb0, camera: &cam }).unwrap();
+			let _ = live.frame().unwrap();
+		}
+		att_check.push(LiveFrame { scene: Some(&scene0), parents: &[String::new()], refs: &[], playback: &att_pb0, camera: &cam }).unwrap();
+		let _ = att_check.frame().unwrap();
+
+		for frame in 1..=8 {
+			let t = frame as f32 * 0.1;
+			let mut motion = Vec::new();
+			let mut att_motion = Vec::new();
+			if frame <= 2 {
+				motion.push(serde_json::json!({"target": "World.Eyes", "keys": [{"at": t, "cframe": cf(1.0, 2.0 - frame as f32 * 5.0, 3.0, rot_a)}]}));
+			}
+			if frame <= 4 {
+				motion.push(serde_json::json!({"target": "World.Core", "keys": [{"at": t, "cframe": cf(frame as f32 * 0.5, 0.0, 0.0, rot_a)}]}));
+			}
+			if frame <= 3 || frame == 6 {
+				let entry = serde_json::json!({"target": "World.Core.Arc", "keys": [{"at": t, "cframe": cf(frame as f32 * 0.5, 1.0 + frame as f32 * 0.25, 0.0, rot_b)}]});
+				motion.push(entry.clone());
+				att_motion.push(entry);
+			}
+			let pb = serde_json::to_vec(&serde_json::json!({"frames": [t], "motion": motion})).unwrap();
+			let att_pb = serde_json::to_vec(&serde_json::json!({"frames": [t], "motion": att_motion})).unwrap();
+			let cam_k = serde_json::to_vec(&serde_json::json!([{"at": t, "cframe": [0.0, 5.0, 20.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], "fov": 70.0}])).unwrap();
+			fast.push(LiveFrame { scene: None, parents: &[], refs: &[], playback: &pb, camera: &cam_k }).unwrap();
+			before.push(LiveFrame { scene: None, parents: &[], refs: &[], playback: &pb, camera: &cam_k }).unwrap();
+			att_check.push(LiveFrame { scene: None, parents: &[], refs: &[], playback: &att_pb, camera: &cam_k }).unwrap();
+			let a = fast.frame().unwrap();
+			let b = before.frame().unwrap();
+			assert_eq!(history_hash(a), history_hash(b), "frame {frame}: {}", history_difference(a, b));
+			assert_eq!(without_referents(&super::compared(a)), without_referents(&super::compared(b)), "frame {frame}: scene mismatch");
+			let _ = att_check.frame().unwrap();
+		}
+		assert_eq!(att_check.documents_differed, 0, "attachment document drifted after track stopped receiving keys");
+		assert_eq!(att_check.differed, 0, "attachment scene drifted after track stopped receiving keys");
 	}
 }
