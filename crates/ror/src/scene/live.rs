@@ -121,6 +121,8 @@ pub struct Live {
 	/// ([`super::playback::HistoryStats::emitters_kept`])
 	emitters_drawn: u64,
 	emitters_kept: u64,
+	/// Whether its history takes the fast forms ([`super::playback::history_fast`])
+	history_fast: bool,
 }
 
 /// Bit-exact signature of a [`CameraSpec::CFrame`] (what [`Live::camera`] always returns), for change detection.
@@ -184,6 +186,7 @@ impl Live {
 			history_parts: [0.0; 3],
 			emitters_drawn: 0,
 			emitters_kept: 0,
+			history_fast: super::playback::history_fast(),
 		}
 	}
 
@@ -191,6 +194,13 @@ impl Live {
 	#[cfg(test)]
 	fn with_mode(mut self, mode: Mode) -> Self {
 		self.mode = mode;
+		self
+	}
+
+	/// Takes the history's fast forms or not, whatever `ROR_LIVE_HISTORY_FAST` says (tests).
+	#[cfg(test)]
+	fn with_history_fast(mut self, fast: bool) -> Self {
+		self.history_fast = fast;
 		self
 	}
 
@@ -465,7 +475,7 @@ impl Live {
 				let scans = self.kept.take().map(|(state, _, _)| state.into_scans());
 				self.remade += u64::from(scans.is_some());
 				let mut applied = self.document.copy();
-				let mut state = LiveState::new(&self.playback, &self.document, time, !self.screen, &mut applied)?;
+				let mut state = LiveState::new(&self.playback, &self.document, time, !self.screen, self.history_fast, &mut applied)?;
 				if let Some(scans) = scans {
 					state.resume(scans);
 				}
@@ -521,9 +531,9 @@ impl Live {
 		let time = self.time();
 		let profile = std::env::var_os("ROR_PROFILE").is_some();
 		let started = std::time::Instant::now();
-		let Self { document, playback, scans, reuse, grafts, documents_differed, .. } = self;
+		let Self { document, playback, scans, reuse, grafts, documents_differed, history_fast, .. } = self;
 		let mut resolved = playback.resolve_at(document, time)?;
-		resolved.for_live();
+		resolved.for_live(*history_fast);
 		let resolved_at = started.elapsed();
 		if let Some(kept) = scans.take() {
 			resolved.resume(kept);
@@ -622,7 +632,7 @@ fn differs(a: &Document, b: &Document) -> Option<String> {
 			return Some(format!("{}: children {:?}, kept {:?}", a.path_of(referent), instance.children(), other.children()));
 		}
 		for (name, value) in &instance.properties {
-			if !super::playback::same_value(other.properties.get(name), Some(value)) {
+			if other.properties.get(name) != Some(value) {
 				return Some(format!("{}.{name}: {value:?}, kept {:?}", a.path_of(referent), other.properties.get(name)));
 			}
 		}
@@ -1063,7 +1073,7 @@ mod tests {
 		}
 	}
 
-	/// A long session of moving emitters ([`live_history_matches_anew_across_moving_emitters_bursts_and_long_sessions`]): a
+	/// A long session of moving emitters ([`fast_live_history_draws_what_the_forms_before_draw_across_moving_emitters_bursts_and_long_sessions`]): a
 	/// part's and an attachment's on a rig that walks round and turns (and holds still a while), a still one's, a burst-only
 	/// one's; bursts, Rate switched off and on, Clears, lifetimes short enough that births die all along, and a camera that
 	/// cuts away from them and back.
@@ -1147,17 +1157,12 @@ mod tests {
 	}
 
 	#[test]
-	fn live_history_matches_anew_across_moving_emitters_bursts_and_long_sessions() {
-		// (the forms before, `ROR_LIVE_HISTORY_FAST=0`, keep a moving emitter at the frame its kept walk last read, not
-		// where it is drawn anew, so they're not held to this)
-		if !crate::scene::playback::history_fast() {
-			return;
-		}
+	fn fast_live_history_draws_what_the_forms_before_draw_across_moving_emitters_bursts_and_long_sessions() {
 		for seed in [3u64, 11] {
-			// the kept scene against the one resolved anew each frame (`compared`), and its history bit for bit against a
-			// live scene that resolves each frame anew
-			let mut kept = Live::new().with_mode(super::Mode::Check);
-			let mut anew = Live::new().with_mode(super::Mode::Anew);
+			// a live scene with the fast forms against one with the forms before (`ROR_LIVE_HISTORY_FAST=0`, what a live scene
+			// drew before them), each frame: the whole scene (`compared`) and its history bit for bit
+			let mut fast = Live::new().with_mode(super::Mode::Kept).with_history_fast(true);
+			let mut before = Live::new().with_mode(super::Mode::Kept).with_history_fast(false);
 			let mut session = Session { seed, frame: 0, away: false, smoke_out: false };
 			while session.frame < 500 {
 				let (roots, refs, playback, camera) = session.take();
@@ -1165,22 +1170,26 @@ mod tests {
 				let scene = (!roots.is_empty()).then(|| model(roots.into_iter().map(|(root, _)| root).collect()));
 				let playback = serde_json::to_vec(&playback).unwrap();
 				let camera = serde_json::to_vec(&camera).unwrap();
-				for live in [&mut kept, &mut anew] {
+				for live in [&mut fast, &mut before] {
 					live.push(LiveFrame { scene: scene.as_deref(), parents: &parents, refs: &refs, playback: &playback, camera: &camera }).unwrap();
 				}
-				let drawn = kept.frame().unwrap();
-				let kept_hash = history_hash(drawn);
+				let drawn = fast.frame().unwrap();
 				let births: usize = drawn.particles.iter().map(|emitter| emitter.births.as_ref().map_or(0, |births| births.len())).sum();
-				let drawn_anew = anew.frame().unwrap();
-				if kept_hash != history_hash(drawn_anew) {
-					panic!("seed {seed}: frame {} ({births} births): {}", session.frame, history_difference(drawn, drawn_anew));
+				let drawn_before = before.frame().unwrap();
+				if history_hash(drawn) != history_hash(drawn_before) {
+					panic!("seed {seed}: frame {} ({births} births): {}", session.frame, history_difference(drawn, drawn_before));
+				}
+				let (a, b) = (without_referents(&super::compared(drawn)), without_referents(&super::compared(drawn_before)));
+				if a != b {
+					let at = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+					let near = |text: &str| String::from_utf8_lossy(&text.as_bytes()[at.saturating_sub(200)..(at + 200).min(text.len())]).into_owned();
+					panic!("seed {seed}: frame {}: the scenes differ at byte {at}: {} / {}", session.frame, near(&a), near(&b));
 				}
 			}
-			assert_eq!((kept.differed(), kept.documents_differed()), (0, 0), "seed {seed}");
 			// (the still emitters went on from the frame before, not worked out again but for the clears, switches and
-			// bursts; the two on the moving rig are worked out again each frame, as before the fast forms: seed 3 kept 716 of
-			// 1,761)
-			assert!(kept.emitters_kept * 10 >= kept.emitters_drawn * 3, "seed {seed}: {} of {} emitters went on", kept.emitters_kept, kept.emitters_drawn);
+			// bursts; the two on the moving rig are worked out again each frame, as the forms before work out every one)
+			assert!(fast.emitters_kept * 10 >= fast.emitters_drawn * 3, "seed {seed}: {} of {} emitters went on", fast.emitters_kept, fast.emitters_drawn);
+			assert_eq!(before.emitters_kept, 0, "seed {seed}");
 		}
 	}
 
@@ -1219,6 +1228,27 @@ mod tests {
 			}
 		}
 		"no difference found".into()
+	}
+
+	/// A scene's [`super::compared`] text with each referent put as the order it first comes in: two live scenes load a
+	/// recording each, with referents of their own.
+	fn without_referents(text: &str) -> String {
+		use std::fmt::Write;
+		const REF: &str = "Ref(Some(";
+		let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+		let mut out = String::with_capacity(text.len());
+		let mut rest = text;
+		while let Some(at) = rest.find(REF) {
+			let start = at + REF.len();
+			let len = rest[start..].find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len() - start);
+			let count = seen.len();
+			let index = *seen.entry(&rest[start..start + len]).or_insert(count);
+			out.push_str(&rest[..start]);
+			let _ = write!(out, "#{index}");
+			rest = &rest[start + len..];
+		}
+		out.push_str(rest);
+		out
 	}
 
 	/// What a frame's history wrote into a scene, bit for bit: each emitter's frame, opacities and births, each trail's

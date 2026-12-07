@@ -142,18 +142,16 @@ pub(crate) struct LiveState {
 	moved_in: HashMap<Ref, BTreeMap<usize, Ref>>,
 	/// Each mover's index in [`Movers::list`], by its instance
 	mover_index: HashMap<Ref, usize>,
-	/// The moment `applied` was last brought to ([`LiveState::apply`])
-	applied_at: f32,
 	/// Why it cannot be extended at all: each frame is resolved anew
 	unsupported: Option<&'static str>,
 }
 
 impl LiveState {
 	/// The recording resolved at its latest frame, and `applied`, a copy of `file`, brought to that frame's state.
-	pub(crate) fn new(playback: &Playback, file: &Document, time: f32, no_chrome: bool, applied: &mut Document) -> Result<Self> {
+	pub(crate) fn new(playback: &Playback, file: &Document, time: f32, no_chrome: bool, fast: bool, applied: &mut Document) -> Result<Self> {
 		let paths = Paths::new(file);
 		let mut resolved = playback.resolve_with(file, time, &paths)?;
-		resolved.for_live();
+		resolved.for_live(fast);
 		let _ = resolved.apply_state(applied)?;
 		resolved.live = Some(Box::new(Extra {
 			no_chrome,
@@ -189,7 +187,6 @@ impl LiveState {
 			targets: Vec::new(),
 			moved_in: HashMap::new(),
 			mover_index: HashMap::new(),
-			applied_at: time,
 			unsupported: (!playback.tweens.is_empty()).then_some("tweens"),
 		};
 		let paths = Paths::with(file, paths.into_cache());
@@ -545,12 +542,13 @@ impl LiveState {
 		channels.extend(old_channels..self.resolved.channels.len());
 		channels.sort_unstable();
 		channels.dedup();
+		let fast = self.resolved.fast;
 		for &index in &channels {
 			let channel = &mut self.resolved.channels[index];
 			if let Some(alias) = channel.alias {
 				self.alias_of.insert((channel.referent, alias), index);
 			}
-			extend(channel, &self.resolved.grid);
+			extend(channel, &self.resolved.grid, fast);
 		}
 		grown.channels.extend(channels);
 		// parentings and references, in time order (stably, as resolving sorts them)
@@ -975,7 +973,6 @@ impl LiveState {
 		}
 		// (Roblox's own GUI is read over the frames so far: anew each frame, as a resolution made anew reads it)
 		*self.resolved.chrome.get_mut() = None;
-		let applied_at = std::mem::replace(&mut self.applied_at, self.resolved.time);
 		let r = &self.resolved;
 		let time = r.time;
 		// what moves, and the keys to set
@@ -985,21 +982,16 @@ impl LiveState {
 			let tracks: HashSet<usize> = grown.tracks.iter().copied().collect();
 			let all = grown.movers;
 			let first_new = movers.list.len() - grown.new_movers;
-			// a track posed last on or before its last key still moves without new keys: at its last key's moment its
-			// pose is the step to it ([`Track::pose`], an ulp off the key where it turns), after it the key itself
-			// (`ROR_LIVE_HISTORY_FAST=0`: only those given new keys, as before)
-			let fast = super::history_fast();
-			let moves = |track: usize| tracks.contains(&track) || (fast && r.tracks[track].keys.last().is_some_and(|key| key.0 >= applied_at));
 			for (index, &mover) in movers.list.iter().enumerate() {
 				match mover {
-					Mover::Part(referent, track) if all || index >= first_new || moves(track) => {
+					Mover::Part(referent, track) if all || index >= first_new || tracks.contains(&track) => {
 						if let Some(rest) = file.dom.get_by_ref(referent).and_then(|instance| props::cframe(instance, "CFrame")) {
 							let moving = &r.tracks[track];
 							let cframe = if moving.referent == referent { moving.pose(time) } else { moving.delta(time) * rest };
 							keys.push((referent, "CFrame", Some(crate::scene::build::cframe(cframe).into())));
 						}
 					}
-					Mover::Model(referent, track) if all || index >= first_new || moves(track) => {
+					Mover::Model(referent, track) if all || index >= first_new || tracks.contains(&track) => {
 						if let Some(rest) = file.dom.get_by_ref(referent).and_then(|instance| props::cframe(instance, "WorldPivotData")) {
 							let moving = &r.tracks[track];
 							let pivot = if moving.referent == referent { moving.pose(time) } else { moving.delta(time) * rest };
@@ -1158,19 +1150,10 @@ impl LiveState {
 				value = Some(Variant::Ref(events[pos - 1].1));
 			}
 		}
-		// a value equal to the file's keeps the file's own bits, as a document resolved anew does ([`Resolved::set`]
-		// leaves a property alone when the new value `==` it: a pose's -0.0 where the file holds 0.0)
-		if super::history_fast()
-			&& let (Some(new), Some(old)) = (value.as_ref(), file_instance.properties.get(&name))
-			&& new == old
-		{
-			value = Some(old.clone());
-		}
 		let Some(instance) = applied.dom.get_by_ref(referent) else {
 			return Ok(());
 		};
-		let same = if super::history_fast() { same_value(instance.properties.get(&name), value.as_ref()) } else { instance.properties.get(&name) == value.as_ref() };
-		if same {
+		if instance.properties.get(&name) == value.as_ref() {
 			return Ok(());
 		}
 		// a part moved or resized keeps the random draws of where it was loaded (Part::seed)
@@ -1378,12 +1361,12 @@ fn merge(timeline: &mut Timeline, lens: [usize; 5]) {
 
 /// A channel's states on through its new events ([`Channel::finalize`] for the events after those its states follow),
 /// worked out from the start where that would not give the same: a tween, keyframes, new events at or before the last.
-fn extend(channel: &mut Channel, grid: &[f32]) {
+fn extend(channel: &mut Channel, grid: &[f32], fast: bool) {
 	let from = channel.done;
 	// (a tween's state comes of a tween's play: [`Channel::finalize`] notes those it went through, the take's are the rest;
 	// `ROR_LIVE_HISTORY_FAST=0` looks through them all, as before)
 	let tweened = channel.keyframes.is_some()
-		|| if super::history_fast() {
+		|| if fast {
 			channel.tweens || channel.events.get(from..).is_some_and(|new| new.iter().any(|(_, event)| matches!(event, Event::Tween(_))))
 		} else {
 			channel.events.iter().any(|(_, event)| matches!(event, Event::Tween(_))) || channel.states.iter().any(|(_, state)| matches!(state, ChannelState::Tween { .. }))
@@ -1609,33 +1592,5 @@ impl ViewScan {
 		);
 		scan.masked = Some((masked_timeline.clone(), version, scan.view.len()));
 		masked_timeline
-	}
-}
-
-/// Whether two property values are the same to the bit. `==` takes -0.0 for 0.0, so a moving part that settles on its
-/// key (equal to the step to it but for a zero's sign) would keep the step's pose, and a scene drawn from the kept
-/// document would differ from the one resolved anew.
-pub(crate) fn same_value(a: Option<&Variant>, b: Option<&Variant>) -> bool {
-	use rbx_dom_weak::types::{CFrame, Vector3};
-	fn vector(a: &Vector3, b: &Vector3) -> bool {
-		a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
-	}
-	fn cframe(a: &CFrame, b: &CFrame) -> bool {
-		vector(&a.position, &b.position)
-			&& vector(&a.orientation.x, &b.orientation.x)
-			&& vector(&a.orientation.y, &b.orientation.y)
-			&& vector(&a.orientation.z, &b.orientation.z)
-	}
-	match (a, b) {
-		(Some(Variant::CFrame(a)), Some(Variant::CFrame(b))) => cframe(a, b),
-		(Some(Variant::OptionalCFrame(Some(a))), Some(Variant::OptionalCFrame(Some(b)))) => cframe(a, b),
-		(Some(Variant::Vector3(a)), Some(Variant::Vector3(b))) => vector(a, b),
-		(Some(Variant::Vector2(a)), Some(Variant::Vector2(b))) => a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits(),
-		(Some(Variant::Color3(a)), Some(Variant::Color3(b))) => {
-			a.r.to_bits() == b.r.to_bits() && a.g.to_bits() == b.g.to_bits() && a.b.to_bits() == b.b.to_bits()
-		}
-		(Some(Variant::Float32(a)), Some(Variant::Float32(b))) => a.to_bits() == b.to_bits(),
-		(Some(Variant::Float64(a)), Some(Variant::Float64(b))) => a.to_bits() == b.to_bits(),
-		_ => a == b,
 	}
 }

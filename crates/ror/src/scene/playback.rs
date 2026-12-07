@@ -1900,7 +1900,7 @@ impl Undo {
 
 mod live;
 mod live_emitters;
-pub(crate) use live::{Changes, LiveState, same_value};
+pub(crate) use live::{Changes, LiveState};
 
 /// A property's name for as long as the process runs: a resolution keys its channels by it without
 /// borrowing the playback ([`Resolved`] outlives the playback's growth in a live scene).
@@ -3308,9 +3308,9 @@ impl Resolved<'_> {
 	}
 
 	/// Marks this as a live scene's, whether it keeps its history from frame to frame or works it out anew at each
-	/// (a live scene's Anew and Check modes): it takes the history's fast forms where they are on ([`history_fast`]).
-	pub(crate) fn for_live(&mut self) {
-		self.fast = history_fast();
+	/// (a live scene's Anew and Check modes): it takes the history's fast forms where `fast` ([`history_fast`] but in tests).
+	pub(crate) fn for_live(&mut self, fast: bool) {
+		self.fast = fast;
 	}
 
 	/// Takes up what an earlier moment's history kept, when this one's frames begin with the frames it covered (as
