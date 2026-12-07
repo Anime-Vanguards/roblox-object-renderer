@@ -1487,6 +1487,13 @@ type AtlasCellSpec<'a> = (&'a GuiKey, (u32, u32), [u32; 2]);
 /// Cells grouped by their source atlas texture, keeping each cell's original output index.
 type AtlasCellGroup<'a> = (&'a wgpu::Texture, Vec<(usize, AtlasCellSpec<'a>)>);
 
+/// Whether `resolve_guis` draws all atlas batches sequentially on the calling thread instead of spawning
+/// `std::thread::scope` workers: true for direct in-process `rur`, whose GPU and engine caches live in a
+/// `thread_local!` on `ror-guis-ahead`.
+fn draw_batches_on_caller(in_memory: bool, direct: bool) -> bool {
+	in_memory && direct
+}
+
 /// What a frame's GUIs need, found before it draws: the textures the GPU cache already holds (kept
 /// here, so the cache may let them go meanwhile) and the images, from disk or rur, to upload when it
 /// draws, each marked whether the GPU cache keeps it (an image other frames draw too); and what went
@@ -2028,9 +2035,14 @@ impl Renderer {
 				draw_chrome(job, *timing);
 			}
 		};
-		// (one atlas and none of Roblox's own GUI, as a live view's frame has: drawn on this thread)
-		if missing.is_empty() && batches.len() == 1 && !rur::world_guis_through_disk() {
-			draw_atlas(&batches[0].1);
+		let direct_in_memory = draw_batches_on_caller(in_memory, rur::world_gui_direct());
+		// (one atlas and none of Roblox's own GUI, or an in-process direct rur whose GPU and engine caches
+		// are thread-local on this thread: draw all batches on this thread so multi-atlas frames never spin up
+		// cold scoped worker threads)
+		if missing.is_empty() && !rur::world_guis_through_disk() && (batches.len() == 1 || direct_in_memory) {
+			for (_, members, _) in &batches {
+				draw_atlas(members);
+			}
 		} else {
 			std::thread::scope(|scope| {
 				let mut workers = RUR_WORKERS;
@@ -2044,12 +2056,18 @@ impl Renderer {
 						draw_chromes();
 					});
 				}
-				for _ in 0..workers.min(batches.len()) {
-					scope.spawn(|| {
-						while let Some((_, members, _)) = batches.get(take(1)) {
-							draw_atlas(members);
-						}
-					});
+				if direct_in_memory {
+					for (_, members, _) in &batches {
+						draw_atlas(members);
+					}
+				} else {
+					for _ in 0..workers.min(batches.len()) {
+						scope.spawn(|| {
+							while let Some((_, members, _)) = batches.get(take(1)) {
+								draw_atlas(members);
+							}
+						});
+					}
 				}
 			});
 		}
@@ -4509,5 +4527,13 @@ mod tests {
 
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn direct_in_memory_batches_stay_on_caller_thread() {
+		assert!(draw_batches_on_caller(true, true));
+		assert!(!draw_batches_on_caller(true, false));
+		assert!(!draw_batches_on_caller(false, true));
+		assert!(!draw_batches_on_caller(false, false));
 	}
 }
