@@ -1333,24 +1333,67 @@ impl LiveParticleSimCache {
 			.collect();
 	}
 
+	#[cfg(test)]
 	pub(super) fn simulate_filtered(
 		&mut self,
 		emitters: &[ParticleEmitter],
-		mut should_simulate: impl FnMut(usize, &ParticleEmitter) -> bool,
+		should_simulate: impl Fn(usize, &ParticleEmitter) -> bool + Sync,
 	) -> Vec<Vec<Particle>> {
 		self.align(emitters);
-		self.slots
-			.iter_mut()
-			.zip(emitters.iter())
-			.enumerate()
-			.map(|(idx, (slot, emitter))| {
-				if should_simulate(idx, emitter) {
-					slot.simulate_live(emitter)
-				} else {
-					Vec::new()
-				}
-			})
-			.collect()
+		if emitters.len() >= 16 {
+			use rayon::prelude::*;
+			self.slots
+				.par_iter_mut()
+				.zip(emitters.par_iter())
+				.enumerate()
+				.map(|(idx, (slot, emitter))| if should_simulate(idx, emitter) { slot.simulate_live(emitter) } else { Vec::new() })
+				.collect()
+		} else {
+			self.slots
+				.iter_mut()
+				.zip(emitters.iter())
+				.enumerate()
+				.map(|(idx, (slot, emitter))| if should_simulate(idx, emitter) { slot.simulate_live(emitter) } else { Vec::new() })
+				.collect()
+		}
+	}
+
+	/// Fused parallel simulation + camera-independent trig/fade/summary precomputation across all
+	/// emitters, preserving exact emitter ordering and bit-identical results to `prepare_particles`.
+	pub(super) fn prepare_filtered(
+		&mut self,
+		emitters: &[ParticleEmitter],
+		groups: &[ParticleGroup],
+		should_simulate: impl Fn(usize, &ParticleEmitter) -> bool + Sync,
+	) -> PreparedParticles {
+		self.align(emitters);
+		let run_one = |(idx, (slot, emitter)): (usize, (&mut CachedEmitterSlot, &ParticleEmitter))| {
+			let list = if groups[idx].texture && should_simulate(idx, emitter) {
+				slot.simulate_live(emitter)
+			} else {
+				Vec::new()
+			};
+			let (pre, summary, drawn) = precompute_emitter(emitter, &list);
+			(list, pre, summary, drawn)
+		};
+		let results: Vec<(Vec<Particle>, Vec<PrecomputedParticle>, EmitterSummary, usize)> = if emitters.len() >= 16 {
+			use rayon::prelude::*;
+			self.slots.par_iter_mut().zip(emitters.par_iter()).enumerate().map(run_one).collect()
+		} else {
+			self.slots.iter_mut().zip(emitters.iter()).enumerate().map(run_one).collect()
+		};
+		let n = results.len();
+		let mut particles = Vec::with_capacity(n);
+		let mut pre = Vec::with_capacity(n);
+		let mut summaries = Vec::with_capacity(n);
+		let mut drawn_count = 0usize;
+		for (list, p, summary, drawn) in results {
+			particles.push(list);
+			pre.push(p);
+			summaries.push(summary);
+			drawn_count += drawn;
+		}
+		PreparedParticles { particles, pre, groups: groups.to_vec(), summaries, drawn_count }
 	}
 }
 
@@ -1884,6 +1927,104 @@ pub(super) struct LayersLoaded {
 	pub warp: bool,
 }
 
+fn precompute_emitter(emitter: &ParticleEmitter, list: &[Particle]) -> (Vec<PrecomputedParticle>, EmitterSummary, usize) {
+	if list.is_empty() {
+		return (
+			Vec::new(),
+			EmitterSummary {
+				occlusion_box: None,
+				pos_bounds: None,
+				corner_reach: 0.0,
+				avg_moved: Vec3::ZERO,
+				max_size: 0.0,
+				largest_size: emitter.largest_size(),
+				has_non_rate: false,
+			},
+			0,
+		);
+	}
+	let mut occ_min = Vec3::splat(f32::INFINITY);
+	let mut occ_max = Vec3::splat(f32::NEG_INFINITY);
+	let mut pos_min = Vec3::splat(f32::INFINITY);
+	let mut pos_max = Vec3::splat(f32::NEG_INFINITY);
+	let mut moved_sum = Vec3::ZERO;
+	let mut max_size = 0.0f32;
+	let mut corner_reach = 0.0f32;
+	let mut has_non_rate = false;
+	let mut drawn_count = 0usize;
+	let mut emitter_pre = Vec::with_capacity(list.len());
+	let slow_sq = SLOWEST_ORIENTED * SLOWEST_ORIENTED;
+	let needs_vel = matches!(emitter.orientation, 2 | 3);
+	let mut last_rot_bits = 0u32;
+	let mut last_sin_cos = (0.0f32, 1.0f32);
+	for p in list {
+		if p.opacity > 0.0 {
+			drawn_count += 1;
+		}
+		let sz = p.size.max(0.0);
+		let half = Vec3::splat(sz);
+		occ_min = occ_min.min(p.position - half);
+		occ_max = occ_max.max(p.position + half);
+		pos_min = pos_min.min(p.position);
+		pos_max = pos_max.max(p.position);
+		moved_sum += p.moved;
+		max_size = max_size.max(sz);
+		let stretch: f32 = if p.squash >= 0.0 { 1.0 + p.squash } else { 1.0 / (1.0 - p.squash) };
+		corner_reach = corner_reach.max(sz * stretch.max(1.0 / stretch) * std::f32::consts::SQRT_2);
+		has_non_rate |= !p.rate;
+		let pre_p = if p.opacity <= 0.0 || p.size <= 0.0 {
+			PrecomputedParticle {
+				vel_norm: Vec3::ZERO,
+				sin_r: 0.0,
+				cos_r: 1.0,
+				huge_fade: 0.0,
+				stretch,
+				vel_ok: false,
+			}
+		} else {
+			let rot_bits = p.rotation.to_bits();
+			let (sin_r, cos_r) = if rot_bits == 0 {
+				(0.0, 1.0)
+			} else if rot_bits == last_rot_bits {
+				last_sin_cos
+			} else {
+				let sc = p.rotation.to_radians().sin_cos();
+				last_rot_bits = rot_bits;
+				last_sin_cos = sc;
+				sc
+			};
+			let (vel_norm, vel_ok) = if needs_vel {
+				let len_sq = p.velocity.length_squared();
+				if len_sq > slow_sq { (p.velocity.normalize_or_zero(), true) } else { (Vec3::ZERO, false) }
+			} else {
+				(Vec3::ZERO, false)
+			};
+			PrecomputedParticle {
+				vel_norm,
+				sin_r,
+				cos_r,
+				huge_fade: huge_fade(p.size),
+				stretch,
+				vel_ok,
+			}
+		};
+		emitter_pre.push(pre_p);
+	}
+	(
+		emitter_pre,
+		EmitterSummary {
+			occlusion_box: Some((occ_min, occ_max)),
+			pos_bounds: Some((pos_min, pos_max)),
+			corner_reach,
+			avg_moved: moved_sum / list.len() as f32,
+			max_size,
+			largest_size: emitter.largest_size(),
+			has_non_rate,
+		},
+		drawn_count,
+	)
+}
+
 impl super::Renderer {
 	/// Simulates every emitter and loads its texture; one without a texture draws no particles, as
 	/// Studio's (particle-orient-texture: TextureContent none or an empty URI, or the old Texture empty,
@@ -1990,82 +2131,10 @@ impl super::Renderer {
 			.iter()
 			.zip(&particles)
 			.map(|(emitter, list): (&ParticleEmitter, &Vec<Particle>)| {
-				if list.is_empty() {
-					pre.push(Vec::new());
-					return EmitterSummary {
-						occlusion_box: None,
-						pos_bounds: None,
-						corner_reach: 0.0,
-						avg_moved: Vec3::ZERO,
-						max_size: 0.0,
-						largest_size: emitter.largest_size(),
-						has_non_rate: false,
-					};
-				}
-				let mut occ_min = Vec3::splat(f32::INFINITY);
-				let mut occ_max = Vec3::splat(f32::NEG_INFINITY);
-				let mut pos_min = Vec3::splat(f32::INFINITY);
-				let mut pos_max = Vec3::splat(f32::NEG_INFINITY);
-				let mut moved_sum = Vec3::ZERO;
-				let mut max_size = 0.0f32;
-				let mut corner_reach = 0.0f32;
-				let mut has_non_rate = false;
-				let mut emitter_pre = Vec::with_capacity(list.len());
-				let slow_sq = SLOWEST_ORIENTED * SLOWEST_ORIENTED;
-				let needs_vel = matches!(emitter.orientation, 2 | 3);
-				for p in list {
-					if p.opacity > 0.0 {
-						drawn_count += 1;
-					}
-					let sz = p.size.max(0.0);
-					let half = Vec3::splat(sz);
-					occ_min = occ_min.min(p.position - half);
-					occ_max = occ_max.max(p.position + half);
-					pos_min = pos_min.min(p.position);
-					pos_max = pos_max.max(p.position);
-					moved_sum += p.moved;
-					max_size = max_size.max(sz);
-					let stretch: f32 = if p.squash >= 0.0 { 1.0 + p.squash } else { 1.0 / (1.0 - p.squash) };
-					corner_reach = corner_reach.max(sz * stretch.max(1.0 / stretch) * std::f32::consts::SQRT_2);
-					has_non_rate |= !p.rate;
-					let pre_p = if p.opacity <= 0.0 || p.size <= 0.0 {
-						PrecomputedParticle {
-							vel_norm: Vec3::ZERO,
-							sin_r: 0.0,
-							cos_r: 1.0,
-							huge_fade: 0.0,
-							stretch,
-							vel_ok: false,
-						}
-					} else {
-						let (sin_r, cos_r) = if p.rotation.to_bits() == 0 { (0.0, 1.0) } else { p.rotation.to_radians().sin_cos() };
-						let (vel_norm, vel_ok) = if needs_vel {
-							let len_sq = p.velocity.length_squared();
-							if len_sq > slow_sq { (p.velocity.normalize_or_zero(), true) } else { (Vec3::ZERO, false) }
-						} else {
-							(Vec3::ZERO, false)
-						};
-						PrecomputedParticle {
-							vel_norm,
-							sin_r,
-							cos_r,
-							huge_fade: huge_fade(p.size),
-							stretch,
-							vel_ok,
-						}
-					};
-					emitter_pre.push(pre_p);
-				}
+				let (emitter_pre, summary, drawn) = precompute_emitter(emitter, list);
+				drawn_count += drawn;
 				pre.push(emitter_pre);
-				EmitterSummary {
-					occlusion_box: Some((occ_min, occ_max)),
-					pos_bounds: Some((pos_min, pos_max)),
-					corner_reach,
-					avg_moved: moved_sum / list.len() as f32,
-					max_size,
-					largest_size: emitter.largest_size(),
-					has_non_rate,
-				}
+				summary
 			})
 			.collect();
 		PreparedParticles { particles, pre, groups: groups.to_vec(), summaries, drawn_count }

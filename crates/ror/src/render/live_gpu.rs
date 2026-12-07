@@ -1149,15 +1149,14 @@ fn patch_part_transform_in_place(
 /// Conservative frustum pre-filter for live particle simulation: returns `Some(ahead)` where
 /// emitters whose conservative world bounding box lies completely outside every view's frustum
 /// skip `particles::simulate` (`Vec::new()`), while all potentially visible emitters run the
-/// exact `particles::simulate(emitter)`. Uses rayon parallelism matching `prepare_particles`.
-/// Produces 0 px diff.
-pub(super) fn frustum_filter_particles(
+/// exact cached simulation + precomputation in one parallel rayon pass. Produces 0 px diff.
+pub(super) fn frustum_prepare_particles(
 	scene: &Scene,
 	groups: &[particles::ParticleGroup],
 	views: &[ViewRequest],
 	bounds: Option<(Vec3, Vec3)>,
 	sim_cache: &Mutex<particles::LiveParticleSimCache>,
-) -> Option<Vec<Vec<particles::Particle>>> {
+) -> Option<particles::PreparedParticles> {
 	if views.is_empty() || scene.particles.is_empty() {
 		return None;
 	}
@@ -1170,10 +1169,9 @@ pub(super) fn frustum_filter_particles(
 		})
 		.collect();
 	let mut cache = sim_cache.lock();
-	let out = cache.simulate_filtered(&scene.particles, |idx, emitter| {
-		groups[idx].texture && !emitter_strictly_outside_frustums(emitter, &frustums)
-	});
-	Some(out)
+	Some(cache.prepare_filtered(&scene.particles, groups, |_idx, emitter| {
+		!emitter_strictly_outside_frustums(emitter, &frustums)
+	}))
 }
 
 #[inline]
@@ -2006,7 +2004,7 @@ impl Renderer {
 					let skel = part.skeleton.as_ref().expect("checked above");
 					super::skinning::skin_live_pose_into(&cached.source, skel, &part.cframe, &cached.local, cached.pose, false, &mut cached.scratch_verts)
 				};
-				let outcomes: Vec<super::skinning::SkinLiveOutcome> = if job_skins.len() >= 4 && total_used_verts >= 16_384 {
+				let outcomes: Vec<super::skinning::SkinLiveOutcome> = if job_skins.len() >= 4 && total_used_verts >= 4_096 {
 					use rayon::prelude::*;
 					job_skins.par_iter_mut().map(skin_job).collect()
 				} else {

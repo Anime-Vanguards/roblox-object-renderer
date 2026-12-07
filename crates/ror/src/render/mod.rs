@@ -5169,19 +5169,20 @@ impl Renderer {
 		let (beam_textures, trail_textures) = (effects.beams.clone(), effects.trails.clone());
 		// views of their layers alone draw no particle: none is simulated for them (ViewRequest::layers_only),
 		// unless the scene has no part to frame and its effects' bounds frame it
-		let ahead = if geometry.bounds.is_some() && !views.is_empty() && views.iter().all(ViewRequest::layers_alone) {
-			Some(effects.particles.iter().map(|_| Vec::new()).collect())
+		let live_serial = scene.live || clip.is_some_and(|c| c.live_gpu);
+		let particles = if geometry.bounds.is_some() && !views.is_empty() && views.iter().all(ViewRequest::layers_alone) {
+			let empty = Some(effects.particles.iter().map(|_| Vec::new()).collect());
+			self.prepare_particles(scene, &effects.particles, empty, live_serial)
 		} else if ahead.is_none()
 			&& let Some(clip) = clip.filter(|c| c.live_gpu)
 			&& gpu_scene::enabled()
 			&& geometry.bounds.is_some()
+			&& let Some(prepared) = live_gpu::frustum_prepare_particles(scene, &effects.particles, views, geometry.bounds, &clip.particle_sim)
 		{
-			live_gpu::frustum_filter_particles(scene, &effects.particles, views, geometry.bounds, &clip.particle_sim)
+			prepared
 		} else {
-			ahead
+			self.prepare_particles(scene, &effects.particles, ahead, live_serial)
 		};
-		let live_serial = scene.live || clip.is_some_and(|c| c.live_gpu);
-		let particles = self.prepare_particles(scene, &effects.particles, ahead, live_serial);
 		let particles_at = Instant::now();
 		drop(effects);
 		(stats.particles, stats.emitters, stats.beams, stats.trails) = (particles.drawn(), scene.particles.len(), scene.beams.len(), scene.trails.len());
