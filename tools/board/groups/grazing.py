@@ -97,6 +97,12 @@ def cases():
 		for x, z in ((0, -900), (0.5, -60), (3, -63)):
 			out.append(case(f"tile-centre-{x}x{z}-{m}", world=[part(Size=v3(2048, 1, 2048), CFrame=cf(x, -0.5, z),
 				Material=e(f"Material.{m}"), Color=c3(0.7, 0.7, 0.7))], cam=above))
+	# What moves the client's pattern between sessions: two plates of one material side by side (one offset per frame
+	# or one per part). (A MaterialVariant with public maps stays put across sessions under both MaterialPatterns, but
+	# its maps do not always load by the kept frame, so it is no case here.)
+	for m in ("Cobblestone", "Slate", "Grass"):
+		out.append(case(f"two-plates-{m}", world=[part(Size=v3(8, 1, 8), CFrame=cf(x, -0.5, -60),
+			Material=e(f"Material.{m}"), Color=c3(0.7, 0.7, 0.7)) for x in (-4.3, 4.3)], cam=above))
 	for s, z in ((16, -60), (2048, -60), (2048, -900)):
 		out.append(case(f"legacy-tile-{s}x{z}-Brick", services=OFF, world=[part(Size=v3(s, 1, s), CFrame=cf(0, -0.5, z),
 			Material=e("Material.Brick"), Color=c3(0.7, 0.7, 0.7))], cam=above))
