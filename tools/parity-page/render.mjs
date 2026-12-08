@@ -50,6 +50,7 @@ export function validate(data) {
 				if (f.unit !== undefined && (typeof f.unit !== 'string' || !/^[a-z ]+$/.test(f.unit))) problems.push(`${at}: case ${f.name} has a bad unit`);
 				if (f.path !== undefined && typeof f.path !== 'string') problems.push(`${at}: case ${f.name} has a bad path`);
 			}
+			problems.push(...unscoredProblems(g.unscored, at));
 			// (the matching cases' names, when the tests give them; older data has none)
 			if (g.passing === undefined) continue;
 			if (!Array.isArray(g.passing)) problems.push(`${at}: passing is not a list`);
@@ -162,11 +163,36 @@ export function resultFrames(results) {
 	return [...out];
 }
 
+// A group may list cases it does not score, each with the reason (a scene whose Roblox frames could not decide it, say):
+// they are counted apart, in no bar, and listed on the group's page below the scored ones.
+function unscoredProblems(unscored, at) {
+	if (unscored === undefined) return [];
+	if (!Array.isArray(unscored) || unscored.length === 0) return [`${at}: unscored is not a list of cases`];
+	const problems = [];
+	for (const u of unscored) {
+		if (!u || typeof u.name !== 'string' || !u.name) problems.push(`${at}: a case not scored has no name`);
+		else if (typeof u.reason !== 'string' || !u.reason) problems.push(`${at}: case ${u.name} is not scored and gives no reason`);
+		else if (u.path !== undefined && typeof u.path !== 'string') problems.push(`${at}: case ${u.name} has a bad path`);
+	}
+	return problems;
+}
+
 export function totals(cat) {
 	let match = 0, total = 0;
 	for (const g of cat.groups) { match += g.match; total += g.total; }
 	return { match, total };
 }
+
+// How many cases a category or a group lists as not scored
+export function unscored(item) {
+	return item.groups ? item.groups.reduce((n, g) => n + unscored(g), 0) : (item.unscored?.length ?? 0);
+}
+
+// A row of something that scores nothing, only cases it does not score, says so in place of a 0% bar
+const scoredRow = (item, n) => (item.total === 0 && n > 0 ? { ...item, total: undefined, note: `${count(n)} not scored` } : item);
+
+// The line below a list that counts what the list's bars leave out
+const notScored = (n, what = '') => (n > 0 ? `<p class="more">${what}${count(n)} more not scored</p>` : '');
 
 // One decimal, rounded down, so a category that misses even one case never reads 100%.
 export function percent(match, total) {
@@ -322,8 +348,8 @@ function resultsBody(data, item, r, depth) {
 
 // A group's cases: the ones that differ first, worst share first, then the matching ones in their own order, each a
 // row with a full green bar, and last one green row for the matching cases the tests do not name. Both lists share
-// one N / M width, so their bars line up.
-function casesBody(g, kids) {
+// one N / M width, so their bars line up. Below them, the cases the group does not score, each with its reason.
+function casesBody(g, kids, apart = []) {
 	const share = (k) => (Number.isInteger(k.total) ? k.match / k.total : 0);
 	const failing = kids.filter((k) => !k.passing).sort((a, b) => share(a) - share(b));
 	const passing = kids.filter((k) => k.passing).map((k) => (Number.isInteger(k.total) ? k : { ...k, whole: true }));
@@ -334,7 +360,8 @@ function casesBody(g, kids) {
 	const more = unlisted > 0 ? `<p class="more">${count(unlisted)} more not listed</p>` : '';
 	const differ = failing.length ? list(failing, 'cases', width) : '';
 	const matching = passing.length ? list(passing, 'cases matching', width) : '';
-	return `${differ}${more}${matching}`;
+	const unscoredList = apart.length ? `<p class="more">${count(apart.length)} not scored</p>${list(apart, 'cases unscored', '')}` : '';
+	return `${differ}${more}${matching}${unscoredList}`;
 }
 
 // A coverage matrix's row on its category's page: its graded cells (all but the parked ones) and how many are covered.
@@ -395,31 +422,34 @@ export function renderSite(data, results = null) {
 	const pages = [];
 	const page = (dir, crumbs, body, width) => pages.push({ dir, html: shell(data, engine, crumbs, body, width) });
 
-	const catKids = data.categories.map((cat) => ({ cat, label: esc(cat.name), href: `${cat.id}/`, ...totals(cat) }));
-	page('', [], catKids.length ? list(metLast(catKids), 'rows') : '<p>Nothing scored yet.</p>');
+	const catKids = data.categories.map((cat) => scoredRow({ cat, label: esc(cat.name), href: `${cat.id}/`, ...totals(cat) }, unscored(cat)));
+	const apart = data.categories.map((cat) => notScored(unscored(cat), `${esc(cat.name)}: `)).join('');
+	page('', [], catKids.length ? `${list(metLast(catKids), 'rows')}${apart}` : '<p>Nothing scored yet.</p>');
 
 	for (const { cat } of catKids) {
 		const groupSlugs = slugs(cat.groups.map((g) => g.name));
-		const groupKids = cat.groups.map((g, i) => ({ g, label: esc(g.name), href: `${groupSlugs[i]}/`, match: g.match, total: g.total }));
-		const catCrumb = { label: cat.name, ...totals(cat) };
+		const groupKids = cat.groups.map((g, i) => scoredRow({ g, label: esc(g.name), href: `${groupSlugs[i]}/`, match: g.match, total: g.total }, unscored(g)));
+		const catCrumb = scoredRow({ label: cat.name, ...totals(cat) }, unscored(cat));
 		// (a coverage matrix is its own page beside the groups', its folder unique among theirs)
 		const cov = cat.coverage ? coverageCrumb(cat, slugs([...cat.groups.map((g) => g.name), 'Coverage']).at(-1)) : null;
 		// (the category's own row and its groups' share one N / M width, so all their bars line up)
 		const width = countWidth([catCrumb, ...groupKids, ...(cov ? [cov] : [])]);
-		page(`${cat.id}/`, [catCrumb], `<p class="rule">${esc(cat.match)} ${esc(cat.roblox)}.</p>${list(metLast(groupKids), 'rows', width)}${cov ? list([cov], 'rows coverage', width) : ''}`, width);
+		page(`${cat.id}/`, [catCrumb], `<p class="rule">${esc(cat.match)} ${esc(cat.roblox)}.</p>${list(metLast(groupKids), 'rows', width)}${notScored(unscored(cat))}${cov ? list([cov], 'rows coverage', width) : ''}`, width);
 		if (cov) coveragePages(data, cat, catCrumb, cov, page);
 
 		for (const [i, { g }] of groupKids.entries()) {
 			const groupDir = `${cat.id}/${groupSlugs[i]}/`;
-			const groupCrumb = { label: g.name, match: g.match, total: g.total };
+			const groupCrumb = scoredRow({ label: g.name, match: g.match, total: g.total }, unscored(g));
 			const cases = [...g.failing.map((f) => ({ ...f, passing: false })), ...(g.passing ?? []).map((p) => ({ ...p, passing: true }))];
-			const caseSlugs = slugs(cases.map((c) => c.name));
+			// (the cases not scored take their folder names after the scored ones, so those keep theirs)
+			const caseSlugs = slugs([...cases, ...(g.unscored ?? [])].map((c) => c.name));
 			const kids = cases.map((c, k) => {
 				const r = own(own(own(results?.categories, cat.id), g.name), c.name);
 				const counts = r ? { match: r.lines.length - r.differ.length, total: r.lines.length } : { match: c.match, total: c.total };
 				return { ...c, ...counts, r, label: name(c.name), href: r ? `${caseSlugs[k]}/` : undefined, anchor: caseSlugs[k] };
 			});
-			page(groupDir, [catCrumb, groupCrumb], casesBody(g, kids));
+			const apartKids = (g.unscored ?? []).map((u, k) => ({ label: name(u.name), note: u.reason, anchor: caseSlugs[cases.length + k] }));
+			page(groupDir, [catCrumb, groupCrumb], casesBody(g, kids, apartKids));
 
 			for (const kid of kids.filter((k) => k.r)) {
 				page(`${groupDir}${kid.href}`, [catCrumb, groupCrumb, { label: kid.name, match: kid.match, total: kid.total }], resultsBody(data, kid, kid.r, 3));
@@ -442,7 +472,7 @@ function shell(data, engine, crumbs, body, width) {
 		? `<li aria-current="page">${name(c.label)}</li>`
 		: `<li><a href="${up(depth - k)}">${name(c.label)}</a></li>`)).join('');
 	const current = crumbs.at(-1);
-	const ownRow = current ? row({ label: name(current.label), match: current.match, total: current.total, tag: 'h1' }) : '';
+	const ownRow = current ? row({ label: name(current.label), match: current.match, total: current.total, note: current.note, tag: 'h1' }) : '';
 	const site = depth ? `<a class="site" href="${up(depth)}">Parity with Roblox</a>` : '<h1 class="site">Parity with Roblox</h1>';
 	const title = [...trail].reverse().map((c) => c.label).join(' · ');
 	const repoHref = `https://github.com/${data.repo}`;

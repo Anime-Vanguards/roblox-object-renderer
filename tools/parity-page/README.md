@@ -65,6 +65,10 @@ A category's bar is the sum of its groups. `failing` may list fewer cases than `
 older data does not have) fewer than `match`; the page says how many it leaves out. A failing case may give `match`
 and `total` instead of a `note`: how many of its results (or frames: `unit`) match Roblox, of how many. The page then
 draws it as a small bar with its share. `path` and `line` link a case's results page to its source at `commit`.
+A group may also list `unscored`: cases it does not score, each `{ "name": "...", "reason": "..." }` (a scene whose
+Roblox frames cannot decide it, say). They are in no bar, nor in `total`; the pages count them apart, and the group's
+page lists them below the scored cases with their reasons. A group that scores nothing has `total` 0 and reads "N not
+scored" in place of a bar.
 `build.mjs` refuses data that does not validate (`validate()` in `render.mjs`).
 
 ## Results (results.json)

@@ -270,6 +270,32 @@ test('a failing case with counts is a small bar and its share, and one without s
 	assert.match(validate(unit).join('\n'), /case x has a bad unit/);
 });
 
+test('cases a group does not score are listed apart with their reasons and counted in no bar', () => {
+	const data = rich();
+	data.categories[0].groups[2].unscored = [{ name: 'moving <x>', reason: 'the client was still changing' }, { name: 'late', reason: 'no take' }];
+	data.categories[0].groups.push({ name: 'Only apart', total: 0, match: 0, failing: [], unscored: [{ name: 'a', reason: 'r' }] });
+	assert.deepEqual(validate(data), []);
+	const pages = renderSite(data, results());
+	// (the bars count what is scored, 15 of 19 as without them; the lists' pages count the rest apart)
+	const home = pageAt(pages, '');
+	assert.match(home, /<span class="count">15 \/ 19<\/span>/);
+	assert.match(home, /<\/ul><p class="more">Script API &lt;b&gt;: 3 more not scored<\/p>/);
+	const cat = pageAt(pages, 'script-api/');
+	assert.match(cat, /<p class="more">3 more not scored<\/p>/);
+	// (a group that scores nothing has a note in place of a bar, there and on its own page)
+	assert.match(cat, /<a class="row" href="only-apart\/"><span class="name">Only apart<\/span><span class="note">1 not scored<\/span><\/a>/);
+	assert.match(pageAt(pages, 'script-api/only-apart/'), /<div class="row"><h1 class="name">Only apart<\/h1><span class="note">1 not scored<\/span><\/div>/);
+	const html = pageAt(pages, 'script-api/client-and-server/');
+	assert.match(html, /<p class="more">2 not scored<\/p><ul class="cases unscored"><li id="moving-x"><div class="row"><span class="name">moving &lt;x&gt;<\/span><span class="note">the client was still changing<\/span><\/div><\/li><li id="late">/);
+	assert.ok(html.indexOf('class="cases matching"') < html.indexOf('class="cases unscored"'));
+	assert.doesNotMatch(pageAt(renderSite(rich(), results()), ''), /not scored/);
+	for (const [bad, problem] of [['x', /unscored is not a list of cases/], [[], /unscored is not a list of cases/], [[{ reason: 'r' }], /a case not scored has no name/], [[{ name: 'x' }], /case x is not scored and gives no reason/], [[{ name: 'x', reason: 'r', path: 3 }], /case x has a bad path/]]) {
+		const broken = sample();
+		broken.categories[0].groups[1].unscored = bad;
+		assert.match(validate(broken).join('\n'), problem);
+	}
+});
+
 test('a case\'s page: a square per result, then Roblox\'s line beside ree\'s for each that differs, and its source', () => {
 	const pages = renderSite(rich(), results());
 	assert.deepEqual(pages.map((p) => p.dir).filter((dir) => dir.split('/').length > 3), ['script-api/client-and-server/clips_2/', 'script-api/client-and-server/lists/']);
