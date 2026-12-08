@@ -74,8 +74,9 @@ def cases():
 			cam=CLOSE))
 	out.append(case("quad-back", scene="procedural", world=[floor()], meshes=[mesh("quad", at=cf(0, 1.5, 0, 0, 180, 0))],
 		cam=CLOSE))
-	out.append(case("quad-back-doublesided", scene="procedural", world=[floor()], meshes=[dict(mesh("quad",
-		at=cf(0, 1.5, 0, 0, 180, 0)), options={"DoubleSided": True})], cam=CLOSE))
+	# (DoubleSided is a MeshPart property, not a CreateMeshPartAsync option: the client refuses it there)
+	out.append(case("quad-back-doublesided", scene="procedural", world=[floor()], meshes=[mesh("quad",
+		at=cf(0, 1.5, 0, 0, 180, 0), DoubleSided=True)], cam=CLOSE))
 	for fid in ("Automatic", "Precise", "Performance"):
 		out.append(case(f"sphere-fidelity-{fid}", scene="procedural", world=[floor()], meshes=[dict(mesh("sphere"),
 			options={"RenderFidelity": e(f"RenderFidelity.{fid}")})], cam=CLOSE))
