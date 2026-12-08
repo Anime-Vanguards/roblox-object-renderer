@@ -65,7 +65,7 @@ The client keeps changing for a while after a scene is built: shadows, the light
 of frames (a Lighting technology change takes about 90; measured with 10 frames 30 apart per scene). So a scene
 waits its `settle` frames, then the client takes `frames` frames 30 apart and the last is the reference, 120 frames
 after the build by default (`kit.KEPT_AT`; the technology scenes settle 240 frames before their first). When the last two differ on more
-than 0.1 % of their pixels, the scene is `unsettled`: not scored, and the page refuses a board with one. Give it more
+than 0.1 % of their pixels, the scene is `unsettled`: not scored (see "Not scored" below). Give it more
 settle frames, or `frames=1` if what it shows never stops moving: fire, smoke and sparkles, and any scene at night,
 whose stars twinkle (`kit.at_night`). Those take one frame, and their takes measure the motion as client noise.
 
@@ -84,8 +84,8 @@ materials measure 5.8-96 %, everything else at most 3.9 %) is decided window by 
   most `FIT_FAILING` (10 %) of its windows fail, ror's median fit over the client's own is at most `FIT_MEDIAN` (1.2),
   and no pixel outside the judged windows is past the floor. Inside a judged window the fit decides, not the pixels: two
   takes can agree there by chance.
-- A scene whose takes do not fit each other at any shift (median own fit past `FIT_OWN_MAX`) still `varies`: not scored,
-  and the page refuses a board with one. Takes that show different things measure 87-111; a texture placed anew, on a
+- A scene whose takes do not fit each other at any shift (median own fit past `FIT_OWN_MAX`) still `varies`: not scored.
+  Takes that show different things measure 87-111; a texture placed anew, on a
   ball or per tile, at most 54.
 
 The page shows a decided scene's windows over the difference: brighter where ror fits worse, red past the limit.
@@ -95,6 +95,12 @@ the windows pass 289. The pixels outside them fail 115 of those, as a third take
 (the `quality` group's local-light, neon-bloom and glass cases too): two takes make a narrow floor. ror's 24 varying
 scenes under its rolled straight-down camera fail every one by the windows alone, the weakest (Slate) at a median of
 1.35-1.53.
+
+### Not scored
+
+A scene the client's frames cannot decide is not scored: `unsettled`, `varies`, or `uncaptured` (fewer than two
+takes). The page lists it apart, in its group below the scored scenes and with its reason, and counts it in no bar: the
+board's share is of the scenes that are scored, and the Scenes page says how many are not and why (`page.mjs`).
 
 ## Running it
 

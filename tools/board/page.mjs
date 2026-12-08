@@ -43,20 +43,20 @@ export function caseResults(c) {
 	return { lines, differ, ...(c.frames?.length ? { frames: c.frames } : {}) };
 }
 
-// The Scenes category and its results, from board.json
+// Why a scene is not scored, by its status: the reason on its row (where board.json gives none of its own), and how the
+// category's line counts such scenes (README.md "Not scored")
+const UNSCORED = {
+	varies: ['the client\'s own takes differ too widely for pixels to decide it', 'where the client\'s own takes differ too widely for pixels to decide them'],
+	unsettled: ['the client was still changing when its frames were taken', 'where the client was still changing when its frames were taken'],
+	uncaptured: ['no client frames of it yet', 'with no client frames yet'],
+};
+const SCORED = new Set(['matches', 'differs']);
+
+// The Scenes category and its results, from board.json. A scene the client's frames cannot decide is listed apart with
+// its reason, in no bar: the share is of the scenes that are scored.
 export function boardCategory(board) {
-	const uncaptured = board.cases.filter((c) => c.status === 'uncaptured');
-	if (uncaptured.length) {
-		throw new Error(`board: ${uncaptured.length} scenes have no client frames (${uncaptured.slice(0, 3).map((c) => `${c.group}/${c.name}`).join(', ')}): capture them before publishing`);
-	}
-	const unsettled = board.cases.filter((c) => c.status === 'unsettled');
-	if (unsettled.length) {
-		throw new Error(`board: in ${unsettled.length} scenes the client was still changing when captured (${unsettled.slice(0, 3).map((c) => `${c.group}/${c.name}`).join(', ')}): give them more settle frames, or frames=1 if they never stop moving`);
-	}
-	const varies = board.cases.filter((c) => c.status === 'varies');
-	if (varies.length) {
-		throw new Error(`board: in ${varies.length} scenes the client's own takes differ too widely for pixels to decide them (${varies.slice(0, 3).map((c) => `${c.group}/${c.name}`).join(', ')}): they need a comparison that allows for what the client places anew each session`);
-	}
+	const odd = board.cases.filter((c) => !SCORED.has(c.status) && !UNSCORED[c.status]);
+	if (odd.length) throw new Error(`board: ${odd[0].group}/${odd[0].name} has status ${odd[0].status}: run the board again`);
 	const groups = [];
 	const results = {};
 	for (const { id, title } of board.groups) {
@@ -65,23 +65,32 @@ export function boardCategory(board) {
 		if (!cases.length) continue;
 		const failing = [];
 		const passing = [];
+		const unscored = [];
 		results[title] = {};
 		for (const c of cases) {
+			if (!SCORED.has(c.status)) {
+				unscored.push({ name: c.name, path, reason: c.reason ?? UNSCORED[c.status][0] });
+				continue;
+			}
 			const r = caseResults(c);
 			results[title][c.name] = r;
 			if (r.differ.length) failing.push({ name: c.name, path, match: r.lines.length - r.differ.length, total: r.lines.length });
 			else passing.push({ name: c.name, path });
 		}
-		groups.push({ name: title, total: cases.length, match: passing.length, failing, passing });
+		groups.push({ name: title, total: failing.length + passing.length, match: passing.length, failing, passing, ...(unscored.length ? { unscored } : {}) });
 	}
-	const differs = board.cases.filter((c) => c.status !== 'matches');
+	const differs = board.cases.filter((c) => c.status === 'differs');
 	const near = differs.filter((c) => c.near).length;
 	const quality = new Set(board.cases.map((c) => c.quality ?? 21));
+	const apart = Object.keys(UNSCORED).map((status) => [status, board.cases.filter((c) => c.status === status).length]).filter(([, n]) => n);
+	const notScored = apart.length
+		? ` ${apart.reduce((n, [, k]) => n + k, 0)} scenes are not scored and are listed apart: ${apart.map(([status, n]) => `${n} ${UNSCORED[status][1]}`).join(', ')}.`
+		: '';
 	return {
 		category: {
 			id: 'scenes',
 			name: 'Scenes',
-			match: `${board.rule} Measured on ror ${board.ror.slice(0, 7)}. ${near} of the ${differs.length} scenes that differ are near the floor: under 0.1 % of their pixels past it, or none more than 3/255 past it.`,
+			match: `${board.rule} Measured on ror ${board.ror.slice(0, 7)}. ${near} of the ${differs.length} scenes that differ are near the floor: under 0.1 % of their pixels past it, or none more than 3/255 past it.${notScored}`,
 			roblox: `${board.client.studio}, graphics quality ${quality.size > 1 ? '21 but in the quality scenes' : [...quality][0]}`,
 			groups,
 		},

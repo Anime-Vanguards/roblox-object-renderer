@@ -87,10 +87,25 @@ test('the Scenes category counts each group and lists its scenes, and says how m
 	assert.deepEqual(Object.keys(results), ['Part shapes', 'Mesh parts']);
 });
 
-test('a board with a scene the client never captured is not published', () => {
-	assert.throws(() => boardCategory(board([scene('shapes', 'block', { status: 'uncaptured' })])), /no client frames/);
-	assert.throws(() => boardCategory(board([scene('shapes', 'block', { status: 'unsettled', reason: 'moving' })])), /still changing/);
-	assert.throws(() => boardCategory(board([scene('shapes', 'block', { status: 'varies', reason: 'shifted' })])), /too widely/);
+test('a scene the client\'s frames cannot decide is listed apart with its reason, and the share is of the rest', () => {
+	const { category, results } = boardCategory(board([
+		scene('shapes', 'block'),
+		scene('shapes', 'wedge', { status: 'differs', pastShare: 0.2 }),
+		scene('shapes', 'ball', { status: 'uncaptured' }),
+		scene('shapes', 'spin', { status: 'unsettled' }),
+		scene('mesh-parts', 'slate', { status: 'varies', reason: 'the client\'s takes do not fit each other at any shift' }),
+	]));
+	assert.deepEqual(category.groups.map((g) => [g.name, g.match, g.total]), [['Part shapes', 1, 2], ['Mesh parts', 0, 0]]);
+	assert.deepEqual(category.groups[0].unscored, [
+		{ name: 'ball', path: 'tools/board/groups/shapes.py', reason: 'no client frames of it yet' },
+		{ name: 'spin', path: 'tools/board/groups/shapes.py', reason: 'the client was still changing when its frames were taken' },
+	]);
+	assert.deepEqual(category.groups[1].unscored.map((u) => u.reason), ['the client\'s takes do not fit each other at any shift']);
+	assert.match(category.match, /0 of the 1 scenes that differ are near the floor.*\. 3 scenes are not scored and are listed apart: 1 where the client's own takes differ too widely for pixels to decide them, 1 where the client was still changing when its frames were taken, 1 with no client frames yet\.$/);
+	assert.deepEqual(Object.keys(results['Part shapes']), ['block', 'wedge']);
+	assert.deepEqual(results['Mesh parts'], {});
+	assert.doesNotMatch(boardCategory(board([scene('shapes', 'block')])).category.match, /not scored/);
+	assert.throws(() => boardCategory(board([scene('shapes', 'block', { status: 'odd' })])), /status odd/);
 });
 
 test('ror\'s parity data puts the scenes first, and its results pass the page\'s own checks', () => {
