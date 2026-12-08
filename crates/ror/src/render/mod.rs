@@ -2728,6 +2728,13 @@ fn thin_mesh_scale_enabled() -> bool {
 	*ENABLED.get_or_init(|| std::env::var_os("ROR_NO_THIN_MESH_SCALE").is_none())
 }
 
+/// Whether a SurfaceLight lights its own face, as a Roblox client does (lights.wgsl `local_light_share`, frame.counts.w
+/// bit 5): `ROR_NO_SURFACE_LIGHT_OWN_FACE` leaves the face unlit by it.
+fn surface_light_own_face() -> bool {
+	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ENABLED.get_or_init(|| std::env::var_os("ROR_NO_SURFACE_LIGHT_OWN_FACE").is_none())
+}
+
 /// The key a scene's preparation is kept under (`Preparations`), none for a live scene: live skinning
 /// writes its vertex buffers in place, and such meshes must never enter an immutable preparation or
 /// shadow cache, even if a frame's pose matches an older one.
@@ -8296,7 +8303,8 @@ impl Renderer {
 		// moves nothing behind it, below quality level 16; bit 4: a ViewportFrame's world, whose Glass blends as a
 		// frame's (mesh.wgsl fs_glass)
 		let framed = environment.viewport.is_some();
-		frame.counts[3] = u32::from(soft) | u32::from(environment.soft_lighting()) << 1 | u32::from(!quality.glass_refraction || framed) << 2 | u32::from(framed) << 3;
+		frame.counts[3] = u32::from(soft) | u32::from(environment.soft_lighting()) << 1 | u32::from(!quality.glass_refraction || framed) << 2 | u32::from(framed) << 3
+			| u32::from(surface_light_own_face()) << 4;
 		if (far_start, far_end) != (LOCAL_LIGHT_FAR_START, LOCAL_LIGHT_FAR_END) {
 			frame.local_light_far = [far_start, far_end, 0.0, 0.0];
 		}
@@ -12211,6 +12219,45 @@ mod lighting_style_tests {
 				assert!(shade > 0.9 * open, "level {quality:?}: from the voxels, the plate's shadow is lit like the other side ({shade} and {open})");
 			}
 		}
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A SurfaceLight lights its own face, as a Roblox client does (lights.wgsl `local_light_share`; the scene board's
+	/// lights/surface-face-Top: a grey plate's face 231 under its own light, 3 in ror before): at night a plate whose top
+	/// face carries the light reads as the same plate lit straight down by a like face a stud above it, and its unlit
+	/// side stays dark.
+	#[test]
+	fn a_surface_light_lights_its_own_face() {
+		let state = std::env::temp_dir().join(format!("ror-surface-own-face-test-{}", std::process::id()));
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		// NormalId: Top 1, Bottom 4
+		let light = |face: u32| rbx_dom_weak::InstanceBuilder::new("SurfaceLight").with_property("Face", rbx_dom_weak::types::Enum::from_u32(face)).with_property("Angle", 90.0f32).with_property("Range", 10.0f32).with_property("Brightness", 1.0f32);
+		let scene = |own: bool| {
+			let mut model = ModelBuilder::new("Own");
+			let plate = model.part(&PartSpec { name: "Plate".into(), cframe: Affine3A::from_translation(Vec3::ZERO), size: Vec3::new(4.0, 0.4, 4.0), color: [160; 3], material: 272, cast_shadow: false, ..Default::default() });
+			if own {
+				model.child(plate, light(1));
+			} else {
+				let above = model.part(&PartSpec { name: "Above".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, 1.3, 0.0)), size: Vec3::new(4.0, 0.2, 4.0), transparency: 1.0, cast_shadow: false, ..Default::default() });
+				model.child(above, light(4));
+			}
+			let mut scene = crate::scene::extract::extract(&model.into_document());
+			let environment = &mut scene.environment;
+			(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale, environment.brightness) = (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0, 0.0);
+			scene
+		};
+		// the top face's middle and the side facing the camera, from above and in front
+		let view = |target: [f32; 3]| ViewRequest { width: 16, height: 16, camera: CameraSpec::LookAt { eye: [0.0, 12.0, -16.0], target, fov: 0.5 }, background: Background::Color([0.0, 0.0, 1.0]), bloom: false, ..Default::default() };
+		let level = |image: &ViewImage| image.rgba.chunks(4).map(|pixel| pixel[..3].iter().map(|&channel| channel as f32).sum::<f32>() / 3.0).sum::<f32>() / (image.rgba.len() / 4) as f32;
+		let (own, _) = renderer.render(&scene(true), &[view([0.0, 0.2, 0.0]), view([0.0, 0.0, -2.0])]).unwrap();
+		let (lit, _) = renderer.render(&scene(false), &[view([0.0, 0.2, 0.0])]).unwrap();
+		let (face, side, straight) = (level(&own[0]), level(&own[1]), level(&lit[0]));
+		assert!(straight > 60.0, "the plate lit from a stud above: {straight}");
+		assert!((face - straight).abs() <= 1.0, "the plate's face under its own light {face}, lit from above {straight}");
+		assert!(side < 3.0, "its side, behind the face's plane: {side}");
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}

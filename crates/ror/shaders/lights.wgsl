@@ -286,6 +286,15 @@ fn soft_style() -> bool {
 	return (frame.counts.w & 2u) != 0u;
 }
 
+// Whether a SurfaceLight lights its own face (frame.counts.w bit 5; render::surface_light_own_face)
+fn surface_light_own_face() -> bool {
+	return (frame.counts.w & 16u) != 0u;
+}
+
+// How near its face's plane, in studs, a point inside the face takes a SurfaceLight as its own face does
+// (`local_light_share`): the face's own pixels, whose positions come back within a few millionths of a stud of it
+const SURFACE_LIGHT_ON_FACE: f32 = 1e-3;
+
 // What one light brings to a surface point before the surface's own shading: `voxels`, what its voxels give the
 // far surfaces (the reader scales it, VOXEL_LIGHT_SURFACES); per pixel the direction `l` to it, its colour times its
 // strength (`radiance`: fade, cone, shadow and grazing darkening; 0 beyond its Range, or where its voxels alone light
@@ -330,6 +339,21 @@ fn local_light_share(index: u32, world_position: vec3<f32>, geometric_normal: ve
 		source += light.right.xyz * clamp(across.x, -light.right.w, light.right.w);
 		source += light.up.xyz * clamp(across.y, -light.up.w, light.up.w);
 		straight = abs(across.x) <= light.right.w && abs(across.y) <= light.up.w && dot(offset, light.direction.xyz) > 0.0;
+		// its own face takes the light whole, as a point straight ahead of it at no distance does: a Roblox client lights
+		// it (0.747, the scene board's lights/surface-face-Top: a grey plate's face 231 under its own light of Brightness
+		// 3, where ror drew it 3; lighting-style/night-*-Realistic: a wall green-yellow under its green SurfaceLight and
+		// an orange lamp, orange in ror), whatever its Angle, Shadows, Range or Brightness (notes/render.md "Local
+		// lights"), where the face's nearest point is the point itself and left the light no direction. Its shadow and
+		// grazing darkening, cast from behind the face, never reach it.
+		let on_plane = abs(dot(offset, light.direction.xyz)) <= SURFACE_LIGHT_ON_FACE;
+		let inside = abs(across.x) <= light.right.w + SURFACE_LIGHT_ON_FACE && abs(across.y) <= light.up.w + SURFACE_LIGHT_ON_FACE;
+		if (surface_light_own_face() && on_plane && inside) {
+			if (light.color.w > 0.0) {
+				share.l = light.direction.xyz;
+				share.radiance = light.color.xyz * light_fade(0.0, light.color.w);
+			}
+			return share;
+		}
 	}
 	let to_light = source - world_position;
 	let distance = length(to_light);
