@@ -2243,6 +2243,28 @@ fn kept_highlights() -> bool {
 	*ON.get_or_init(|| std::env::var("ROR_KEPT_HIGHLIGHTS").map_or(true, |value| value != "0"))
 }
 
+/// Whether a MaterialVariant shades as its own maps make it, not as its base material (unless `ROR_VARIANT_OWN_PARAMS=0`:
+/// with the base material's roughness and metalness where it has no such map, as before). [`Renderer::part_material`]
+fn variant_own_params() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ON.get_or_init(|| std::env::var("ROR_VARIANT_OWN_PARAMS").map_or(true, |value| value != "0"))
+}
+
+/// Whether a MaterialVariant with a map a client does not load (a local `rbxasset://` file) draws as a client draws it,
+/// without its maps at half its colour (unless `ROR_VARIANT_LOCAL_MAPS=0`: with the file's maps, as before).
+/// [`Renderer::part_material`]
+fn variant_local_maps() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ON.get_or_init(|| std::env::var("ROR_VARIANT_LOCAL_MAPS").map_or(true, |value| value != "0"))
+}
+
+/// Whether a client cannot make `variant`'s pack: one of its maps is a file in the Roblox install's content folder
+/// (`rbxasset://`), which a client never loads for a MaterialVariant.
+fn variant_unloadable(variant: &crate::scene::MaterialVariant) -> bool {
+	let local = |uri: &str| uri.trim().get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("rbxasset://"));
+	[&variant.color_map, &variant.normal_map, &variant.metalness_map, &variant.roughness_map, &variant.emissive_mask].into_iter().flatten().any(|uri| local(uri))
+}
+
 /// Whether `error` is the GPU's refusal of a load it has no room for ([`GPU_FULL`]).
 fn gpu_full(error: &anyhow::Error) -> bool {
 	format!("{error:#}").contains(GPU_FULL)
@@ -10564,7 +10586,27 @@ impl Renderer {
 			// the built-in material's pack; the colour map's texels sRGB-encoded (PNGs) or gamma 2
 			// (transcoded layers, and the layer a client makes of a variant's ColorMap)
 			let mut srgb = true;
-			let maps = if let Some(variant) = materials.variant(part.material, &part.material_variant) {
+			let variant = materials.variant(part.material, &part.material_variant);
+			// a variant shades as its maps make it, whatever its base material: without a roughness map at 127 / 255 (the
+			// constant layer a client gives the pack it makes of a variant's maps, as a SurfaceAppearance's), without a
+			// metalness map not metal. A Roblox client 0.747 draws a cube of a variant on Metal exactly as on Plastic, Wood,
+			// Brick, Concrete or Fabric, with maps or without (the scene board's material-variants, every pixel within the
+			// client's own noise); ror drew the Metal ones as metal, darker and bluer in the shade (up to 42 of 255). With a
+			// colour map, 127 / 255 draws the board's variants closest (0.35, 0.42, 0.6-1.0 all further: Organic's share
+			// of pixels past the client's noise 0.159 / 0.119 / 0.142-0.300 against 0.078)
+			if variant.is_some() && params.shading == materials::SHADING_STANDARD && variant_own_params() {
+				material.params.roughness = materials::SA_DEFAULT_ROUGHNESS;
+				material.params.metalness = 0.0;
+			}
+			let maps = if variant.is_some_and(variant_unloadable) && variant_local_maps() {
+				// a map that is a local file a client never loads, and then makes no pack of the variant's maps: it draws the
+				// part without any of them, in its colour at half (a Roblox client 0.747, the scene board's material-variants
+				// and their probe: a local ColorMap, or a local NormalMap beside a public ColorMap or alone, draw the cube
+				// alike, and on white, red, blue and grey parts in its colour times 0.50, within 0.4 of 255 rms; ror drew the
+				// local map at the part's whole colour, a white cube 186 / 213 / 226 where the client's is 89 / 122 / 142)
+				material.albedo = materials::VARIANT_UNLOADED_ALBEDO;
+				[None, None, None, None, None]
+			} else if let Some(variant) = variant {
 				material.studs_per_tile = variant.studs_per_tile.max(1e-3);
 				if variant.pattern == 1 {
 					material.flags |= TEX_ORGANIC;

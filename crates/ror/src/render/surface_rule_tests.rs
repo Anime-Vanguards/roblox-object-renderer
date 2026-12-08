@@ -161,6 +161,79 @@ fn decals_take_no_ambient_occlusion() {
 
 /// What a ForceField of `gray` shows over black through layers of these alphas, as the gray of a SmoothPlastic part
 /// under `flat`'s Ambient that shows the same: √(1.9375) c times what they cover, over √(1.9815 · 0.5²).
+/// A MaterialVariant shades as its maps make it, not as its base material: a Roblox client 0.747 draws a cube of a
+/// variant on Metal exactly as one on Plastic, Wood, Brick, Concrete or Fabric, maps or none (the scene board's
+/// material-variants, under the sun and the sky). Before, ror drew the Metal variant as metal.
+#[test]
+fn a_material_variant_shades_alike_on_every_base_material() {
+	let rules = Rules::new("variant-base");
+	let draw = |material: u32, variant: bool| {
+		let mut model = ModelBuilder::new("Variant");
+		model.part(&PartSpec { name: "Cube".into(), size: Vec3::splat(3.0), color: [163, 162, 165], material, ..Default::default() });
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		if variant {
+			Arc::make_mut(&mut scene.parts[0]).material_variant = "V".into();
+			scene.materials.variants.push(crate::scene::MaterialVariant {
+				name: "V".into(),
+				base_material: material,
+				color_map: None,
+				normal_map: None,
+				metalness_map: None,
+				roughness_map: None,
+				emissive_mask: None,
+				texture_pack: None,
+				studs_per_tile: 10.0,
+				pattern: 0,
+				emissive_strength: 1.0,
+				emissive_tint: Vec3::ONE,
+			});
+		}
+		let request = ViewRequest { width: 160, height: 90, camera: CameraSpec::LookAt { eye: [3.2, 3.0, 4.2], target: [0.0, 0.0, 0.0], fov: 50.0 }, background: Background::Color([0.4, 0.6, 0.8]), bloom: false, ..Default::default() };
+		let (images, _) = rules.renderer.render(&scene, std::slice::from_ref(&request)).unwrap();
+		images[0].rgba.clone()
+	};
+	let plastic = draw(256, true);
+	assert_eq!(draw(1088, true), plastic, "a variant on Metal shades as one on Plastic");
+	assert_eq!(draw(512, true), plastic, "and on Wood");
+	assert_ne!(draw(1088, false), plastic, "plain Metal is metal");
+}
+
+/// A MaterialVariant with a map a client never loads (a local `rbxasset://` file) draws without its maps at half its
+/// colour: a Roblox client 0.747 draws such a variant's cube in its colour times 0.50 (white, red, blue and grey parts,
+/// a local ColorMap or NormalMap alike). Before, ror drew the local map over the part's whole colour.
+#[test]
+fn a_material_variant_with_a_local_map_draws_at_half_its_colour() {
+	let rules = Rules::new("variant-local");
+	let draw = |color: [u8; 3], map: Option<&str>| {
+		let mut model = ModelBuilder::new("Variant");
+		model.part(&PartSpec { name: "Cube".into(), size: Vec3::splat(3.0), color, material: 256, ..Default::default() });
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		Arc::make_mut(&mut scene.parts[0]).material_variant = "V".into();
+		scene.materials.variants.push(crate::scene::MaterialVariant {
+			name: "V".into(),
+			base_material: 256,
+			color_map: None,
+			normal_map: map.map(str::to_string),
+			metalness_map: None,
+			roughness_map: None,
+			emissive_mask: None,
+			texture_pack: None,
+			studs_per_tile: 10.0,
+			pattern: 0,
+			emissive_strength: 1.0,
+			emissive_tint: Vec3::ONE,
+		});
+		let request = ViewRequest { width: 160, height: 90, camera: CameraSpec::LookAt { eye: [3.2, 3.0, 4.2], target: [0.0, 0.0, 0.0], fov: 50.0 }, background: Background::Color([0.4, 0.6, 0.8]), bloom: false, ..Default::default() };
+		let (images, _) = rules.renderer.render(&scene, std::slice::from_ref(&request)).unwrap();
+		images[0].rgba.clone()
+	};
+	let local = draw([200, 100, 40], Some("rbxasset://textures/SurfacesDefault.png"));
+	let half = draw([100, 50, 20], None);
+	let apart = local.iter().zip(&half).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+	assert!(apart <= 1, "a variant with a local map draws as its colour at half, without maps: {apart} of 255 apart");
+	assert_ne!(local, draw([200, 100, 40], None), "and not at its whole colour");
+}
+
 fn forcefield_gray(gray: f32, alphas: &[f32]) -> f32 {
 	let covered = 1.0 - alphas.iter().map(|alpha| 1.0 - alpha).product::<f32>();
 	gray * covered * (1.9375f32 / (1.9815 * 0.25)).sqrt()

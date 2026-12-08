@@ -111,6 +111,10 @@ pub fn params(material: u32) -> MaterialParams {
 /// notes/materials.md "Organic pattern").
 pub const VARIANT_ORGANIC_NOISE: f32 = 0.03;
 
+/// The albedo (times the part colour, decoded) of a MaterialVariant a client cannot make a pack of, one with a map that
+/// is a local `rbxasset://` file: its colour at half, squared (render::Renderer::part_material).
+pub const VARIANT_UNLOADED_ALBEDO: f32 = 0.25;
+
 /// A MaterialVariant's emission per unit of part colour (decoded), colour map, mask (as stored, not
 /// squared), EmissiveTint (as stored) and EmissiveStrength: a white part with a uniform mask of 255 at
 /// strength 1 emits 1.94 in darkness, 0.97 at strength 0.5, 0.506 and 0.299 of it with masks of 130
