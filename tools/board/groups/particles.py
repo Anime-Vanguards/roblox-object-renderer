@@ -48,7 +48,8 @@ def cases():
 				Color=cs((0.8, 0.6, 1)), light=lighting(ClockTime=19.5)))
 	for b in (0.5, 1, 4, 20):
 		out.append(one(f"brightness-{b}", Brightness=b, Color=cs((1, 0.6, 0.2))))
-	for o in ("FacingCamera", "FacingCameraWorldUp", "VelocityParallel", "VelocityPerpendicular", "WorldUp"):
+	# (no WorldUp: the 0.747 client has no such ParticleOrientation, and nor does ror)
+	for o in ("FacingCamera", "FacingCameraWorldUp", "VelocityParallel", "VelocityPerpendicular"):
 		out.append(one(f"orientation-{o}", Orientation=e(f"ParticleOrientation.{o}"), Speed=nr(0.001),
 			cam=camera((3, 4, 6), (0, 2, 0), 50)))
 	for z in (-2, 0, 2):
