@@ -1,7 +1,7 @@
 """Lighting.Technology (Compatibility, Voxel, ShadowMap, Future, Legacy) against LightingStyle, on a scene with sun
 shadows and a local light, by day and at night."""
 
-from kit import camera, case, cf, c3, e, floor, inst, lighting, part, v3
+from kit import c3, camera, case, cf, e, floor, inst, lighting, part, v3
 
 TITLE = "Lighting technology"
 ORDER = 13
@@ -29,4 +29,23 @@ def cases():
 					Technology=e(f"Technology.{tech}"), LightingStyle=e(f"LightingStyle.{style}"), ClockTime=t)))
 		out.append(case(f"{tech}-no-global-shadows", world=scene(), cam=VIEW, settle=SETTLE, light=lighting(
 			Technology=e(f"Technology.{tech}"), GlobalShadows=False)))
+	return out + more()
+
+
+# --- lane 2: each Technology against one more Lighting term at a time on the same scene ---
+
+
+def more():
+	out = []
+	terms = {
+		"diffuse-0": lighting(EnvironmentDiffuseScale=0, EnvironmentSpecularScale=0),
+		"softness-1": lighting(ShadowSoftness=1),
+		"fog-30": lighting(FogEnd=30, FogColor=c3(0.7, 0.72, 0.8)),
+		"low-sun": lighting(ClockTime=7.5),
+		"bright-5": lighting(Brightness=5, ExposureCompensation=-1),
+	}
+	for tech in TECH:
+		for name, light in terms.items():
+			out.append(case(f"{tech}-{name}", world=scene(), cam=VIEW, settle=SETTLE, light=lighting(
+				Technology=e(f"Technology.{tech}")) + light))
 	return out

@@ -1,7 +1,7 @@
 """Characters: R6 and R15-layout rigs built from parts with a Humanoid, BodyColors, a face, a ShirtGraphic, a hat,
 frozen poses, Model:ScaleTo, name display on and off, and several rigs at once."""
 
-from kit import camera, case, c3, e, floor, lighting, rgb, rng
+from kit import c3, camera, case, e, floor, lighting, rgb, rng, v3
 
 TITLE = "Characters"
 ORDER = 26
@@ -64,4 +64,55 @@ def cases():
 			spec["hat"] = {"color": c3(round(r.random(), 2), 0.3, 0.3)}
 		out.append(case(f"fuzz-{seed:02d}", scene="character", world=[floor(Material=e("Material.Grass"),
 			Color=c3(0.3, 0.6, 0.3))], rigs=[spec], cam=VIEW, light=lighting(ClockTime=round(r.uniform(7, 18), 2))))
+	return out + more()
+
+
+# --- lane 2: more of the same rigs (scenes/character.luau unchanged, so the cases above keep their references):
+# poses either side of the joints' usual range, scales outside 0.5-4, turned and lit otherwise, crowds, more fuzz ---
+
+
+def more():
+	out = []
+	extra = {
+		"arms-forward": {"LeftArm": [-90, 0, 0], "RightArm": [-90, 0, 0]},
+		"arms-back": {"LeftArm": [60, 0, 0], "RightArm": [60, 0, 0]},
+		"splits": {"LeftLeg": [0, 0, -60], "RightLeg": [0, 0, 60]},
+		"twist": {"LeftArm": [0, 90, 0], "RightArm": [0, -90, 0]},
+		"all-limbs": {"LeftArm": [-45, 20, -30], "RightArm": [30, -20, 45], "LeftLeg": [-30, 0, -10], "RightLeg": [20, 0, 10]},
+	}
+	for kind in ("R6", "R15"):
+		for pose, angles in extra.items():
+			out.append(case(f"{kind}-pose-{pose}", scene="character", world=[floor()], rigs=[rig(kind, colors=SKIN, pose=angles)],
+				cam=camera((5, 4, -7), (0, 2.8, 0), 45)))
+		for s in (0.2, 6):
+			out.append(case(f"{kind}-scale-{s}", scene="character", world=[floor(Size=v3(200, 1, 200))], rigs=[rig(kind, colors=SKIN,
+				scale=s)], cam=camera((0, 3 * s + 1, -8 * s - 1), (0, 3 * s, 0), 45)))
+		out.append(case(f"{kind}-side", scene="character", world=[floor()], rigs=[rig(kind, colors=SKIN, yaw=90)], cam=VIEW))
+		out.append(case(f"{kind}-from-above", scene="character", world=[floor()], rigs=[rig(kind, colors=SKIN)],
+			cam=camera((0.01, 14, -1), (0, 2, 0), 45)))
+		out.append(case(f"{kind}-low-sun", scene="character", world=[floor()], rigs=[rig(kind, colors=SKIN)], cam=VIEW,
+			light=lighting(ClockTime=6.6)))
+		out.append(case(f"{kind}-dusk", scene="character", world=[floor()], rigs=[rig(kind, colors=SKIN)], cam=VIEW,
+			light=lighting(ClockTime=17.9)))
+		out.append(case(f"{kind}-hat-red", scene="character", world=[floor()], rigs=[rig(kind, colors=SKIN, hat={"color":
+			c3(0.8, 0.1, 0.1)})], cam=VIEW))
+		out.append(case(f"{kind}-face-close-night", scene="character", world=[floor()], rigs=[rig(kind, colors=SKIN)],
+			cam=CLOSE if kind == "R6" else camera((0, 5.4, -3.2), (0, 5.2, 0), 40), light=lighting(ClockTime=0)))
+	out.append(case("crowd-ten", scene="character", world=[floor()], rigs=[rig("R6" if k % 2 else "R15", (-9 + 2 * k, 0, (k % 4) * 1.5),
+		colors=[["TorsoColor3", rgb(25 * k, 200 - 15 * k, 120)]], yaw=15 * k - 60) for k in range(10)],
+		cam=camera((0, 7, -18), (0, 2.5, 2), 55)))
+	out.append(case("pair-facing", scene="character", world=[floor()], rigs=[rig("R6", (-1.5, 0, 0), colors=SKIN, yaw=-90),
+		rig("R15", (1.5, 0, 0), colors=SKIN, yaw=90)], cam=camera((0, 4, -8), (0, 2.8, 0), 45)))
+	for seed in range(24, 36):
+		r = rng("characters", seed)
+		colors = [[n, c3(*[round(r.random(), 2) for _ in range(3)])] for n in ("HeadColor3", "TorsoColor3", "LeftArmColor3",
+			"RightArmColor3", "LeftLegColor3", "RightLegColor3")]
+		pose = {k: [round(r.uniform(-90, 90), 1), round(r.uniform(-30, 30), 1), round(r.uniform(-60, 60), 1)] for k in
+			("LeftArm", "RightArm", "LeftLeg", "RightLeg") if r.random() < 0.6}
+		spec = rig(r.choice(["R6", "R15"]), colors=colors, pose=pose, yaw=round(r.uniform(-180, 180), 1),
+			scale=r.choice([1, 1, 0.8, 1.3]))
+		if r.random() < 0.4:
+			spec["hat"] = {"color": c3(round(r.random(), 2), round(r.random(), 2), 0.3)}
+		out.append(case(f"fuzz-{seed:02d}", scene="character", world=[floor(Material=e("Material.Grass"), Color=c3(0.3, 0.6, 0.3))],
+			rigs=[spec], cam=r.choice([VIEW, camera((5, 4, -7), (0, 2.8, 0), 45)]), light=lighting(ClockTime=round(r.uniform(7, 18), 2))))
 	return out
