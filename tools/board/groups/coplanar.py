@@ -165,10 +165,8 @@ def cases():
 	for arm, (red, blue) in arms.items():
 		out.append(case(f"order-{arm}-red-first", world=[floor(), red, blue], cam=near))
 		out.append(case(f"order-{arm}-blue-first", world=[floor(), blue, red], cam=near))
-	# Neon created first in the same place as another material: does Neon show whatever the order
-	for mat in ("Metal", "Brick", "Glass"):
-		out.append(case(f"twin-neon-{mat.lower()}", world=[floor(), blk(BLUE, *twin, Material=e("Material.Neon")),
-			blk(RED, *twin, Material=e(f"Material.{mat}"))]))
+	# (No Neon cube created first in the same place as a Metal, Brick or Glass one: the client shows the other cube in
+	# one session and Neon in the next, so its takes cannot decide such a case.)
 	# The 1 degree floor alone: panels half a stud apart, nothing coplanar, through views either side of it, and
 	# the 120 degree ceiling
 	apart = [floor()] + overlap(z_blue=-0.5)
