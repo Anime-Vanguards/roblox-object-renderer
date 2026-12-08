@@ -249,8 +249,11 @@ end
 
 
 # Lighting properties ror's scripts cannot write (the prelude's write is skipped there), given to ror as playback sets
-# instead, so its picture follows them as the client's does. LightingStyle's items by number (Realistic 0, Soft 1).
-SET_ON_ROR = {"LightingStyle": {"LightingStyle.Realistic": 0, "LightingStyle.Soft": 1}, "PrioritizeLightingQuality": None}
+# instead, so its picture follows them as the client's does. Enum items by their number (LightingStyle Realistic 0,
+# Soft 1; Technology Legacy 0 to Future 4). A ror that ignores a set draws as before (Technology, checked on 8f7bbb41).
+SET_ON_ROR = {"LightingStyle": {"LightingStyle.Realistic": 0, "LightingStyle.Soft": 1}, "PrioritizeLightingQuality": None,
+	"Technology": {"Technology.Legacy": 0, "Technology.Voxel": 1, "Technology.Compatibility": 2,
+		"Technology.ShadowMap": 3, "Technology.Future": 4}}
 
 
 def lighting_sets(c):
