@@ -137,13 +137,49 @@ impl Camera {
 	}
 }
 
+/// A camera at `eye` looking at `target` as a Roblox client places `CFrame.lookAt(eye, target)` (`client_look_at`); with
+/// `ROR_NO_CLIENT_LOOKAT` as ror did before, +Z up within 2.6 degrees of straight up or down.
 fn look_at(eye: Vec3, target: Vec3, fov: f32, near: f32) -> Camera {
+	if client_look_at_enabled() {
+		return client_look_at(eye, target, fov, near);
+	}
 	let forward = (target - eye).normalize_or(Vec3::NEG_Z);
 	let up = if forward.y.abs() > 0.999 { Vec3::Z } else { Vec3::Y };
 	let right = forward.cross(up).normalize();
 	let up = right.cross(forward);
 	let world = Affine3A::from_cols(right.into(), up.into(), (-forward).into(), eye.into());
 	Camera { eye, world, fov, near }
+}
+
+/// Below this `|look x up|^2` a client's `CFrame.lookAt` takes its right vector from X instead of the up vector, then
+/// from Y (|look x up| below 5e-7, ree's `types::look_along`, measured in Studio 0.747 to the float step).
+const LOOK_AT_PARALLEL: f32 = 2.5e-13;
+
+/// A camera as a Roblox client places `CFrame.lookAt(eye, target)`: right `(look x Y).Unit`, up `right x look`, however
+/// near straight up or down it looks; only along Y itself is right `(look x X).Unit`. Seen from just above (`eye` 0.01
+/// studs off the vertical), +X is down the frame and +Z left. ror had turned +Z up within 2.6 degrees of the vertical,
+/// so its views from above were a client's turned a quarter (the scene board's `grazing/tile-*` and `shapes/*-top`:
+/// wedges, shadows and material textures alike), and an orbit's view jumped there whatever its yaw.
+fn client_look_at(eye: Vec3, target: Vec3, fov: f32, near: f32) -> Camera {
+	let forward = (target - eye).normalize_or(Vec3::NEG_Z);
+	let mut right = forward.cross(Vec3::Y);
+	if right.length_squared() < LOOK_AT_PARALLEL {
+		right = forward.cross(Vec3::X);
+		if right.length_squared() < LOOK_AT_PARALLEL {
+			right = forward.cross(Vec3::Y);
+		}
+	}
+	let right = right.normalize();
+	let up = right.cross(forward);
+	let world = Affine3A::from_cols(right.into(), up.into(), (-forward).into(), eye.into());
+	Camera { eye, world, fov, near }
+}
+
+/// `ROR_NO_CLIENT_LOOKAT` places look-at and orbit cameras as ror did before it followed the client's `CFrame.lookAt`
+/// (`look_at`).
+fn client_look_at_enabled() -> bool {
+	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ENABLED.get_or_init(|| std::env::var_os("ROR_NO_CLIENT_LOOKAT").is_none())
 }
 
 /// A [`CameraSpec`] as a key: its numbers by their bits, so one spec is the same key and nothing else
@@ -258,5 +294,50 @@ mod tests {
 		// framed once, it stands where it would for that box whatever the scene's own bounds
 		let framed = orbit.framing(bounds, 800, 600).place(Some((Vec3::splat(-100.0), Vec3::splat(100.0))), 800, 600);
 		assert!(fitted.eye.distance(framed.eye) < 1e-4, "{:?} against {:?}", fitted.eye, framed.eye);
+	}
+
+	fn components(spec: CameraSpec) -> [f32; 12] {
+		spec.place(None, 640, 360).cframe_components()
+	}
+
+	fn near(got: [f32; 12], want: [f32; 12]) -> bool {
+		got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5)
+	}
+
+	/// A look-at camera is a client's `CFrame.lookAt`, also when it looks nearly or exactly straight down or up: the
+	/// rotation `CFrame.lookAt` gives in Studio 0.747 (ree's datatype tests: from the origin to (0, 10, 0),
+	/// `0 0 0 0 1 -0 0 -0 -1 -1 0 -0`), and the board's view from 0.01 studs off the vertical (`grazing/tile-*`,
+	/// `shapes/*-top`), whose frames ror drew turned a quarter.
+	#[test]
+	fn a_look_at_camera_is_the_clients_cframe_look_at() {
+		let look = |eye: [f32; 3], target: [f32; 3]| components(CameraSpec::LookAt { eye, target, fov: 50.0 });
+		assert!(near(look([0.0, 0.0, 0.0], [0.0, 10.0, 0.0]), [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0]));
+		// straight down: right (look x X).Unit = +Z, up +X
+		assert!(near(look([0.0, 10.0, 0.0], [0.0, 0.0, 0.0]), [0.0, 10.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+		// 0.01 studs off the vertical from 10 up: right -Z, up -X (the frame's top is -X, its right -Z)
+		let above = look([0.01, 10.0, -60.0], [0.0, 0.0, -60.0]);
+		let (right, up) = ([above[3], above[6], above[9]], [above[4], above[7], above[10]]);
+		assert!((right[2] + 1.0).abs() < 1e-5 && right[0].abs() < 1e-5, "right {right:?}");
+		assert!((up[0] + 1.0).abs() < 1e-5 && up[2].abs() < 1e-5, "up {up:?}");
+		// off the vertical: right (look x Y).Unit, up right x look
+		let oblique = look([7.0, 6.0, 9.0], [0.0, 1.5, 0.0]);
+		let forward = (Vec3::new(0.0, 1.5, 0.0) - Vec3::new(7.0, 6.0, 9.0)).normalize();
+		let right = forward.cross(Vec3::Y).normalize();
+		assert!(right.distance(Vec3::new(oblique[3], oblique[6], oblique[9])) < 1e-6);
+		assert!(right.cross(forward).distance(Vec3::new(oblique[4], oblique[7], oblique[10])) < 1e-6);
+	}
+
+	/// An orbit looking nearly straight down keeps its yaw: the frame's up is the way it looks, as at any other pitch
+	/// (ror had turned +Z up past 87.4 degrees whatever the yaw)
+	#[test]
+	fn an_orbit_from_nearly_above_keeps_its_yaw() {
+		let bounds = Some((Vec3::splat(-1.0), Vec3::splat(1.0)));
+		for (yaw, pitch) in [(30.0f32, 88.0f32), (120.0, 89.5), (-75.0, 87.0)] {
+			let camera = CameraSpec::Orbit { yaw, pitch, distance: Some(10.0), padding: 0.08, target: None, fov: 50.0 }.place(bounds, 640, 360);
+			let up = Vec3::from(camera.world.matrix3.y_axis);
+			// the orbit stands at (sin yaw, -cos yaw) of the centre, so the frame's up points the other way
+			let away = Vec3::new(-yaw.to_radians().sin(), 0.0, yaw.to_radians().cos());
+			assert!(up.dot(away) > 0.99, "yaw {yaw} pitch {pitch}: up {up:?}");
+		}
 	}
 }

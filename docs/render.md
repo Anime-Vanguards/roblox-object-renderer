@@ -37,7 +37,7 @@ lune run tools/mesh-initial-sizes.luau rig.rbxm > mesh-initial-sizes.json
 |---|---|
 | `--views LIST` | Comma-separated presets: `front`, `back`, `left`, `right`, `top`, `bottom`, `iso`, `default`, `turntable:N`. |
 | `--yaw`, `--pitch`, `--fov` | Single custom orbit camera framing the model bounds (if no visible parts exist, e.g., an invisible-part VFX model, frames visible effects at the rendered timestamp). |
-| `--camera JSON` | Explicit camera object, e.g. `{"mode":"lookAt","eye":[0,5,-10],"target":[0,2,0],"fov":40}` or `{"mode":"orbit","yaw":25,"pitch":10,"fov":35}`. Passing a JSON array renders `camera1`, `camera2`, ... from a single scene load. |
+| `--camera JSON` | Explicit camera object, e.g. `{"mode":"lookAt","eye":[0,5,-10],"target":[0,2,0],"fov":40}` or `{"mode":"orbit","yaw":25,"pitch":10,"fov":35}`. A look-at or orbit camera is placed as Roblox's `CFrame.lookAt(eye, target)`, also when it looks straight up or down. Passing a JSON array renders `camera1`, `camera2`, ... from a single scene load. |
 | `--focus <instance>` | Frame a specific descendant (full dotted path or trailing name like `Head`) while keeping the rest of the scene visible around it. |
 | `--frame minX,minY,minZ,maxX,maxY,maxZ` | Frame an explicit world bounding box (useful with the union of `stats.framed` across a timeline to keep framing locked). |
 | `--camera-from <dir>` | Reuse matching named cameras from an earlier render or `ror cost` output (with a `ror cost` dir, omitting `--views` renders all gameplay views). |
