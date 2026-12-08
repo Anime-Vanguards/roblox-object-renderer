@@ -782,6 +782,10 @@ def fit_windows(frames, r, varying):
 			own = max(min(best_fit(t, y, x, o) for o in takes if o is not t) for t in takes)
 			fit = min(best_fit(rf, y, x, t) for t in takes)
 			out.append((x, y, fit, own))
+			# (a window's FFT is the size of the whole frame and serves its own place alone: kept for every window, a
+			# case's would take most of a gigabyte)
+			for f in (*takes, rf):
+				f.windows.pop((y, x), None)
 	return out
 
 
