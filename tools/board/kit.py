@@ -163,15 +163,43 @@ def textured(context):
 	return None
 
 
+# A case that shows GUI runs as a player sees it (README.md "GUI cases"): the client with Roblox's core scripts, ror with
+# rur. Every other case runs neither, so neither side shows any of Roblox's own GUI.
+GUI_CLASSES = ("ScreenGui", "BillboardGui", "SurfaceGui")
+# The builders that make Humanoids, and whether such a Humanoid shows its name when the rig's spec does not say: Roblox's
+# default (Viewer) in scenes/character.luau, None in scenes/avatar.luau
+NAMED = {"character": True, "avatar": False}
+NO_NAME = {"$e": "HumanoidDisplayDistanceType.None"}
+
+
+def shows_gui(scene, context):
+	"""Whether a case's world shows GUI: a GUI object in its specs, or a Humanoid whose name shows (a rig of a builder
+	in NAMED, or a Humanoid in the specs, which shows its name by default). A builder that makes GUI some other way
+	says so with case(gui=True); board.py render refuses a case that draws GUI without being marked."""
+	text = json.dumps(context)
+	if re.search(r'"class": "(%s)"' % "|".join(GUI_CLASSES), text) or '"class": "Humanoid"' in text:
+		return True
+	for rig in context.get("rigs") or []:
+		if rig.get("humanoid", True) is False:
+			continue
+		named = NAMED.get(scene, True)
+		for prop, value in rig.get("humanoidProps") or []:
+			if prop == "DisplayDistanceType":
+				named = value != NO_NAME
+		if named:
+			return True
+	return False
+
+
 def case(name, world=None, light=None, cam=CAM, services=None, actions=None, size=(640, 360), quality=21, settle=None, frames=None, scene="world", note=None,
-		tolerance=None, time=None, **context):
+		tolerance=None, time=None, gui=None, **context):
 	"""One board case. `world` is a list of instance specs, `light` Lighting pairs (lighting()), `cam` a camera().
 	`frames`: how many frames 30 apart the client takes after `settle` frames (the last is kept, and must agree with
 	the one before): 3, or 1 at night or for what never stops moving; `settle` by default puts the last at KEPT_AT. A
 	`tolerance` looser than the client's own noise needs {"reason": "..."} and is counted apart on the page. `time`: the
 	moment ror's side is drawn (render --time, seconds after the build; 0 when not given). The client's moment is its
 	capture's, so a case with motion stops it in its builder (a task that freezes it after so many frames) and has ror
-	drawn past that moment."""
+	drawn past that moment. `gui`: whether the case shows GUI (shows_gui decides when not given)."""
 	if frames is None:
 		frames = 1 if at_night(light) else 3
 	ctx = dict(context)
@@ -192,6 +220,8 @@ def case(name, world=None, light=None, cam=CAM, services=None, actions=None, siz
 		out["note"] = note
 	if time is not None:
 		out["time"] = float(time)
+	if shows_gui(scene, ctx) if gui is None else gui:
+		out["gui"] = True
 	if tolerance:
 		assert tolerance.get("reason"), f"{name}: a tolerance needs a reason"
 		out["tolerance"] = tolerance

@@ -118,6 +118,9 @@ def case_key(c):
 		"assets": CLIENT["assets"], "job": code((HERE / "client-job.luau").read_text(encoding="utf-8"))}
 	if "time" in c:
 		body["time"] = c["time"]
+	# (a GUI case's client runs Roblox's core scripts: README.md "GUI cases")
+	if c.get("gui"):
+		body["gui"] = True
 	return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
 
 
@@ -221,11 +224,28 @@ def ror_side(c):
 	return ctx, "\n".join(out)
 
 
-# The board's client runs no core scripts, so it shows none of Roblox's own GUI. A script ror runs is a recording of
-# play, over which ror draws that GUI (the top bar, the player list) when rur is there, unless the script turns it off,
-# as a ree harness for the sim's view does (notes/render.md "Roblox's own GUI"). ror's side only: no case key changes.
+# Roblox's own GUI (README.md "GUI cases"). A script ror runs is a recording of play, over which ror draws that GUI (the
+# top bar, the player list) when rur is there, as a GUI case's client does with its core scripts. Both sides turn it
+# off as a game would, which leaves what a player's client leaves (notes/render.md "Roblox's own GUI").
 NO_CHROME = ('\tpcall(function()\n\t\tlocal starter = game:GetService("StarterGui")\n'
 	'\t\tstarter:SetCoreGuiEnabled(Enum.CoreGuiType.All, false)\n\t\tstarter:SetCore("TopbarEnabled", false)\n\tend)\n')
+# (the client's side, ahead of the prelude in a GUI case's job: SetCore fails until the core scripts have registered
+# TopbarEnabled, so it is tried for up to two seconds)
+CLIENT_NO_CHROME = """do
+	local starter = game:GetService("StarterGui")
+	pcall(function()
+		starter:SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
+	end)
+	for _ = 1, 120 do
+		if pcall(function()
+			starter:SetCore("TopbarEnabled", false)
+		end) then
+			break
+		end
+		game:GetService("RunService").RenderStepped:Wait()
+	end
+end
+"""
 
 
 # Lighting properties ror's scripts cannot write (the prelude's write is skipped there), given to ror as playback sets
@@ -256,8 +276,9 @@ def client_job(c, tag):
 		"settle": c["settle"], "frames": c["frames"], "gap": SETTLE_GAP, "tag": tag}
 	text = (HERE / "client-job.luau").read_text(encoding="utf-8").replace("\r\n", "\n")
 	# (placeholders replaced last to first, so a source that happens to hold a placeholder's name is left alone)
+	prelude = (CLIENT_NO_CHROME if c.get("gui") else "") + source("_board")
 	for name, value in (("__SPEC__", luau(spec)), ("__CONTEXT__", luau(c["context"])),
-			("__BUILDER__", source(c["scene"])), ("__PRELUDE__", source("_board"))):
+			("__BUILDER__", source(c["scene"])), ("__PRELUDE__", prelude)):
 		text = text.replace(name, value, 1)
 	return text
 
@@ -300,10 +321,15 @@ def pin_flags():
 	print(sha)
 
 
-class Session:
-	"""One rendered client session through the session queue (shared, never exclusive), fed one job at a time."""
+# The core script a GUI case's client starts: every one a player's client runs
+CORE_SCRIPTS = "StarterScript"
 
-	def __init__(self, label, size, quality, sdir):
+
+class Session:
+	"""One rendered client session through the session queue (shared, never exclusive), fed one job at a time; with
+	`core`, the client runs Roblox's core scripts (a GUI case's session)."""
+
+	def __init__(self, label, size, quality, sdir, core=False):
 		self.dir = sdir
 		sdir.mkdir(parents=True, exist_ok=True)
 		w, h = size
@@ -319,6 +345,9 @@ class Session:
 			# (the sim blocks the engine's own sockets by default: no texture pack, MaterialVariant map, sky or mesh
 			# asset id would load, and the client would draw them flat or not at all)
 			cmd.append("--allow-native-network")
+		if core:
+			# (a GUI case: the client runs Roblox's core scripts, as a player's does, with its GUI insets and own GUI)
+			cmd += ["--core-scripts", CORE_SCRIPTS]
 		self.log = open(sdir / "board-session.log", "a", encoding="utf-8")
 		self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, env=env,
 			text=True, encoding="utf-8", bufsize=1)
@@ -393,14 +422,15 @@ def bmp_to_png(bmp, png):
 	Image.open(bmp).convert("RGB").save(png, optimize=False, compress_level=6)
 
 
-def capture_batch(label, cases, take, size, quality):
-	"""One fresh session takes `take` of every case given, in the order given."""
+def capture_batch(label, cases, take, size, quality, core=False):
+	"""One fresh session takes `take` of every case given, in the order given (GUI cases with core scripts on)."""
 	stamp = time.strftime("%Y%m%d-%H%M%S")
 	sdir = RUNS.parent / "sessions" / f"{stamp}-{label}"
 	jobs = sdir / "jobs"
 	jobs.mkdir(parents=True, exist_ok=True)
-	log(f"board: session {label}: {len(cases)} cases, take {take}, {size[0]}x{size[1]}, level {quality}")
-	s = Session(label, size, quality, sdir)
+	log(f"board: session {label}: {len(cases)} cases, take {take}, {size[0]}x{size[1]}, level {quality}"
+		+ (f", core scripts {CORE_SCRIPTS}" if core else ""))
+	s = Session(label, size, quality, sdir, core)
 	done, failed = 0, []
 	try:
 		for i, c in enumerate(cases):
@@ -421,6 +451,8 @@ def capture_batch(label, cases, take, size, quality):
 			bmp_to_png(bmp, d / f"take-{take}.png")
 			meta = {"take": take, "session": sdir.name, "order": i, "reply": reply, "when": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
 				"client": CLIENT["build"], "quality": quality, "flagFile": CLIENT["flagFile"], "assets": CLIENT["assets"]}
+			if core:
+				meta["coreScripts"] = CORE_SCRIPTS
 			if n >= 2:
 				meta["settle"] = settle_delta(bmps[-2], bmps[-1])
 				meta["settled"] = meta["settle"]["share"] <= SETTLE_SHARE
@@ -454,11 +486,12 @@ def cmd_capture(a):
 	come after all of those, for one case in --extra-every (picked by its key)."""
 	# (a batch is a fixed slice of the cases at one size and level, whatever is already captured, so a capture resumed
 	# after a stop still finds each batch's two takes side by side)
+	# (sessions hold cases of one size, level and core scripts: README.md "GUI cases")
 	by = {}
 	for c in all_cases(a.groups, a.per_group):
-		by.setdefault((tuple(c["size"]), c["quality"]), []).append(c)
+		by.setdefault((tuple(c["size"]), c["quality"], bool(c.get("gui"))), []).append(c)
 	work = []
-	for (size, quality), cs in by.items():
+	for (size, quality, gui), cs in by.items():
 		if a.limit:
 			cs = cs[: a.limit]
 		for k in range(0, len(cs), a.batch):
@@ -469,8 +502,8 @@ def cmd_capture(a):
 				if not need:
 					continue
 				need = need if t % 2 else list(reversed(need))
-				label = f"q{quality}-{size[0]}x{size[1]}-t{t}-{k // a.batch}"
-				work.append(((t > 2, k, size, quality, t), (label, need, t, size, quality)))
+				label = f"q{quality}-{size[0]}x{size[1]}{'-gui' if gui else ''}-t{t}-{k // a.batch}"
+				work.append(((t > 2, k, size, quality, gui, t), (label, need, t, size, quality, gui)))
 	if not work:
 		log("board: every case has its takes")
 		return
@@ -491,6 +524,45 @@ def run_dir(name):
 	return RUNS / name
 
 
+def ror_env(c):
+	"""ror's environment for a case. A GUI case is drawn with rur (machine.json `rur`, a rur checkout, and `rurNative`,
+	its built engine, so rur never builds itself) through a ror service of its own (ror keeps one per state dir, with the
+	environment of the render that started it); any other case with no rur at all, so ror draws no GUI of Roblox's."""
+	env = dict(os.environ)
+	env.setdefault("ROR_STORE", "0")
+	state = env.get("ROR_STATE_DIR") or str(RUNS.parent / "ror-state")
+	for name in ("ROR_RUR", "RUR_HOME", "RUR_NATIVE_ENGINE"):
+		env.pop(name, None)
+	if c.get("gui"):
+		if not (MACHINE.get("rur") and MACHINE.get("rurNative")):
+			raise SystemExit(f"board: {c['group']}/{c['name']} shows GUI, which ror draws with rur: name a rur checkout and its "
+				f"built engine as `rur` and `rurNative` in {CACHE / 'machine.json'}")
+		env.update(ROR_RUR=MACHINE["rur"], RUR_NATIVE_ENGINE=MACHINE["rurNative"], ROR_STATE_DIR=state + "-gui")
+	else:
+		env["ROR_STATE_DIR"] = state
+	env.setdefault("ROR_ROBLOX_CONTENT", str(STUDIOS / CLIENT["studioDir"] / "content"))
+	if MACHINE.get("ree"):
+		env.setdefault("ROR_REE", MACHINE["ree"])
+	return env
+
+
+def gui_mismatch(c, guis):
+	"""Why ror's frame of a case cannot stand, as far as GUI goes, or None: a case not marked GUI whose world has GUI
+	ror skipped for want of rur (kit.shows_gui missed it) or that ror drew any GUI on; a GUI case whose GUI ror skipped.
+	(Roblox's own GUI, "CoreGui", is skipped in every case drawn without rur.)"""
+	skipped = [s for s in guis.get("skipped") or [] if s.get("path") != "CoreGui" and "rur" in (s.get("reason") or "")]
+	if not c.get("gui"):
+		if skipped:
+			return (f"shows GUI ror skipped ({', '.join(s.get('path', '?') for s in skipped[:4])}) but is not a GUI case: "
+				"kit.shows_gui missed it, so give the case gui=True")
+		if guis.get("drawn"):
+			return f"ror drew GUI ({', '.join(guis['drawn'][:4])}) in a case that is not a GUI case: is rur set in the environment?"
+		return None
+	if skipped:
+		return f"a GUI case whose GUI ror skipped: {json.dumps(skipped)[:300]}"
+	return None
+
+
 def render_case(c, ror, out):
 	d = out / c["group"]
 	d.mkdir(parents=True, exist_ok=True)
@@ -508,6 +580,9 @@ def render_case(c, ror, out):
 	# when what ror would be given now differs from what it was given then
 	given = d / f"{c['key']}.given.json"
 	now = {"script": text, "args": args, "place": place or ""}
+	env = ror_env(c)
+	if c.get("gui"):
+		now["rur"] = [env["ROR_RUR"], env["RUR_NATIVE_ENGINE"]]
 	if png.exists() and given.exists() and json.loads(given.read_text(encoding="utf-8")) == now:
 		return c, None
 	for old in (png, given, d / f"{c['key']}.errors.json"):
@@ -517,17 +592,13 @@ def render_case(c, ror, out):
 	if place:
 		(d / f"{c['key']}.materials.rbxlx").write_text(place, encoding="utf-8")
 		cmd += ["--materials-from", str(d / f"{c['key']}.materials.rbxlx")]
-	env = dict(os.environ)
-	env.setdefault("ROR_STORE", "0")
-	env.setdefault("ROR_STATE_DIR", str(RUNS.parent / "ror-state"))
-	content = STUDIOS / CLIENT["studioDir"] / "content"
-	env.setdefault("ROR_ROBLOX_CONTENT", str(content))
-	if MACHINE.get("ree"):
-		env.setdefault("ROR_REE", MACHINE["ree"])
 	p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
 	(d / f"{c['key']}.log").write_text(p.stdout + "\n" + p.stderr, encoding="utf-8")
 	try:
 		res = json.loads(p.stdout.strip().splitlines()[-1])
+		wrong = gui_mismatch(c, res.get("guis") or {})
+		if wrong:
+			return c, wrong
 		view = Path(res["views"][0]["file"])
 		view = view if view.is_absolute() else Path(res.get("out", vdir)).parent / view
 		if not view.exists():

@@ -42,6 +42,18 @@ alone would not see it). So `kit.case` keeps a later frame for a case that shows
 after the build for a textured material or terrain, 720 for a variant. A variant's maps must be public uploads: the
 client never loads a local `rbxasset://` map for one.
 
+### GUI cases
+
+A case whose world shows GUI (a ScreenGui, BillboardGui or SurfaceGui, or a Humanoid whose name shows: `kit.shows_gui`,
+or `case(gui=True)` for a builder that makes GUI some other way) runs the way a player sees it. Its client runs
+Roblox's core scripts (`--core-scripts StarterScript`, its sessions apart from the others'), so the client draws its own
+GUI with the real GUI insets, and the job turns that GUI off as a game would (`SetCoreGuiEnabled(All, false)`,
+`SetCore("TopbarEnabled", false)`), which leaves what a player's client leaves. ror draws it with rur (machine.json's
+`rur`, a rur checkout, and `rurNative`, its built engine) through a ror service of its own, and its script turns the
+same GUI off. Every other case runs neither, so neither side shows any of Roblox's own GUI. The mark is in a GUI
+case's key. A case not marked GUI whose GUI ror skips for want of rur fails its render and names itself: a missed
+detection shows instead of dropping the GUI.
+
 Before every scene `board.reset` (in `scenes/_board.luau`, run on both sides) empties the Workspace, Lighting and
 MaterialService and puts back every Lighting property a case may set. A case that sets one the reset does not put
 back is refused: the client would carry it into the next scene.
