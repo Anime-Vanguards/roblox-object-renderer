@@ -2101,6 +2101,8 @@ pub struct RendererInner {
 	/// Per-part id and Highlight mask pipelines, built lazily the first time a scene draws
 	/// Highlights, `--ids`, or `--layers` so plain renders neither compile nor cache them.
 	ids: std::sync::OnceLock<ids::IdPipelines>,
+	/// The Highlights laid over a kept image on the GPU (highlights::GpuComposite), made the first time one has them
+	highlight_composite: std::sync::OnceLock<highlights::GpuComposite>,
 	particles: Arc<Lazy<particles::ParticlePipelines>>,
 	/// Image-space post effects (post.rs)
 	post: Arc<Lazy<post::PostPipelines>>,
@@ -2206,6 +2208,13 @@ pub const GPU_FULL: &str = "GPU memory nearly full: this scene needs more than t
 fn kept_gui_overlay() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 	*ON.get_or_init(|| std::env::var("ROR_KEPT_GUI_OVERLAY").map_or(true, |value| value != "0"))
+}
+
+/// Whether a kept image (ViewRequest::texture, a window's) has its Highlights laid over it, as a read-back image has:
+/// unless `ROR_KEPT_HIGHLIGHTS=0`.
+fn kept_highlights() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ON.get_or_init(|| std::env::var("ROR_KEPT_HIGHLIGHTS").map_or(true, |value| value != "0"))
 }
 
 /// Whether `error` is the GPU's refusal of a load it has no room for ([`GPU_FULL`]).
@@ -3476,6 +3485,7 @@ impl Renderer {
 				skins: skinning::Skins::default(),
 				beams,
 				ids: std::sync::OnceLock::new(),
+				highlight_composite: std::sync::OnceLock::new(),
 				particles,
 				post,
 				guis,
@@ -9192,6 +9202,10 @@ impl Renderer {
 		// and goes out in a texture of its own. Before, a kept image left them out: a board of AlwaysOnTop SurfaceGuis drew in a
 		// screenshot and never in rur play's window. `ROR_KEPT_GUI_OVERLAY=0`: left out.
 		let kept_overlay = (request.texture && kept_gui_overlay()).then(|| self.encode_gui_overlay_texture(&mut encoder, lease, prepared, view_guis, &camera, width, height, &profile)).flatten();
+		// a kept image's Highlights, laid over it on the GPU once it is finished, before its AlwaysOnTop GUIs (as a read-back
+		// image's are on the CPU): the image is then drawn into a scratch target too. Before, a kept image left them out: rur
+		// play's window drew no Highlight. `ROR_KEPT_HIGHLIGHTS=0`: left out.
+		let kept_highlighted = prepared.highlights.as_ref().filter(|_| request.texture && kept_highlights());
 		let output_desc = wgpu::TextureDescriptor {
 			label: Some("output"),
 			size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -9202,7 +9216,7 @@ impl Renderer {
 			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | if request.texture || video.is_some() || has_gui_overlays { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() },
 			view_formats: &[],
 		};
-		let hand_out = request.texture && kept_overlay.is_none();
+		let hand_out = request.texture && kept_overlay.is_none() && kept_highlighted.is_none();
 		let mut output = if hand_out { lease.texture(&output_desc) } else { lease.scratch(&output_desc) };
 		// a kept image leaves with the caller, back once it is done with it (Renderer::give_back)
 		if hand_out {
@@ -10101,7 +10115,23 @@ impl Renderer {
 		// Without CPU Highlights between the scene and AlwaysOnTop GUIs, composite the overlay layer
 		// directly on the GPU so video frames keep the compact GPU NV12 readback path.
 		let gui_layer = if keep {
-			// (its AlwaysOnTop GUIs laid over it into the texture that goes out)
+			// (its Highlights and then its AlwaysOnTop GUIs laid over it, the last into the texture that goes out)
+			if let Some(prepared_highlights) = kept_highlighted {
+				let highlighted = if kept_overlay.is_some() {
+					lease.scratch(&output_desc)
+				} else {
+					let kept = lease.texture(&output_desc);
+					lease.hand_out(&kept);
+					kept
+				};
+				let highlighted_view = highlighted.create_view(&Default::default());
+				let composite = self.highlight_composite.get_or_init(|| {
+					let _making = pipelines::making(&self.gpu.pipelines_made, &"highlight composite");
+					highlights::GpuComposite::new(device, self.gpu.pipeline_cache.as_ref())
+				});
+				composite.encode(lease, &mut encoder, self.id_pipelines(), prepared_highlights, &frame_group, &prepared.draws, (&output_view, &highlighted_view), (width, height), &profile);
+				(output, output_view) = (highlighted, highlighted_view);
+			}
 			if let Some(overlay) = &kept_overlay {
 				let kept = lease.texture(&output_desc);
 				lease.hand_out(&kept);

@@ -39,6 +39,7 @@ impl PreparedHighlights {
 
 /// Encodes the id mask (twice `width` x `height`) and its copy into a readback buffer. `draws` are
 /// the scene's draws: the opaque ones give the depth that Occluded Highlights test against.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_mask(
 	device: &wgpu::Device,
 	encoder: &mut wgpu::CommandEncoder,
@@ -52,54 +53,288 @@ pub fn encode_mask(
 ) -> Readback {
 	let (mask_width, mask_height) = (width * 2, height * 2);
 	let (mask, mask_view, depth_view, readback) = ids::targets(device, "highlight mask", MASK_FORMAT, mask_width, mask_height);
-	{
-		let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-			label: Some("highlight mask"),
-			color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-				view: &mask_view,
-				depth_slice: None,
-				resolve_target: None,
-				ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-			})],
-			depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-				view: &depth_view,
-				depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
-				stencil_ops: None,
-			}),
-			timestamp_writes: profile.pass("highlight mask"),
-			occlusion_query_set: None,
-		});
-		pass.set_bind_group(0, frame_group, &[]);
-		pass.set_bind_group(1, &prepared.ids, &[]);
-		let draw = |pass: &mut wgpu::RenderPass, item: &super::DrawItem| {
-			pass.set_vertex_buffer(0, item.mesh.vertex_buffer.slice(..));
-			pass.set_index_buffer(item.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-			pass.draw_indexed(item.indices.clone(), 0, item.instance..item.instance + 1);
-		};
-		let occluded = prepared.draws.iter().any(|&(_, highlight)| prepared.styles[highlight].depth_mode == 1);
-		if occluded {
-			for item in draws.iter().filter(|item| !item.transparent && !item.decal) {
-				pass.set_pipeline(pipelines.highlight_depth.get(item.double_sided));
-				draw(&mut pass, item);
-			}
-			for &(index, highlight) in &prepared.draws {
-				if prepared.styles[highlight].depth_mode == 1 {
-					let item = &draws[index];
-					pass.set_pipeline(pipelines.highlight_occluded.get(item.double_sided));
-					draw(&mut pass, item);
-				}
-			}
+	draw_mask(encoder, pipelines, prepared, frame_group, draws, (&mask_view, &depth_view), profile);
+	ids::copy_out(encoder, &mask, &readback, mask_width, mask_height);
+	readback
+}
+
+/// Draws the id mask into `mask_view` (cleared first; its depth into `depth_view`).
+fn draw_mask(encoder: &mut wgpu::CommandEncoder, pipelines: &IdPipelines, prepared: &PreparedHighlights, frame_group: &wgpu::BindGroup, draws: &[super::DrawItem], (mask_view, depth_view): (&wgpu::TextureView, &wgpu::TextureView), profile: &super::profile::Profile) {
+	let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+		label: Some("highlight mask"),
+		color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+			view: mask_view,
+			depth_slice: None,
+			resolve_target: None,
+			ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+		})],
+		depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+			view: depth_view,
+			depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+			stencil_ops: None,
+		}),
+		timestamp_writes: profile.pass("highlight mask"),
+		occlusion_query_set: None,
+	});
+	pass.set_bind_group(0, frame_group, &[]);
+	pass.set_bind_group(1, &prepared.ids, &[]);
+	let draw = |pass: &mut wgpu::RenderPass, item: &super::DrawItem| {
+		pass.set_vertex_buffer(0, item.mesh.vertex_buffer.slice(..));
+		pass.set_index_buffer(item.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+		pass.draw_indexed(item.indices.clone(), 0, item.instance..item.instance + 1);
+	};
+	let occluded = prepared.draws.iter().any(|&(_, highlight)| prepared.styles[highlight].depth_mode == 1);
+	if occluded {
+		for item in draws.iter().filter(|item| !item.transparent && !item.decal) {
+			pass.set_pipeline(pipelines.highlight_depth.get(item.double_sided));
+			draw(&mut pass, item);
 		}
 		for &(index, highlight) in &prepared.draws {
-			if prepared.styles[highlight].depth_mode != 1 {
+			if prepared.styles[highlight].depth_mode == 1 {
 				let item = &draws[index];
-				pass.set_pipeline(pipelines.highlight_on_top.get(item.double_sided));
+				pass.set_pipeline(pipelines.highlight_occluded.get(item.double_sided));
 				draw(&mut pass, item);
 			}
 		}
 	}
-	ids::copy_out(encoder, &mask, &readback, mask_width, mask_height);
-	readback
+	for &(index, highlight) in &prepared.draws {
+		if prepared.styles[highlight].depth_mode != 1 {
+			let item = &draws[index];
+			pass.set_pipeline(pipelines.highlight_on_top.get(item.double_sided));
+			draw(&mut pass, item);
+		}
+	}
+}
+
+/// The u32s of one Highlight's fill or band in [`GpuComposite`]'s table: [`blend`]'s result for each of 256 opaque
+/// pixels (a channel's value at its own index), for a clear one, then the colour and opacity (f32 bits).
+const REGION: usize = 261;
+
+/// Lays a view's Highlights over its finished image on the GPU, as [`composite`] does after a readback, pixel for pixel
+/// (`shaders/highlight_composite.wgsl`): a view kept on the GPU (ViewRequest::texture, rur play's window) is never
+/// read back, so it drew no Highlight before.
+pub struct GpuComposite {
+	layout: wgpu::BindGroupLayout,
+	pipeline: wgpu::RenderPipeline,
+}
+
+impl GpuComposite {
+	pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+		let texture = |binding: u32, sample_type: wgpu::TextureSampleType| wgpu::BindGroupLayoutEntry {
+			binding,
+			visibility: wgpu::ShaderStages::FRAGMENT,
+			ty: wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+			count: None,
+		};
+		let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+			label: Some("highlight composite"),
+			entries: &[
+				texture(0, wgpu::TextureSampleType::Float { filterable: false }),
+				texture(1, wgpu::TextureSampleType::Uint),
+				wgpu::BindGroupLayoutEntry {
+					binding: 2,
+					visibility: wgpu::ShaderStages::FRAGMENT,
+					ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+					count: None,
+				},
+			],
+		});
+		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+			label: Some("highlight composite"),
+			source: wgpu::ShaderSource::Wgsl(super::pipelines::shader_source("highlight_composite.wgsl", include_str!("../../shaders/highlight_composite.wgsl"))),
+		});
+		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("highlight composite"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
+		let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some("highlight composite"),
+			layout: Some(&pipeline_layout),
+			vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
+			primitive: wgpu::PrimitiveState::default(),
+			depth_stencil: None,
+			multisample: wgpu::MultisampleState::default(),
+			fragment: Some(wgpu::FragmentState {
+				module: &module,
+				entry_point: Some("fs_main"),
+				targets: &[Some(wgpu::ColorTargetState { format: super::pipelines::OUTPUT_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+				compilation_options: Default::default(),
+			}),
+			multiview: None,
+			cache,
+		});
+		Self { layout, pipeline }
+	}
+
+	/// Draws `prepared`'s mask and lays the Highlights over the finished image `image` (`width` x `height`, straight
+	/// alpha, display values) into `out`.
+	#[allow(clippy::too_many_arguments)]
+	pub fn encode(
+		&self,
+		lease: &super::reuse::Lease,
+		encoder: &mut wgpu::CommandEncoder,
+		pipelines: &IdPipelines,
+		prepared: &PreparedHighlights,
+		frame_group: &wgpu::BindGroup,
+		draws: &[super::DrawItem],
+		(image, out): (&wgpu::TextureView, &wgpu::TextureView),
+		(width, height): (u32, u32),
+		profile: &super::profile::Profile,
+	) {
+		let target = |format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
+			lease.scratch_view(&wgpu::TextureDescriptor {
+				label: Some("highlight mask"),
+				size: wgpu::Extent3d { width: width * 2, height: height * 2, depth_or_array_layers: 1 },
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: wgpu::TextureDimension::D2,
+				format,
+				usage,
+				view_formats: &[],
+			})
+		};
+		let mask = target(MASK_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+		let depth = target(super::pipelines::DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
+		draw_mask(encoder, pipelines, prepared, frame_group, draws, (&mask, &depth), profile);
+		let table = lease.buffer("highlight styles", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&style_table(&prepared.styles)));
+		let group = lease.device().create_bind_group(&wgpu::BindGroupDescriptor {
+			label: Some("highlight composite"),
+			layout: &self.layout,
+			entries: &[
+				wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(image) },
+				wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&mask) },
+				wgpu::BindGroupEntry { binding: 2, resource: table.as_entire_binding() },
+			],
+		});
+		let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+			label: Some("highlight composite"),
+			color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+				view: out,
+				depth_slice: None,
+				resolve_target: None,
+				ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+			})],
+			depth_stencil_attachment: None,
+			timestamp_writes: profile.pass("highlight composite"),
+			occlusion_query_set: None,
+		});
+		pass.set_pipeline(&self.pipeline);
+		pass.set_bind_group(0, &group, &[]);
+		pass.draw(0..3, 0..1);
+	}
+}
+
+/// [`GpuComposite`]'s table: per Highlight its fill, then its band, [`REGION`] u32s each, made with [`blend`] itself so
+/// the GPU's opaque and clear pixels are [`composite`]'s bit for bit (a see-through pixel's blend is worked out there
+/// from the colour and opacity).
+fn style_table(styles: &[Highlight]) -> Vec<u32> {
+	let mut table = Vec::with_capacity(styles.len() * 2 * REGION);
+	for style in styles {
+		for (color, opacity) in [(style.fill_color, 1.0 - style.fill_transparency), band(style)] {
+			for value in 0..=255u8 {
+				let mut pixel = [value, value, value, 255];
+				blend(&mut pixel, color, opacity);
+				table.push(u32::from_le_bytes(pixel));
+			}
+			let mut clear = [0u8; 4];
+			blend(&mut clear, color, opacity);
+			table.push(u32::from_le_bytes(clear));
+			table.extend([color.x, color.y, color.z, opacity].map(f32::to_bits));
+		}
+	}
+	table
+}
+
+/// `color` at `opacity` over a straight-alpha RGBA8 pixel (display values).
+fn blend(pixel: &mut [u8], color: glam::Vec3, opacity: f32) {
+	if opacity <= 0.0 {
+		return;
+	}
+	let alpha = pixel[3] as f32 / 255.0;
+	let total = opacity + alpha * (1.0 - opacity);
+	for channel in 0..3 {
+		let over = color[channel] * 255.0 * opacity + pixel[channel] as f32 * alpha * (1.0 - opacity);
+		pixel[channel] = (over / total.max(1e-6)).round().clamp(0.0, 255.0) as u8;
+	}
+	pixel[3] = (total * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+/// What a Highlight draws on its outline band (the silhouette's rim and the pixel past it): one layer
+/// of its fill and its outline, as opaque as the more opaque of the two, in their colours mixed in
+/// linear light by the outline's share of that opacity (a Roblox client 0.747: cubes over black, gray
+/// and white walls of their own colour, a red fill at FillTransparency 0-0.75 and a green outline at
+/// OutlineTransparency 0-1, every band pixel within 1 of 255: fill 0.5 and outline 0.9 over 70 read
+/// (149, 92, 35); vfx-highlight-edges, Studio and the client alike: a red fill under a white outline
+/// at 0.9 / 0.99 shows (255, 81, 81) / (255, 25, 25), the outline's opacity's square root). Without
+/// an outline (Transparency 1) the fill covers the band (vfx-highlight-many, highlights fill-blue); a
+/// half-transparent fill under a half-transparent outline shows the outline alone (highlights half).
+fn band(style: &Highlight) -> (glam::Vec3, f32) {
+	let fill = 1.0 - style.fill_transparency;
+	let line = (1.0 - style.outline_transparency).max(0.0);
+	let opacity = fill.max(line);
+	if opacity <= 0.0 {
+		return (style.fill_color, 0.0);
+	}
+	let share = (line / opacity).clamp(0.0, 1.0);
+	let mixed = (style.fill_color * style.fill_color).lerp(style.outline_color * style.outline_color, share);
+	(glam::Vec3::new(mixed.x.sqrt(), mixed.y.sqrt(), mixed.z.sqrt()), opacity)
+}
+
+/// Blends the Highlights into the finished straight-alpha RGBA8 image (display values, as Studio:
+/// highlights, fill-blue, half: a lerp toward the colour by 1 - Transparency inside, [`band`] on the
+/// outline).
+pub fn composite(rgba: &mut [u8], width: u32, height: u32, mask: &[u8], styles: &[Highlight]) {
+	let (w, h) = (width as usize, height as usize);
+	// the Highlight owning each output pixel: two of its four samples (highlights: the edge pixels
+	// Studio counts in; 4-sample coverage over 0.3 fits best)
+	use rayon::prelude::*;
+	let mut owner = vec![0u8; w * h];
+	// row by row on every core (each row its own: a 1080p frame's two passes took ~4 ms on one)
+	owner.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, owner_row)| {
+		for (x, owned) in owner_row.iter_mut().enumerate() {
+			let row = 2 * w;
+			let samples = [(2 * y) * row + 2 * x, (2 * y) * row + 2 * x + 1, (2 * y + 1) * row + 2 * x, (2 * y + 1) * row + 2 * x + 1].map(|index| mask[index]);
+			let mut best = (0u8, 0usize);
+			for &id in &samples {
+				if id == 0 {
+					continue;
+				}
+				let count = samples.iter().filter(|&&other| other == id).count();
+				if count > best.1 {
+					best = (id, count);
+				}
+			}
+			if best.1 >= 2 {
+				*owned = best.0;
+			}
+		}
+	});
+	let at = |x: isize, y: isize| -> u8 {
+		if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
+			return 0;
+		}
+		owner[y as usize * w + x as usize]
+	};
+	rgba.par_chunks_mut((w * 4).max(4)).take(h).enumerate().for_each(|(y, rgba_row)| {
+		let y = y as isize;
+		for x in 0..w as isize {
+			let own = at(x, y);
+			let neighbours = [at(x - 1, y), at(x + 1, y), at(x, y - 1), at(x, y + 1)];
+			// the outline: the mask's edge pixels and the ones just outside them
+			let outline = if own != 0 && neighbours.iter().any(|&other| other != own) {
+				own
+			} else {
+				neighbours.iter().copied().find(|&other| other != 0 && other != own).unwrap_or(0)
+			};
+			let index = x as usize * 4;
+			let pixel = &mut rgba_row[index..index + 4];
+			if outline != 0 {
+				let style = &styles[outline as usize - 1];
+				let (color, opacity) = band(style);
+				blend(pixel, color, opacity);
+			} else if own != 0 {
+				let style = &styles[own as usize - 1];
+				blend(pixel, style.fill_color, 1.0 - style.fill_transparency);
+			}
+		}
+	});
 }
 
 #[cfg(test)]
@@ -173,6 +408,71 @@ mod tests {
 		assert!(near(run(77, red, 0.5, green, 0.5).0, [38, 166, 38]));
 		let (band, inside) = run(57, red, 0.5, green, 1.0);
 		assert!(near(band, [156, 28, 28]) && band == inside, "{band:?} {inside:?}");
+	}
+
+	/// A kept image (ViewRequest::texture: rur play's window draws the world so) shows its Highlights as the same view
+	/// read back does, pixel for pixel: their fill, their outline band over the part and the pixel past its edge, over an
+	/// opaque background and over a clear one whose edge pixels are see-through. Before, a kept image left them out.
+	#[test]
+	fn a_kept_image_shows_its_highlights_as_a_read_back_one() {
+		use glam::Vec3;
+
+		use crate::render::camera::CameraSpec;
+		use crate::render::{Background, ClipKept, Renderer, ViewRequest};
+		use crate::scene::build::{ModelBuilder, PartSpec};
+
+		let state = std::env::temp_dir().join(format!("ror-kept-highlight-test-{}", std::process::id()));
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let mut model = ModelBuilder::new("KeptHighlight");
+		model.part(&PartSpec { name: "Box".into(), size: Vec3::new(4.0, 3.0, 2.0), color: [40, 90, 200], ..Default::default() });
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		let plain = scene.clone();
+		scene.highlights = vec![Highlight { parts: vec![0], fill_color: Vec3::new(0.1, 0.9, 0.3), fill_transparency: 0.55, outline_color: Vec3::new(1.0, 0.95, 0.2), outline_transparency: 0.3, depth_mode: 0 }];
+		let read = |rgba: &[u8], texture: &wgpu::Texture| {
+			let (width, height) = (texture.width(), texture.height());
+			let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+			let gpu = &renderer.gpu;
+			let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("test read"), size: u64::from(row * height), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+			let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("test read") });
+			encoder.copy_texture_to_buffer(texture.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) } }, wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
+			let submitted = gpu.submit([encoder.finish()]);
+			let (sender, mapped) = std::sync::mpsc::channel();
+			buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+				let _ = sender.send(result);
+			});
+			gpu.wait_mapped(submitted, &mapped).unwrap().unwrap();
+			let shown: Vec<u8> = buffer.slice(..).get_mapped_range().chunks(row as usize).flat_map(|line| line[..width as usize * 4].to_vec()).collect();
+			assert_eq!(shown.len(), rgba.len());
+			shown.iter().zip(rgba).filter(|(a, b)| a != b).count()
+		};
+		for (background, msaa) in [(Background::Color([0.0, 0.0, 0.0]), 1), (Background::Transparent, 4)] {
+			let view = |texture: bool| ViewRequest {
+				width: 64,
+				height: 64,
+				msaa,
+				bloom: false,
+				texture,
+				background,
+				camera: CameraSpec::LookAt { eye: [3.0, 2.0, -8.0], target: [0.0; 3], fov: 50.0 },
+				..Default::default()
+			};
+			let (unlit, _) = renderer.render_kept(&plain, &[view(false)], &ClipKept::live()).expect("a view without the Highlight");
+			let (read_back, _) = renderer.render_kept(&scene, &[view(false)], &ClipKept::live()).expect("a view read back");
+			let changed = unlit[0].rgba.chunks_exact(4).zip(read_back[0].rgba.chunks_exact(4)).filter(|(a, b)| a != b).count();
+			assert!(changed > 200, "{background:?}: the Highlight is in the read-back image ({changed} pixels)");
+			if msaa > 1 {
+				let see_through = read_back[0].rgba.chunks_exact(4).filter(|pixel| pixel[3] > 0 && pixel[3] < 255).count();
+				assert!(see_through > 0, "the clear background's edge pixels are see-through");
+			}
+			let (mut kept, _) = renderer.render_kept(&scene, &[view(true)], &ClipKept::live()).expect("a kept view");
+			let texture = kept.pop().and_then(|image| image.texture).expect("the kept image's texture");
+			assert_eq!(read(&read_back[0].rgba, &texture), 0, "{background:?}: the kept image shows what the read-back one does");
+			renderer.give_back(texture);
+		}
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
 	}
 
 	/// Measured on Roblox client 0.748: a camera inside a single-sided Part sees neither that part's
@@ -423,97 +723,4 @@ mod tests {
 		}
 		let _ = std::fs::remove_dir_all(&state);
 	}
-}
-
-/// What a Highlight draws on its outline band (the silhouette's rim and the pixel past it): one layer
-/// of its fill and its outline, as opaque as the more opaque of the two, in their colours mixed in
-/// linear light by the outline's share of that opacity (a Roblox client 0.747: cubes over black, gray
-/// and white walls of their own colour, a red fill at FillTransparency 0-0.75 and a green outline at
-/// OutlineTransparency 0-1, every band pixel within 1 of 255: fill 0.5 and outline 0.9 over 70 read
-/// (149, 92, 35); vfx-highlight-edges, Studio and the client alike: a red fill under a white outline
-/// at 0.9 / 0.99 shows (255, 81, 81) / (255, 25, 25), the outline's opacity's square root). Without
-/// an outline (Transparency 1) the fill covers the band (vfx-highlight-many, highlights fill-blue); a
-/// half-transparent fill under a half-transparent outline shows the outline alone (highlights half).
-fn band(style: &Highlight) -> (glam::Vec3, f32) {
-	let fill = 1.0 - style.fill_transparency;
-	let line = (1.0 - style.outline_transparency).max(0.0);
-	let opacity = fill.max(line);
-	if opacity <= 0.0 {
-		return (style.fill_color, 0.0);
-	}
-	let share = (line / opacity).clamp(0.0, 1.0);
-	let mixed = (style.fill_color * style.fill_color).lerp(style.outline_color * style.outline_color, share);
-	(glam::Vec3::new(mixed.x.sqrt(), mixed.y.sqrt(), mixed.z.sqrt()), opacity)
-}
-
-/// Blends the Highlights into the finished straight-alpha RGBA8 image (display values, as Studio:
-/// highlights, fill-blue, half: a lerp toward the colour by 1 - Transparency inside, [`band`] on the
-/// outline).
-pub fn composite(rgba: &mut [u8], width: u32, height: u32, mask: &[u8], styles: &[Highlight]) {
-	let (w, h) = (width as usize, height as usize);
-	// the Highlight owning each output pixel: two of its four samples (highlights: the edge pixels
-	// Studio counts in; 4-sample coverage over 0.3 fits best)
-	use rayon::prelude::*;
-	let mut owner = vec![0u8; w * h];
-	// row by row on every core (each row its own: a 1080p frame's two passes took ~4 ms on one)
-	owner.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, owner_row)| {
-		for (x, owned) in owner_row.iter_mut().enumerate() {
-			let row = 2 * w;
-			let samples = [(2 * y) * row + 2 * x, (2 * y) * row + 2 * x + 1, (2 * y + 1) * row + 2 * x, (2 * y + 1) * row + 2 * x + 1].map(|index| mask[index]);
-			let mut best = (0u8, 0usize);
-			for &id in &samples {
-				if id == 0 {
-					continue;
-				}
-				let count = samples.iter().filter(|&&other| other == id).count();
-				if count > best.1 {
-					best = (id, count);
-				}
-			}
-			if best.1 >= 2 {
-				*owned = best.0;
-			}
-		}
-	});
-	let at = |x: isize, y: isize| -> u8 {
-		if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
-			return 0;
-		}
-		owner[y as usize * w + x as usize]
-	};
-	let blend = |pixel: &mut [u8], color: glam::Vec3, opacity: f32| {
-		if opacity <= 0.0 {
-			return;
-		}
-		let alpha = pixel[3] as f32 / 255.0;
-		let total = opacity + alpha * (1.0 - opacity);
-		for channel in 0..3 {
-			let over = color[channel] * 255.0 * opacity + pixel[channel] as f32 * alpha * (1.0 - opacity);
-			pixel[channel] = (over / total.max(1e-6)).round().clamp(0.0, 255.0) as u8;
-		}
-		pixel[3] = (total * 255.0).round().clamp(0.0, 255.0) as u8;
-	};
-	rgba.par_chunks_mut((w * 4).max(4)).take(h).enumerate().for_each(|(y, rgba_row)| {
-		let y = y as isize;
-		for x in 0..w as isize {
-			let own = at(x, y);
-			let neighbours = [at(x - 1, y), at(x + 1, y), at(x, y - 1), at(x, y + 1)];
-			// the outline: the mask's edge pixels and the ones just outside them
-			let outline = if own != 0 && neighbours.iter().any(|&other| other != own) {
-				own
-			} else {
-				neighbours.iter().copied().find(|&other| other != 0 && other != own).unwrap_or(0)
-			};
-			let index = x as usize * 4;
-			let pixel = &mut rgba_row[index..index + 4];
-			if outline != 0 {
-				let style = &styles[outline as usize - 1];
-				let (color, opacity) = band(style);
-				blend(pixel, color, opacity);
-			} else if own != 0 {
-				let style = &styles[own as usize - 1];
-				blend(pixel, style.fill_color, 1.0 - style.fill_transparency);
-			}
-		}
-	});
 }
