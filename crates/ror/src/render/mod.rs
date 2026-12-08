@@ -71,6 +71,9 @@ pub struct ClipKept {
 	whole_maps: bool,
 	/// Its views keep their shadow maps where their casters held ([`ClipKept::live`])
 	kept_shadows: bool,
+	/// A frame of its the GPU has no room for draws what fits, the loads it refused left out and tried again on later
+	/// frames, rather than failing ([`ClipKept::live`], [`Renderer::read_maps`])
+	room_degrades: bool,
 	/// Its last view's camera, to say whether it moved (ROR_PROFILE's note)
 	last_camera: Mutex<Option<[u32; 14]>>,
 	/// What a client's occlusion culling rasterizes of its parts, kept while they are (hidden_effects)
@@ -106,6 +109,7 @@ impl ClipKept {
 			shadows: Default::default(),
 			whole_maps: false,
 			kept_shadows: false,
+			room_degrades: false,
 			last_camera: Mutex::new(None),
 			occluders: Default::default(),
 			indirect: indirect::IndirectScene::new(),
@@ -120,15 +124,29 @@ impl ClipKept {
 	/// (kept_shadows::SplitLight). `ROR_LIVE_RESIDENCY=1` reads the maps' levels as a clip's frames do,
 	/// `ROR_LIVE_SHADOWS=0` draws every shadow map every frame, `ROR_STATIC_SHADOW_SPLIT=0` draws a light's faces whole
 	/// when a part it reaches changed.
+	///
+	/// A live frame the GPU has no room for (past `ROR_GPU_ROOM_PERCENT` of the process's budget, [`GPU_FULL`]) is drawn
+	/// with what fits, as a Roblox client goes on drawing when its GPU is full: a mesh or texture refused is left out (a
+	/// material map stays at the levels it holds), said among the frame's missing assets and counted
+	/// ([`RenderStats::room_refused`]), and loaded again on a later frame; what the renderer keeps unused is let go of
+	/// to make room ([`Renderer::trim`]). A frame of any other render still fails, which keeps a batch from taking the
+	/// machine's memory (`gpu_room`). `ROR_LIVE_GPU_ROOM=fail`: a live frame fails too, as before.
 	pub fn live() -> Self {
 		let switch = |name: &str, value: &str| std::env::var(name).is_ok_and(|set| set == value);
 		Self {
 			whole_maps: !switch("ROR_LIVE_RESIDENCY", "1"),
 			kept_shadows: !switch("ROR_LIVE_SHADOWS", "0"),
+			room_degrades: !switch("ROR_LIVE_GPU_ROOM", "fail"),
 			shadows: kept_shadows::KeptShadows::new(!switch("ROR_STATIC_SHADOW_SPLIT", "0")),
 			live_gpu: true,
 			..Self::new()
 		}
+	}
+
+	/// Whether its frames the GPU has no room for draw what fits ([`ClipKept::live`]) or fail.
+	pub fn room_degrading(mut self, on: bool) -> Self {
+		self.room_degrades = on;
+		self
 	}
 }
 
@@ -490,6 +508,10 @@ pub struct RenderStats {
 	/// True when any reused clip part had missing assets already reported on an earlier frame
 	#[serde(skip)]
 	pub(crate) any_missing: bool,
+	/// A live view's frame the GPU had no room for: how many of its missing assets were refused for room, the frame
+	/// drawn without them ([`ClipKept::live`]). Any other render fails instead.
+	#[serde(skip)]
+	pub room_refused: usize,
 }
 
 #[repr(C)]
@@ -2141,6 +2163,11 @@ pub struct RendererInner {
 	indirect_pipelines: Arc<indirect::IndirectPipelines>,
 	/// Optional CPU-only prewarmed resources consumed once on wake (`ROR_CPU_PREWARM=0` leaves empty)
 	prewarm: prewarm::CpuPrewarm,
+	/// When a live frame the GPU had no room for last let go of what the renderer keeps ([`Renderer::make_room`])
+	room_made: Mutex<Option<Instant>>,
+	/// Every load refused as if the GPU were full ([`Renderer::refuse_room_for_tests`])
+	#[cfg(test)]
+	refuse_room: std::sync::atomic::AtomicBool,
 }
 
 impl std::ops::Deref for Renderer {
@@ -2173,6 +2200,11 @@ fn gpu_room_percent() -> u64 {
 
 /// The start of a load's error when the GPU has no room left for it ([`Renderer::gpu_room`]).
 pub const GPU_FULL: &str = "GPU memory nearly full: this scene needs more than this GPU holds; render fewer parts at a time";
+
+/// Whether `error` is the GPU's refusal of a load it has no room for ([`GPU_FULL`]).
+fn gpu_full(error: &anyhow::Error) -> bool {
+	format!("{error:#}").contains(GPU_FULL)
+}
 
 /// What [`Renderer::release_idle`] let go of, in bytes.
 pub struct Released {
@@ -3436,6 +3468,9 @@ impl Renderer {
 				cutout_bindless,
 				indirect_pipelines,
 				prewarm,
+				room_made: Mutex::new(None),
+				#[cfg(test)]
+				refuse_room: Default::default(),
 			}),
 		})
 	}
@@ -3655,6 +3690,10 @@ impl Renderer {
 	/// system's (a render of 932 models at once took 47.6 GB of it, the machine's RAM down to 1 GB,
 	/// and the driver then failed allocations anyway). The job fails with [`GPU_FULL`].
 	fn gpu_room(&self, bytes: u64) -> Result<()> {
+		#[cfg(test)]
+		if self.refuse_room.load(std::sync::atomic::Ordering::Relaxed) {
+			return Err(anyhow!("{GPU_FULL} (a test's: no room)"));
+		}
 		if let Some(vram) = self.gpu.vram()
 			&& vram.budget > 0
 			&& vram.usage + bytes > vram.budget / 100 * gpu_room_percent()
@@ -3662,6 +3701,45 @@ impl Renderer {
 			return Err(anyhow!("{GPU_FULL} ({} of {} MB in use)", vram.usage >> 20, vram.budget >> 20));
 		}
 		Ok(())
+	}
+
+	/// Refuses every load from now on as a full GPU does ([`Renderer::gpu_room`]), or none again.
+	#[cfg(test)]
+	pub(crate) fn refuse_room_for_tests(&self, refuse: bool) {
+		self.refuse_room.store(refuse, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// After a live frame the GPU had no room for ([`ClipKept::live`]): lets go of what the renderer keeps unused a while
+	/// and of the targets no view holds ([`Renderer::trim`]), so what was left out can load on a later frame. At most
+	/// once a second: a full GPU's frames come one after another.
+	fn make_room(&self) {
+		let now = Instant::now();
+		{
+			let mut made = self.room_made.lock();
+			if made.is_some_and(|made| now.duration_since(made) < std::time::Duration::from_secs(1)) {
+				return;
+			}
+			*made = Some(now);
+		}
+		self.trim();
+		self.release_unheld_targets();
+	}
+
+	/// Puts `whole`'s material maps on the GPU whole (texture_files::Staging): whether all of them went up. A refusal for
+	/// room in a live view's frame (`degrade`, [`ClipKept::live`]) leaves them at the levels they hold, its reason among
+	/// the frame's missing assets; any other failure, or any other render's, fails the frame.
+	fn read_maps(&self, whole: &[(&Arc<GpuTexture>, u32)], scene: &Scene, stats: &mut RenderStats, degrade: bool) -> Result<bool> {
+		match self.staging.read(&self.gpu, whole, &|bytes| self.gpu_room(bytes)) {
+			Ok(()) => Ok(true),
+			Err(error) => {
+				let error = anyhow!("{} parts: {error:#}", scene.parts.len());
+				if !(degrade && gpu_full(&error)) {
+					return Err(error);
+				}
+				stats.missing.push(format!("{error:#}"));
+				Ok(false)
+			}
+		}
 	}
 
 	/// [`crate::memory_checkpoint`] with the GPU memory this process uses beside it.
@@ -3923,6 +4001,9 @@ impl Renderer {
 		let ahead = !Self::draws_apart(scene) && views.iter().all(|view| view.layers_alone() || matches!(view.camera, camera::CameraSpec::CFrame { .. } | camera::CameraSpec::LookAt { .. }));
 		let (pending, mut stats) = if ahead { self.submit_views_guis_ahead(scene, views, kept)? } else { self.submit_views(scene, views, None, None, None, None, Some((kept, true)))? };
 		let images = pending.into_iter().map(|view| view.finish(&mut stats)).collect::<Result<Vec<_>>>()?;
+		if stats.room_refused > 0 {
+			self.make_room();
+		}
 		Ok((images, stats))
 	}
 
@@ -3964,6 +4045,9 @@ impl Renderer {
 		};
 		let (pending, mut stats) = self.finish_guis_ahead(ahead, scene, views, kept, Some(guis), waiting.elapsed())?;
 		let images = pending.into_iter().map(|view| view.finish(&mut stats)).collect::<Result<Vec<_>>>()?;
+		if stats.room_refused > 0 {
+			self.make_room();
+		}
 		Ok((images, stats))
 	}
 
@@ -4283,15 +4367,17 @@ impl Renderer {
 			// views under levels of detail draw other triangles than the feedback would: their maps whole; a live
 			// view's too (ClipKept::live)
 			let whole = views.iter().any(|view| view.lod.is_some() || view.quality.is_some()) || kept.is_some_and(|(kept, _)| kept.whole_maps);
+			let degrade = kept.is_some_and(|(kept, _)| kept.room_degrades);
 			let groups = if whole
 				&& let Some((clip_residency, _)) = residency
 			{
-				self.view_groups_whole(&prepared, clip_residency, &mut report)?
+				self.view_groups_whole(&prepared, clip_residency, &mut report, degrade)?
 			} else {
 				let plans: Vec<residency::ViewPlan> = views.iter().map(|view| self.residency_plan(scene, &prepared, view)).collect();
-				self.view_groups(&prepared, &plans, &mut report, residency, whole)?
+				self.view_groups(&prepared, &plans, &mut report, residency, whole, degrade)?
 			};
 			(stats.residency_total_ms, stats.residency_ms, stats.residency_reads, stats.residency_read_bytes) = (report.ms, report.feedback_ms, report.read, report.read_bytes);
+			stats.missing.append(&mut report.refused);
 			groups
 		};
 		let mut images = Vec::with_capacity(views.len());
@@ -4401,8 +4487,11 @@ impl Renderer {
 			}
 			stats.missing = kept;
 		}
-		// as prepare_geometry's, for what loads after the parts (effects' textures, GUIs)
-		if let Some(full) = stats.missing.iter().find(|reason| reason.contains(GPU_FULL)) {
+		// as prepare_geometry's, for what loads after the parts (effects' textures, GUIs); a live view's frame is drawn
+		// without them (ClipKept::live)
+		if kept.is_some_and(|(kept, _)| kept.room_degrades) {
+			stats.room_refused = stats.missing.iter().filter(|reason| reason.contains(GPU_FULL)).count();
+		} else if let Some(full) = stats.missing.iter().find(|reason| reason.contains(GPU_FULL)) {
 			return Err(anyhow!("{} parts: {full}", scene.parts.len()));
 		}
 		Ok((images, stats))
@@ -5957,8 +6046,11 @@ impl Renderer {
 			}
 		}
 		let all_stable = fresh_stable.iter().all(|&stable| stable);
-		// a scene the GPU cannot hold fails as a whole, rather than drawing what fit
-		if let Some(full) = stats.missing.iter().find(|reason| reason.contains(GPU_FULL)) {
+		// a scene the GPU cannot hold fails as a whole, rather than drawing what fit; a live view's frame draws what fit
+		// (ClipKept::live)
+		if !clip.is_some_and(|clip| clip.room_degrades)
+			&& let Some(full) = stats.missing.iter().find(|reason| reason.contains(GPU_FULL))
+		{
 			return Err(anyhow!("{} parts: {full}", scene.parts.len()));
 		}
 		// a part whose assets all loaded and matched the key's stamps is kept for later scenes (a
@@ -6029,7 +6121,7 @@ impl Renderer {
 				.filter(|map| map.id != 0 && map.held().is_none_or(|held| held.base > 0) && seen.insert(map.id))
 				.map(|map| (map, 0))
 				.collect();
-			self.staging.read(&self.gpu, &whole, &|bytes| self.gpu_room(bytes)).map_err(|error| anyhow!("{} parts: {error:#}", scene.parts.len()))?;
+			self.read_maps(&whole, scene, stats, clip.is_some_and(|clip| clip.room_degrades))?;
 			self.memory_checkpoint("maps whole");
 		}
 		let maps_at = Instant::now();
@@ -12639,6 +12731,51 @@ mod camera_reuse_tests {
 		model.part(&PartSpec { name: "Floor".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)), size: Vec3::new(40.0, 1.0, 40.0), ..Default::default() });
 		renderer.render(&crate::scene::extract::extract(&model.into_document()), &[view([14.0, 9.0, -16.0])]).unwrap();
 		renderer
+	}
+
+	/// A live view's frame the GPU has no room for (past ROR_GPU_ROOM_PERCENT of its budget) draws what fits, as a
+	/// Roblox client goes on drawing: the mesh it could not load is left out, said among the frame's missing assets and
+	/// counted, and the frames after it draw too. A render of the same scene, a batch's, still fails (the guard against
+	/// a job taking the machine's memory), and so does a live frame under `ROR_LIVE_GPU_ROOM=fail`. Before, every live
+	/// frame meeting the limit failed whole, and rur play's window showed its last frame, world and GUI, until one
+	/// fitted.
+	#[test]
+	fn a_live_frame_the_gpu_has_no_room_for_draws_what_fits() {
+		let state = std::env::temp_dir().join(format!("ror-live-room-{}", std::process::id()));
+		let renderer = warmed(&state);
+		let mesh = state.join("quad.mesh");
+		std::fs::write(&mesh, super::vertex_colour_tests::quad_mesh([255; 4])).unwrap();
+		let uri = format!("file:///{}", mesh.display().to_string().replace('\\', "/"));
+		let scene = |with_mesh: bool| {
+			let mut model = ModelBuilder::new("Yard");
+			let part = |name: &str, at: Vec3, size: Vec3| PartSpec { name: name.into(), cframe: Affine3A::from_translation(at), size, ..Default::default() };
+			model.part(&part("Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(40.0, 1.0, 40.0)));
+			model.part(&part("Block", Vec3::new(-4.0, 1.0, 2.0), Vec3::new(2.0, 2.0, 2.0)));
+			if with_mesh {
+				let card = model.part(&PartSpec { class: "MeshPart", ..part("Card", Vec3::new(4.0, 2.0, 0.0), Vec3::new(4.0, 4.0, 0.2)) });
+				model.set(card, "MeshContent", Content::from_uri(&uri));
+				model.set(card, "InitialSize", Vector3::new(4.0, 4.0, 0.2));
+			}
+			crate::scene::extract::extract(&model.into_document())
+		};
+		let views = [view([0.0, 6.0, -14.0])];
+		let kept = ClipKept::live();
+		let (_, stats) = renderer.render_kept(&scene(false), &views, &kept).expect("a live frame with room");
+		assert_eq!(stats.room_refused, 0);
+		renderer.refuse_room_for_tests(true);
+		let full = |reasons: &[String]| reasons.iter().any(|reason| reason.contains(GPU_FULL));
+		let (images, stats) = renderer.render_kept(&scene(true), &views, &kept).expect("a live frame the GPU has no room for, drawn without what it refused");
+		assert!(full(&stats.missing), "the refusal is said: {:?}", stats.missing);
+		assert!(stats.room_refused > 0);
+		assert!(images[0].texture.is_some() || !images[0].rgba.is_empty(), "the frame is drawn");
+		renderer.render_kept(&scene(true), &views, &kept).expect("the frames after it draw too");
+		let Err(error) = renderer.render(&scene(true), &views) else { panic!("a render the GPU has no room for fails") };
+		assert!(format!("{error:#}").contains(GPU_FULL), "{error:#}");
+		let failing = ClipKept::live().room_degrading(false);
+		let Err(error) = renderer.render_kept(&scene(true), &views, &failing) else { panic!("ROR_LIVE_GPU_ROOM=fail: a live frame fails as before") };
+		assert!(format!("{error:#}").contains(GPU_FULL), "{error:#}");
+		renderer.refuse_room_for_tests(false);
+		let _ = std::fs::remove_dir_all(&state);
 	}
 
 	fn assert_fresh(state: &std::path::Path, scene: &Scene, views: &[ViewRequest], (images, missing): (&[ViewImage], &[String]), label: &str) {

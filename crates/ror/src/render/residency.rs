@@ -197,7 +197,12 @@ pub(super) struct Report {
 	pub feedback_ms: f64,
 	pub read: usize,
 	pub read_bytes: u64,
+	/// A live view's reads the GPU had no room for, left at the levels they hold ([`super::ClipKept::live`])
+	pub refused: Vec<String>,
 }
+
+/// A part's id in [`WholeCache::part_ids`] whose maps a full GPU left short: looked at again next frame.
+const UNREAD: u64 = u64::MAX;
 
 /// Whether the views could sample much less of their material maps than whole: an estimate from
 /// the sphere round what each draw draws, seen from each view (a mesh's or decal's map spread once
@@ -322,7 +327,7 @@ impl Renderer {
 	/// The bind groups of the materials `plans` draw, their maps' levels read first: from [`MARGIN`]
 	/// levels finer than the finest any fragment of the views picks, or whole where that would save
 	/// little.
-	pub(super) fn view_groups(&self, prepared: &Prepared, plans: &[ViewPlan], report: &mut Report, clip: Option<(&ClipResidency, bool)>, whole: bool) -> Result<ViewGroups> {
+	pub(super) fn view_groups(&self, prepared: &Prepared, plans: &[ViewPlan], report: &mut Report, clip: Option<(&ClipResidency, bool)>, whole: bool, degrade: bool) -> Result<ViewGroups> {
 		let start = Instant::now();
 		let mut materials: Vec<&MaterialBinding> = Vec::new();
 		let mut seen = std::collections::HashSet::new();
@@ -401,12 +406,9 @@ impl Renderer {
 			} else {
 				whole_but_shadows(&maps)
 			};
-			let room = |bytes: u64| self.gpu_room(bytes);
 			let wanted: Vec<(&Arc<GpuTexture>, u32)> = maps.into_iter().zip(bases).filter(|(map, base)| map.held().is_none_or(|held| held.base > *base)).collect();
-			let before: u64 = wanted.iter().map(|(map, _)| map.bytes()).sum();
-			self.staging.read(&self.gpu, &wanted, &room)?;
-			report.read += wanted.len();
-			report.read_bytes += wanted.iter().map(|(map, _)| map.bytes()).sum::<u64>().saturating_sub(before);
+			// (left short, the next frame's feedback asks for them again)
+			self.read_levels(&wanted, report, degrade)?;
 		}
 		let groups = materials.into_iter().map(|material| (std::ptr::from_ref(material) as usize, self.material_group(material))).collect();
 		report.ms += start.elapsed().as_secs_f64() * 1000.0;
@@ -416,17 +418,19 @@ impl Renderer {
 	/// Fast path for live views (`whole == true`) keeping a `ClipResidency`: checks only parts whose
 	/// `PreparedPart::id` changed, loads any unloaded maps to base 0, and reuses the cached `ViewGroups`
 	/// with zero per-frame frustum cull or HashMap rebuild when steady-state materials are unchanged.
-	pub(super) fn view_groups_whole(&self, prepared: &Prepared, clip: &ClipResidency, report: &mut Report) -> Result<ViewGroups> {
+	pub(super) fn view_groups_whole(&self, prepared: &Prepared, clip: &ClipResidency, report: &mut Report, degrade: bool) -> Result<ViewGroups> {
 		let start = Instant::now();
 		let mut cache = clip.whole.lock();
 		if let Some(whole) = cache.as_mut()
 			&& whole.part_ids.len() == prepared.parts.len()
 		{
 			let mut changed_materials: Vec<&Arc<MaterialBinding>> = Vec::new();
+			let mut changed_parts: Vec<usize> = Vec::new();
 			let mut seen = std::collections::HashSet::new();
 			for (i, part) in prepared.parts.iter().enumerate() {
 				if whole.part_ids[i] != part.id {
 					whole.part_ids[i] = part.id;
+					changed_parts.push(i);
 					for draw in &part.draws {
 						let ptr = Arc::as_ptr(&draw.material) as usize;
 						if seen.insert(ptr) {
@@ -452,12 +456,11 @@ impl Renderer {
 					}
 				}
 			}
-			if !maps.is_empty() {
-				let room = |bytes: u64| self.gpu_room(bytes);
-				let before: u64 = maps.iter().map(|(m, _)| m.bytes()).sum();
-				self.staging.read(&self.gpu, &maps, &room)?;
-				report.read += maps.len();
-				report.read_bytes += maps.iter().map(|(m, _)| m.bytes()).sum::<u64>().saturating_sub(before);
+			if !maps.is_empty() && !self.read_levels(&maps, report, degrade)? {
+				// (a full GPU left them short: these parts' maps looked at again next frame)
+				for i in changed_parts {
+					whole.part_ids[i] = UNREAD;
+				}
 			}
 			let mut next_groups = (*whole.groups).clone();
 			for mat in changed_materials {
@@ -488,13 +491,8 @@ impl Renderer {
 				}
 			}
 		}
-		if !maps.is_empty() {
-			let room = |bytes: u64| self.gpu_room(bytes);
-			let before: u64 = maps.iter().map(|(m, _)| m.bytes()).sum();
-			self.staging.read(&self.gpu, &maps, &room)?;
-			report.read += maps.len();
-			report.read_bytes += maps.iter().map(|(m, _)| m.bytes()).sum::<u64>().saturating_sub(before);
-		}
+		// (a full GPU left them short: every part's maps looked at again next frame)
+		let short = !maps.is_empty() && !self.read_levels(&maps, report, degrade)?;
 		let mut guards = HashMap::with_capacity(materials.len());
 		let mut groups = HashMap::with_capacity(materials.len());
 		for mat in materials {
@@ -504,12 +502,32 @@ impl Renderer {
 		}
 		let arc = Arc::new(groups);
 		*cache = Some(WholeCache {
-			part_ids: prepared.parts.iter().map(|p| p.id).collect(),
+			part_ids: prepared.parts.iter().map(|p| if short { UNREAD } else { p.id }).collect(),
 			guards,
 			groups: arc.clone(),
 		});
 		report.ms += start.elapsed().as_secs_f64() * 1000.0;
 		Ok(ViewGroups { groups: arc })
+	}
+
+	/// `wanted`'s maps' levels put on the GPU (texture_files::Staging), counted in `report`: whether all went up. A
+	/// refusal for room in a live view's frame (`degrade`, [`super::ClipKept::live`]) leaves them at the levels they
+	/// hold, its reason in `report`; any other failure, or any other render's, fails.
+	fn read_levels(&self, wanted: &[(&Arc<GpuTexture>, u32)], report: &mut Report, degrade: bool) -> Result<bool> {
+		let room = |bytes: u64| self.gpu_room(bytes);
+		let before: u64 = wanted.iter().map(|(map, _)| map.bytes()).sum();
+		match self.staging.read(&self.gpu, wanted, &room) {
+			Ok(()) => {
+				report.read += wanted.len();
+				report.read_bytes += wanted.iter().map(|(map, _)| map.bytes()).sum::<u64>().saturating_sub(before);
+				Ok(true)
+			}
+			Err(error) if degrade && super::gpu_full(&error) => {
+				report.refused.push(format!("{error:#}"));
+				Ok(false)
+			}
+			Err(error) => Err(error),
+		}
 	}
 
 	/// Draws every view's rasters through the residency feedback and reads back each slot's code

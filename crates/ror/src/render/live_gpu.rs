@@ -2310,7 +2310,10 @@ impl Renderer {
 				cache.retry = prepared::Retry::of(before, after);
 				cache.live_retry = (cache.retry.is_none() && !offline_view).then(|| (Instant::now() + LIVE_RETRY_WINDOW, after.dropped));
 			}
-			if let Some(full) = stats.missing.iter().find(|reason| reason.contains(GPU_FULL)) {
+			// (a live frame draws what fit: ClipKept::live)
+			if !clip.room_degrades
+				&& let Some(full) = stats.missing.iter().find(|reason| reason.contains(GPU_FULL))
+			{
 				return Err(anyhow!("{} parts: {full}", scene.parts.len()));
 			}
 		}
@@ -2397,11 +2400,11 @@ impl Renderer {
 						.filter(|map| map.id != 0 && map.held().is_none_or(|held| held.base > 0) && seen.insert(map.id))
 						.map(|map| (map, 0))
 						.collect();
-					if !whole.is_empty() {
-						self.staging.read(&self.gpu, &whole, &|bytes| self.gpu_room(bytes)).map_err(|error| anyhow!("{} parts: {error:#}", scene.parts.len()))?;
+					// (a frame the GPU has no room for leaves them at the levels they hold, read again next frame)
+					if whole.is_empty() || self.read_maps(&whole, scene, stats, clip.room_degrades)? {
+						cache.maps_ready = true;
+						cache.maps_levels_version = resources::levels_version();
 					}
-					cache.maps_ready = true;
-					cache.maps_levels_version = resources::levels_version();
 				}
 			} else if !new_draw_indices.is_empty() {
 				let mut seen = std::collections::HashSet::new();
@@ -2412,8 +2415,12 @@ impl Renderer {
 					.map(|map| (map, 0))
 					.collect();
 				if !whole.is_empty() {
-					self.staging.read(&self.gpu, &whole, &|bytes| self.gpu_room(bytes)).map_err(|error| anyhow!("{} parts: {error:#}", scene.parts.len()))?;
-					cache.maps_levels_version = resources::levels_version();
+					if self.read_maps(&whole, scene, stats, clip.room_degrades)? {
+						cache.maps_levels_version = resources::levels_version();
+					} else {
+						// (every map not whole read again next frame)
+						cache.maps_ready = false;
+					}
 				}
 			}
 		}
