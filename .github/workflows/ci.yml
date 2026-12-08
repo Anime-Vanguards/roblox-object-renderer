@@ -59,11 +59,17 @@ jobs:
         run: cargo test --release --locked -p ror-image -p ror-mesh -p ror-assets
       - name: Clippy
         run: cargo clippy --release --locked --workspace --all-targets
-      # The runner that shares ror's library tests over the jobs below. It needs no build, and runs
-      # after a failed step too.
+      # The runner that shares ror's library tests over the jobs below, and the scene board's page data and its check
+      # that board.json is for the scenes as they are (tools/board/README.md). They need no build, and run after a
+      # failed step too.
       - name: CI tool tests
         if: ${{ !cancelled() }}
-        run: node --test tools/ci/test.mjs
+        # (bash, so the step fails when any of the three does)
+        shell: bash
+        run: |
+          node --test tools/ci/test.mjs
+          node --test tools/board/test.mjs
+          python tools/board/board.py check
 
   # Everything of ror's but its library's unit tests: the binary's tests, the integration tests, the
   # documentation tests and the examples (which a plain cargo test builds as ordinary programs). The
@@ -205,9 +211,10 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-  # The parity page (tools/parity-page/README.md): the results of the render tests that hold ror to a Roblox client's
-  # frames, from the six library jobs' logs, as parity.json and a static page, kept as the parity-page artifact that the
-  # pages job publishes from main.
+  # The parity page (tools/parity-page/README.md): the scene board's scores and frames (tools/board/README.md), and the
+  # results of the render tests that hold ror to a Roblox client's frames, from the six library jobs' logs, as
+  # parity.json, the scenes' results and a static page, kept as the parity-page artifact that the pages job publishes
+  # from main.
   parity-page:
     if: ${{ !cancelled() && !github.event.repository.private }}
     needs: ror
@@ -226,8 +233,9 @@ jobs:
       - name: Build the parity page
         run: |
           node --test tools/parity-page/test.mjs
-          node tools/parity-page/collect.mjs --logs "$RUNNER_TEMP/test-logs" --out "$RUNNER_TEMP/parity.json"
-          node tools/parity-page/build.mjs --data "$RUNNER_TEMP/parity.json" --out "$RUNNER_TEMP/parity-page"
+          python3 tools/board/board.py check
+          node tools/parity-page/collect.mjs --logs "$RUNNER_TEMP/test-logs" --out "$RUNNER_TEMP/parity.json" --board tools/board/board.json --results "$RUNNER_TEMP/results.json"
+          node tools/parity-page/build.mjs --data "$RUNNER_TEMP/parity.json" --out "$RUNNER_TEMP/parity-page" --results "$RUNNER_TEMP/results.json" --frames tools/board/frames
       - name: Keep the parity page
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

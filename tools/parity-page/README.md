@@ -27,7 +27,7 @@ for the tests.
 
 ```sh
 node tools/parity-page/collect.mjs --records <dir> --out parity.json [--results results.json] --repo <owner>/<repo> --commit <sha>
-node tools/parity-page/build.mjs --data parity.json --out site/<repo> [--results results.json]
+node tools/parity-page/build.mjs --data parity.json --out site/<repo> [--results results.json] [--frames <dir>]
 node --test tools/parity-page/
 ```
 
@@ -87,6 +87,12 @@ cases on one of the three sites, each linking to a folder of that `site` (a grou
 case's row there). They must add up to the case's counts in `parity.json`, and a matching case has no `differ`
 entries; `build.mjs` refuses results that do not (`validateResults()`), and publishes them gzipped as
 `results.json.gz`. parity.json stays counts only.
+
+A case's results may also carry `frames`: pictures of what it compares (the Roblox client's frame, the engine's,
+their difference), each `{ "src": "<group>/<case>.client.webp", "width": 320, "height": 180, "caption": "Roblox client" }`
+with `src` a path inside a frames folder. The case's page shows them after its lines at their own pixel size.
+`build.mjs --frames <dir>` names that folder and copies into the site's `frames/` exactly the files the results show;
+it refuses results whose frames it cannot find there.
 
 ## Bar colors and the README picture
 

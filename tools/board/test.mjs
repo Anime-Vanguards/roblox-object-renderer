@@ -1,0 +1,102 @@
+// Tests of the scene board's page data (page.mjs) and its place in ror's parity data: node --test tools/board/test.mjs
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { collect, MODULES } from '../parity-page/collect.mjs';
+import { validate, validateResults } from '../parity-page/render.mjs';
+import { boardCategory, caseResults, percent } from './page.mjs';
+
+const frame = (group, name, side) => ({ src: `${group}/${name}.${side}.webp`, caption: side, width: 640, height: 360 });
+
+function scene(group, name, scores) {
+	return {
+		group, name, key: `${group}-${name}`, takes: 2, size: [640, 360], quality: 21,
+		clientShare: 0, clientMax: 0, pastShare: 0, pastPixels: 0, quietPast: 0, maxDiff: 1, maxPast: 0,
+		status: 'matches', frames: [frame(group, name, 'client')], ...scores,
+	};
+}
+
+function board(cases) {
+	return {
+		schema: 1, ror: '0123456789abcdef0123456789abcdef01234567', measured: '2026-12-08T12:00:00Z',
+		client: { build: '0.747.0.7471481', studio: 'Roblox Studio 0.747.0.7471481', flagFile: 'ab' }, rule: 'The rule.',
+		groups: [{ id: 'shapes', title: 'Part shapes' }, { id: 'mesh-parts', title: 'Mesh parts' }],
+		cases,
+	};
+}
+
+test('a share reads as a percentage with two significant digits', () => {
+	assert.equal(percent(0), '0 %');
+	assert.equal(percent(0.001636), '0.16 %');
+	assert.equal(percent(0.31806), '32 %');
+	assert.equal(percent(0.000004), '0.0004 %');
+	assert.equal(percent(1), '100 %');
+});
+
+test('a matching scene has three results and no differing ones', () => {
+	const r = caseResults(scene('shapes', 'block', { clientShare: 0.0012 }));
+	assert.equal(r.lines.length, 3);
+	assert.deepEqual(r.differ, []);
+	assert.match(r.lines[0], /640x360/);
+	assert.match(r.lines[1], /0\.12 %/);
+	assert.equal(r.frames.length, 1);
+});
+
+test('a scene that differs shows ror\'s figure in place of each check it fails', () => {
+	const share = caseResults(scene('shapes', 'a', { status: 'differs', pastShare: 0.05, clientShare: 0.01, maxPast: 37 }));
+	assert.deepEqual(share.differ.map((d) => d[0]), [1]);
+	assert.match(share.differ[0][1], /5 %, up to 37\/255/);
+	const quiet = caseResults(scene('shapes', 'b', { status: 'differs', pastShare: 0.001, clientShare: 0.01, quietPast: 12 }));
+	assert.deepEqual(quiet.differ, [[2, 'Pixels past the floor where the client repeats itself: 12']]);
+	const both = caseResults(scene('shapes', 'c', { status: 'differs', pastShare: 0.5, quietPast: 400 }));
+	assert.deepEqual(both.differ.map((d) => d[0]), [1, 2]);
+});
+
+test('a scene ror drew no frame for fails all three checks, with the reason', () => {
+	const r = caseResults(scene('shapes', 'a', { status: 'differs', reason: 'ror drew nothing (render failed)', pastShare: undefined }));
+	assert.deepEqual(r.differ, [[0, 'ror drew nothing (render failed)'], [1, null], [2, null]]);
+});
+
+test('a verdict its checks do not bear out is refused', () => {
+	assert.throws(() => caseResults(scene('shapes', 'a', { status: 'differs' })), /checks say otherwise/);
+	assert.throws(() => caseResults(scene('shapes', 'a', { pastShare: 0.2 })), /checks say otherwise/);
+});
+
+test('the Scenes category counts each group and lists its scenes, and says how many sit near the floor', () => {
+	const { category, results } = boardCategory(board([
+		scene('shapes', 'block'),
+		scene('shapes', 'wedge', { status: 'differs', pastShare: 0.0004, near: true }),
+		scene('mesh-parts', 'tetra', { status: 'differs', pastShare: 0.3, quietPast: 9000, near: false }),
+	]));
+	assert.equal(category.id, 'scenes');
+	assert.deepEqual(category.groups.map((g) => [g.name, g.match, g.total]), [['Part shapes', 1, 2], ['Mesh parts', 0, 1]]);
+	assert.deepEqual(category.groups[0].failing, [{ name: 'wedge', path: 'tools/board/groups/shapes.py', match: 2, total: 3 }]);
+	assert.deepEqual(category.groups[1].failing[0].path, 'tools/board/groups/mesh_parts.py');
+	assert.match(category.match, /^The rule\. Measured on ror 0123456\. 1 of the 2 scenes that differ are near the floor/);
+	assert.deepEqual(Object.keys(results), ['Part shapes', 'Mesh parts']);
+});
+
+test('a board with a scene the client never captured is not published', () => {
+	assert.throws(() => boardCategory(board([scene('shapes', 'block', { status: 'uncaptured' })])), /no client frames/);
+	assert.throws(() => boardCategory(board([scene('shapes', 'block', { status: 'unsettled', reason: 'moving' })])), /still changing/);
+});
+
+test('ror\'s parity data puts the scenes first, and its results pass the page\'s own checks', () => {
+	const logs = new Map(MODULES.map(([module]) => [`render::${module}::some_test`, 'ok']));
+	const { data, results } = collect(logs, {
+		repo: 'o/ror', commit: '0123456789abcdef0123456789abcdef01234567', measured: '2026-12-08T12:00:00Z',
+		board: board([scene('shapes', 'block'), scene('shapes', 'wedge', {
+			status: 'differs', pastShare: 0.2, frames: [frame('shapes', 'wedge', 'client'), frame('shapes', 'wedge', 'ror')],
+		})]),
+	});
+	assert.deepEqual(data.categories.map((c) => c.id), ['scenes', 'rendering']);
+	assert.deepEqual(validate(data), []);
+	assert.deepEqual(validateResults(data, results), []);
+	assert.equal(results.categories.scenes['Part shapes'].wedge.frames.length, 2);
+});
+
+test('without a board, ror\'s parity data is the measured rules alone, with no results', () => {
+	const logs = new Map(MODULES.map(([module]) => [`render::${module}::some_test`, 'ok']));
+	const { data, results } = collect(logs, { repo: 'o/ror', commit: '0123456789abcdef0123456789abcdef01234567' });
+	assert.deepEqual(data.categories.map((c) => c.id), ['rendering']);
+	assert.equal(results, null);
+});

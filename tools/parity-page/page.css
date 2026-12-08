@@ -139,6 +139,12 @@ a.row:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 mark { background: var(--mark); color: inherit; border-radius: 2px; }
 .pairs td:first-child mark { background: var(--track); }
 .source { font-size: 14px; margin-top: 24px; overflow-wrap: anywhere; }
+/* A case's frames (the Roblox client's, the engine's, their difference) at their own pixel size, narrower only where
+   the page is, each named above it. */
+.frames { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 24px; }
+.frames figure { margin: 0; min-width: 0; max-width: 100%; }
+.frames figcaption { font-size: 14px; font-weight: 700; margin-bottom: 4px; }
+.frames img { display: block; max-width: 100%; height: auto; background: var(--panel); }
 
 @media (max-width: 640px) {
 	header, main, footer { padding-left: 16px; padding-right: 16px; }

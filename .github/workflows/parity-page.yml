@@ -28,16 +28,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: tools/parity-page
+          sparse-checkout: |
+            tools/parity-page
+            tools/board/frames
       - name: Build the parity page
         env:
           SITE: https://${{ github.repository_owner }}.github.io
           REPO: ${{ github.event.repository.name }}
-        # (results.json.gz: the cases' results, published only by an engine whose cases have them)
+        # (results.json.gz: the scenes' results, whose frames are the scene board's in tools/board/frames)
         run: |
           curl -fsSL --retry 3 "$SITE/$REPO/parity.json" -o "$RUNNER_TEMP/parity.json"
           results=()
-          if curl -fsSL --retry 3 "$SITE/$REPO/results.json.gz" -o "$RUNNER_TEMP/results.json.gz"; then results=(--results "$RUNNER_TEMP/results.json.gz"); fi
+          if curl -fsSL --retry 3 "$SITE/$REPO/results.json.gz" -o "$RUNNER_TEMP/results.json.gz"; then results=(--results "$RUNNER_TEMP/results.json.gz" --frames tools/board/frames); fi
           node tools/parity-page/build.mjs --data "$RUNNER_TEMP/parity.json" --out "$RUNNER_TEMP/parity-page" "${results[@]}"
       # (named by attempt, as deploy-pages refuses a run with two artifacts of one name: a rerun)
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

@@ -1,6 +1,6 @@
 // node --test tools/parity-page/test.mjs
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -342,6 +342,65 @@ test('results must go with the data: its commit, its cases and their counts', ()
 	check((r) => { cases(r).lists.differ = [[0, 'z']]; }, /a matching case has differing results/);
 	check((r) => { r.categories.physics = {}; }, /no category physics/);
 	check((r) => { r.categories['script-api'].Nope = {}; }, /no group Nope/);
+});
+
+// The sample's results with frames on two cases: three on the one that differs, one on the matching one
+const framed = () => {
+	const r = results();
+	const cases = r.categories['script-api']['Client and server'];
+	cases.clips_2.frames = [
+		{ src: 'client-and-server/clips_2.client.webp', width: 320, height: 180, caption: 'Roblox client' },
+		{ src: 'client-and-server/clips_2.ree.webp', width: 320, height: 180, caption: 'ree <b>' },
+		{ src: 'client-and-server/clips_2.diff.webp', width: 320, height: 180, caption: 'Difference' },
+	];
+	cases.lists.frames = [{ src: 'client-and-server/lists.webp', width: 640, height: 360, caption: 'Roblox client' }];
+	return r;
+};
+
+test('a case\'s frames follow its lines, each at its own pixel size and named above it', () => {
+	const pages = renderSite(rich(), framed());
+	const html = pageAt(pages, 'script-api/client-and-server/clips_2/');
+	assert.match(html, /<\/table><div class="frames"><figure><figcaption aria-hidden="true">Roblox client<\/figcaption><img src="..\/..\/..\/frames\/client-and-server\/clips_2\.client\.webp" width="320" height="180" alt="Roblox client" loading="lazy" decoding="async"><\/figure>/);
+	assert.match(html, /<figcaption aria-hidden="true">ree &lt;b&gt;<\/figcaption><img [^>]*alt="ree &lt;b&gt;"/);
+	assert.match(html, /<\/figure><\/div><p class="source">/);
+	assert.match(pageAt(pages, 'script-api/client-and-server/lists/'), /<\/div><div class="frames"><figure><figcaption aria-hidden="true">Roblox client<\/figcaption><img src="..\/..\/..\/frames\/client-and-server\/lists\.webp" width="640" height="360"/);
+	// (results without frames draw none)
+	assert.doesNotMatch(pageAt(renderSite(rich(), results()), 'script-api/client-and-server/clips_2/'), /class="frames"/);
+});
+
+test('a frame names a file inside the frames folder, its pixel size and a caption', () => {
+	assert.deepEqual(validateResults(rich(), framed()), []);
+	const check = (change, error) => {
+		const r = framed();
+		change(r.categories['script-api']['Client and server'].clips_2.frames);
+		assert.match(validateResults(rich(), r).join('\n'), error);
+	};
+	for (const src of ['../x.webp', 'a/../x.webp', '/x.webp', 'a//x.webp', '.x.webp', 'C:/x.webp', 'x.svg', 'a b.webp', 'https://x/y.png']) {
+		check((frames) => { frames[0].src = src; }, /a frame has a bad src/);
+	}
+	check((frames) => { frames[1].width = 0; }, /clips_2\.ree\.webp has a bad size/);
+	check((frames) => { frames[1].height = 1.5; }, /has a bad size/);
+	check((frames) => { delete frames[2].caption; }, /clips_2\.diff\.webp has no caption/);
+	check((frames) => { frames.length = 0; }, /frames is not a list of frames/);
+});
+
+test('build copies the frames the results show, and refuses results whose frames it cannot find', async () => {
+	const dir = mkdtempSync(join(tmpdir(), 'parity-page-'));
+	try {
+		writeFileSync(join(dir, 'in.json'), JSON.stringify(rich()));
+		writeFileSync(join(dir, 'results.json'), JSON.stringify(framed()));
+		const frames = join(dir, 'frames');
+		mkdirSync(join(frames, 'client-and-server'), { recursive: true });
+		for (const name of ['clips_2.client', 'clips_2.ree', 'clips_2.diff', 'lists', 'unused']) writeFileSync(join(frames, 'client-and-server', `${name}.webp`), name);
+		await assert.rejects(build({ data: join(dir, 'in.json'), out: join(dir, 'none'), results: join(dir, 'results.json') }), /show 4 frames: name their folder with --frames/);
+		await build({ data: join(dir, 'in.json'), out: join(dir, 'site'), results: join(dir, 'results.json'), frames });
+		assert.equal(readFileSync(join(dir, 'site', 'frames', 'client-and-server', 'clips_2.ree.webp'), 'utf8'), 'clips_2.ree');
+		assert.ok(!existsSync(join(dir, 'site', 'frames', 'client-and-server', 'unused.webp')));
+		rmSync(join(frames, 'client-and-server', 'lists.webp'));
+		await assert.rejects(build({ data: join(dir, 'in.json'), out: join(dir, 'site2'), results: join(dir, 'results.json'), frames }), /1 frames are not in .*client-and-server\/lists\.webp/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test('folders are slugs, unique among siblings', () => {

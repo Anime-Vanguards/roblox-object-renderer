@@ -1,0 +1,788 @@
+"""ror's scene board (tools/board/README.md): scenes built alike in a Roblox client and in ror, compared pixel by pixel
+under the client's own noise floor.
+
+    python tools/board/board.py list [--groups a,b]
+    python tools/board/board.py capture [--groups a,b] [--takes 2] [--parallel 2] [--limit N]
+    python tools/board/board.py render --ror <ror.exe> [--groups a,b] [--run <name>]
+    python tools/board/board.py score [--groups a,b] [--run <name>] [--frames] [--write]
+
+capture fills the reference cache (BOARD_CACHE) with the client's takes, each
+take of a case in a fresh session; render draws every case with ror into BOARD_RUNS/<run>; score compares them and,
+with --write, writes board.json (and with --frames the page's frames) here.
+"""
+
+import argparse
+import concurrent.futures as futures
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+SCENES = HERE / "scenes"
+GROUPS = HERE / "groups"
+CACHE = Path(os.environ.get("BOARD_CACHE", "board-cache"))
+RUNS = Path(os.environ.get("BOARD_RUNS", "board-runs"))
+CLIENT = json.loads((HERE / "client.json").read_text())
+# The capture machine's tools: a session queue and the client's CLI (BOARD_CACHE/machine.json: sessionQueue, simCli),
+# and the folder holding the client's Studio builds.
+MACHINE = json.loads((CACHE / "machine.json").read_text()) if (CACHE / "machine.json").exists() else {}
+STUDIOS = Path(MACHINE.get("studios", "studios"))
+SCHEMA = 1
+
+
+def log(*parts):
+	print(*parts, file=sys.stderr, flush=True)
+
+
+# --- cases -----------------------------------------------------------------------------------------------------
+
+def source(name):
+	return (SCENES / f"{name}.luau").read_text(encoding="utf-8").replace("\r\n", "\n")
+
+
+def load_groups(only=None, per_group=0):
+	"""Every group module in groups/ (sorted by file name), as (id, title, cases)."""
+	sys.path.insert(0, str(HERE))
+	out = []
+	mods = []
+	restorable = restored()
+	for path in sorted(GROUPS.glob("*.py")):
+		if path.name.startswith("_"):
+			continue
+		gid = path.stem.replace("_", "-")
+		if only and gid not in only:
+			continue
+		spec = importlib.util.spec_from_file_location(f"board_group_{path.stem}", path)
+		mod = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(mod)
+		mods.append((getattr(mod, "ORDER", 50), gid, mod))
+	for _, gid, mod in sorted(mods, key=lambda m: (m[0], m[1])):
+		cases = mod.cases()
+		names = [c["name"] for c in cases]
+		dupes = {n for n in names if names.count(n) > 1}
+		if dupes:
+			raise SystemExit(f"board: group {gid} names {sorted(dupes)} twice")
+		for c in cases:
+			c["group"] = gid
+			c["key"] = case_key(c)
+			check_restored(gid, c, restorable)
+		if per_group:
+			cases = cases[:: max(1, len(cases) // per_group)][:per_group]
+		out.append((gid, mod.TITLE, cases))
+	return out
+
+
+def restored():
+	"""The Lighting properties board.reset puts back before every case: board.LIGHTING's keys and the three it sets
+	apart. A client keeps whatever a case sets into the next case, so a case may set only these."""
+	text = source("_board")
+	table = re.search(r"board\.LIGHTING = \{(.*?)\n\}", text, re.S).group(1)
+	names = set(re.findall(r"^\t(\w+) =", table, re.M))
+	return names | {"LightingStyle", "PrioritizeLightingQuality", "Technology"}
+
+
+def check_restored(gid, c, restorable):
+	extra = {pair[0] for pair in c["context"].get("lighting") or []} - restorable
+	if extra:
+		raise SystemExit(f"board: {gid}/{c['name']} sets Lighting.{', '.join(sorted(extra))}, which board.reset does not put "
+			"back, so it would leak into the next case in the client: add it to board.LIGHTING in scenes/_board.luau")
+
+
+def all_cases(only=None, per_group=0):
+	return [c for _, _, cases in load_groups(only, per_group) for c in cases]
+
+
+def code(text):
+	"""Luau source without its blank lines, whole-line comments and trailing spaces: what runs, so a reworded comment
+	keeps every case's references."""
+	return "\n".join(line.rstrip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("--"))
+
+
+def case_key(c):
+	"""What decides a case's pixels on either side: its scene's sources, Context, camera, size, quality, settle and
+	frames, and how the client gets its assets (client.json `assets`: a client cut off from the network draws every
+	material, MaterialVariant and asset-id texture flat, so its takes must never stand in for a networked client's)."""
+	body = {"prelude": code(source("_board")), "builder": code(source(c["scene"])), "context": c["context"],
+		"camera": c["camera"], "size": c["size"], "quality": c["quality"], "settle": c["settle"], "frames": c["frames"],
+		"assets": CLIENT["assets"], "job": code((HERE / "client-job.luau").read_text(encoding="utf-8"))}
+	return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def luau(v):
+	"""A JSON-like value as a Luau literal."""
+	if v is None:
+		raise ValueError("board: a case's Context may not hold null")
+	if v is True:
+		return "true"
+	if v is False:
+		return "false"
+	if isinstance(v, int):
+		return str(v)
+	if isinstance(v, float):
+		if not math.isfinite(v):
+			raise ValueError("board: a case's Context may not hold inf or nan")
+		return repr(v)
+	if isinstance(v, str):
+		out = []
+		for ch in v:
+			if ch in "\\\"":
+				out.append("\\" + ch)
+			elif ch == "\n":
+				out.append("\\n")
+			elif 32 <= ord(ch) < 127:
+				out.append(ch)
+			else:
+				out.append("\\u{%x}" % ord(ch))
+		return '"' + "".join(out) + '"'
+	if isinstance(v, (list, tuple)):
+		return "{" + ", ".join(luau(x) for x in v) + "}"
+	if isinstance(v, dict):
+		return "{" + ", ".join(f"[{luau(k)}] = {luau(x)}" for k, x in v.items()) + "}"
+	raise TypeError(f"board: cannot write {type(v)} as Luau")
+
+
+# Enum values a MaterialService place needs (lune's Enum, the client's 0.747 API)
+ENUM_VALUES = {
+	"Material": {"Plastic": 256, "SmoothPlastic": 272, "Neon": 288, "Wood": 512, "WoodPlanks": 528, "Marble": 784,
+		"Basalt": 788, "Slate": 800, "CrackedLava": 804, "Concrete": 816, "Limestone": 820, "Granite": 832, "Pavement": 836,
+		"Brick": 848, "Pebble": 864, "Cobblestone": 880, "Rock": 896, "Sandstone": 912, "CorrodedMetal": 1040,
+		"DiamondPlate": 1056, "Foil": 1072, "Metal": 1088, "Grass": 1280, "LeafyGrass": 1284, "Sand": 1296, "Fabric": 1312,
+		"Snow": 1328, "Mud": 1344, "Ground": 1360, "Asphalt": 1376, "Salt": 1392, "Ice": 1536, "Glacier": 1552,
+		"Glass": 1568, "ForceField": 1584, "Air": 1792, "Water": 2048, "Cardboard": 2304, "Carpet": 2305,
+		"CeramicTiles": 2306, "ClayRoofTiles": 2307, "RoofShingles": 2308, "Leather": 2309, "Plaster": 2310, "Rubber": 2311},
+	"MaterialPattern": {"Regular": 0, "Organic": 1},
+}
+
+
+def xml_text(v):
+	return str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def xml_prop(name, v):
+	"""One property of a MaterialService place in Roblox's XML form."""
+	if isinstance(v, bool):
+		return f'<bool name="{name}">{"true" if v else "false"}</bool>'
+	if isinstance(v, (int, float)):
+		return f'<float name="{name}">{float(v)!r}</float>'
+	if isinstance(v, str):
+		if name.endswith("Map") or name in ("EmissiveMask", "TexturePack"):
+			return f'<Content name="{name}"><url>{xml_text(v)}</url></Content>'
+		return f'<string name="{name}">{xml_text(v)}</string>'
+	if isinstance(v, dict) and "$e" in v:
+		kind, item = v["$e"].split(".")
+		return f'<token name="{name}">{ENUM_VALUES[kind][item]}</token>'
+	if isinstance(v, dict) and "$c3" in v:
+		r, g, b = v["$c3"]
+		return f'<Color3 name="{name}"><R>{r}</R><G>{g}</G><B>{b}</B></Color3>'
+	raise SystemExit(f"board: no place form for {name} = {v!r}")
+
+
+def ror_side(c):
+	"""The Context ror's script gets, and the MaterialService place ror takes with --materials-from (or None).
+	MaterialService's state (Use2022Materials, a MaterialVariant's BaseMaterial, the base material overrides) needs a
+	capability ror's scripts don't run with, so ror takes it the way it takes a saved place's MaterialService. The
+	client builds it from the same specs in its job (identity 8). Context.side tells the prelude which side it is on."""
+	ctx = json.loads(json.dumps(c["context"]))
+	ctx["side"] = "ror"
+	world = ctx.get("world") or []
+	variants = [s for s in world if s.get("parent") == "MaterialService"]
+	writes = [t for t in ctx.get("services") or [] if t[0] == "MaterialService"]
+	if not variants and not writes:
+		return ctx, None
+	ctx["world"] = [s for s in world if s.get("parent") != "MaterialService"]
+	ctx["services"] = [t for t in ctx.get("services") or [] if t[0] != "MaterialService"]
+	props = {"Use2022Materials": True}
+	props.update({name: value for _, name, value in writes})
+	out = ['<roblox version="4">', '<Item class="MaterialService" referent="RBXMS"><Properties>',
+		'<string name="Name">MaterialService</string>']
+	for name, value in props.items():
+		out.append(xml_prop("Use2022MaterialsXml" if name == "Use2022Materials" else name, value))
+	out.append("</Properties>")
+	for k, spec in enumerate(variants):
+		if spec["class"] != "MaterialVariant" or spec.get("children"):
+			raise SystemExit(f"board: {c['group']}/{c['name']}: MaterialService holds only MaterialVariants here")
+		out.append(f'<Item class="MaterialVariant" referent="RBXMV{k}"><Properties>')
+		out.extend(xml_prop(name, value) for name, value in spec["props"])
+		out.append("</Properties></Item>")
+	out.append("</Item>\n</roblox>\n")
+	return ctx, "\n".join(out)
+
+
+def ror_script(c, ctx=None):
+	"""The .luau input ror renders for a case: the prelude, the case's Context (ror's side of it) and its builder."""
+	ctx = ror_side(c)[0] if ctx is None else ctx
+	return (f"local board = (function()\n{source('_board')}\nend)()\nlocal CONTEXT = {luau(ctx)}\n"
+		f"local build = (function()\n{source(c['scene'])}\nend)()\nreturn function(_)\n\treturn build(CONTEXT)\nend\n")
+
+
+def client_job(c, tag):
+	spec = {"eye": c["camera"]["eye"], "target": c["camera"]["target"], "fov": c["camera"]["fov"],
+		"settle": c["settle"], "frames": c["frames"], "gap": SETTLE_GAP, "tag": tag}
+	text = (HERE / "client-job.luau").read_text(encoding="utf-8").replace("\r\n", "\n")
+	# (placeholders replaced last to first, so a source that happens to hold a placeholder's name is left alone)
+	for name, value in (("__SPEC__", luau(spec)), ("__CONTEXT__", luau(c["context"])),
+			("__BUILDER__", source(c["scene"])), ("__PRELUDE__", source("_board"))):
+		text = text.replace(name, value, 1)
+	return text
+
+
+# --- the reference client --------------------------------------------------------------------------------------
+
+def ref_dir(c):
+	return CACHE / "refs" / CLIENT["build"] / f"q{c['quality']}" / c["key"]
+
+
+def takes(c):
+	d = ref_dir(c)
+	return sorted(d.glob("take-*.png")) if d.exists() else []
+
+
+def sides(c, run, held=None):
+	"""The client's takes a case is scored against, and the frame scored: ror's in `run`, or with `held` the client's
+	own take of that number, scored against its other takes as ror would be (the rule's test of the client)."""
+	tk = takes(c)
+	if held is None:
+		return tk, run / c["group"] / f"{c['key']}.png"
+	own = ref_dir(c) / f"take-{held}.png"
+	return [t for t in tk if t != own], own
+
+
+def flag_file():
+	"""The pinned engine flags (client.json flagFile, a SHA-256): kept in the cache by their hash."""
+	path = CACHE / "flags" / f"{CLIENT['flagFile']}.json"
+	if not path.exists():
+		raise SystemExit(f"board: the pinned flag file {path} is missing (board.py pin-flags snapshots the current one)")
+	return path
+
+
+def pin_flags():
+	src = Path(os.environ["LOCALAPPDATA"]) / "Roblox" / "ClientSettings" / "StudioAppSettings.json"
+	data = src.read_bytes()
+	sha = hashlib.sha256(data).hexdigest()
+	(CACHE / "flags").mkdir(parents=True, exist_ok=True)
+	(CACHE / "flags" / f"{sha}.json").write_bytes(data)
+	print(sha)
+
+
+class Session:
+	"""One rendered client session through the session queue (shared, never exclusive), fed one job at a time."""
+
+	def __init__(self, label, size, quality, sdir):
+		self.dir = sdir
+		sdir.mkdir(parents=True, exist_ok=True)
+		w, h = size
+		env = dict(os.environ)
+		env["ROBLOX_SIM_STUDIO_EXE"] = str(STUDIOS / CLIENT["studioDir"] / "RobloxStudioBeta.exe")
+		env["ROBLOX_SIM_FLAG_FILE"] = str(flag_file())
+		env["ROBLOX_SIM_FLAG_OVERRIDES"] = f"DFIntDebugFRMQualityLevelOverride={quality}"
+		cmd = ["node", MACHINE["sessionQueue"], "run", "--kind", "sim", "--shared", "--who", f"ror-board {label}", "--",
+			MACHINE["simCli"], "session", str(HERE / "empty.rbxl"), "--rendered", "--clients", "1",
+			"--resolution", f"{w}x{h}", "--render-quality-level", str(quality), "--identity", "8",
+			"--session-dir", str(sdir / "sim"), "--startup-timeout", "600"]
+		if CLIENT["assets"] == "network":
+			# (the sim blocks the engine's own sockets by default: no texture pack, MaterialVariant map, sky or mesh
+			# asset id would load, and the client would draw them flat or not at all)
+			cmd.append("--allow-native-network")
+		self.log = open(sdir / "board-session.log", "a", encoding="utf-8")
+		self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, env=env,
+			text=True, encoding="utf-8", bufsize=1)
+		self.lines = queue.Queue()
+		threading.Thread(target=self._read, daemon=True).start()
+		self.ready = self._wait(lambda m: m.get("type") == "ready", 1800)
+		warm = sdir / "jobs" / "warm.luau"
+		warm.write_text((HERE / "warm-job.luau").read_text(encoding="utf-8").replace("__QUALITY__", str(quality)),
+			encoding="utf-8")
+		self.warm = extract(self.job(warm, 60))
+		log(f"board: session {label} warm: {self.warm}")
+
+	def _read(self):
+		for line in self.proc.stdout:
+			self.log.write("< " + line)
+			self.log.flush()
+			try:
+				self.lines.put(json.loads(line))
+			except ValueError:
+				pass
+		self.lines.put(None)
+
+	def _wait(self, pred, timeout):
+		end = time.time() + timeout
+		while True:
+			try:
+				msg = self.lines.get(timeout=max(1, end - time.time()))
+			except queue.Empty:
+				raise RuntimeError(f"session {self.dir.name}: no reply in {timeout} s")
+			if msg is None:
+				raise RuntimeError(f"session {self.dir.name} ended (see {self.dir / 'board-session.log'})")
+			if pred(msg):
+				return msg
+
+	def job(self, path, timeout=120):
+		self.proc.stdin.write(json.dumps({"jobFile": str(path), "timeoutSeconds": timeout}) + "\n")
+		self.proc.stdin.flush()
+		return self._wait(lambda m: m.get("type") in ("result", "job", "completed", "failed", "error") or "result" in m,
+			timeout + 60)
+
+	def close(self):
+		try:
+			self.proc.stdin.write(json.dumps({"stop": True}) + "\n")
+			self.proc.stdin.close()
+		except OSError:
+			pass
+		try:
+			self.proc.wait(timeout=300)
+		except subprocess.TimeoutExpired:
+			self.proc.kill()
+		self.log.close()
+
+
+# A case's client frame is the last of `frames` frames SETTLE_GAP apart, taken after its settle frames. The last two
+# must agree (no more than SETTLE_SHARE of the pixels apart by more than 1/255): a client still changing would
+# otherwise be read as ror's error. A case that has not settled is kept but marked, and the board does not score it.
+SETTLE_GAP = 30
+SETTLE_SHARE = 0.001
+
+
+def settle_delta(a_bmp, b_bmp):
+	import numpy as np
+	from PIL import Image
+	a = np.asarray(Image.open(a_bmp).convert("RGB"), dtype=np.int16)
+	b = np.asarray(Image.open(b_bmp).convert("RGB"), dtype=np.int16)
+	d = np.abs(a - b).max(axis=2)
+	return {"share": round(float((d > 1).mean()), 6), "max": int(d.max())}
+
+
+def bmp_to_png(bmp, png):
+	from PIL import Image
+	Image.open(bmp).convert("RGB").save(png, optimize=False, compress_level=6)
+
+
+def capture_batch(label, cases, take, size, quality):
+	"""One fresh session takes `take` of every case given, in the order given."""
+	stamp = time.strftime("%Y%m%d-%H%M%S")
+	sdir = RUNS.parent / "sessions" / f"{stamp}-{label}"
+	jobs = sdir / "jobs"
+	jobs.mkdir(parents=True, exist_ok=True)
+	log(f"board: session {label}: {len(cases)} cases, take {take}, {size[0]}x{size[1]}, level {quality}")
+	s = Session(label, size, quality, sdir)
+	done, failed = 0, []
+	try:
+		for i, c in enumerate(cases):
+			tag = f"c{i:05d}t{take}"
+			job = jobs / f"{tag}.luau"
+			job.write_text(client_job(c, tag), encoding="utf-8")
+			msg = s.job(job)
+			reply = extract(msg)
+			n = c["frames"]
+			bmps = [sdir / "sim" / "captures" / f"{tag}-{k:05d}.bmp" for k in range(n)]
+			bmp = bmps[-1]
+			if not all(b.exists() for b in bmps):
+				failed.append((c["group"], c["name"], json.dumps(msg)[:400]))
+				log(f"board: {c['group']}/{c['name']}: no frame: {json.dumps(msg)[:300]}")
+				continue
+			d = ref_dir(c)
+			d.mkdir(parents=True, exist_ok=True)
+			bmp_to_png(bmp, d / f"take-{take}.png")
+			meta = {"take": take, "session": sdir.name, "order": i, "reply": reply, "when": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+				"client": CLIENT["build"], "quality": quality, "flagFile": CLIENT["flagFile"], "assets": CLIENT["assets"]}
+			if n >= 2:
+				meta["settle"] = settle_delta(bmps[-2], bmps[-1])
+				meta["settled"] = meta["settle"]["share"] <= SETTLE_SHARE
+				if not meta["settled"]:
+					log(f"board: {c['group']}/{c['name']}: client still changing at the last frame: {meta['settle']}")
+			(d / f"take-{take}.json").write_text(json.dumps(meta, indent=1))
+			for b in bmps:
+				os.remove(b)
+			done += 1
+	finally:
+		s.close()
+	return done, failed
+
+
+def extract(msg):
+	for key in ("result", "value", "return", "output"):
+		if key in msg:
+			v = msg[key]
+			if isinstance(v, str):
+				try:
+					return json.loads(v)
+				except ValueError:
+					return v
+			return v
+	return msg
+
+
+def cmd_capture(a):
+	cases = all_cases(a.groups, a.per_group)
+	want = {}
+	for c in cases:
+		have = {int(p.stem.split("-")[1]) for p in takes(c)}
+		for t in range(1, a.takes + 1):
+			if t not in have:
+				want.setdefault((tuple(c["size"]), c["quality"], t), []).append(c)
+	if not want:
+		log("board: every case has its takes")
+		return
+	work = []
+	for (size, quality, t), cs in sorted(want.items()):
+		cs = cs if t % 2 else list(reversed(cs))
+		if a.limit:
+			cs = cs[: a.limit]
+		for k in range(0, len(cs), a.batch):
+			work.append((f"q{quality}-{size[0]}x{size[1]}-t{t}-{k // a.batch}", cs[k : k + a.batch], t, size, quality))
+	log(f"board: {sum(len(w[1]) for w in work)} takes to capture in {len(work)} sessions")
+	failed = []
+	with futures.ThreadPoolExecutor(max_workers=a.parallel) as pool:
+		for done, bad in pool.map(lambda w: capture_batch(*w), work):
+			failed += bad
+	for g, n, why in failed:
+		log(f"board: no frame for {g}/{n}: {why}")
+	log(f"board: capture done, {len(failed)} without a frame")
+
+
+# --- ror -------------------------------------------------------------------------------------------------------
+
+def run_dir(name):
+	return RUNS / name
+
+
+def render_case(c, ror, out):
+	d = out / c["group"]
+	d.mkdir(parents=True, exist_ok=True)
+	png = d / f"{c['key']}.png"
+	if png.exists():
+		return c, None
+	script = d / f"{c['key']}.luau"
+	ctx, place = ror_side(c)
+	script.write_text(ror_script(c, ctx), encoding="utf-8")
+	cam = {"mode": "lookAt", "eye": c["camera"]["eye"], "target": c["camera"]["target"], "fov": c["camera"]["fov"]}
+	vdir = d / c["key"]
+	cmd = [ror, "render", str(script), "--camera", json.dumps(cam), "--size", f"{c['size'][0]}x{c['size'][1]}@1",
+		"--quality", str(c["quality"]), "--out", str(vdir), "--json"]
+	if place:
+		(d / f"{c['key']}.materials.rbxlx").write_text(place, encoding="utf-8")
+		cmd += ["--materials-from", str(d / f"{c['key']}.materials.rbxlx")]
+	env = dict(os.environ)
+	env.setdefault("ROR_STORE", "0")
+	env.setdefault("ROR_STATE_DIR", str(RUNS.parent / "ror-state"))
+	content = STUDIOS / CLIENT["studioDir"] / "content"
+	env.setdefault("ROR_ROBLOX_CONTENT", str(content))
+	if MACHINE.get("ree"):
+		env.setdefault("ROR_REE", MACHINE["ree"])
+	p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+	(d / f"{c['key']}.log").write_text(p.stdout + "\n" + p.stderr, encoding="utf-8")
+	try:
+		res = json.loads(p.stdout.strip().splitlines()[-1])
+		view = Path(res["views"][0]["file"])
+		view = view if view.is_absolute() else Path(res.get("out", vdir)).parent / view
+		if not view.exists():
+			view = vdir / view.name
+		script_errors = (res.get("script") or {}).get("errors") or []
+		shutil.copyfile(view, png)
+		if script_errors:
+			(d / f"{c['key']}.errors.json").write_text(json.dumps(script_errors, indent=1))
+		return c, None
+	except Exception as err:  # noqa: BLE001 - ror's failure is the case's result
+		return c, f"ror failed ({p.returncode}): {(p.stderr or p.stdout)[-400:]}"
+
+
+def cmd_render(a):
+	out = run_dir(a.run)
+	cases = all_cases(a.groups, a.per_group)
+	if a.limit:
+		cases = cases[: a.limit]
+	fails = {}
+	t0 = time.time()
+	with futures.ThreadPoolExecutor(max_workers=a.parallel) as pool:
+		for c, err in pool.map(lambda c: render_case(c, a.ror, out), cases):
+			if err:
+				fails[f"{c['group']}/{c['name']}"] = err
+				log(f"board: {c['group']}/{c['name']}: {err}")
+	(out / "render-failures.json").write_text(json.dumps(fails, indent=1))
+	log(f"board: rendered {len(cases)} cases in {time.time() - t0:.0f} s, {len(fails)} failed")
+
+
+# --- scoring ---------------------------------------------------------------------------------------------------
+
+NEAR_SHARE = 0.001
+NEAR_LEVELS = 3
+
+
+def load_rgb(path):
+	import numpy as np
+	from PIL import Image
+	return np.asarray(Image.open(path).convert("RGB"), dtype=np.int16)
+
+
+def dilate(mask, r):
+	"""A boolean mask grown by r pixels each way (a square)."""
+	import numpy as np
+	h, w = mask.shape
+	pad = np.pad(mask, r)
+	out = np.zeros_like(mask)
+	for dy in range(2 * r + 1):
+		for dx in range(2 * r + 1):
+			out |= pad[dy:dy + h, dx:dx + w]
+	return out
+
+
+# How far the client's noisy pixels reach: ror may differ past the floor only within this many pixels of where the
+# client's takes differ.
+NOISE_REACH = 2
+
+
+def score_case(c, run, held=None):
+	import numpy as np
+	tk, png = sides(c, run, held)
+	out = {"group": c["group"], "name": c["name"], "key": c["key"], "takes": len(tk), "size": list(c["size"]), "quality": c["quality"]}
+	if len(tk) < 2:
+		out["status"] = "uncaptured"
+		return out
+	moving = [t.stem for t in tk if not json.loads(t.with_suffix(".json").read_text()).get("settled", True)]
+	if moving:
+		# (the case needs more settle frames, or frames=1 if what it shows never stops moving)
+		out.update(status="unsettled", reason=f"the client was still changing at its last frame ({', '.join(moving)})")
+		return out
+	errs = run / c["group"] / f"{c['key']}.errors.json"
+	if not png.exists():
+		out.update(status="differs", reason="ror drew nothing (render failed)")
+		return out
+	frames = [load_rgb(p) for p in tk]
+	h, w, _ = frames[0].shape
+	r = load_rgb(png)
+	if r.shape != frames[0].shape:
+		out.update(status="differs", reason=f"ror drew {r.shape[1]}x{r.shape[0]}, the client {w}x{h}")
+		return out
+	spread = np.zeros((h, w), dtype=np.int16)
+	for i in range(len(frames)):
+		for j in range(i + 1, len(frames)):
+			spread = np.maximum(spread, np.abs(frames[i] - frames[j]).max(axis=2))
+	floor = np.maximum(spread, 1)
+	d = np.min(np.stack([np.abs(r - f).max(axis=2) for f in frames]), axis=0)
+	past = d > floor
+	n = h * w
+	client_share = float((spread > 1).sum()) / n
+	past_share = float(past.sum()) / n
+	quiet_past = past & ~dilate(spread > 1, NOISE_REACH)
+	d0 = np.abs(r - frames[0]).max(axis=2)
+	at = np.unravel_index(int(np.argmax(d - floor)), d.shape)
+	out.update({
+		"size": [w, h],
+		"clientShare": round(client_share, 6),
+		"clientMax": int(spread.max()),
+		"pastShare": round(past_share, 6),
+		"pastPixels": int(past.sum()),
+		"quietPast": int(quiet_past.sum()),
+		"within2": round(float((d0 <= 2).sum()) / n, 6),
+		"within8": round(float((d0 <= 8).sum()) / n, 6),
+		"maxDiff": int(d.max()),
+		"maxPast": int((d - floor).max()),
+		"maxAt": [int(at[1]), int(at[0])],
+	})
+	if past.any():
+		ys, xs = np.nonzero(past)
+		out["region"] = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+	tol = c.get("tolerance")
+	exact = past_share <= client_share and not quiet_past.any()
+	if exact:
+		out["status"] = "matches"
+	elif tol and past_share <= tol.get("share", 0) and out["maxPast"] <= tol.get("levels", 255):
+		out["status"] = "tolerated"
+		out["tolerance"] = tol
+	else:
+		out["status"] = "differs"
+		out["near"] = past_share < NEAR_SHARE or out["maxPast"] <= NEAR_LEVELS
+	if errs.exists():
+		out["rorErrors"] = json.loads(errs.read_text())[:3]
+	return out
+
+
+# The page's frames are lossy WebP at this quality, for looking at: the verdicts come from the lossless frames.
+FRAME_QUALITY = 85
+# A case that differs shows its frames cropped to this much of the picture at most, at native pixels: the window
+# holding the most pixels past the floor (the whole region when it fits).
+CROP = (320, 180)
+
+
+def crop_window(past, w, h):
+	"""(x, y, cw, ch): the crop of a w x h frame that shows the most of `past`, at most CROP in size."""
+	import numpy as np
+	cw, ch = min(w, CROP[0]), min(h, CROP[1])
+	if not past.any():
+		return (w - cw) // 2, (h - ch) // 2, cw, ch
+	ys, xs = np.nonzero(past)
+	x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+	if x1 - x0 <= cw and y1 - y0 <= ch:
+		x = min(max((x0 + x1 - cw) // 2, 0), w - cw)
+		y = min(max((y0 + y1 - ch) // 2, 0), h - ch)
+		return x, y, cw, ch
+	sat = np.zeros((h + 1, w + 1), dtype=np.int64)
+	sat[1:, 1:] = past.astype(np.int64).cumsum(0).cumsum(1)
+	counts = sat[ch:, cw:] - sat[:-ch, cw:] - sat[ch:, :-cw] + sat[:-ch, :-cw]
+	y, x = np.unravel_index(int(np.argmax(counts)), counts.shape)
+	return int(x), int(y), cw, ch
+
+
+def frame_images(c, run, res, folder, held=None):
+	"""The page's frames of a case, written under `folder` as <group>/<case>.<side>.webp: for a case that matches the
+	client's frame; for one that differs the client's frame, ror's and their difference (grey where ror is within the
+	client's noise floor, red where it is past it, brighter by how far, x4 so 1/255 steps show), cropped alike to
+	where they differ most. Returns their entries for the results."""
+	import numpy as np
+	from PIL import Image
+	tk, png = sides(c, run, held)
+	a = load_rgb(tk[0])
+	h, w, _ = a.shape
+	shown = [("client", "Roblox client", a)]
+	box = (0, 0, w, h)
+	if res["status"] != "matches" and png.exists():
+		r = load_rgb(png)
+		if r.shape == a.shape:
+			frames = [load_rgb(p) for p in tk]
+			spread = np.zeros((h, w), dtype=np.int16)
+			for i in range(len(frames)):
+				for j in range(i + 1, len(frames)):
+					spread = np.maximum(spread, np.abs(frames[i] - frames[j]).max(axis=2))
+			d = np.min(np.stack([np.abs(r - f).max(axis=2) for f in frames]), axis=0)
+			past = d > np.maximum(spread, 1)
+			level = np.clip(d * 4, 0, 255).astype(np.uint8)
+			heat = np.stack([level, level, level], axis=2)
+			heat[past] = np.stack([np.maximum(level[past], 96), level[past] // 5, level[past] // 5], axis=1)
+			shown += [("ror", "ror", r), ("difference", "Difference (x4; red: past the client's noise floor)", heat)]
+			x, y, cw, ch = crop_window(past, w, h)
+			box = (x, y, x + cw, y + ch)
+	x0, y0, x1, y1 = box
+	where = "" if box == (0, 0, w, h) else f", pixels {x0}-{x1} by {y0}-{y1} of {w}x{h}"
+	out = []
+	for side, caption, img in shown:
+		rel = f"{c['group']}/{c['name']}.{side}.webp"
+		dest = folder / rel
+		dest.parent.mkdir(parents=True, exist_ok=True)
+		Image.fromarray(img[y0:y1, x0:x1].astype(np.uint8)).save(dest, quality=FRAME_QUALITY, method=6)
+		out.append({"src": rel, "caption": caption + where, "width": x1 - x0, "height": y1 - y0})
+	return out
+
+
+# A case the board cannot score: the client has no two takes of it, or was still changing when they were taken.
+UNSCORED = ("uncaptured", "unsettled")
+
+
+def cmd_score(a):
+	if a.client_take and (a.write or a.frames):
+		raise SystemExit("board: --client-take tests the rule on the client; it writes no board.json or frames")
+	run = run_dir(a.run)
+	groups = load_groups(a.groups, a.per_group)
+	results = []
+	for gid, title, cases in groups:
+		for c in cases:
+			res = score_case(c, run, a.client_take)
+			res["title"] = title
+			if a.frames and res["status"] not in UNSCORED:
+				res["frames"] = frame_images(c, run, res, HERE / "frames", a.client_take)
+			results.append(res)
+	by = {}
+	for r in results:
+		by.setdefault(r["group"], []).append(r)
+	for gid, rs in by.items():
+		scored = [r for r in rs if r["status"] not in UNSCORED]
+		m = sum(r["status"] == "matches" for r in scored)
+		log(f"{gid:24s} {m:4d} / {len(scored):4d} match ({len(rs) - len(scored)} uncaptured or unsettled)")
+	scored = [r for r in results if r["status"] not in UNSCORED]
+	m = sum(r["status"] == "matches" for r in scored)
+	log(f"{'all':24s} {m:4d} / {len(scored):4d} match")
+	out = Path(a.out) if a.out else run / "scores.json"
+	doc = {"schema": SCHEMA, "run": a.run, "client": CLIENT, "cases": results}
+	out.write_text(json.dumps(doc, indent=1))
+	if a.write:
+		if a.frames:
+			# (a frame no case shows any more goes, so the folder holds exactly what board.json names)
+			named = {f["src"] for r in results for f in r.get("frames", [])}
+			for path in (HERE / "frames").rglob("*.webp"):
+				if path.relative_to(HERE / "frames").as_posix() not in named:
+					os.remove(path)
+		board = {"schema": SCHEMA, "ror": a.ror_sha or "", "measured": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+			"client": {k: CLIENT[k] for k in ("build", "studio", "flagFile")}, "rule": RULE,
+			"groups": [{"id": gid, "title": title} for gid, title, _ in groups], "cases": [
+				{k: r[k] for k in r if k not in ("title",)} for r in results]}
+		(HERE / "board.json").write_text(json.dumps(board, indent=0, separators=(",", ":")) + "\n", encoding="utf-8")
+	log(f"board: scores in {out}")
+
+
+RULE = ("A scene matches when ror differs from the Roblox client no more than the client differs from itself. Each "
+	"scene is captured in two fresh client sessions, the second running the scenes in reverse order. The client's "
+	"noise floor at a pixel is the largest channel difference between its takes, at least 1/255. ror matches when "
+	"its share of pixels further than the floor from the nearest take is at most the client's own share of pixels "
+	"whose takes differ by more than 1/255, and none of those pixels is where the client repeats itself (more than "
+	f"{NOISE_REACH} px from any pixel whose takes differ).")
+
+
+def cmd_check(a):
+	"""Refuses a board.json that is not for the cases as they are: CI runs this before it builds the page."""
+	board = json.loads((HERE / "board.json").read_text(encoding="utf-8"))
+	have = {(r["group"], r["name"]): r["key"] for r in board["cases"]}
+	want = {(c["group"], c["name"]): c["key"] for c in all_cases()}
+	missing = sorted(set(want) - set(have))
+	extra = sorted(set(have) - set(want))
+	stale = sorted(k for k in set(want) & set(have) if want[k] != have[k])
+	for label, keys in (("not measured", missing), ("no longer a case", extra), ("changed since measured", stale)):
+		if keys:
+			print(f"board: {len(keys)} cases {label}: {', '.join('/'.join(k) for k in keys[:8])}", file=sys.stderr)
+	if missing or extra or stale:
+		raise SystemExit("board: tools/board/board.json is not for these cases: run the board again (tools/board/README.md)")
+	frames = HERE / "frames"
+	absent = [f["src"] for r in board["cases"] for f in r.get("frames", []) if not (frames / f["src"]).is_file()]
+	if absent:
+		raise SystemExit(f"board: {len(absent)} frames board.json names are not in tools/board/frames: {absent[:5]}")
+	print(f"board: board.json is for these {len(want)} cases")
+
+
+def cmd_list(a):
+	n = 0
+	for gid, title, cases in load_groups(a.groups):
+		have = sum(len(takes(c)) >= 2 for c in cases)
+		log(f"{gid:24s} {len(cases):4d} cases, {have:4d} captured  ({title})")
+		n += len(cases)
+	log(f"{'all':24s} {n:4d} cases")
+
+
+def main():
+	p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+	sub = p.add_subparsers(dest="cmd", required=True)
+	for name in ("list", "capture", "render", "score", "check", "pin-flags"):
+		s = sub.add_parser(name)
+		s.add_argument("--groups", type=lambda v: set(v.split(",")), default=None)
+		s.add_argument("--limit", type=int, default=0)
+		s.add_argument("--per-group", type=int, default=0, help="only every k-th case of each group, this many")
+		s.add_argument("--run", default="main")
+		if name == "capture":
+			s.add_argument("--takes", type=int, default=2)
+			s.add_argument("--parallel", type=int, default=2)
+			s.add_argument("--batch", type=int, default=400)
+		if name == "render":
+			s.add_argument("--ror", required=True)
+			s.add_argument("--parallel", type=int, default=2)
+		if name == "score":
+			s.add_argument("--frames", action="store_true")
+			s.add_argument("--write", action="store_true")
+			s.add_argument("--out")
+			s.add_argument("--ror-sha")
+			s.add_argument("--client-take", type=int, help="score this client take against the others, as ror would be")
+	a = p.parse_args()
+	if a.cmd == "pin-flags":
+		return pin_flags()
+	{"list": cmd_list, "capture": cmd_capture, "render": cmd_render, "score": cmd_score, "check": cmd_check}[a.cmd](a)
+
+
+if __name__ == "__main__":
+	main()

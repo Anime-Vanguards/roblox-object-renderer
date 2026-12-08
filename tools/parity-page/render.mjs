@@ -115,6 +115,7 @@ export function validateResults(data, results) {
 				const found = failing.length + (g.passing ?? []).filter((p) => p.name === caseName).length;
 				if (found !== 1) { problems.push(`${where}: ${found ? 'two cases have that name' : 'no such case'}`); continue; }
 				if (!isMap(r) || !Array.isArray(r.lines) || !r.lines.every((line) => typeof line === 'string')) { problems.push(`${where}: lines is not a list of lines`); continue; }
+				problems.push(...frameProblems(r.frames, where));
 				let last = -1;
 				const ok = Array.isArray(r.differ) && r.differ.every((d) => {
 					const fine = Array.isArray(d) && (d.length === 2 || d.length === 3) && Number.isInteger(d[0]) && d[0] > last && d[0] < r.lines.length && (d[1] === null || typeof d[1] === 'string');
@@ -131,6 +132,34 @@ export function validateResults(data, results) {
 		}
 	}
 	return problems;
+}
+
+// A case's results may carry frames: pictures of what it compares (the Roblox client's frame, the engine's, their
+// difference), each a file under the site's frames/ folder that build.mjs --frames copies in, with its pixel size and
+// a caption. A frame's path is plain folders and a file name, so it cannot leave that folder.
+const FRAME_SRC = /^(?:[A-Za-z0-9][A-Za-z0-9_.-]*\/)*[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:webp|png|jpg)$/;
+
+export function frameProblems(frames, where) {
+	if (frames === undefined) return [];
+	if (!Array.isArray(frames) || frames.length === 0) return [`${where}: frames is not a list of frames`];
+	const problems = [];
+	for (const f of frames) {
+		if (!isMap(f) || typeof f.src !== 'string' || !FRAME_SRC.test(f.src)) { problems.push(`${where}: a frame has a bad src ${f?.src}`); continue; }
+		if (!Number.isInteger(f.width) || !Number.isInteger(f.height) || f.width < 1 || f.height < 1) problems.push(`${where}: frame ${f.src} has a bad size`);
+		if (typeof f.caption !== 'string' || !f.caption) problems.push(`${where}: frame ${f.src} has no caption`);
+	}
+	return problems;
+}
+
+// Every frame the results show, by src
+export function resultFrames(results) {
+	const out = new Set();
+	for (const groups of Object.values(results?.categories ?? {})) {
+		for (const cases of Object.values(groups ?? {})) {
+			for (const r of Object.values(cases ?? {})) for (const f of r?.frames ?? []) out.add(f.src);
+		}
+	}
+	return [...out];
 }
 
 export function totals(cat) {
@@ -286,7 +315,9 @@ function resultsBody(data, item, r, depth) {
 		return `<tr id="r${i + 1}"><td data-side="Roblox">${left}</td><td data-side="${esc(data.engine)}">${right}</td></tr>${cause}`;
 	}).join('');
 	const pairs = rows ? `<table class="pairs"><thead><tr><th>Roblox</th><th>${esc(data.engine)}</th></tr></thead><tbody>${rows}</tbody></table>` : '';
-	return `${grid}${pairs}${source(data, item)}`;
+	// (its frames at their own pixel size, narrower only where the page is, each named above it)
+	const frames = r.frames ? `<div class="frames">${r.frames.map((f) => `<figure><figcaption aria-hidden="true">${esc(f.caption)}</figcaption><img src="${esc(`${'../'.repeat(depth)}frames/${f.src}`)}" width="${f.width}" height="${f.height}" alt="${esc(f.caption)}" loading="lazy" decoding="async"></figure>`).join('')}</div>` : '';
+	return `${grid}${pairs}${frames}${source(data, item)}`;
 }
 
 // A group's cases: the ones that differ first, worst share first, then the matching ones in their own order, each a
