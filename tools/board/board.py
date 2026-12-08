@@ -697,11 +697,92 @@ def dilate(mask, r):
 # How far the client's noisy pixels reach: ror may differ past the floor only within this many pixels of where the
 # client's takes differ.
 NOISE_REACH = 2
-# Past this share of pixels whose takes differ, the client does not repeat itself closely enough for pixels to decide a
-# scene (README.md "When the client varies"): the scene `varies`. The client places some 2022 material textures anew in
-# every session (take 2 is take 1 shifted), so the floor covers most of the floor and ror would match with any pattern.
-# Measured: the textured materials 5.8-96 %, everything else at most 3.9 % (quality/glass).
+# Past this share of pixels whose takes differ, the client does not repeat itself closely enough for each pixel to be
+# held to its floor (README.md "When the client varies"): the client places some 2022 material textures anew in every
+# session (take 2 is take 1 shifted), so the floor covers most of a textured floor and ror would match with any pattern.
+# Such a scene is decided window by window (fit_windows). Measured: the textured materials 5.8-96 %, everything else at
+# most 3.9 % (quality/glass).
 VARIES_SHARE = 0.05
+# The windows a varying scene is cut into, in px, and the share of a window's pixels that must vary for it to be judged.
+FIT_WIN = 48
+FIT_JUDGED = 0.05
+# A window fails when ror's fit is worse than FIT_K times the client's own fit plus FIT_A levels. A scene matches when
+# at most FIT_FAILING of its windows fail, the median of ror's fit over the client's own is at most FIT_MEDIAN, and no
+# pixel outside the judged windows is past the floor. Measured on the 300 varying scenes with a third take, that take
+# scored as ror would be: the windows pass 289 (the pixels outside them fail 115 of those, as a third take fails the
+# exact rule on many scenes); ror's 24 varying scenes under its rolled straight-down camera fail every one, by the
+# windows alone.
+FIT_K = 1.5
+FIT_A = 2.0
+FIT_FAILING = 0.1
+FIT_MEDIAN = 1.2
+# Past this median own fit (RMS levels) the client's takes do not fit each other at any shift: they show different
+# things (a cube that wins in one session and loses in the next measured 87-111), and pixels cannot decide the scene: it
+# `varies`. A texture placed anew, even on a ball or per tile, measured at most 54.
+FIT_OWN_MAX = 64.0
+LUMA = (0.299, 0.587, 0.114)
+
+
+class FitFrame:
+	"""A frame as the window search needs it: colour, grey, the grey's FFT and the sum of squared grey under every
+	window, and its windows' FFTs as they are asked for."""
+
+	def __init__(self, rgb):
+		import numpy as np
+		self.rgb = rgb.astype(np.float64)
+		self.g = self.rgb @ np.array(LUMA)
+		h, w = self.g.shape
+		self.shape = (h, w)
+		sq = np.zeros((h + 1, w + 1))
+		sq[1:, 1:] = (self.g ** 2).cumsum(0).cumsum(1)
+		y, x = np.arange(h - FIT_WIN + 1)[:, None], np.arange(w - FIT_WIN + 1)[None, :]
+		self.win_sq = sq[y + FIT_WIN, x + FIT_WIN] - sq[y, x + FIT_WIN] - sq[y + FIT_WIN, x] + sq[y, x]
+		self.fft = np.fft.rfft2(self.g)
+		self.windows = {}
+
+	def window(self, y, x):
+		import numpy as np
+		if (y, x) not in self.windows:
+			t = self.g[y:y + FIT_WIN, x:x + FIT_WIN]
+			self.windows[(y, x)] = (np.conj(np.fft.rfft2(t, s=self.shape)), float((t ** 2).sum()))
+		return self.windows[(y, x)]
+
+
+def best_fit(src, y, x, dst):
+	"""The RMS colour difference between src's window at (y, x) and the place in dst where its grey fits best (the least
+	squared difference at any shift, by FFT correlation)."""
+	import numpy as np
+	tf, tsq = src.window(y, x)
+	corr = np.fft.irfft2(dst.fft * tf, s=dst.shape)
+	vh, vw = dst.win_sq.shape
+	by, bx = divmod(int(np.argmin(dst.win_sq - 2 * corr[:vh, :vw] + tsq)), vw)
+	d = src.rgb[y:y + FIT_WIN, x:x + FIT_WIN] - dst.rgb[by:by + FIT_WIN, bx:bx + FIT_WIN]
+	return float(np.sqrt((d ** 2).mean()))
+
+
+def fit_windows(frames, r, varying):
+	"""Each judged window of a varying scene as (x, y, ror's fit, the client's own fit): ror's window looked up in every
+	take, the best of them, and each take's window looked up in the others, the worst take's best."""
+	import numpy as np
+
+	def starts(n):
+		s = list(range(0, n - FIT_WIN + 1, FIT_WIN))
+		return s if s[-1] == n - FIT_WIN else s + [n - FIT_WIN]
+
+	h, w = varying.shape
+	if h < FIT_WIN or w < FIT_WIN:
+		return []
+	takes = [FitFrame(f) for f in frames]
+	rf = FitFrame(r)
+	out = []
+	for y in starts(h):
+		for x in starts(w):
+			if varying[y:y + FIT_WIN, x:x + FIT_WIN].mean() < FIT_JUDGED:
+				continue
+			own = max(min(best_fit(t, y, x, o) for o in takes if o is not t) for t in takes)
+			fit = min(best_fit(rf, y, x, t) for t in takes)
+			out.append((x, y, fit, own))
+	return out
 
 
 def score_case(c, run, held=None):
@@ -756,9 +837,7 @@ def score_case(c, run, held=None):
 		ys, xs = np.nonzero(past)
 		out["region"] = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
 	if client_share > VARIES_SHARE:
-		out.update(status="varies", reason=f"the client's own takes differ on {client_share:.0%} of the pixels (a texture "
-			"placed anew each session): pixels cannot decide this scene")
-		return out
+		return decide_varying(out, frames, r, spread, quiet_past, errs)
 	tol = c.get("tolerance")
 	exact = past_share <= client_share and not quiet_past.any()
 	if exact:
@@ -769,6 +848,51 @@ def score_case(c, run, held=None):
 	else:
 		out["status"] = "differs"
 		out["near"] = past_share < NEAR_SHARE or out["maxPast"] <= NEAR_LEVELS
+	if errs.exists():
+		out["rorErrors"] = json.loads(errs.read_text())[:3]
+	return out
+
+
+def decide_varying(out, frames, r, spread, quiet_past, errs):
+	"""A scene whose takes differ too widely for each pixel to be held to its floor (README.md "When the client
+	varies"): where the client repeats itself the exact rule still holds; where it varies, ror's windows must fit the
+	takes at some shift about as well as the takes fit each other."""
+	import numpy as np
+	fits = fit_windows(frames, r, spread > 1)
+	if not fits:
+		out.update(status="varies", reason="the client's takes differ on most pixels, and the frame is too small to "
+			"compare in windows")
+		return out
+	ratio = np.array([f / max(o, 0.5) for _, _, f, o in fits])
+	own = float(np.median([o for _, _, _, o in fits]))
+	failing = [[x, y] for x, y, f, o in fits if f > FIT_K * o + FIT_A]
+	out["fit"] = {"windows": len(fits), "failing": len(failing), "median": round(float(np.median(ratio)), 3),
+		"worst": round(float(ratio.max()), 3), "own": round(own, 2)}
+	out["_windows"] = fits  # (for frame_images; not written out)
+	if own > FIT_OWN_MAX:
+		out.update(status="varies", reason=f"the client's takes do not fit each other at any shift (RMS {own:.0f}/255 at "
+			"the median window): pixels cannot decide this scene")
+		return out
+	# (inside a judged window the fit decides, not the pixels: two takes can agree there by chance)
+	judged = np.zeros(quiet_past.shape, dtype=bool)
+	for x, y, _, _ in fits:
+		judged[y:y + FIT_WIN, x:x + FIT_WIN] = True
+	outside = quiet_past & ~judged
+	out["quietPast"] = int(outside.sum())
+	if failing:
+		xs, ys = [x for x, _ in failing], [y for _, y in failing]
+		out["region"] = [min(xs), min(ys), max(xs) + FIT_WIN, max(ys) + FIT_WIN]
+	elif outside.any():
+		ys, xs = np.nonzero(outside)
+		out["region"] = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+	else:
+		out.pop("region", None)
+	fails = len(failing) > FIT_FAILING * len(fits) or out["fit"]["median"] > FIT_MEDIAN
+	if not fails and not outside.any():
+		out["status"] = "matches"
+	else:
+		out["status"] = "differs"
+		out["near"] = False
 	if errs.exists():
 		out["rorErrors"] = json.loads(errs.read_text())[:3]
 	return out
@@ -822,10 +946,22 @@ def frame_images(c, run, res, folder, held=None):
 					spread = np.maximum(spread, np.abs(frames[i] - frames[j]).max(axis=2))
 			d = np.min(np.stack([np.abs(r - f).max(axis=2) for f in frames]), axis=0)
 			past = d > np.maximum(spread, 1)
-			level = np.clip(d * 4, 0, 255).astype(np.uint8)
+			caption = "Difference (x4; red: past the client's noise floor)"
+			if "_windows" in res:
+				# (a varying scene: each judged window grey by ror's fit over its limit, red where it fails; elsewhere
+				# the pixels past the floor where the client repeats itself)
+				past = past & ~dilate(spread > 1, NOISE_REACH)
+				level = np.clip(d * 4, 0, 255).astype(np.uint8)
+				for x, y, fit, own in res["_windows"]:
+					over = fit / (FIT_K * own + FIT_A)
+					level[y:y + FIT_WIN, x:x + FIT_WIN] = min(255, int(160 * over))
+					past[y:y + FIT_WIN, x:x + FIT_WIN] = over > 1
+				caption = "Fit of each window where the client varies (brighter: worse; red: past its limit)"
+			else:
+				level = np.clip(d * 4, 0, 255).astype(np.uint8)
 			heat = np.stack([level, level, level], axis=2)
 			heat[past] = np.stack([np.maximum(level[past], 96), level[past] // 5, level[past] // 5], axis=1)
-			shown += [("ror", "ror", r), ("difference", "Difference (x4; red: past the client's noise floor)", heat)]
+			shown += [("ror", "ror", r), ("difference", caption, heat)]
 			x, y, cw, ch = crop_window(past, w, h)
 			box = (x, y, x + cw, y + ch)
 	x0, y0, x1, y1 = box
@@ -845,19 +981,28 @@ def frame_images(c, run, res, folder, held=None):
 UNSCORED = ("uncaptured", "unsettled", "varies")
 
 
+# Cases scored at once
+SCORE_THREADS = min(8, os.cpu_count() or 1)
+
+
 def cmd_score(a):
 	if a.client_take and (a.write or a.frames):
 		raise SystemExit("board: --client-take tests the rule on the client; it writes no board.json or frames")
 	run = run_dir(a.run)
 	groups = load_groups(a.groups, a.per_group)
-	results = []
-	for gid, title, cases in groups:
-		for c in cases:
-			res = score_case(c, run, a.client_take)
-			res["title"] = title
-			if a.frames and res["status"] not in UNSCORED:
-				res["frames"] = frame_images(c, run, res, HERE / "frames", a.client_take)
-			results.append(res)
+
+	def one(item):
+		title, c = item
+		res = score_case(c, run, a.client_take)
+		res["title"] = title
+		if a.frames and res["status"] not in UNSCORED:
+			res["frames"] = frame_images(c, run, res, HERE / "frames", a.client_take)
+		res.pop("_windows", None)
+		return res
+
+	# (on threads: a varying scene's window search is FFTs, which numpy runs without the GIL)
+	with futures.ThreadPoolExecutor(max_workers=SCORE_THREADS) as pool:
+		results = list(pool.map(one, [(title, c) for _, title, cases in groups for c in cases]))
 	by = {}
 	for r in results:
 		by.setdefault(r["group"], []).append(r)

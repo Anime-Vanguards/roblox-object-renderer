@@ -74,8 +74,27 @@ whose stars twinkle (`kit.at_night`). Those take one frame, and their takes meas
 The client places some 2022 material textures anew in every session: take 2 is take 1 shifted (Cobblestone by 97,79
 px, Slate by 15,36 in one pair). The noise floor then covers most of a textured floor, and ror would match there with
 any pattern, turned or not. So a scene whose takes differ on more than `VARIES_SHARE` of their pixels (5 %; the textured
-materials measure 5.8-96 %, everything else at most 3.9 %) `varies`: not scored, and the page refuses a board with one
-until those scenes have a comparison that allows for the shift.
+materials measure 5.8-96 %, everything else at most 3.9 %) is decided window by window instead (`decide_varying`):
+
+- Where the takes agree, the exact rule holds as for any scene: no pixel of ror's past the floor.
+- Where they differ, the frame is cut into `FIT_WIN` (48) px windows. Each of ror's windows is looked up in every take at
+  any shift (FFT correlation of the grey; the fit is the RMS colour difference at the best place), and each take's window
+  in the other takes the same way: that is the client's own fit, how well the client matches itself once shifted.
+- A window fails when ror's fit is past `FIT_K` times the client's own plus `FIT_A` levels. The scene matches when at
+  most `FIT_FAILING` (10 %) of its windows fail, ror's median fit over the client's own is at most `FIT_MEDIAN` (1.2),
+  and no pixel outside the judged windows is past the floor. Inside a judged window the fit decides, not the pixels: two
+  takes can agree there by chance.
+- A scene whose takes do not fit each other at any shift (median own fit past `FIT_OWN_MAX`) still `varies`: not scored,
+  and the page refuses a board with one. Takes that show different things measure 87-111; a texture placed anew, on a
+  ball or per tile, at most 54.
+
+The page shows a decided scene's windows over the difference: brighter where ror fits worse, red past the limit.
+
+Measured on the 300 varying scenes that have a third take, that take scored as ror would be (`score --client-take 3`):
+the windows pass 289. The pixels outside them fail 115 of those, as a third take fails the exact rule on many scenes
+(the `quality` group's local-light, neon-bloom and glass cases too): two takes make a narrow floor. ror's 24 varying
+scenes under its rolled straight-down camera fail every one by the windows alone, the weakest (Slate) at a median of
+1.35-1.53.
 
 ## Running it
 

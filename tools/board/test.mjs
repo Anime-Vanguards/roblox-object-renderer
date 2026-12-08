@@ -51,6 +51,18 @@ test('a scene that differs shows ror\'s figure in place of each check it fails',
 	assert.deepEqual(both.differ.map((d) => d[0]), [1, 2]);
 });
 
+test('a scene where the client varies is judged by its windows, not by its share of pixels', () => {
+	const varying = { clientShare: 0.5, pastShare: 0.6 };
+	const fits = caseResults(scene('materials', 'a', { ...varying, fit: { windows: 112, failing: 5, median: 0.9, worst: 1.4, own: 4 } }));
+	assert.deepEqual(fits.differ, []);
+	assert.match(fits.lines[1], /of 112 windows/);
+	const turned = caseResults(scene('materials', 'b', { ...varying, status: 'differs', fit: { windows: 112, failing: 2, median: 1.3, worst: 2, own: 4 } }));
+	assert.deepEqual(turned.differ, [[1, 'Where the client varies: 2 of 112 windows past their limit, median 1.3x the client\'s own fit']]);
+	const local = caseResults(scene('materials', 'c', { ...varying, status: 'differs', fit: { windows: 112, failing: 12, median: 1, worst: 3, own: 4 } }));
+	assert.deepEqual(local.differ.map((d) => d[0]), [1]);
+	assert.throws(() => caseResults(scene('materials', 'd', { ...varying, fit: { windows: 112, failing: 12, median: 1, worst: 3, own: 4 } })), /checks say otherwise/);
+});
+
 test('a scene ror drew no frame for fails all three checks, with the reason', () => {
 	const r = caseResults(scene('shapes', 'a', { status: 'differs', reason: 'ror drew nothing (render failed)', pastShare: undefined }));
 	assert.deepEqual(r.differ, [[0, 'ror drew nothing (render failed)'], [1, null], [2, null]]);

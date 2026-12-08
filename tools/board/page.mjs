@@ -4,6 +4,11 @@
 // client's own share, and none of them is where the client repeats itself. Its frames are the page's pictures of it.
 
 const SHARE_DIGITS = 2;
+// board.py's window rule for scenes where the client varies (FIT_K, FIT_A, FIT_FAILING, FIT_MEDIAN there)
+const FIT_K = 1.5;
+const FIT_A = 2;
+const FIT_FAILING = 0.1;
+const FIT_MEDIAN = 1.2;
 
 // A share as a percentage with two significant digits: 0.001636 is "0.16 %"
 export function percent(share) {
@@ -19,10 +24,17 @@ export function caseResults(c) {
 		'Pixels past the floor where the client repeats itself: none',
 	];
 	const differ = [];
+	const fit = c.fit;
+	if (fit) {
+		// (a scene where the client varies, decided window by window: README.md "When the client varies")
+		lines[1] = `Where the client varies, ror fits its takes at some shift as well as they fit each other: at most ${percent(FIT_FAILING)} of ${fit.windows} windows past ${FIT_K}x their fit + ${FIT_A}/255, median at most ${FIT_MEDIAN}x`;
+	}
 	if (c.reason) {
 		differ.push([0, c.reason], [1, null], [2, null]);
 	} else {
-		if (c.pastShare > c.clientShare) differ.push([1, `Pixels past the client's noise floor: ${percent(c.pastShare)}, up to ${c.maxPast}/255 past it`]);
+		if (fit) {
+			if (fit.failing > FIT_FAILING * fit.windows || fit.median > FIT_MEDIAN) differ.push([1, `Where the client varies: ${fit.failing} of ${fit.windows} windows past their limit, median ${fit.median}x the client's own fit`]);
+		} else if (c.pastShare > c.clientShare) differ.push([1, `Pixels past the client's noise floor: ${percent(c.pastShare)}, up to ${c.maxPast}/255 past it`]);
 		if (c.quietPast > 0) differ.push([2, `Pixels past the floor where the client repeats itself: ${c.quietPast}`]);
 	}
 	if ((c.status === 'matches') !== (differ.length === 0)) {
