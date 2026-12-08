@@ -975,7 +975,7 @@ def frame_images(c, run, res, folder, held=None):
 	where = "" if box == (0, 0, w, h) else f", pixels {x0}-{x1} by {y0}-{y1} of {w}x{h}"
 	out = []
 	for side, caption, img in shown:
-		rel = f"{c['group']}/{c['name']}.{side}.webp"
+		rel = f"{c['group']}/{frame_stem(c['name'])}.{side}.webp"
 		dest = folder / rel
 		dest.parent.mkdir(parents=True, exist_ok=True)
 		Image.fromarray(img[y0:y1, x0:x1].astype(np.uint8)).save(dest, quality=FRAME_QUALITY, method=6)
@@ -1060,6 +1060,15 @@ def client_check(path, results):
 		"near": sum(r["status"] == "differs" and bool(r.get("near")) for r in held)}
 
 
+# The frame paths the parity page takes (tools/parity-page/render.mjs FRAME_SRC), and a scene name made into one: a
+# character outside them is written as _<hex>_, so corridor-exposure+1 and corridor-exposure-1 stay apart.
+FRAME_SRC = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)*[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:webp|png|jpg)")
+
+
+def frame_stem(name):
+	return re.sub(r"[^A-Za-z0-9_.-]", lambda m: f"_{ord(m.group()):x}_", name)
+
+
 def cmd_check(a):
 	"""Refuses a board.json that is not for the cases as they are: CI runs this before it builds the page."""
 	board = json.loads((HERE / "board.json").read_text(encoding="utf-8"))
@@ -1077,6 +1086,9 @@ def cmd_check(a):
 	absent = [f["src"] for r in board["cases"] for f in r.get("frames", []) if not (frames / f["src"]).is_file()]
 	if absent:
 		raise SystemExit(f"board: {len(absent)} frames board.json names are not in tools/board/frames: {absent[:5]}")
+	bad = [f["src"] for r in board["cases"] for f in r.get("frames", []) if not FRAME_SRC.fullmatch(f["src"])]
+	if bad:
+		raise SystemExit(f"board: {len(bad)} frame paths the parity page refuses: {bad[:5]}")
 	print(f"board: board.json is for these {len(want)} cases")
 
 
