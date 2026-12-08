@@ -115,4 +115,23 @@ def cases():
 				Material=e("Material." + r.choice(["SmoothPlastic", "SmoothPlastic", "Plastic", "Neon"]))))
 		out.append(case(f"fuzz-{seed:02d}", world=world, cam=camera((0, 2, round(r.uniform(8, 40), 1)), (0, 2, 0), 40),
 			light=FLAT if r.random() < 0.7 else None))
+	# Round silhouettes filling 60 % of the frame's height, black on a white wall: how finely a ball and a cylinder's
+	# cap are tessellated, and whether that follows the part's size or its distance (the same picture size 8x farther
+	# through a narrow lens)
+	def silhouette(d, shape, fov=40):
+		dist = d * 2.3 * 40 / fov
+		body = (part(Shape=e("PartType.Ball"), Size=v3(d, d, d), CFrame=cf(0, 0, 0), Color=c3(0, 0, 0)) if shape == "ball"
+			else part(Shape=e("PartType.Cylinder"), Size=v3(d, d, d), CFrame=cf(0, 0, 0, 0, 90, 0), Color=c3(0, 0, 0)))
+		back = part(Size=v3(d * 40, d * 30, 1), CFrame=cf(0, 0, -d * 3), Color=c3(1, 1, 1))
+		return [back, body], camera((0, 0, round(dist, 3)), (0, 0, 0), fov)
+	for d in (1, 4, 16, 64):
+		world, cam = silhouette(d, "ball")
+		out.append(case(f"silhouette-ball-d{d}", world=world, cam=cam, light=FLAT))
+	world, cam = silhouette(4, "ball", fov=5)
+	out.append(case("silhouette-ball-d4-far", world=world, cam=cam, light=FLAT))
+	for d in (4, 64):
+		world, cam = silhouette(d, "cylinder")
+		out.append(case(f"silhouette-cylinder-cap-d{d}", world=world, cam=cam, light=FLAT))
+	world, cam = silhouette(4, "cylinder", fov=5)
+	out.append(case("silhouette-cylinder-cap-d4-far", world=world, cam=cam, light=FLAT))
 	return out
