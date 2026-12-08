@@ -66,6 +66,14 @@ than 0.1 % of their pixels, the scene is `unsettled`: not scored, and the page r
 settle frames, or `frames=1` if what it shows never stops moving: fire, smoke and sparkles, and any scene at night,
 whose stars twinkle (`kit.at_night`). Those take one frame, and their takes measure the motion as client noise.
 
+### When the client varies
+
+The client places some 2022 material textures anew in every session: take 2 is take 1 shifted (Cobblestone by 97,79
+px, Slate by 15,36 in one pair). The noise floor then covers most of a textured floor, and ror would match there with
+any pattern, turned or not. So a scene whose takes differ on more than `VARIES_SHARE` of their pixels (5 %; the textured
+materials measure 5.8-96 %, everything else at most 3.9 %) `varies`: not scored, and the page refuses a board with one
+until those scenes have a comparison that allows for the shift.
+
 ## Running it
 
 ```

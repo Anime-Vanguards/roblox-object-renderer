@@ -78,6 +78,7 @@ test('the Scenes category counts each group and lists its scenes, and says how m
 test('a board with a scene the client never captured is not published', () => {
 	assert.throws(() => boardCategory(board([scene('shapes', 'block', { status: 'uncaptured' })])), /no client frames/);
 	assert.throws(() => boardCategory(board([scene('shapes', 'block', { status: 'unsettled', reason: 'moving' })])), /still changing/);
+	assert.throws(() => boardCategory(board([scene('shapes', 'block', { status: 'varies', reason: 'shifted' })])), /too widely/);
 });
 
 test('ror\'s parity data puts the scenes first, and its results pass the page\'s own checks', () => {

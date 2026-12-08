@@ -656,6 +656,11 @@ def dilate(mask, r):
 # How far the client's noisy pixels reach: ror may differ past the floor only within this many pixels of where the
 # client's takes differ.
 NOISE_REACH = 2
+# Past this share of pixels whose takes differ, the client does not repeat itself closely enough for pixels to decide a
+# scene (README.md "When the client varies"): the scene `varies`. The client places some 2022 material textures anew in
+# every session (take 2 is take 1 shifted), so the floor covers most of the floor and ror would match with any pattern.
+# Measured: the textured materials 5.8-96 %, everything else at most 3.9 % (quality/glass).
+VARIES_SHARE = 0.05
 
 
 def score_case(c, run, held=None):
@@ -709,6 +714,10 @@ def score_case(c, run, held=None):
 	if past.any():
 		ys, xs = np.nonzero(past)
 		out["region"] = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+	if client_share > VARIES_SHARE:
+		out.update(status="varies", reason=f"the client's own takes differ on {client_share:.0%} of the pixels (a texture "
+			"placed anew each session): pixels cannot decide this scene")
+		return out
 	tol = c.get("tolerance")
 	exact = past_share <= client_share and not quiet_past.any()
 	if exact:
@@ -790,8 +799,9 @@ def frame_images(c, run, res, folder, held=None):
 	return out
 
 
-# A case the board cannot score: the client has no two takes of it, or was still changing when they were taken.
-UNSCORED = ("uncaptured", "unsettled")
+# A case the board cannot score: the client has no two takes of it, was still changing when they were taken, or its
+# takes differ too widely for pixels to decide it.
+UNSCORED = ("uncaptured", "unsettled", "varies")
 
 
 def cmd_score(a):
@@ -813,7 +823,7 @@ def cmd_score(a):
 	for gid, rs in by.items():
 		scored = [r for r in rs if r["status"] not in UNSCORED]
 		m = sum(r["status"] == "matches" for r in scored)
-		log(f"{gid:24s} {m:4d} / {len(scored):4d} match ({len(rs) - len(scored)} uncaptured or unsettled)")
+		log(f"{gid:24s} {m:4d} / {len(scored):4d} match ({len(rs) - len(scored)} uncaptured, unsettled or varying)")
 	scored = [r for r in results if r["status"] not in UNSCORED]
 	m = sum(r["status"] == "matches" for r in scored)
 	log(f"{'all':24s} {m:4d} / {len(scored):4d} match")

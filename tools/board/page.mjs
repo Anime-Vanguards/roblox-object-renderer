@@ -41,6 +41,10 @@ export function boardCategory(board) {
 	if (unsettled.length) {
 		throw new Error(`board: in ${unsettled.length} scenes the client was still changing when captured (${unsettled.slice(0, 3).map((c) => `${c.group}/${c.name}`).join(', ')}): give them more settle frames, or frames=1 if they never stop moving`);
 	}
+	const varies = board.cases.filter((c) => c.status === 'varies');
+	if (varies.length) {
+		throw new Error(`board: in ${varies.length} scenes the client's own takes differ too widely for pixels to decide them (${varies.slice(0, 3).map((c) => `${c.group}/${c.name}`).join(', ')}): they need a comparison that allows for what the client places anew each session`);
+	}
 	const groups = [];
 	const results = {};
 	for (const { id, title } of board.groups) {
