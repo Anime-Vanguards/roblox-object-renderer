@@ -86,4 +86,18 @@ def cases():
 		world = [long_floor(kids, rot=round(r.uniform(-40, 40), 1), **props)]
 		out.append(case(f"fuzz-{seed:02d}", world=world, cam=camera((round(r.uniform(-8, 8), 2), round(r.uniform(0.3, 6), 2), 18),
 			(round(r.uniform(-10, 10), 2), 0, -40), round(r.uniform(30, 70), 1))))
+	# The far floors above differ close to the camera too, so the texture's placement, not its mips, may be what moves.
+	# The same spot of floor straight down from 10 studs, the plate under it changing only its size, then only its
+	# centre: a material tiled from the part's corner or centre moves when they do, one tiled in world space does not
+	above = camera((0.01, 10, -60), (0, 0, -60), 50)
+	for m in ("Cobblestone", "Slate", "Grass"):
+		for s in (16, 18, 256, 2048):
+			out.append(case(f"tile-size-{s}-{m}", world=[part(Size=v3(s, 1, s), CFrame=cf(0, -0.5, -60),
+				Material=e(f"Material.{m}"), Color=c3(0.7, 0.7, 0.7))], cam=above))
+		for x, z in ((0, -900), (0.5, -60), (3, -63)):
+			out.append(case(f"tile-centre-{x}x{z}-{m}", world=[part(Size=v3(2048, 1, 2048), CFrame=cf(x, -0.5, z),
+				Material=e(f"Material.{m}"), Color=c3(0.7, 0.7, 0.7))], cam=above))
+	for s, z in ((16, -60), (2048, -60), (2048, -900)):
+		out.append(case(f"legacy-tile-{s}x{z}-Brick", services=OFF, world=[part(Size=v3(s, 1, s), CFrame=cf(0, -0.5, z),
+			Material=e("Material.Brick"), Color=c3(0.7, 0.7, 0.7))], cam=above))
 	return out

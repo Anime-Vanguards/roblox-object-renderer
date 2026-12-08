@@ -21,16 +21,23 @@ def blk(color, at, size, rot=None, **props):
 	return part(Color=c3(*color), Size=v3(*size), CFrame=where, **props)
 
 
+def scale(d):
+	"""How much the panels grow at distance d so a view of at least 1 degree, the least a Roblox camera takes,
+	frames them as at 6 studs."""
+	k = round(d * math.tan(math.radians(0.5)) / 3, 4)
+	return k if k > 1 else 1
+
+
 def front(d, span=6.0, y=2.0, x=0.0):
 	"""A camera d studs in front of the plane z = 0, its field of view narrowed so `span` studs fill the height."""
 	fov = round(2 * math.degrees(math.atan(span / 2 / d)), 4)
 	return camera((x, y, d), (0, y, 0), fov)
 
 
-def overlap(z_red=0.0, z_blue=0.0, swap=False, thick_blue=1.0):
-	"""A red and a blue panel whose front faces are at z_red and z_blue, overlapping by two studs."""
-	red = blk(RED, (-1, 2, z_red - 0.2), (4, 4, 0.4))
-	blue = blk(BLUE, (1, 2, z_blue - thick_blue / 2), (4, 4, thick_blue))
+def overlap(z_red=0.0, z_blue=0.0, swap=False, thick_blue=1.0, k=1.0):
+	"""A red and a blue panel whose front faces are at z_red and z_blue, overlapping by two studs (both scaled by k)."""
+	red = blk(RED, (-k, 2 * k, z_red - 0.2 * k), (4 * k, 4 * k, 0.4 * k))
+	blue = blk(BLUE, (k, 2 * k, z_blue - thick_blue * k / 2), (4 * k, 4 * k, thick_blue * k))
 	return [blue, red] if swap else [red, blue]
 
 
@@ -41,13 +48,16 @@ def decal(face, image=FACE, **props):
 def cases():
 	out = []
 	# Coplanar front faces, the camera further each time with the view narrowed to keep the panels the same size
+	# (past about 340 studs the panels grow instead, as the view stops at 1 degree)
 	for d in (6, 25, 100, 400, 1600):
-		out.append(case(f"coplanar-d{d}", world=[floor()] + overlap(), cam=front(d)))
-		out.append(case(f"coplanar-d{d}-swapped", world=[floor()] + overlap(swap=True), cam=front(d)))
+		k = scale(d)
+		out.append(case(f"coplanar-d{d}", world=[floor()] + overlap(k=k), cam=front(d, 6 * k, 2 * k)))
+		out.append(case(f"coplanar-d{d}-swapped", world=[floor()] + overlap(swap=True, k=k), cam=front(d, 6 * k, 2 * k)))
 	# The blue panel's face a small gap behind the red one's, at a near, a middle and a far distance
 	for gap in (0.0005, 0.003, 0.02):
 		for d in (25, 150, 600):
-			out.append(case(f"gap-{gap}-d{d}", world=[floor()] + overlap(z_blue=-gap), cam=front(d)))
+			k = scale(d)
+			out.append(case(f"gap-{gap}-d{d}", world=[floor()] + overlap(z_blue=-gap, k=k), cam=front(d, 6 * k, 2 * k)))
 	# Two parts in exactly the same place: which one shows, by creation order, material and turn
 	twin = ((0, 2, 0), (3, 3, 3))
 	out.append(case("twin-red-blue", world=[floor(), blk(RED, *twin), blk(BLUE, *twin)]))
@@ -140,4 +150,30 @@ def cases():
 			world.append(blk(r3(r, 0, 1), at, size, rot=(0, r.choice([0, 90, 180, 270]), 0), children=kids, **props))
 		out.append(case(f"fuzz-{seed:02d}", world=world, cam=r.choice([VIEW, camera((0.5, 2.5, 9), (0, 1.5, 0), 40),
 			camera((40, 20, 50), (0, 1, 0), 9)])))
+	# What decides which of two exactly coplanar faces shows: creation order against each panel's thickness (its
+	# centre's distance from the camera), its size and its side of the frame, one at a time
+	def panel(color, x, thick=0.4, w=4.0):
+		return blk(color, (x, 2, -thick / 2), (w, w, thick))
+	near = front(10)
+	arms = {
+		"equal": (panel(RED, -1), panel(BLUE, 1)),
+		"red-thick": (panel(RED, -1, 1.0), panel(BLUE, 1)),
+		"blue-thick": (panel(RED, -1), panel(BLUE, 1, 1.0)),
+		"blue-big": (panel(RED, -1), panel(BLUE, 2, w=6.0)),
+		"mirrored": (panel(RED, 1), panel(BLUE, -1, 1.0)),
+	}
+	for arm, (red, blue) in arms.items():
+		out.append(case(f"order-{arm}-red-first", world=[floor(), red, blue], cam=near))
+		out.append(case(f"order-{arm}-blue-first", world=[floor(), blue, red], cam=near))
+	# Neon created first in the same place as another material: does Neon show whatever the order
+	for mat in ("Metal", "Brick", "Glass"):
+		out.append(case(f"twin-neon-{mat.lower()}", world=[floor(), blk(BLUE, *twin, Material=e("Material.Neon")),
+			blk(RED, *twin, Material=e(f"Material.{mat}"))]))
+	# The 1 degree floor alone: panels half a stud apart, nothing coplanar, through views either side of it, and
+	# the 120 degree ceiling
+	apart = [floor()] + overlap(z_blue=-0.5)
+	for fov in (0.5, 0.86, 1):
+		out.append(case(f"fov-{fov}-d400", world=apart, cam=camera((0, 2, 400), (0, 2, 0), fov)))
+	for fov in (120, 130):
+		out.append(case(f"fov-{fov}-d6", world=apart, cam=camera((0, 2, 6), (0, 2, 0), fov)))
 	return out
