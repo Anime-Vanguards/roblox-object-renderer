@@ -215,8 +215,26 @@ pub struct CopyResult {
 pub struct CameraKey {
 	pub at: f32,
 	pub cframe: [f32; 12],
-	#[serde(default = "crate::render::camera::default_fov")]
+	#[serde(default = "crate::render::camera::default_fov", deserialize_with = "camera_fov")]
 	pub fov: f32,
+}
+
+impl CameraKey {
+	/// A NaN field of view becomes `before`, the one the camera had. What it holds now.
+	pub(crate) fn hold_fov(&mut self, before: f32) -> f32 {
+		if self.fov.is_nan() {
+			self.fov = before;
+		}
+		self.fov
+	}
+}
+
+/// A camera key's field of view: a number, or `"inf"` or `"-inf"` as Roblox clamps them, or `"nan"`
+/// ([`CameraKey::hold_fov`]).
+fn camera_fov<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<f32, D::Error> {
+	let value = serde_json::Value::deserialize(deserializer)?;
+	let number = crate::scene::nonfinite::number(&value).ok_or_else(|| serde::de::Error::custom(format!("a camera key's fov is a number, not {value}")))?;
+	Ok(crate::scene::nonfinite::field_of_view(number as f32))
 }
 
 /// Roblox's default `Camera.CFrame` (`(0, 20, 20)` looking toward the origin), read from the
@@ -263,6 +281,10 @@ pub fn normalize_camera_track(mut keys: Vec<CameraKey>, keep_default: bool) -> (
 		&& is_default_camera_key(&keys[0]);
 	if skip {
 		keys.remove(0);
+	}
+	let mut fov = crate::render::camera::default_fov();
+	for key in &mut keys {
+		fov = key.hold_fov(fov);
 	}
 	(keys, skip)
 }

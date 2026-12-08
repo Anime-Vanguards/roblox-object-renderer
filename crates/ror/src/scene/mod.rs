@@ -19,6 +19,7 @@ pub mod guis;
 pub mod legacy;
 pub mod live;
 pub mod load;
+pub(crate) mod nonfinite;
 pub mod particles;
 pub mod playback;
 pub mod props;

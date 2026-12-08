@@ -1501,7 +1501,8 @@ impl GuiPatchCache {
 			let Some(dst_inst) = gui_dom.dom.get_by_ref(clone_ref) else {
 				return false;
 			};
-			if src_inst.properties.get(&name).is_some_and(is_patch_unsafe_variant)
+			if src_inst.properties.get(&name).is_some_and(|value| super::nonfinite::matters(src_inst.class.as_str(), name.as_str(), value))
+				|| src_inst.properties.get(&name).is_some_and(is_patch_unsafe_variant)
 				|| dst_inst.properties.get(&name).is_some_and(is_patch_unsafe_variant)
 			{
 				return false;
@@ -1764,6 +1765,10 @@ fn subtree_gui_only_mapped(
 		}
 		stack.extend_from_slice(inst.children());
 	}
+	// (what a NaN or an infinity rewrote cannot be patched one property at a time)
+	if super::nonfinite::sanitize_gui(&mut dom, clone) {
+		patch_safe = false;
+	}
 	(dom, clone, map, patch_safe)
 }
 
@@ -1773,6 +1778,7 @@ fn subtree(document: &Document, referent: Ref) -> (WeakDom, Ref) {
 	let clone = document.dom.clone_into_external(referent, &mut dom);
 	let root = dom.root_ref();
 	dom.transfer_within(clone, root);
+	super::nonfinite::sanitize_gui(&mut dom, clone);
 	(dom, clone)
 }
 

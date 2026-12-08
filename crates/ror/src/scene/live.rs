@@ -298,7 +298,8 @@ impl Live {
 		}
 		if !frame.camera.is_empty() {
 			let keys: Vec<CameraKey> = serde_json::from_slice(frame.camera).context("a live frame's camera keys")?;
-			for key in keys {
+			for mut key in keys {
+				key.hold_fov(self.camera.last().map_or_else(crate::render::camera::default_fov, |last| last.fov));
 				self.playback.viewer.push(ViewerKey { at: key.at, cframe: key.cframe, fov: key.fov, aspect: self.aspect });
 				self.camera.push(key);
 			}
@@ -393,7 +394,8 @@ impl Live {
 			frames.extend(frame.frames.iter().map(|&t| t as f32));
 		}
 		if !frame.camera.is_empty() {
-			for key in super::typed_delta::RecordTable::camera_keys(frame) {
+			for mut key in super::typed_delta::RecordTable::camera_keys(frame) {
+				key.hold_fov(self.camera.last().map_or_else(crate::render::camera::default_fov, |last| last.fov));
 				self.playback.viewer.push(ViewerKey { at: key.at, cframe: key.cframe, fov: key.fov, aspect: self.aspect });
 				self.camera.push(key);
 			}

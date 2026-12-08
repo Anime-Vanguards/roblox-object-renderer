@@ -105,7 +105,7 @@ ror video Effect.rbxm \
 
 | Roblox type | JSON form |
 |---|---|
-| Number / Bool / String / Content URI | JSON number / boolean / string |
+| Number / Bool / String / Content URI | JSON number / boolean / string; NaN and infinity below |
 | Enum | Numeric enum item value |
 | `Vector3` / `Color3` | `[x, y, z]` or `[r, g, b]` |
 | `CFrame` | 12-number array `[x, y, z, R00..R22]` (or `[x, y, z]` translation) |
@@ -127,6 +127,30 @@ Recordings produced by `ree` from `.luau` scripts use this exact JSON format (pl
 - Every `Humanoid` keeps its live `Health` (`Health_XML` in the file, then sets of `Health` and `MaxHealth`).
 
 A recording from `ree` v0.15.0 or older holds the local player alone and no switches or health; it is drawn with the defaults (everything on, full health).
+
+### NaN and infinity
+
+A number that is NaN or infinite is written as the string `"nan"`, `"inf"` or `"-inf"`, alone or in place of any number of an array or keypoint (`"Rotation": "nan"`, `"Position": ["inf", 20, 0, 20]`), and as a camera key's `fov`. A string property keeps these as text.
+
+GUI objects and their modifiers draw them as a Roblox client does (measured on a rendered 0.747 client). A modifier property outside this table (a `UIShadow`'s, a `UIFlexItem`'s), unmeasured, reads 0:
+
+| Holding the value | Drawn |
+|---|---|
+| `Size`; `Position`, `AnchorPoint` NaN, `Rotation` (outside a layout); `UIScale.Scale` NaN | nothing of the object or its descendants |
+| `Size` under a layout; a layout's `Padding` or `CellPadding` | none of the layout's items |
+| `AnchorPoint` infinite | as 1 or 0 |
+| `UIScale.Scale` `inf` / `-inf` | as 1000 / 0 |
+| `BackgroundTransparency`, `ImageTransparency`, `GroupTransparency` | NaN and `inf` as 1, `-inf` as 0 |
+| `TextTransparency`, `TextStrokeTransparency` | no text or no text stroke |
+| A `Color3` channel | 0 (black) |
+| `UICorner` radius | fully rounded; `-inf` square |
+| `UIStroke.Thickness` / `Transparency` | no stroke |
+| `UIGradient.Rotation` or `Offset` | its first colour and transparency all over |
+| `UIPadding` left or top NaN | content padded by the parent's width or height |
+| `UIPadding` right or bottom, or any side infinite | no content |
+| `UIAspectRatioConstraint.AspectRatio` NaN | nothing of the object |
+
+A camera's field of view is clamped as Roblox clamps it: `inf` is 120 and `-inf` is 1. `"nan"` holds the field of view before it (70 for a track's first key), as Roblox ignores a written NaN; a client whose camera does hold a NaN one (`DiagonalFieldOfView = math.huge`) crashed in the measured 0.749 build. Elsewhere (parts, lights, effects) a set holding one of these is passed over and the property keeps the value it had.
 
 ## A recording drawn as it is made (`scene::live`)
 

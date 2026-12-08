@@ -85,7 +85,7 @@ impl TypedDeltaValue {
 			Self::Bool(b) => Json::Bool(*b),
 			Self::Int(i) => json!(i),
 			Self::Uint(u) => json!(u),
-			Self::Float(f) => json!(f),
+			Self::Float(f) => super::nonfinite::json(*f),
 			Self::String(s) => Json::String(s.clone()),
 			Self::Json(v) => v.clone(),
 		}
@@ -486,7 +486,7 @@ impl RecordTable {
 			.map(|k| CameraKey {
 				at: k.at as f32,
 				cframe: k.cframe.map(|v| v as f32),
-				fov: k.fov as f32,
+				fov: super::nonfinite::field_of_view(k.fov as f32),
 			})
 			.collect()
 	}

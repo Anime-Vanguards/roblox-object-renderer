@@ -15,6 +15,7 @@ use rbx_dom_weak::Instance;
 use rbx_dom_weak::types::{Ref, Variant};
 use serde::{Deserialize, Serialize};
 
+use super::nonfinite;
 use super::load::Document;
 use super::trails::TrailPoint;
 use super::{Scene, props};
@@ -887,7 +888,18 @@ fn recorded_device(folder: &std::path::Path) -> Option<String> {
 /// readers would draw the property's default, and rbx_binary refuses a GUI holding it: guis::content).
 fn variant(value: &serde_json::Value, existing: Option<&Variant>) -> Result<Variant> {
 	use rbx_dom_weak::types::{BrickColor, Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint, Content, ContentId, EnumItem, NumberRange, NumberSequence, NumberSequenceKeypoint, Rect, UDim, UDim2, Vector2, Vector3};
-	let numbers = |value: &serde_json::Value| -> Option<Vec<f32>> { value.as_array().map(|array| array.iter().filter_map(|item| item.as_f64()).map(|item| item as f32).collect()) };
+	let numbers = |value: &serde_json::Value| -> Option<Vec<f32>> { value.as_array().map(|array| array.iter().filter_map(nonfinite::number).map(|item| item as f32).collect()) };
+	// "nan", "inf" and "-inf" are numbers where the property is one
+	let spelled = match (value, existing) {
+		(serde_json::Value::String(text), Some(Variant::Float32(_))) => nonfinite::word(text).map(|number| Variant::Float32(number as f32)),
+		(serde_json::Value::String(text), Some(Variant::Float64(_))) => nonfinite::word(text).map(Variant::Float64),
+		(serde_json::Value::String(text), Some(Variant::NumberSequence(_))) => nonfinite::word(text)
+			.map(|number| NumberSequence { keypoints: vec![NumberSequenceKeypoint::new(0.0, number as f32, 0.0), NumberSequenceKeypoint::new(1.0, number as f32, 0.0)] }.into()),
+		_ => None,
+	};
+	if let Some(converted) = spelled {
+		return Ok(converted);
+	}
 	let converted = match (value, existing) {
 		(serde_json::Value::Bool(flag), _) => Variant::Bool(*flag),
 		(serde_json::Value::Number(number), existing) => {
@@ -1077,7 +1089,23 @@ fn authored(instance: &Instance, property: &str) -> Option<serde_json::Value> {
 	if let Some(names) = super::load::content_names(instance.class.as_str(), property) {
 		return Some(json!(props::content(instance, &[names.content, names.legacy]).unwrap_or_default()));
 	}
-	Some(match props::get(instance, property)? {
+	let number = |value: f32| nonfinite::json(value as f64);
+	let numbers = |values: &[f32]| serde_json::Value::Array(values.iter().map(|&value| number(value)).collect());
+	let value = props::get(instance, property)?;
+	if nonfinite::holds(value) {
+		match value {
+			Variant::Float32(value) => return Some(number(*value)),
+			Variant::Float64(value) => return Some(nonfinite::json(*value)),
+			Variant::Color3(color) => return Some(numbers(&[color.r, color.g, color.b])),
+			Variant::Vector2(vector) => return Some(numbers(&[vector.x, vector.y])),
+			Variant::UDim(udim) => return Some(numbers(&[udim.scale, udim.offset as f32])),
+			Variant::UDim2(udim) => return Some(numbers(&[udim.x.scale, udim.x.offset as f32, udim.y.scale, udim.y.offset as f32])),
+			Variant::NumberSequence(sequence) => return Some(sequence.keypoints.iter().map(|key| numbers(&[key.time, key.value, key.envelope])).collect()),
+			Variant::ColorSequence(sequence) => return Some(sequence.keypoints.iter().map(|key| numbers(&[key.time, key.color.r, key.color.g, key.color.b])).collect()),
+			_ => {}
+		}
+	}
+	Some(match value {
 		Variant::Bool(value) => json!(value),
 		Variant::Float32(value) => json!(value),
 		Variant::Float64(value) => json!(value),
@@ -2236,8 +2264,11 @@ impl StateEvents {
 					}
 					continue;
 				}
+				let Some(value) = nonfinite::taken(document.dom.get_by_ref(referent), name, value) else {
+					continue;
+				};
 				let index = self.channel(document, referent, name);
-				self.channels[index].events.push((at, Event::Set(value.clone())));
+				self.channels[index].events.push((at, Event::Set(value)));
 				if let Some(touched) = touched.as_deref_mut() {
 					touched.channels.push(index);
 				}
@@ -7242,5 +7273,192 @@ mod tests {
 		assert_eq!(doc.dom.get_by_ref(parent_a).unwrap().children(), children_a.as_slice(), "parent A children order must match exactly");
 		assert_eq!(doc.dom.get_by_ref(parent_b).unwrap().children(), children_b.as_slice(), "parent B children order must match exactly");
 		assert_eq!(doc.dom.root().children(), initial_root_children.as_slice(), "root must have no leftover staging folder");
+	}
+}
+
+#[cfg(test)]
+mod nonfinite_tests {
+	use super::*;
+	use rbx_dom_weak::types::{Color3, UDim, UDim2, Vector2};
+	use rbx_dom_weak::{InstanceBuilder, WeakDom, ustr};
+
+	/// A ScreenGui's box with a corner, stroke, padding and scale, a child, a label, a list and a 3D part.
+	fn gui() -> Document {
+		let none = UDim::new(0.0, 0);
+		let frame = |name: &str| {
+			InstanceBuilder::new("Frame")
+				.with_name(name)
+				.with_property("Position", UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 20)))
+				.with_property("Size", UDim2::new(UDim::new(0.0, 60), UDim::new(0.0, 40)))
+				.with_property("AnchorPoint", Vector2::new(0.0, 0.0))
+				.with_property("Rotation", 0.0f32)
+				.with_property("BackgroundTransparency", 0.0f32)
+				.with_property("BackgroundColor3", Color3::new(1.0, 0.0, 0.0))
+				.with_property("Visible", true)
+		};
+		let item = |name: &str| {
+			InstanceBuilder::new("Frame")
+				.with_name(name)
+				.with_property("Size", UDim2::new(UDim::new(0.0, 16), UDim::new(0.0, 30)))
+				.with_property("Rotation", 0.0f32)
+				.with_property("Visible", true)
+		};
+		let padding = InstanceBuilder::new("UIPadding")
+			.with_property("PaddingLeft", none)
+			.with_property("PaddingRight", none)
+			.with_property("PaddingTop", none)
+			.with_property("PaddingBottom", none);
+		let screen = InstanceBuilder::new("ScreenGui")
+			.with_name("G")
+			.with_child(
+				frame("Box")
+					.with_child(InstanceBuilder::new("UICorner").with_property("CornerRadius", UDim::new(0.0, 4)))
+					.with_child(InstanceBuilder::new("UIStroke").with_property("Thickness", 2.0f32).with_property("Enabled", true))
+					.with_child(padding)
+					.with_child(InstanceBuilder::new("UIScale").with_property("Scale", 1.0f32))
+					.with_child(frame("Child")),
+			)
+			.with_child(InstanceBuilder::new("TextLabel").with_name("Label").with_property("Text", "x").with_property("TextTransparency", 0.0f32))
+			.with_child(frame("List").with_child(InstanceBuilder::new("UIListLayout").with_property("Padding", none)).with_child(item("A")).with_child(item("B")));
+		let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+		let root = dom.root_ref();
+		let service = dom.insert(root, InstanceBuilder::new("StarterGui"));
+		dom.insert(service, screen);
+		let workspace = dom.insert(root, InstanceBuilder::new("Workspace"));
+		dom.insert(workspace, InstanceBuilder::new("Part").with_property("Transparency", 0.25f32));
+		Document::new(dom)
+	}
+
+	/// The instance at a dotted path, each step a name or a class.
+	fn found(dom: &WeakDom, path: &str) -> Ref {
+		path.split('.').fold(dom.root_ref(), |at, name| {
+			let children = dom.get_by_ref(at).unwrap().children();
+			*children.iter().find(|&&child| dom.get_by_ref(child).is_some_and(|child| child.name == name || child.class == name)).unwrap_or_else(|| panic!("{path}"))
+		})
+	}
+
+	fn held<'a>(dom: &'a WeakDom, path: &str, property: &str) -> &'a Variant {
+		dom.get_by_ref(found(dom, path)).unwrap().properties.get(&ustr(property)).unwrap_or_else(|| panic!("{path}.{property}"))
+	}
+
+	/// The document after one set, its GUI's copy as rur takes it, and whether that copy was rewritten.
+	fn played(target: &str, property: &str, value: serde_json::Value) -> (Document, WeakDom, bool) {
+		let mut document = gui();
+		let playback: Playback = serde_json::from_value(serde_json::json!({
+			"time": 1.0,
+			"actions": [{"at": 0.5, "target": target, "set": {property: value}}],
+		}))
+		.unwrap();
+		let _undo = playback.resolve(&document).unwrap().apply_state(&mut document).unwrap();
+		let screen = found(&document.dom, "StarterGui.G");
+		let mut copy = WeakDom::new(InstanceBuilder::new("DataModel"));
+		let clone = document.dom.clone_into_external(screen, &mut copy);
+		let root = copy.root_ref();
+		copy.transfer_within(clone, root);
+		let rewritten = crate::scene::nonfinite::sanitize_gui(&mut copy, clone);
+		// (paths into the copy start at the ScreenGui, under its own model)
+		let service = copy.insert(root, InstanceBuilder::new("StarterGui"));
+		copy.transfer_within(clone, service);
+		(document, copy, rewritten)
+	}
+
+	const BOX: &str = "StarterGui.G.Box";
+
+	fn hidden(copy: &WeakDom, path: &str) -> bool {
+		*held(copy, path, "Visible") == Variant::Bool(false)
+	}
+
+	/// One recording per measured case: a Position, Size, AnchorPoint, Rotation or UIScale that is
+	/// not finite draws nothing of the object.
+	#[test]
+	fn an_object_with_no_place_is_not_drawn() {
+		for (target, property, value) in [
+			(BOX, "Position", serde_json::json!(["nan", 20, 0, 20])),
+			(BOX, "Position", serde_json::json!(["inf", 20, 0, 20])),
+			(BOX, "Size", serde_json::json!(["nan", 60, 0, 40])),
+			(BOX, "Size", serde_json::json!([0, 60, "-inf", 40])),
+			(BOX, "AnchorPoint", serde_json::json!(["nan", 0])),
+			(BOX, "Rotation", serde_json::json!("nan")),
+			(BOX, "Rotation", serde_json::json!("inf")),
+			("StarterGui.G.Box.UIScale", "Scale", serde_json::json!("nan")),
+		] {
+			let (_, copy, rewritten) = played(target, property, value.clone());
+			assert!(rewritten && hidden(&copy, BOX), "{property} {value}");
+		}
+		let (_, copy, _) = played(BOX, "AnchorPoint", serde_json::json!(["inf", "-inf"]));
+		assert_eq!(*held(&copy, BOX, "AnchorPoint"), Variant::Vector2(Vector2::new(1.0, 0.0)));
+		let (_, copy, _) = played("StarterGui.G.Box.UIScale", "Scale", serde_json::json!("inf"));
+		assert_eq!(*held(&copy, "StarterGui.G.Box.UIScale", "Scale"), Variant::Float32(1000.0));
+	}
+
+	#[test]
+	fn a_bad_background_stroke_and_corner_draw_as_a_client_draws_them() {
+		let (_, copy, _) = played(BOX, "BackgroundTransparency", serde_json::json!("nan"));
+		assert_eq!(*held(&copy, BOX, "BackgroundTransparency"), Variant::Float32(1.0));
+		assert!(!hidden(&copy, BOX), "what it holds still draws");
+		let (_, copy, _) = played(BOX, "BackgroundTransparency", serde_json::json!("-inf"));
+		assert_eq!(*held(&copy, BOX, "BackgroundTransparency"), Variant::Float32(0.0));
+		let (_, copy, _) = played(BOX, "BackgroundColor3", serde_json::json!(["nan", 0.5, "inf"]));
+		assert_eq!(*held(&copy, BOX, "BackgroundColor3"), Variant::Color3(Color3::new(0.0, 0.5, 0.0)));
+		for (value, radius) in [("nan", 1.0), ("inf", 1.0), ("-inf", 0.0)] {
+			let (_, copy, _) = played("StarterGui.G.Box.UICorner", "CornerRadius", serde_json::json!([value, 0]));
+			assert_eq!(*held(&copy, "StarterGui.G.Box.UICorner", "CornerRadius"), Variant::UDim(UDim::new(radius, 0)), "{value}");
+		}
+		for value in ["nan", "inf", "-inf"] {
+			let (_, copy, _) = played("StarterGui.G.Box.UIStroke", "Thickness", serde_json::json!(value));
+			assert_eq!(*held(&copy, "StarterGui.G.Box.UIStroke", "Enabled"), Variant::Bool(false), "{value}");
+		}
+		let (_, copy, _) = played("StarterGui.G.Label", "TextTransparency", serde_json::json!("-inf"));
+		assert_eq!(*held(&copy, "StarterGui.G.Label", "TextTransparency"), Variant::Float32(1.0));
+	}
+
+	#[test]
+	fn a_nan_left_or_top_padding_pads_by_the_parents_size() {
+		const PADDING: &str = "StarterGui.G.Box.UIPadding";
+		for side in ["PaddingLeft", "PaddingTop"] {
+			let (_, copy, _) = played(PADDING, side, serde_json::json!(["nan", 0]));
+			assert_eq!(*held(&copy, PADDING, side), Variant::UDim(UDim::new(1.0, 0)), "{side}");
+			assert!(!hidden(&copy, "StarterGui.G.Box.Child"));
+		}
+		for (side, value) in [("PaddingRight", "nan"), ("PaddingBottom", "nan"), ("PaddingLeft", "inf"), ("PaddingTop", "-inf"), ("PaddingRight", "inf")] {
+			let (_, copy, _) = played(PADDING, side, serde_json::json!([value, 0]));
+			assert!(hidden(&copy, "StarterGui.G.Box.Child") && !hidden(&copy, BOX), "{side} {value}");
+		}
+	}
+
+	#[test]
+	fn a_list_item_with_no_size_takes_the_whole_list_with_it() {
+		for (target, property, value) in [
+			("StarterGui.G.List.A", "Size", serde_json::json!(["nan", 16, 0, 30])),
+			("StarterGui.G.List.UIListLayout", "Padding", serde_json::json!(["nan", 0])),
+		] {
+			let (_, copy, _) = played(target, property, value);
+			let list = "StarterGui.G.List";
+			assert!(hidden(&copy, "StarterGui.G.List.A") && hidden(&copy, "StarterGui.G.List.B") && !hidden(&copy, list), "{property}");
+		}
+		let (_, copy, _) = played("StarterGui.G.List.A", "Rotation", serde_json::json!("nan"));
+		assert!(!hidden(&copy, "StarterGui.G.List.A"), "a list's item with a bad rotation still draws");
+	}
+
+	/// The 3D scene keeps the value it had, a camera's field of view is clamped as Roblox clamps it
+	/// (a NaN holds the one before),
+	/// text stays text, and a playback of plain numbers is as before.
+	#[test]
+	fn only_gui_instances_take_them_and_numbers_are_as_before() {
+		let (document, _, rewritten) = played("Workspace.Part", "Transparency", serde_json::json!("nan"));
+		assert_eq!(*held(&document.dom, "Workspace.Part", "Transparency"), Variant::Float32(0.25));
+		assert!(!rewritten);
+		let (document, _, rewritten) = played("StarterGui.G.Label", "Text", serde_json::json!("nan"));
+		assert_eq!(*held(&document.dom, "StarterGui.G.Label", "Text"), Variant::String("nan".into()));
+		assert!(!rewritten);
+		let (document, copy, rewritten) = played(BOX, "BackgroundTransparency", serde_json::json!(0.5));
+		assert_eq!(*held(&document.dom, BOX, "BackgroundTransparency"), Variant::Float32(0.5));
+		assert_eq!(*held(&copy, BOX, "BackgroundTransparency"), Variant::Float32(0.5));
+		assert!(!rewritten);
+		let key = r#""cframe":[0,0,0,1,0,0,0,1,0,0,0,1]"#;
+		let text = format!(r#"[{{"at":0,{key},"fov":"nan"}},{{"at":1,{key},"fov":"inf"}},{{"at":2,{key},"fov":"-inf"}},{{"at":3,{key},"fov":55}},{{"at":4,{key}}}]"#);
+		let keys: Vec<crate::video::CameraKey> = serde_json::from_str(&text).unwrap();
+		let (keys, _) = crate::video::normalize_camera_track(keys, true);
+		assert_eq!(keys.iter().map(|key| key.fov).collect::<Vec<_>>(), [70.0, 120.0, 1.0, 55.0, 70.0]);
 	}
 }
