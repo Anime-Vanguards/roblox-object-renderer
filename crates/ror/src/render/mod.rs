@@ -1011,18 +1011,44 @@ pub(crate) fn view_quality(request: &ViewRequest, environment: &crate::scene::En
 /// bit 1 the low-quality shading's sky specular, 2 its normal maps, 4 its sky diffuse light giving up what the sky
 /// specular reflects (kept when set), 8 its Part.Reflectance; 16 the lowest shading's sky light the same from every
 /// direction, 32 its direct specular; 64 metalness below the high-quality shading (metals drawn as any surface); 128 the
-/// lowest shading's sky light giving up what the sky specular reflects; 256 the lowest shading's sun glint lit by vertex.
-/// `ROR_TUNE_SHADING_TERMS` replaces them, for fits.
-const SHADING_TERMS: u32 = 1 | 2 | 16 | 32 | 64 | 256;
+/// lowest shading's sky light giving up what the sky specular reflects; 256 the lowest shading's sun glint lit by vertex;
+/// 512 the sun's and local lights' diffuse below the high-quality shading keeping what the sky specular it leaves out would
+/// reflect ([`LOW_DIFFUSE_KEEP`]); 1024 the per-pixel tier and the faces turned from the sun decided by a part's cluster's
+/// distance from the camera, not the view's focus ([`EYE_TIERS`]). `ROR_TUNE_SHADING_TERMS` replaces them, for fits.
+const SHADING_TERMS: u32 = 1 | 2 | 16 | 32 | 64 | 256 | LOW_DIFFUSE_KEEP | EYE_TIERS;
+
+/// The shading terms' bit for the lower shadings' full sun diffuse: a client's open Plastic floor drawn at levels 1-5
+/// reads 2 of 255 brighter than ror's had it give up the 0.04 that the sky specular takes at 21, where that specular is
+/// not drawn (the board's quality group, notes/render.md "Shading"); `ROR_NO_LOW_DIFFUSE_KEEP` restores the loss.
+const LOW_DIFFUSE_KEEP: u32 = 512;
+
+/// The shading terms' bit for the tiers measured from the camera: a Roblox client (0.747) lights a part per pixel, and
+/// leaves its faces turned from the sun dark, by its cluster's distance from the camera, wherever Camera.Focus is (the
+/// board's quality group at 5, taken again with Focus held on the view's target every frame to the capture: pixel for pixel
+/// the stored frames, the floors past level 5's radius of the camera by vertex; notes/render.md "Shading"). P23b's
+/// sessions (2026-11-27) followed the focus, before the engine flags the sim reads changed on 2026-12-01.
+/// `ROR_NO_EYE_TIERS` measures from the focus again. The light grid's sun chunks keep the focus (shadow.wgsl).
+const EYE_TIERS: u32 = 1024;
 
 fn shading_terms() -> u32 {
 	static TERMS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-	*TERMS.get_or_init(|| std::env::var("ROR_TUNE_SHADING_TERMS").ok().and_then(|text| text.trim().parse().ok()).unwrap_or(SHADING_TERMS))
+	*TERMS.get_or_init(|| {
+		let terms = std::env::var("ROR_TUNE_SHADING_TERMS").ok().and_then(|text| text.trim().parse().ok()).unwrap_or(SHADING_TERMS);
+		let mut terms = terms;
+		if std::env::var_os("ROR_NO_LOW_DIFFUSE_KEEP").is_some() {
+			terms &= !LOW_DIFFUSE_KEEP;
+		}
+		if std::env::var_os("ROR_NO_EYE_TIERS").is_some() {
+			terms &= !EYE_TIERS;
+		}
+		terms
+	})
 }
 
 /// A graphics quality level's shading for the shader (`Frame.quality_shading`): the high-quality shading fades
 /// linearly from 3/4 of its radius from the camera to 5/4 of it (crate::quality::Quality::shading_radius), a part is
-/// lit per pixel within its focus radius of the view's focus (crate::quality::Quality::lit_radius), and the terms the
+/// lit per pixel within its focus radius of the camera ([`EYE_TIERS`], else the view's focus;
+/// crate::quality::Quality::lit_radius), and the terms the
 /// lower shadings leave out. Infinite radii are held to 1e9 studs.
 fn quality_shading(quality: &crate::quality::Quality) -> [f32; 4] {
 	let finite = |studs: f32| studs.min(1e9);

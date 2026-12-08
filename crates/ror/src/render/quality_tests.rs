@@ -55,8 +55,9 @@ fn view(eye: Vec3, target: Vec3, fov: f32, quality: Option<u32>) -> ViewRequest 
 /// The client's lowest shading has no sun glare on a large floor (lit by vertex, its corners far from the
 /// glare), the per-pixel shading does: a white SmoothPlastic floor under the sun alone, seen against the sun
 /// where it mirrors it (`shading`, `kinds`: floor 69 of 255 at level 4, 191 at 6 and 21). At 6 a part within 36
-/// studs of the focus is lit per pixel and one farther by vertex (the floor 13 studs from a focus at the eye per
-/// pixel, 38 studs from one below it by vertex).
+/// studs of the camera is lit per pixel and one farther by vertex, wherever Camera.Focus is (render::EYE_TIERS: the
+/// board's quality group at 5 with Focus held on the view's target; P23b's sessions on 2026-11-27 followed the focus:
+/// the floor 13 studs from a focus at the eye per pixel, 38 studs from one below it by vertex).
 #[test]
 fn the_sun_glares_where_a_level_lights_per_pixel() {
 	let views = Views::new();
@@ -70,18 +71,54 @@ fn the_sun_glares_where_a_level_lights_per_pixel() {
 	// against the sun, 26 degrees down: the mirror image of the sun on the floor at the origin
 	let ahead = Vec3::new(SUN.x, 0.0, SUN.z).normalize();
 	let back = -ahead * 26f32.to_radians().cos() + Vec3::Y * 26f32.to_radians().sin();
-	let eye = back * 30.0;
-	let glare = |quality: Option<u32>, focus: Vec3| views.level(&scene, view(eye, focus, 2.0, quality));
+	// the floor's glare seen from `studs` along `back`, the same spot in view (2 degrees from 30 studs)
+	let glare_from = |studs: f32, quality: Option<u32>, focus: Vec3| views.level(&scene, view(back * studs, focus, 60.0 / studs, quality));
+	let glare = |quality: Option<u32>, focus: Vec3| glare_from(30.0, quality, focus);
 	let top = glare(None, Vec3::ZERO);
 	let lowest = glare(Some(4), Vec3::ZERO);
 	assert!(top > lowest + 40.0, "the glare at 21 ({top}) over the lowest shading's floor ({lowest})");
 	assert!((glare(Some(21), Vec3::ZERO) - top).abs() < 0.5);
-	// 6: the focus on the floor, then 150 studs along the view (52 studs under the floor)
+	// 6: per pixel 13 studs over the floor, the focus on the floor or 150 studs along the view (52 studs under it)
 	let near = glare(Some(6), Vec3::ZERO);
-	let far = glare(Some(6), eye - back * 150.0);
-	assert!(near > lowest + 30.0, "level 6, the focus on the floor: per pixel ({near}, lowest {lowest})");
-	assert!((far - lowest).abs() < 2.0, "level 6, the focus 52 studs from the floor: by vertex ({far}, lowest {lowest})");
+	let focus_far = glare(Some(6), back * 30.0 - back * 150.0);
+	assert!(near > lowest + 30.0, "level 6, 13 studs over the floor: per pixel ({near}, lowest {lowest})");
+	assert!((focus_far - near).abs() < 0.5, "level 6: the focus 52 studs under the floor changes nothing ({focus_far} against {near})");
+	// from 100 studs (44 over the floor) by vertex, the focus on the floor
+	let (far, far_lowest) = (glare_from(100.0, Some(6), Vec3::ZERO), glare_from(100.0, Some(4), Vec3::ZERO));
+	assert!((far - far_lowest).abs() < 2.0, "level 6, 44 studs over the floor, the focus on it: by vertex ({far}, lowest {far_lowest})");
+	assert!(glare_from(100.0, None, Vec3::ZERO) > far_lowest + 40.0, "level 21 from 100 studs: the glare");
 	assert!((glare(Some(1), Vec3::ZERO) - lowest).abs() < 0.5, "1 to 4 alike");
+}
+
+/// Below the high-quality shading, which draws no sky specular, the sun's diffuse keeps what that specular would reflect: a
+/// client's open Plastic floor under the sun reads the same at levels 5 and 8 to 18 (182, 195, 206 of 255 in the board's
+/// quality group, Camera.Focus on the floor), where ror's had given up the 0.04 a level-21 surface gives the sky specular
+/// and read 2 of 255 darker at 1-5. A grey Plastic floor under the sun alone, the sun behind the camera: at 4 (by vertex)
+/// and 5 (per pixel) EnvironmentSpecularScale changes nothing; at 21 it darkens the diffuse.
+#[test]
+fn the_lower_shadings_keep_the_diffuse_the_sky_specular_leaves() {
+	let views = Views::new();
+	let mut model = ModelBuilder::new("Floor");
+	model.part(&PartSpec { name: "Floor".into(), cframe: Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)), size: Vec3::new(64.0, 1.0, 64.0), color: [128; 3], material: 256, ..Default::default() });
+	let base = crate::scene::extract::extract(&model.into_document());
+	let floor = |specular: f32, quality: Option<u32>| {
+		let mut scene = base.clone();
+		let environment = &mut scene.environment;
+		(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale) = (Vec3::ZERO, Vec3::ZERO, 0.0, specular);
+		(environment.clock_time, environment.geographic_latitude, environment.brightness) = (16.2, 38.0, 2.0);
+		environment.sky = Some(views.sky([0, 0, 0]));
+		// from the sun's side, 50 degrees down: no glare
+		let ahead = Vec3::new(SUN.x, 0.0, SUN.z).normalize();
+		let eye = (ahead * 50f32.to_radians().cos() + Vec3::Y * 50f32.to_radians().sin()) * 12.0;
+		views.level(&scene, view(eye, Vec3::ZERO, 10.0, quality))
+	};
+	let (plain, specular) = (floor(0.0, None), floor(1.0, None));
+	assert!(plain > specular + 1.0, "at 21 the diffuse gives up the sky specular's share ({plain} against {specular})");
+	for level in [4, 5] {
+		let (plain, specular) = (floor(0.0, Some(level)), floor(1.0, Some(level)));
+		assert!((plain - specular).abs() < 0.3, "level {level}: the full diffuse whatever EnvironmentSpecularScale ({plain} against {specular})");
+		assert!(plain > 20.0 && plain < 240.0, "level {level}: the floor lit, not clipped ({plain})");
+	}
 }
 
 /// The high-quality shading within its radius of the camera: a Metal plate shows the sky's reflection there and its
@@ -141,13 +178,14 @@ fn ambient_occlusion_starts_at_level_20() {
 }
 
 /// Faces turned away from the sun take 0.41 · |n·l| of its light where a part's cluster lies past the level's radius of
-/// the focus (crate::quality::Quality::back_light_radius; `backs`, `chunk`, `cluster`): a white plate whose face looks
-/// straight away from the sun, 40 studs from the focus between it and the camera, without GlobalShadows (no light grid).
-/// Lit at level 4 (every part), not at 21 (599.5 studs); at 7 (19.5 studs) lit alone in its 128 x 64 x 128-stud cell,
-/// not with a block 8 studs from the focus in the cell, lit again with that block across the cell's edge. Half as lit at
-/// EnvironmentDiffuseScale 0.5, not at all at 1 (the sky black: its own light nothing).
+/// the camera (crate::quality::Quality::back_light_radius, render::EYE_TIERS; `backs`, `chunk`, `cluster` measured it
+/// from the focus before 2026-12-01): a white plate whose face looks straight away from the sun, 50 studs from the
+/// camera, without GlobalShadows (no light grid). Lit at level 4 (every part), not at 21 (599.5 studs); at 7 (19.5
+/// studs) lit alone in its 128 x 64 x 128-stud cell, not with a block 13 studs from the camera in the cell, lit again
+/// with that block across the cell's edge. Half as lit at EnvironmentDiffuseScale 0.5, not at all at 1 (the sky black:
+/// its own light nothing).
 #[test]
-fn faces_turned_from_the_sun_take_its_back_light_past_the_focus_radius() {
+fn faces_turned_from_the_sun_take_its_back_light_past_the_level_radius() {
 	let views = Views::new();
 	let plate = Vec3::new(64.0, 32.0, 64.0);
 	let away = -SUN;
@@ -179,10 +217,10 @@ fn faces_turned_from_the_sun_take_its_back_light_past_the_focus_radius() {
 	assert!(lit > 60.0, "level 4: the face turned from the sun takes its back light ({lit})");
 	assert!(draw(None, None) < 1.0 && draw(None, Some(21)) < 1.0, "level 21: none within 599.5 studs of the focus");
 	assert!((draw(None, Some(7)) - lit).abs() < 1.0, "level 7: alone in its cell, 40 studs out ({} against {lit})", draw(None, Some(7)));
-	// a block 8 studs from the focus, off the view, in the plate's cell; then across the cell's edge at X = 128
+	// a block 13 studs from the camera, off the view, in the plate's cell; then across the cell's edge at X = 128
 	let near = focus + Vec3::new(0.0, 0.0, 8.0);
 	assert!(near.x < 128.0 && near.y < 64.0 && near.z < 128.0 && near.min_element() >= 0.0);
-	assert!(draw(Some(near), Some(7)) < 1.0, "level 7: its cluster reaches within 19.5 studs of the focus");
+	assert!(draw(Some(near), Some(7)) < 1.0, "level 7: its cluster reaches within 19.5 studs of the camera");
 	assert!((draw(Some(near), Some(4)) - lit).abs() < 1.0, "level 4: every cluster");
 	assert!((draw(Some(Vec3::new(130.0, near.y, near.z)), Some(7)) - lit).abs() < 1.0, "level 7: a block in the next cell leaves it out");
 	let half = draw_at(None, Some(4), 0.5);
@@ -192,6 +230,41 @@ fn faces_turned_from_the_sun_take_its_back_light_past_the_focus_radius() {
 	for quality in [None, Some(21), Some(14)] {
 		let soft = draw_lit(Some(near), quality, 0.0, true);
 		assert!((soft - lit).abs() < 1.0, "Soft with PrioritizeLightingQuality false, level {quality:?}: lit within the radius ({soft} against {lit})");
+	}
+}
+
+/// The tiers follow the camera, not Camera.Focus (render::EYE_TIERS): at level 7 the face turned from the sun stays dark
+/// with a block 13 studs from the camera in its cell, the view's focus (its target) 10, 50 or 350 studs out along the
+/// view; measured from the focus (`ROR_NO_EYE_TIERS`) the cell is 300 studs from the last and the face would be lit.
+#[test]
+fn the_shading_tiers_follow_the_camera_not_the_focus() {
+	assert_ne!(shading_terms() & EYE_TIERS, 0, "on by default");
+	let views = Views::new();
+	let plate = Vec3::new(64.0, 32.0, 64.0);
+	let away = -SUN;
+	let eye = plate + away * 50.0;
+	let block = plate + away * 40.0 + Vec3::new(0.0, 0.0, 8.0);
+	let draw = |focus: Vec3, with_block: bool| {
+		let mut model = ModelBuilder::new("Backs");
+		let up = away;
+		let side = up.cross(Vec3::Z).normalize();
+		let rotation = glam::Mat3::from_cols(side, up, side.cross(up));
+		model.part(&PartSpec { name: "Plate".into(), cframe: Affine3A::from_mat3_translation(rotation, plate), size: Vec3::new(8.0, 0.2, 8.0), color: [230; 3], material: 272, ..Default::default() });
+		if with_block {
+			model.part(&PartSpec { name: "Other".into(), cframe: Affine3A::from_translation(block), size: Vec3::ONE, color: [230; 3], material: 272, ..Default::default() });
+		}
+		let mut scene = crate::scene::extract::extract(&model.into_document());
+		let environment = &mut scene.environment;
+		(environment.ambient, environment.outdoor_ambient, environment.environment_diffuse_scale, environment.environment_specular_scale) = (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0);
+		(environment.clock_time, environment.geographic_latitude, environment.brightness, environment.global_shadows) = (16.2, 38.0, 2.0, false);
+		environment.sky = Some(views.sky([0, 0, 0]));
+		views.level(&scene, view(eye, focus, 2.0 * (3.0f32 / 50.0).atan().to_degrees(), Some(7)))
+	};
+	let lit = draw(plate, false);
+	assert!(lit > 60.0, "alone in its cell, 50 studs from the camera: lit ({lit})");
+	for focus in [plate + away * 40.0, plate, plate - away * 300.0] {
+		let dark = draw(focus, true);
+		assert!(dark < 1.0, "the block 13 studs from the camera, the focus {} studs out: dark ({dark})", (focus - eye).length());
 	}
 }
 

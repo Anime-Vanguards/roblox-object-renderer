@@ -713,12 +713,13 @@ fn decal_left_out(input: VertexOutput, instance: Instance, coordinates: Material
 // `occluded`: opaque surfaces take the ambient occlusion (render::ao); transparent ones are not in it.
 // The entry point fixes `is_decal`, so ordinary surfaces have no decal discard path and can
 // reject hidden fragments before material sampling and lighting.
-// How far the view's focus is from the box round the part's cluster (render::cluster_boxes): a Roblox client decides how a
-// part is lit near the focus by its cluster, the parts whose middles share a 128 x 64 x 128-stud cell of the world
-// (fixtures/quality-levels.luau `kinds` focus sweeps at levels 5-21: the clusters' boxes separate every plate, top and side
-// lit per pixel or by vertex, the parts' own boxes 2-32 of 75-165 of them; `chunk`, `cluster`)
+// How far the camera is from the box round the part's cluster (render::cluster_boxes; the view's focus without shading term
+// 1024, render::EYE_TIERS): a Roblox client decides how a part is lit by its cluster, the parts whose middles share a
+// 128 x 64 x 128-stud cell of the world (fixtures/quality-levels.luau `kinds` focus sweeps at levels 5-21: the clusters'
+// boxes separate every plate, top and side lit per pixel or by vertex, the parts' own boxes 2-32 of 75-165 of them;
+// `chunk`, `cluster`)
 fn cluster_distance(instance: Instance) -> f32 {
-	let focus = frame.quality_focus.xyz;
+	let focus = select(frame.quality_focus.xyz, frame.camera_position.xyz, shading_term(1024u));
 	return length(max(instance.cluster_low.xyz - focus, vec3<f32>(0.0)) + max(focus - instance.cluster_high.xyz, vec3<f32>(0.0)));
 }
 
@@ -975,6 +976,12 @@ fn shade_surface(input: VertexOutput, front_facing: bool, occluded: bool, is_dec
 	// of it; where there is no half vector what the sky specular reflects head-on
 	surface.sky_share = sky_specular;
 	surface.diffuse_weight = (1.0 - surface.metalness) * (vec3<f32>(1.0) - sky_specular * f0);
+	// below the high-quality shading, which leaves the sky specular out (shading term 1), the diffuse keeps what it would
+	// reflect (shading term 512: a client's open floor reads the same at levels 5 and 8 to 18, 2 of 255 above the loss)
+	if (shading_term(512u) && shading_term(1u) && high < 1.0) {
+		surface.sky_share = sky_specular * high;
+		surface.diffuse_weight = (1.0 - surface.metalness) * (vec3<f32>(1.0) - surface.sky_share * f0);
+	}
 
 	var n = normalize(input.world_normal);
 	if (!front_facing) {
