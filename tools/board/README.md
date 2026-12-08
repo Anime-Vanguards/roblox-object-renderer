@@ -89,7 +89,11 @@ python tools/board/board.py check                               # board.json is 
 `capture` takes only what the cache lacks, so a new case costs two client frames. It captures in batches of 200 cases,
 each batch's two takes side by side, so every round of two sessions leaves a batch ready to score. `--takes 3
 --extra-every 4` adds a third take for one case in four, after the rest: `score --client-take 3` then scores that take
-against the other two as if it were ror, which measures how often the rule fails a frame from the client itself. References live outside the repo
+against the other two as if it were ror, which measures how often the rule fails a frame from the client itself. A
+case's job has until its frames at 3 a second (at least 120 s: a busy PC slows the client to a few frames a second);
+past that the sim recycles the client, which ends the session. That case gets no frame this time, a fresh session
+takes the rest of its batch, and `capture` run again tries it again; a third death in one batch stops the capture,
+since then the client is failing rather than one case. References live outside the repo
 in `BOARD_CACHE`: `refs/<client build>/q<level>/<case key>/take-<n>.png`. A
 case's key hashes everything that decides its pixels on either side (the prelude, its scene's builder, its Context,
 camera, size, quality, settle frames and frames, the client job and how the client gets its assets; Luau comments and

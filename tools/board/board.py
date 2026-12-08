@@ -392,8 +392,12 @@ class Session:
 	def job(self, path, timeout=120):
 		self.proc.stdin.write(json.dumps({"jobFile": str(path), "timeoutSeconds": timeout}) + "\n")
 		self.proc.stdin.flush()
-		return self._wait(lambda m: m.get("type") in ("result", "job", "completed", "failed", "error") or "result" in m,
-			timeout + 60)
+		msg = self._wait(lambda m: m.get("type") in ("result", "job", "completed", "failed", "error", "timeout")
+			or "result" in m, timeout + 60)
+		if msg.get("type") == "timeout":
+			# (the sim recycles a client whose job passed its deadline, which ends a one-client session)
+			raise RuntimeError(f"session {self.dir.name}: {msg.get('error') or 'job past its deadline'}")
+		return msg
 
 	def close(self):
 		try:
@@ -429,8 +433,21 @@ def bmp_to_png(bmp, png):
 	Image.open(bmp).convert("RGB").save(png, optimize=False, compress_level=6)
 
 
-def capture_batch(label, cases, take, size, quality, core=False):
-	"""One fresh session takes `take` of every case given, in the order given (GUI cases with core scripts on)."""
+def job_seconds(c):
+	"""A case's deadline in the client: its frames at 3 a second, at least 120 s. The client draws only as fast as the
+	PC lets it; with other sessions and renders running it was seen at ~8 frames a second, and a case of 660 settle
+	frames took 92 s."""
+	return max(120, 60 + (c["settle"] + (c["frames"] - 1) * SETTLE_GAP) // 3)
+
+
+# A batch whose sessions die this many times stops the capture: the client itself is failing, not one case
+SESSION_DEATHS = 3
+
+
+def capture_batch(label, cases, take, size, quality, core=False, deaths=0):
+	"""One fresh session takes `take` of every case given, in the order given (GUI cases with core scripts on). A case
+	whose job ends its session (the sim recycles a client past the job's deadline) gets no frame this time, and a fresh
+	session takes the cases after it. A capture run again tries that case again."""
 	stamp = time.strftime("%Y%m%d-%H%M%S")
 	sdir = RUNS.parent / "sessions" / f"{stamp}-{label}"
 	jobs = sdir / "jobs"
@@ -438,13 +455,22 @@ def capture_batch(label, cases, take, size, quality, core=False):
 	log(f"board: session {label}: {len(cases)} cases, take {take}, {size[0]}x{size[1]}, level {quality}"
 		+ (f", core scripts {CORE_SCRIPTS}" if core else ""))
 	s = Session(label, size, quality, sdir, core)
-	done, failed = 0, []
+	done, failed, rest = 0, [], []
 	try:
 		for i, c in enumerate(cases):
 			tag = f"c{i:05d}t{take}"
 			job = jobs / f"{tag}.luau"
 			job.write_text(client_job(c, tag), encoding="utf-8")
-			msg = s.job(job)
+			try:
+				msg = s.job(job, job_seconds(c))
+			except RuntimeError as e:
+				failed.append((c["group"], c["name"], str(e)[:400]))
+				log(f"board: {c['group']}/{c['name']}: no frame, its session died: {e}")
+				if deaths + 1 >= SESSION_DEATHS:
+					raise RuntimeError(f"session {label}: {SESSION_DEATHS} sessions of this batch died; the client is "
+						"failing, not one case") from e
+				rest = cases[i + 1:]
+				break
 			reply = extract(msg)
 			n = c["frames"]
 			bmps = [sdir / "sim" / "captures" / f"{tag}-{k:05d}.bmp" for k in range(n)]
@@ -472,6 +498,10 @@ def capture_batch(label, cases, take, size, quality, core=False):
 			done += 1
 	finally:
 		s.close()
+	if rest:
+		more, bad = capture_batch(f"{label}-r{deaths + 1}", rest, take, size, quality, core, deaths + 1)
+		done += more
+		failed += bad
 	return done, failed
 
 
