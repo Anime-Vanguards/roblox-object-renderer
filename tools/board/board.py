@@ -118,9 +118,9 @@ def case_key(c):
 		"assets": CLIENT["assets"], "job": code((HERE / "client-job.luau").read_text(encoding="utf-8"))}
 	if "time" in c:
 		body["time"] = c["time"]
-	# (a GUI case's client runs Roblox's core scripts: README.md "GUI cases")
+	# (a GUI case's client runs Roblox's core scripts, with the flags they need in the sim: README.md "GUI cases")
 	if c.get("gui"):
-		body["gui"] = True
+		body["gui"] = {"coreScripts": CORE_SCRIPTS, "flags": CORE_FLAGS}
 	return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
 
 
@@ -323,6 +323,13 @@ def pin_flags():
 
 # The core script a GUI case's client starts: every one a player's client runs
 CORE_SCRIPTS = "StarterScript"
+# Flags a GUI case's client runs with besides the pinned ones. In the sim the top bar's free-trial tooltip throws (its
+# translation keys are missing), and the top bar's error boundary (CoreScriptsErrorBoundary surface=TopBar) then
+# draws no top bar at all: no menu button, no Unibar, TopbarInset from 0. With the tooltip off the top bar mounts as
+# in a player's client (menu button and Unibar, TopbarInset from 164, 120 with chat off). A player not offered a free
+# trial sees no tooltip either.
+CORE_FLAGS = ("FFlagEnableFreeTrialTooltip=False;FFlagEnableActiveFreeTrialTooltip=False;"
+	"FFlagEnableRedeemedFreeTrialTooltip=False;FFlagEnableFreeTrialTopBarChip=False")
 
 
 class Session:
@@ -336,7 +343,7 @@ class Session:
 		env = dict(os.environ)
 		env["ROBLOX_SIM_STUDIO_EXE"] = str(STUDIOS / CLIENT["studioDir"] / "RobloxStudioBeta.exe")
 		env["ROBLOX_SIM_FLAG_FILE"] = str(flag_file())
-		env["ROBLOX_SIM_FLAG_OVERRIDES"] = f"DFIntDebugFRMQualityLevelOverride={quality}"
+		env["ROBLOX_SIM_FLAG_OVERRIDES"] = f"DFIntDebugFRMQualityLevelOverride={quality}" + (f";{CORE_FLAGS}" if core else "")
 		cmd = ["node", MACHINE["sessionQueue"], "run", "--kind", "sim", "--shared", "--who", f"ror-board {label}", "--",
 			MACHINE["simCli"], "session", str(HERE / "empty.rbxl"), "--rendered", "--clients", "1",
 			"--resolution", f"{w}x{h}", "--render-quality-level", str(quality), "--identity", "8",
@@ -453,6 +460,7 @@ def capture_batch(label, cases, take, size, quality, core=False):
 				"client": CLIENT["build"], "quality": quality, "flagFile": CLIENT["flagFile"], "assets": CLIENT["assets"]}
 			if core:
 				meta["coreScripts"] = CORE_SCRIPTS
+				meta["coreFlags"] = CORE_FLAGS
 			if n >= 2:
 				meta["settle"] = settle_delta(bmps[-2], bmps[-1])
 				meta["settled"] = meta["settle"]["share"] <= SETTLE_SHARE

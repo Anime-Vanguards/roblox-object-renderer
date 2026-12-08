@@ -48,7 +48,10 @@ A case whose world shows GUI (a ScreenGui, BillboardGui or SurfaceGui, or a Huma
 or `case(gui=True)` for a builder that makes GUI some other way) runs the way a player sees it. Its client runs
 Roblox's core scripts (`--core-scripts StarterScript`, its sessions apart from the others'), so the client draws its own
 GUI with the real GUI insets, and the job turns that GUI off as a game would (`SetCoreGuiEnabled(All, false)`,
-`SetCore("TopbarEnabled", false)`), which leaves what a player's client leaves. ror draws it with rur (machine.json's
+`SetCore("TopbarEnabled", false)`), which leaves what a player's client leaves: Roblox's menu button and its Unibar
+without chat (the inset stays 58). The sim's client draws that top bar only with its free-trial tooltip off
+(`board.CORE_FLAGS`): the tooltip lacks its translations there and throws, and the top bar's error boundary then draws
+no top bar at all. ror draws it with rur (machine.json's
 `rur`, a rur checkout, and `rurNative`, its built engine) through a ror service of its own, and its script turns the
 same GUI off. Every other case runs neither, so neither side shows any of Roblox's own GUI. The mark is in a GUI
 case's key. A case not marked GUI whose GUI ror skips for want of rur fails its render and names itself: a missed
