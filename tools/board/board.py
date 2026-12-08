@@ -802,6 +802,9 @@ def score_case(c, run, held=None):
 		out.update(status="unsettled", reason=f"the client was still changing at its last frame ({', '.join(moving)})")
 		return out
 	errs = run / c["group"] / f"{c['key']}.errors.json"
+	if held is not None and not png.exists():
+		out.update(status="uncaptured", reason=f"no client take {held}")
+		return out
 	if not png.exists():
 		out.update(status="differs", reason="ror drew nothing (render failed)")
 		return out
@@ -1018,7 +1021,7 @@ def cmd_score(a):
 	m = sum(r["status"] == "matches" for r in scored)
 	log(f"{'all':24s} {m:4d} / {len(scored):4d} match")
 	out = Path(a.out) if a.out else run / "scores.json"
-	doc = {"schema": SCHEMA, "run": a.run, "client": CLIENT, "cases": results}
+	doc = {"schema": SCHEMA, "run": a.run, "client": CLIENT, **({"heldTake": a.client_take} if a.client_take else {}), "cases": results}
 	out.write_text(json.dumps(doc, indent=1))
 	if a.write:
 		if a.frames:
@@ -1031,6 +1034,8 @@ def cmd_score(a):
 			"client": {k: CLIENT[k] for k in ("build", "studio", "flagFile")}, "rule": RULE,
 			"groups": [{"id": gid, "title": title} for gid, title, _ in groups], "cases": [
 				{k: r[k] for k in r if k not in ("title",)} for r in results]}
+		if a.client_check:
+			board["clientCheck"] = client_check(Path(a.client_check), results)
 		(HERE / "board.json").write_text(json.dumps(board, indent=0, separators=(",", ":")) + "\n", encoding="utf-8")
 	log(f"board: scores in {out}")
 
@@ -1041,6 +1046,18 @@ RULE = ("A scene matches when ror differs from the Roblox client no more than th
 	"its share of pixels further than the floor from the nearest take is at most the client's own share of pixels "
 	"whose takes differ by more than 1/255, and none of those pixels is where the client repeats itself (more than "
 	f"{NOISE_REACH} px from any pixel whose takes differ).")
+
+
+def client_check(path, results):
+	"""The rule tried on the client itself (README.md "Tried on the client"): a score --client-take file of these cases,
+	as how many scenes with that take it matches, and how many more of them sit near the floor."""
+	doc = json.loads(path.read_text())
+	keys = {(r["group"], r["name"]): r["key"] for r in results}
+	held = [r for r in doc["cases"] if keys.get((r["group"], r["name"])) == r["key"] and r["status"] not in UNSCORED]
+	if not doc.get("heldTake") or len(held) < 100:
+		raise SystemExit(f"board: {path} scores {len(held)} of these scenes with a held client take: run score --client-take again")
+	return {"take": doc["heldTake"], "scored": len(held), "matches": sum(r["status"] == "matches" for r in held),
+		"near": sum(r["status"] == "differs" and bool(r.get("near")) for r in held)}
 
 
 def cmd_check(a):
@@ -1095,6 +1112,7 @@ def main():
 			s.add_argument("--out")
 			s.add_argument("--ror-sha")
 			s.add_argument("--client-take", type=int, help="score this client take against the others, as ror would be")
+			s.add_argument("--client-check", help="with --write: a --client-take scores file, shown on the page as the rule tried on the client")
 	a = p.parse_args()
 	if a.cmd == "pin-flags":
 		return pin_flags()

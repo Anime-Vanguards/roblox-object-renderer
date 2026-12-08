@@ -86,11 +86,16 @@ export function boardCategory(board) {
 	const notScored = apart.length
 		? ` ${apart.reduce((n, [, k]) => n + k, 0)} scenes are not scored and are listed apart: ${apart.map(([status, n]) => `${n} ${UNSCORED[status][1]}`).join(', ')}.`
 		: '';
+	// (the rule tried on the client itself: how often a fresh client session passes it, the most ror could expect)
+	const cc = board.clientCheck;
+	const tried = cc
+		? ` Tried on the client itself: its take ${cc.take}, scored against its other takes as ror is, matches ${cc.matches} of the ${cc.scored} scenes that have one (${percent(cc.matches / cc.scored)}), and ${cc.near} more of them sit near the floor.`
+		: '';
 	return {
 		category: {
 			id: 'scenes',
 			name: 'Scenes',
-			match: `${board.rule} Measured on ror ${board.ror.slice(0, 7)}. ${near} of the ${differs.length} scenes that differ are near the floor: under 0.1 % of their pixels past it, or none more than 3/255 past it.${notScored}`,
+			match: `${board.rule}${tried} Measured on ror ${board.ror.slice(0, 7)}. ${near} of the ${differs.length} scenes that differ are near the floor: under 0.1 % of their pixels past it, or none more than 3/255 past it.${notScored}`,
 			roblox: `${board.client.studio}, graphics quality ${quality.size > 1 ? '21 but in the quality scenes' : [...quality][0]}`,
 			groups,
 		},

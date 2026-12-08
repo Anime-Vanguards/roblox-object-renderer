@@ -102,6 +102,14 @@ A scene the client's frames cannot decide is not scored: `unsettled`, `varies`, 
 takes). The page lists it apart, in its group below the scored scenes and with its reason, and counts it in no bar: the
 board's share is of the scenes that are scored, and the Scenes page says how many are not and why (`page.mjs`).
 
+### Tried on the client
+
+`score --client-take 3` scores a third client take against the other two exactly as ror's frame is scored, and so
+measures how often the rule fails the client itself. Kept with `score --write --client-check <that scores file>`, it is
+in `board.json` as `clientCheck` (the take, how many scenes it scored, how many match and how many more are near the
+floor), and the Scenes page states it beside the rule: it is the most ror could expect to match, and a scene that
+fails it there is one where the rule is too strict rather than ror wrong.
+
 ## Running it
 
 ```

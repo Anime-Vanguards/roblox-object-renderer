@@ -87,6 +87,12 @@ test('the Scenes category counts each group and lists its scenes, and says how m
 	assert.deepEqual(Object.keys(results), ['Part shapes', 'Mesh parts']);
 });
 
+test('the rule tried on the client itself is stated beside it, as the most ror could expect', () => {
+	const tried = board([scene('shapes', 'block')]);
+	tried.clientCheck = { take: 3, scored: 668, matches: 315, near: 237 };
+	assert.match(boardCategory(tried).category.match, /^The rule\. Tried on the client itself: its take 3, scored against its other takes as ror is, matches 315 of the 668 scenes that have one \(47 %\), and 237 more of them sit near the floor\. Measured on ror/);
+});
+
 test('a scene the client\'s frames cannot decide is listed apart with its reason, and the share is of the rest', () => {
 	const { category, results } = boardCategory(board([
 		scene('shapes', 'block'),
