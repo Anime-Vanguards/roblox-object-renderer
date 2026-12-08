@@ -89,6 +89,22 @@ impl Camera {
 		self.projection(aspect) * self.view()
 	}
 
+	/// The world position drawn at pixel `(x, y)` of a `width` x `height` view whose depth buffer holds
+	/// `depth` there ([`Camera::projection`]'s: `near / distance along the view`), taken at the pixel's
+	/// centre as the rasteriser samples it. `None` where nothing was drawn (depth 0).
+	pub fn world_at(&self, (x, y): (u32, u32), (width, height): (u32, u32), depth: f32) -> Option<glam::DVec3> {
+		if !(depth > 0.0 && depth.is_finite()) {
+			return None;
+		}
+		let along = self.near as f64 / depth as f64;
+		let up = along * ((self.fov as f64).to_radians() * 0.5).tan();
+		let right = up * width as f64 / height as f64;
+		let ndc_x = (x as f64 + 0.5) / width as f64 * 2.0 - 1.0;
+		let ndc_y = 1.0 - (y as f64 + 0.5) / height as f64 * 2.0;
+		let [x_axis, y_axis, z_axis] = [self.world.matrix3.x_axis, self.world.matrix3.y_axis, self.world.matrix3.z_axis].map(|axis| Vec3::from(axis).as_dvec3());
+		Some(self.eye.as_dvec3() + x_axis * (ndc_x * right) + y_axis * (ndc_y * up) - z_axis * along)
+	}
+
 	/// Unprojects clip positions to directions from the camera: its rotation and projection inverted,
 	/// the eye at the origin. The inverse view-projection loses the rays' precision far from the origin
 	/// (a survey's cameras ~2,050 studs out drew the sky 0.5 % small and 2 px off).

@@ -73,6 +73,8 @@ pub struct PendingView<'a> {
 	highlight: Option<(MappedRows, Vec<Highlight>)>,
 	gui: Option<MappedRows>,
 	ids: Option<MappedRows>,
+	/// The ids pass's depth, there whenever `ids` is
+	depth: Option<MappedRows>,
 	layers: Option<LayerRows>,
 	nv12: Option<MappedRows>,
 	flatten: bool,
@@ -88,8 +90,9 @@ struct LayerRows {
 }
 
 impl<'a> PendingView<'a> {
-	pub(super) fn new(renderer: &'a Renderer, image: ViewImage, submission: Submitted, rgba: Option<ids::Readback>, highlight: Option<(ids::Readback, Vec<Highlight>)>, gui: Option<ids::Readback>, ids: Option<ids::Readback>) -> Self {
+	pub(super) fn new(renderer: &'a Renderer, image: ViewImage, submission: Submitted, rgba: Option<ids::Readback>, highlight: Option<(ids::Readback, Vec<Highlight>)>, gui: Option<ids::Readback>, part_ids: Option<ids::PartIdsReadback>) -> Self {
 		let height = image.height;
+		let (ids, depth) = part_ids.map(|readback| (readback.ids, readback.depth)).unzip();
 		Self {
 			renderer,
 			image,
@@ -98,6 +101,7 @@ impl<'a> PendingView<'a> {
 			highlight: highlight.map(|(readback, styles)| (MappedRows::new(readback, height * 2), styles)),
 			gui: gui.map(|readback| MappedRows::new(readback, height)),
 			ids: ids.map(|readback| MappedRows::new(readback, height)),
+			depth: depth.map(|readback| MappedRows::new(readback, height)),
 			layers: None,
 			nv12: None,
 			flatten: false,
@@ -289,6 +293,9 @@ impl<'a> PendingView<'a> {
 		}
 		if let Some(ids) = &mut self.ids {
 			self.image.ids = Some(ids.read(gpu, submission, self.image.width)?);
+		}
+		if let Some(depth) = &mut self.depth {
+			self.image.depth = Some(depth.read(gpu, submission, self.image.width)?);
 		}
 		self.read_layers()?;
 		// The staging buffer was detached from the render's lease until its mapping finished.

@@ -1,6 +1,6 @@
 //! What a render shows, read back from its output folder (`ror render --ids`): each view's parts by
-//! the share of the image they cover, the part at a pixel, and two renders compared (the pixels that
-//! changed, and the parts that gained or lost them). Text first: an agent learns what an image holds
+//! the share of the image they cover, the part at a pixel and where in the world its surface is, and
+//! two renders compared (the pixels that changed, and the parts that gained or lost them). Text first: an agent learns what an image holds
 //! without looking at it, and a before / after pair says what a change did.
 
 use std::collections::HashMap;
@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::output;
+use crate::render::camera::{Camera, CameraSpec};
 
 /// A part as `parts.json` lists it: its index + 1 is its id in `<view>.ids.png`.
 #[derive(Clone, Debug, Deserialize)]
@@ -30,6 +31,9 @@ pub struct RenderedView {
 	pub name: String,
 	pub image: PathBuf,
 	pub ids: Option<PathBuf>,
+	/// The depth of the ids pass (`<view>.depth.png`) and the camera that drew it, when this render's
+	/// `summary.json` names both.
+	pub depth: Option<(PathBuf, Camera)>,
 }
 
 /// A render's output folder.
@@ -48,35 +52,53 @@ struct Summary {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SummaryView {
 	name: String,
+	camera: Option<[f32; 12]>,
+	fov: Option<f32>,
+	near: Option<f32>,
+	/// Only its presence is read: the file is looked up beside `summary.json`
+	depth_file: Option<String>,
+}
+
+impl SummaryView {
+	/// The recorded camera of a view that recorded its depth.
+	fn depth_camera(&self) -> Option<Camera> {
+		self.depth_file.as_ref()?;
+		let near = Some(self.near?);
+		Some(CameraSpec::CFrame { components: self.camera?, fov: self.fov?, near }.place(None, 1, 1))
+	}
 }
 
 impl Rendered {
 	/// The views `summary.json` names (in its order), else every image in the folder; their files are
-	/// looked up beside it (`<view>.png`, `<view>.ids.png`), so a moved folder still reads.
+	/// looked up beside it (`<view>.png`, `<view>.ids.png`, `<view>.depth.png`), so a moved folder still
+	/// reads.
 	pub fn open(dir: &Path) -> Result<Rendered> {
 		if !dir.is_dir() {
 			bail!("{} is not a render's output folder", dir.display());
 		}
-		let names: Vec<String> = match std::fs::read(dir.join("summary.json")) {
-			Ok(bytes) => serde_json::from_slice::<Summary>(&bytes).context("summary.json")?.views.into_iter().map(|view| view.name).collect(),
+		let named: Vec<(String, Option<Camera>)> = match std::fs::read(dir.join("summary.json")) {
+			Ok(bytes) => serde_json::from_slice::<Summary>(&bytes).context("summary.json")?.views.into_iter().map(|view| (view.depth_camera(), view.name)).map(|(camera, name)| (name, camera)).collect(),
 			Err(_) => {
 				let mut names: Vec<String> = std::fs::read_dir(dir)?
 					.filter_map(|entry| entry.ok())
 					.filter_map(|entry| entry.file_name().to_str().map(str::to_string))
 					.filter_map(|name| name.strip_suffix(".png").map(str::to_string))
-					.filter(|name| !name.ends_with(".ids") && !name.ends_with(".diff"))
+					.filter(|name| !name.ends_with(".ids") && !name.ends_with(".depth") && !name.ends_with(".diff"))
 					.collect();
 				names.sort();
-				names
+				names.into_iter().map(|name| (name, None)).collect()
 			}
 		};
-		let views: Vec<RenderedView> = names
+		let views: Vec<RenderedView> = named
 			.into_iter()
-			.map(|name| {
+			.map(|(name, camera)| {
 				let ids = dir.join(format!("{name}.ids.png"));
-				RenderedView { image: dir.join(format!("{name}.png")), ids: ids.is_file().then_some(ids), name }
+				let depth = dir.join(format!("{name}.depth.png"));
+				let depth = camera.filter(|_| depth.is_file()).map(|camera| (depth, camera));
+				RenderedView { image: dir.join(format!("{name}.png")), ids: ids.is_file().then_some(ids), depth, name }
 			})
 			.filter(|view| view.image.is_file())
 			.collect();
@@ -191,6 +213,52 @@ pub fn at(rendered: &Rendered, view: &RenderedView, x: u32, y: u32) -> Result<(O
 		None => None,
 	};
 	Ok((part, pixel))
+}
+
+/// Depths of a `<view>.depth.png`: each pixel's 32-bit float, its bytes in red, green, blue and alpha,
+/// low byte first: reversed infinite Z, `near / distance along the view` (0: nothing drawn).
+pub fn read_depth(path: &Path) -> Result<(u32, u32, Vec<f32>)> {
+	let (width, height, rgba) = output::decode_png(path)?;
+	Ok((width, height, rgba.chunks_exact(4).map(|px| f32::from_le_bytes([px[0], px[1], px[2], px[3]])).collect()))
+}
+
+/// Where the surface a view shows at a pixel is ([`surface`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Surface {
+	/// Its world position and its distance from the camera, in studs.
+	At { position: [f64; 3], distance: f64 },
+	/// The ids pass drew nothing there.
+	Empty,
+	/// The render recorded no depth for the view.
+	NoDepth,
+}
+
+impl Surface {
+	/// Why there is no position, when there is none.
+	pub fn why_not(&self) -> Option<&'static str> {
+		match self {
+			Surface::At { .. } => None,
+			Surface::Empty => Some("nothing was drawn there"),
+			Surface::NoDepth => Some("the render has no depth (made without --ids, or by an older ror: render it again with --ids)"),
+		}
+	}
+}
+
+/// The world position of the surface at a pixel of a view and its distance from the camera, from the
+/// view's recorded camera and the depth of its ids pass: the surface the pixel's id names, at the
+/// pixel's centre.
+pub fn surface(view: &RenderedView, x: u32, y: u32) -> Result<Surface> {
+	let Some((depth_file, camera)) = &view.depth else {
+		return Ok(Surface::NoDepth);
+	};
+	let (width, height, depth) = read_depth(depth_file)?;
+	if x >= width || y >= height {
+		bail!("{x},{y} is outside the {width}x{height} image");
+	}
+	Ok(match camera.world_at((x, y), (width, height), depth[(y * width + x) as usize]) {
+		Some(position) => Surface::At { position: position.to_array(), distance: position.distance(camera.eye.as_dvec3()) },
+		None => Surface::Empty,
+	})
 }
 
 fn unknown_part(id: u32) -> PartEntry {

@@ -340,13 +340,7 @@ pub fn encode_layers(
 		}
 	}
 	copy_out(encoder, &ids_texture, &opaque, width, height);
-	let depth_rows = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-	let depth_buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("layers depth"), size: depth_rows as u64 * height as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-	encoder.copy_texture_to_buffer(
-		wgpu::TexelCopyTextureInfo { texture: &depth, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::DepthOnly },
-		wgpu::TexelCopyBufferInfo { buffer: &depth_buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(depth_rows), rows_per_image: Some(height) } },
-		size,
-	);
+	let depth = copy_depth_out(device, encoder, "layers depth", &depth, width, height);
 	let read = |label: &str, source: &wgpu::Buffer, bytes: u64, encoder: &mut wgpu::CommandEncoder| {
 		let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 		encoder.copy_buffer_to_buffer(source, 0, &buffer, 0, bytes);
@@ -356,23 +350,52 @@ pub fn encode_layers(
 	let part_bytes = part_count.max(1) as u64 * 4;
 	let pixels = Readback { buffer: read("layers pixels readback", &pixels, pixel_bytes, encoder), bytes_per_row: width * 4 };
 	let parts = Readback { buffer: read("layers parts readback", &parts, part_bytes, encoder), bytes_per_row: part_bytes as u32 };
-	LayersReadback { opaque, depth: Readback { buffer: depth_buffer, bytes_per_row: depth_rows }, pixels, parts, part_count: part_count as u32 }
+	LayersReadback { opaque, depth, pixels, parts, part_count: part_count as u32 }
+}
+
+/// The part ids pass being copied out ([`encode_part_ids`]): its ids, and the depth they were kept by.
+pub struct PartIdsReadback {
+	pub ids: Readback,
+	pub depth: Readback,
+}
+
+/// Copies a depth buffer into a readback buffer of its own, 4 bytes a texel.
+fn copy_depth_out(device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, label: &str, depth: &wgpu::Texture, width: u32, height: u32) -> Readback {
+	let bytes_per_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+	let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes_per_row as u64 * height as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+	encoder.copy_texture_to_buffer(
+		wgpu::TexelCopyTextureInfo { texture: depth, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::DepthOnly },
+		wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(height) } },
+		wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+	);
+	Readback { buffer, bytes_per_row }
 }
 
 /// Encodes which part is in front at every pixel (`part ids`: each drawn part's index + 1, 0 for none)
-/// at `width` x `height`, opaque and transparent parts alike, decals not.
+/// at `width` x `height`, opaque and transparent parts alike, decals not, and that surface's depth
+/// (reversed infinite Z as [`Layers::depth`]; 0 where the pass drew nothing).
 pub fn encode_part_ids(
 	device: &wgpu::Device,
 	encoder: &mut wgpu::CommandEncoder,
 	pipelines: &IdPipelines,
-	ids: &wgpu::BindGroup,
-	frame_group: &wgpu::BindGroup,
+	(frame_group, ids): (&wgpu::BindGroup, &wgpu::BindGroup),
 	draws: &[super::DrawItem],
-	width: u32,
-	height: u32,
+	(width, height): (u32, u32),
 	profile: &super::profile::Profile,
-) -> Readback {
-	let (texture, view, depth_view, readback) = targets(device, "part ids", PART_ID_FORMAT, width, height);
+) -> PartIdsReadback {
+	let (texture, view, _, readback) = targets(device, "part ids", PART_ID_FORMAT, width, height);
+	// a depth buffer of its own: this one is copied out
+	let depth = device.create_texture(&wgpu::TextureDescriptor {
+		label: Some("part ids depth"),
+		size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+		mip_level_count: 1,
+		sample_count: 1,
+		dimension: wgpu::TextureDimension::D2,
+		format: DEPTH_FORMAT,
+		usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+		view_formats: &[],
+	});
+	let depth_view = depth.create_view(&Default::default());
 	{
 		let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 			label: Some("part ids"),
@@ -384,7 +407,7 @@ pub fn encode_part_ids(
 			})],
 			depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
 				view: &depth_view,
-				depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+				depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
 				stencil_ops: None,
 			}),
 			timestamp_writes: profile.pass("part ids"),
@@ -400,7 +423,7 @@ pub fn encode_part_ids(
 		}
 	}
 	copy_out(encoder, &texture, &readback, width, height);
-	readback
+	PartIdsReadback { ids: readback, depth: copy_depth_out(device, encoder, "part ids depth", &depth, width, height) }
 }
 
 

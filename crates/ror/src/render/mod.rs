@@ -408,6 +408,10 @@ pub struct ViewImage {
 	/// With [`ViewRequest::ids`]: per pixel, the frontmost part's index in `Scene::parts` + 1 (0 for
 	/// none; decals count as their part).
 	pub ids: Option<Vec<u32>>,
+	/// With [`ViewRequest::ids`]: per pixel, the depth of the surface `ids` names, see-through parts
+	/// alike: reversed infinite Z as [`Layers::depth`] (`near / distance along the view`; 0 where the
+	/// ids pass drew nothing).
+	pub depth: Option<Vec<f32>>,
 	/// With [`ViewRequest::layers`]: the opaque part and its depth at every pixel and the see-through
 	/// layers in front of it.
 	pub layers: Option<ids::Layers>,
@@ -8071,7 +8075,7 @@ impl Renderer {
 			}
 			profile.report(&self.gpu, submission, profile_readback, width, height);
 			stats.draw_ms += draw_start.elapsed().as_secs_f64() * 1000.0;
-			let image = ViewImage { width, height, rgba: Vec::new(), texture: None, opaque_share: None, camera, ids: None, layers: None, lod: None };
+			let image = ViewImage { width, height, rgba: Vec::new(), texture: None, opaque_share: None, camera, ids: None, depth: None, layers: None, lod: None };
 			return Ok(PendingView::new(self, image, submission, None, None, None, None).with_layers(Some(layers)));
 		}
 		let coverage = samples > 1;
@@ -9979,7 +9983,7 @@ impl Renderer {
 			}
 			let id_pipelines = self.id_pipelines();
 			let group = id_pipelines.bind_group(device, &ids);
-			ids::encode_part_ids(device, &mut encoder, id_pipelines, &group, &frame_group, &prepared.draws, width, height, &profile)
+			ids::encode_part_ids(device, &mut encoder, id_pipelines, (&frame_group, &group), &prepared.draws, (width, height), &profile)
 		});
 		let layers = (request.layers && !keep).then(|| self.encode_view_layers(prepared, &mut encoder, &frame_group, (width, height), &profile));
 		let bytes_per_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -10068,7 +10072,7 @@ impl Renderer {
 		}
 		let readback = readback.map(|buffer| ids::Readback { buffer, bytes_per_row });
 		let highlight = highlight_mask.zip(prepared.highlights.as_ref().map(|highlight| highlight.styles.clone()));
-		let image = ViewImage { width, height, rgba: Vec::new(), texture: keep.then_some(output), opaque_share: share_texture, camera, ids: None, layers: None, lod: None };
+		let image = ViewImage { width, height, rgba: Vec::new(), texture: keep.then_some(output), opaque_share: share_texture, camera, ids: None, depth: None, layers: None, lod: None };
 		Ok(PendingView::new(self, image, submission, readback, highlight, gui_layer, part_ids).with_layers(layers).with_video(nv12, video.is_some_and(|video| video.flatten)))
 	}
 }

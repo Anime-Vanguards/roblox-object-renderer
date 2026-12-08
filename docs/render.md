@@ -97,8 +97,9 @@ This build's Terrain Clouds draw one look at every level.
 By default, `ror render` writes one PNG per view plus `summary.json` (cameras, part count, scene bounds, `stats.framed`, particle/beam/trail counts, `guis` drawn and skipped with reasons, missing assets with reasons, and timings). Pass `--json` to print the summary to stdout.
 
 Additional machine-readable outputs:
-- **`--ids`** (job JSON: `"ids": true`): writes `<view>.ids.png` (24-bit part index + 1 encoded in RGB low-byte-first, `0` = background), `parts.json` (path, class, material, transparency, position), and `visible.json` (visible pixel counts per part per view). Combine with `--no-png` to run fast visibility sweeps without encoding color PNGs.
+- **`--ids`** (job JSON: `"ids": true`): writes `<view>.ids.png` (24-bit part index + 1 encoded in RGB low-byte-first, `0` = background), `<view>.depth.png` (the same pass's depth, below), `parts.json` (path, class, material, transparency, position) and `visible.json` (visible pixel counts per part per view). Each view in `summary.json` names its files as `idsFile` and `depthFile`. Combine with `--no-png` to run fast visibility sweeps without encoding color PNGs.
 - **`--alone <instance>`** (with `--ids`; job JSON: `"alone"`): computes how much of an instance is unoccluded in each view. It returns `shown` (visible pixels in the full scene) and `whole` (visible pixels when rendered alone from the same camera) in a single command.
+- **`<view>.depth.png`** (with `--ids`; library API `ViewImage::depth`): each pixel is one little-endian 32-bit float, its four bytes in R, G, B and A, low byte first. It is reversed infinite Z, `near / distance along the view` (1 at the near plane), and `0` where the pass drew nothing. It is the depth of the surface the ids name, so see-through parts count and decals, particles, beams and trails do not. Like the ids, it samples each pixel's centre and ignores texture alpha. The few things the pass draws without a part of their own (the pins of hinge and motor surfaces) have a depth and id `0`. Read it with, for example, `numpy.asarray(Image.open(path).convert("RGBA")).view("<f4")[..., 0]`.
 - **`"layers": true`** (library API `ViewRequest::layers`): reads back frontmost opaque part ID/depth plus GPU-counted transparent/decal overdraw fragments per pixel (`ViewImage::layers`), used by `ror cost` ([cost-loop.md](cost-loop.md)).
 
 ## Authoring lints
@@ -114,7 +115,7 @@ Dormant emitters and legacy effects are excluded; properties reflect playback se
 ## Inspecting and diffing renders
 
 For text-based inspection and visual regression checks:
-- **`ror inspect <out>`:** Lists parts sorted by image coverage percentage (class, material, transparency). Add `--at X,Y` to identify the part at a specific pixel. Requires a render created with `--ids`.
+- **`ror inspect <out>`:** Lists parts sorted by image coverage percentage (class, material, transparency). Add `--at X,Y` to identify the part at a specific pixel, with the world position of its surface there and that point's distance from the camera in studs (`position` and `distance` with `--json`), worked out from the view's recorded `camera`, `fov` and `near` and its `depth.png`. A pixel where nothing was drawn, or a render without the depth file, gives no position and says why (`noPosition`). Requires a render created with `--ids`.
 - **`ror diff <before> <after>`:** Compares matching views across two render directories, reporting changed pixel fraction, bounding region, parts that gained/lost pixels (when both used `--ids`), and writing `<view>.diff.png` (changed pixels highlighted in orange over grayscale).
 
 Both commands accept `--json`.

@@ -3098,6 +3098,7 @@ fn run_admitted(
 							name: job.name.clone(),
 							file: None,
 							ids_file: None,
+							depth_file: None,
 							width: image.width,
 							height: image.height,
 							camera: image.camera.cframe_components(),
@@ -3275,7 +3276,7 @@ fn sheet_first<'s>(renderer: &Renderer, builder: &'s Builder, held: &Mutex<Vec<K
 		let pending = images.pop().context("the render gave no image")?;
 		if first.view.is_none() {
 			let image = pending.image();
-			first.view = Some(ViewResult { name: String::new(), file: None, ids_file: None, width: image.width, height: image.height, camera: image.camera.cframe_components(), fov: image.camera.fov, near: image.camera.near, lod: image.lod.clone(), alone: None });
+			first.view = Some(ViewResult { name: String::new(), file: None, ids_file: None, depth_file: None, width: image.width, height: image.height, camera: image.camera.cframe_components(), fov: image.camera.fov, near: image.camera.near, lod: image.lod.clone(), alone: None });
 		}
 		first.particles.push(frame_stats.particles);
 		for missing in frame_stats.missing {

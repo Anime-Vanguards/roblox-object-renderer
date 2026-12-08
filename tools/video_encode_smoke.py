@@ -100,7 +100,9 @@ for name, binary in [("base", args.base), ("new", args.new)]:
     run([binary, "render", fixture, "--views", "iso", "--size", "319x179", "--ids", "--background", "transparent", "--out", args.out / f"{name}-still", "--json", "--no-service"])
 assert hashes(args.out / "base-highlight-png" / "frames") == hashes(args.out / "new-highlight-png" / "frames")
 assert hashes(args.out / "base-highlight-mp4") == hashes(args.out / "new-highlight-mp4")
-assert hashes(args.out / "base-still") == hashes(args.out / "new-still")
+# the image and ids: a base from before `--ids` wrote depth has no depth.png to compare
+stills = [{file: digest for file, digest in hashes(args.out / f"{name}-still").items() if not file.endswith(".depth.png")} for name in ["base", "new"]]
+assert stills[0] == stills[1]
 report["highlight_and_still"] = "RGBA frames, MP4 sheets, still image and IDs identical"
 
 shim_source = args.out / "ffmpeg-shim.rs"

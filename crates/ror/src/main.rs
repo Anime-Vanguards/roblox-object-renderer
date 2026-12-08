@@ -47,7 +47,7 @@ enum Command {
 	#[command(long_about = "Disk use. Identical files become one file under all their names (hard links: every name reads the same bytes, nothing is lost), each kind among its own: out/'s PNG files, the state dir's downloads (assets/, with those of ROR_SHARED_STATE_DIRS), its Studio captures (captures/) and decoded material packs (material-packs/). Captures never link to out/. Names written in the last 10 minutes are left alone.\n\nror never writes into an existing file, only replaces it by a rename, which leaves a link's other names as they were. Copy over such a file only by replacing it (`cp --remove-destination`, delete first): writing into it changes every name.")]
 	Clean(CleanArgs),
 	/// What a render shows, as text: each view's parts by the share of the image they cover, or the
-	/// part at a pixel (an output folder of `ror render --ids`)
+	/// part at a pixel and where its surface is in the world (an output folder of `ror render --ids`)
 	Inspect(InspectArgs),
 	/// Two renders of the same views compared: the pixels that changed and where, and (both rendered
 	/// with --ids) the parts that gained or lost pixels; writes <view>.diff.png
@@ -284,7 +284,8 @@ struct InspectArgs {
 	/// Part paths listed per view, most covered first
 	#[arg(long, default_value_t = 12)]
 	top: usize,
-	/// The part at this pixel, X,Y from the top left (of --view, default the first view)
+	/// The part at this pixel, its surface's world position and distance from the camera: X,Y from the
+	/// top left (of --view, default the first view)
 	#[arg(long, value_name = "X,Y")]
 	at: Option<String>,
 	/// JSON instead of text
@@ -544,8 +545,10 @@ struct RenderArgs {
 	#[arg(long)]
 	no_billboards: bool,
 	/// Also write which part is in front at every pixel: <view>.ids.png (the part's index + 1 in
-	/// red, green and blue, low byte first; 0 for none) and parts.json (each part's path, class,
-	/// material, transparency)
+	/// red, green and blue, low byte first; 0 for none), parts.json (each part's path, class,
+	/// material, transparency) and <view>.depth.png (that surface's depth, a 32-bit float in red,
+	/// green, blue and alpha, low byte first: near / distance along the view; 0 where nothing was
+	/// drawn)
 	#[arg(long)]
 	ids: bool,
 	/// With --ids: how much of this instance (dotted path from the file's root) each view shows: the
@@ -2365,9 +2368,18 @@ fn inspect(args: InspectArgs) -> Result<()> {
 		let (x, y) = at.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<u32>().ok()?, y.trim().parse::<u32>().ok()?))).context("--at takes X,Y")?;
 		let view = rendered.view(args.view.as_deref())?;
 		let (part, pixel) = inspect::at(&rendered, view, x, y)?;
+		let surface = inspect::surface(view, x, y)?;
 		if args.json {
 			let part = part.map(|(index, part)| serde_json::json!({"index": index, "path": part.path, "class": part.class, "material": inspect::material_name(part.material).map_or_else(|| part.material.to_string(), str::to_string), "transparency": part.transparency, "surfaceAppearance": part.surface_appearance}));
-			println!("{}", serde_json::json!({"view": view.name, "x": x, "y": y, "rgba": pixel, "part": part}));
+			let mut found = serde_json::json!({"view": view.name, "x": x, "y": y, "rgba": pixel, "part": part, "position": null, "distance": null});
+			match surface {
+				inspect::Surface::At { position, distance } => {
+					found["position"] = serde_json::json!(position);
+					found["distance"] = serde_json::json!(distance);
+				}
+				none => found["noPosition"] = serde_json::json!(none.why_not()),
+			}
+			println!("{found}");
 		} else {
 			let what = match (&part, &view.ids) {
 				(Some((index, part)), _) => format!("{} (part {}) · {}", part.path, index + 1, inspect::describe(&part.class, part.material, part.transparency, part.surface_appearance)),
@@ -2375,6 +2387,10 @@ fn inspect(args: InspectArgs) -> Result<()> {
 				(None, None) => "unknown: the render has no ids (render with --ids)".to_string(),
 			};
 			println!("{} at {x},{y}: {what}; pixel rgba({}, {}, {}, {})", view.name, pixel[0], pixel[1], pixel[2], pixel[3]);
+			match surface {
+				inspect::Surface::At { position: [px, py, pz], distance } => println!("world position {px:.3}, {py:.3}, {pz:.3}; {distance:.3} studs from the camera"),
+				none => println!("no world position: {}", none.why_not().unwrap_or_default()),
+			}
 		}
 		return Ok(());
 	}

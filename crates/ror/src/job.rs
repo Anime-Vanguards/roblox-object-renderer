@@ -149,6 +149,9 @@ pub struct ViewResult {
 	/// With `ids`: which part is in front at every pixel (`ids_png`), indices into `parts.json`.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub ids_file: Option<PathBuf>,
+	/// With `ids`: the depth of that same pass at every pixel (`depth_png`).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub depth_file: Option<PathBuf>,
 	pub width: u32,
 	pub height: u32,
 	/// The camera used: CFrame components (x y z R00 .. R22), vertical field of view and near plane
@@ -204,6 +207,12 @@ pub struct Timings {
 /// Part ids as an opaque RGBA8 image: the id's low, middle and high bytes in red, green and blue.
 fn ids_png(ids: &[u32]) -> Vec<u8> {
 	ids.iter().flat_map(|id| [(id & 0xff) as u8, ((id >> 8) & 0xff) as u8, ((id >> 16) & 0xff) as u8, 255]).collect()
+}
+
+/// The ids pass's depth as an RGBA8 image, as lossless as [`ids_png`]: each pixel's 32-bit float, its
+/// bytes in red, green, blue and alpha, low byte first.
+fn depth_png(depth: &[f32]) -> Vec<u8> {
+	depth.iter().flat_map(|depth| depth.to_le_bytes()).collect()
 }
 
 /// Named camera presets: `front`, `back`, `left`, `right`, `top`, `bottom`, `iso`, `default`,
@@ -1215,6 +1224,9 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &Job, gpu: Option
 							if let Some(ids) = &image.ids {
 								output::write_png(&out.join(format!("{}.ids.png", view.name)), image.width, image.height, &ids_png(ids), fast)?;
 							}
+							if let Some(depth) = &image.depth {
+								output::write_png(&out.join(format!("{}.depth.png", view.name)), image.width, image.height, &depth_png(depth), fast)?;
+							}
 							file = Some(path);
 						}
 						// visible.json: the view's parts and the pixels each shows (what --no-png still keeps of the
@@ -1290,6 +1302,7 @@ fn run_admitted(renderer: &Renderer, scenes: &SceneCache, job: &Job, gpu: Option
 		views.push(ViewResult {
 			name: view.name.clone(),
 			ids_file: file.as_ref().filter(|_| ids).map(|_| out.join(format!("{}.ids.png", view.name))),
+			depth_file: file.as_ref().filter(|_| ids).map(|_| out.join(format!("{}.depth.png", view.name))),
 			file,
 			width: *width,
 			height: *height,
@@ -2158,7 +2171,7 @@ mod tests {
 		for (index, shown) in long_visible.iter().enumerate() {
 			let out = format!("one{index}");
 			let one = run(&renderer, &scenes, &job(&out, index..index + 1)).unwrap();
-			for name in [format!("v{index}.png"), format!("v{index}.ids.png")] {
+			for name in [format!("v{index}.png"), format!("v{index}.ids.png"), format!("v{index}.depth.png")] {
 				assert!(std::fs::read(state.join("long").join(&name)).unwrap() == std::fs::read(state.join(&out).join(&name)).unwrap(), "{name} of the long job is not the one its own job writes");
 			}
 			assert_eq!(long.views[index].file.as_deref(), Some(state.join("long").join(format!("v{index}.png")).as_path()));
@@ -2167,6 +2180,121 @@ mod tests {
 			assert_eq!(*shown, visible(&out)[0], "view {index}'s visible parts");
 		}
 		assert_eq!((long.stats.draws > 0, long.parts), (true, 2));
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// `--ids` writes the ids pass's depth beside the ids, and a pixel of it gives back the world position
+	/// of the surface there ([`crate::inspect::surface`]): a wall's face at a known plane far from the
+	/// origin, a see-through pane in front of part of it, the sky, and a render without the depth file.
+	#[test]
+	fn a_pixel_gives_back_the_world_position_of_the_surface_it_shows() {
+		use crate::inspect::{Rendered, Surface, at, surface};
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		let state = std::env::temp_dir().join(format!("ror-depth-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&state);
+		std::fs::create_dir_all(&state).unwrap();
+		// far from the origin, where f32 positions are coarser than around it
+		let centre = Vec3::new(1200.0, 40.0, -800.0);
+		let face = centre.z + 1.0;
+		let aim = Vec3::new(centre.x + 1.25, centre.y - 0.5, face);
+		let eye = aim + Vec3::new(6.0, 4.0, 18.0);
+		let mut model = ModelBuilder::new("Model");
+		model.part(&PartSpec { name: "Wall".into(), cframe: glam::Affine3A::from_translation(centre), size: Vec3::new(12.0, 8.0, 2.0), ..Default::default() });
+		model.part(&PartSpec { name: "Pane".into(), cframe: glam::Affine3A::from_translation(centre + Vec3::new(-3.0, 0.0, 3.0)), size: Vec3::new(2.0, 2.0, 0.5), transparency: 0.5, ..Default::default() });
+		let input = state.join("model.rbxm");
+		std::fs::write(&input, model.to_rbxm().unwrap()).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(state.join("cache")) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		// odd sides: the middle pixel's centre is on the view's axis, so it shows exactly `aim`
+		let (width, height, fov) = (161u32, 121u32, 50.0f32);
+		let out = state.join("out");
+		let job = Job {
+			input: input.display().to_string(),
+			select: None,
+			out: Some(out.clone()),
+			views: vec![NamedView { name: "front".into(), view: ViewRequest { width, height, ids: true, bloom: false, camera: CameraSpec::LookAt { eye: eye.to_array(), target: aim.to_array(), fov }, ..Default::default() } }],
+			no_png: false,
+			compact_png: false,
+			materials_from: None,
+			lighting_from: None,
+			playback: None,
+			playback_file: None,
+			playback_overlay: None,
+			playback_time: None,
+			frame: None,
+			focus: None,
+			collision: None,
+			map: None,
+			cost: None,
+			relative_to: None,
+			alone: None,
+			no_billboards: false,
+		};
+		let result = run(&renderer, &SceneCache::default(), &job).unwrap();
+		assert_eq!(result.views[0].depth_file.as_deref(), Some(out.join("front.depth.png").as_path()));
+		let summary: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("summary.json")).unwrap()).unwrap();
+		assert!(summary["views"][0]["depthFile"].as_str().is_some_and(|file| file.ends_with("front.depth.png")));
+
+		let rendered = Rendered::open(&out).unwrap();
+		let view = rendered.view(None).unwrap();
+		let part_at = |x: u32, y: u32| at(&rendered, view, x, y).unwrap().0.map(|(_, part)| part.path);
+		// the pixel's ray from the camera the job asked for (not the recorded one `surface` reads), up to the
+		// plane `z`
+		let forward = (aim - eye).as_dvec3().normalize();
+		let right = forward.cross(glam::DVec3::Y).normalize();
+		let up = right.cross(forward);
+		let expected = |x: u32, y: u32, z: f32| {
+			let tan = ((fov as f64).to_radians() * 0.5).tan();
+			let ndc_x = (x as f64 + 0.5) / width as f64 * 2.0 - 1.0;
+			let ndc_y = 1.0 - (y as f64 + 0.5) / height as f64 * 2.0;
+			let ray = forward + right * (ndc_x * tan * width as f64 / height as f64) + up * (ndc_y * tan);
+			let eye = eye.as_dvec3();
+			eye + ray * ((z as f64 - eye.z) / ray.z)
+		};
+		// The tolerance, in studs: the depth itself is good to a few millionths here (32-bit float
+		// reversed Z, about 1 part in 10^7 of the distance); what limits it is the f32 vertex transform
+		// and camera at coordinates near 1200, where one step is 0.00012. 0.002 is 16 such steps.
+		const TOLERANCE: f64 = 0.002;
+		let check = |x: u32, y: u32, z: f32, name: &str| {
+			assert!(part_at(x, y).is_some_and(|path| path.ends_with(name)), "{x},{y} shows {name}: {:?}", part_at(x, y));
+			let Surface::At { position, distance } = surface(view, x, y).unwrap() else { panic!("{x},{y} has a position") };
+			let (position, expected) = (glam::DVec3::from(position), expected(x, y, z));
+			assert!(position.distance(expected) < TOLERANCE, "{name} at {x},{y}: {position} instead of {expected}");
+			assert!((distance - expected.distance(eye.as_dvec3())).abs() < TOLERANCE, "{name} at {x},{y}: {distance} studs");
+		};
+		check(width / 2, height / 2, face, "Wall");
+		assert!(expected(width / 2, height / 2, face).distance(aim.as_dvec3()) < 1e-6, "the middle pixel looks at the aim");
+		// off the axis in both directions (the field of view and the aspect)
+		check(110, 40, face, "Wall");
+		check(95, 78, face, "Wall");
+		// a see-through part's own face, not the wall behind it: the depth is the ids pass's
+		let pane = centre + Vec3::new(-3.0, 0.0, 3.25);
+		let (_, _, ids) = crate::inspect::read_ids(view.ids.as_deref().unwrap()).unwrap();
+		let (x, y) = (0..width * height)
+			.map(|index| (index % width, index / width))
+			.find(|&(x, y)| {
+				let on = expected(x, y, pane.z);
+				ids[(y * width + x) as usize] > 0 && (on.x - pane.x as f64).abs() < 0.8 && (on.y - pane.y as f64).abs() < 0.8
+			})
+			.expect("a pixel of the pane's front face");
+		check(x, y, pane.z, "Pane");
+		// the sky: no part, no position
+		assert_eq!((part_at(2, 2), surface(view, 2, 2).unwrap()), (None, Surface::Empty));
+		assert!(surface(view, width, 0).is_err(), "outside");
+
+		// a render made before the depth file: no position, even beside a stale depth file its
+		// summary.json does not name
+		let mut summary = summary;
+		summary["views"][0].as_object_mut().unwrap().remove("depthFile");
+		std::fs::write(out.join("summary.json"), serde_json::to_vec(&summary).unwrap()).unwrap();
+		let older = Rendered::open(&out).unwrap();
+		assert_eq!(surface(older.view(None).unwrap(), width / 2, height / 2).unwrap(), Surface::NoDepth);
+		std::fs::remove_file(out.join("front.depth.png")).unwrap();
+		std::fs::remove_file(out.join("summary.json")).unwrap();
+		let bare = Rendered::open(&out).unwrap();
+		assert_eq!(bare.view_names(), "front");
+		assert_eq!(surface(bare.view(None).unwrap(), width / 2, height / 2).unwrap(), Surface::NoDepth);
 		let _ = std::fs::remove_dir_all(&state);
 	}
 
