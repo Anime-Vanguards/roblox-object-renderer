@@ -116,6 +116,8 @@ def case_key(c):
 	body = {"prelude": code(source("_board")), "builder": code(source(c["scene"])), "context": c["context"],
 		"camera": c["camera"], "size": c["size"], "quality": c["quality"], "settle": c["settle"], "frames": c["frames"],
 		"assets": CLIENT["assets"], "job": code((HERE / "client-job.luau").read_text(encoding="utf-8"))}
+	if "time" in c:
+		body["time"] = c["time"]
 	return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
 
 
@@ -478,6 +480,8 @@ def render_case(c, ror, out):
 	vdir = d / c["key"]
 	cmd = [ror, "render", str(script), "--camera", json.dumps(cam), "--size", f"{c['size'][0]}x{c['size'][1]}@1",
 		"--quality", str(c["quality"]), "--out", str(vdir), "--json"]
+	if c.get("time") is not None:
+		cmd += ["--time", repr(c["time"])]
 	if place:
 		(d / f"{c['key']}.materials.rbxlx").write_text(place, encoding="utf-8")
 		cmd += ["--materials-from", str(d / f"{c['key']}.materials.rbxlx")]

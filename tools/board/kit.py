@@ -164,11 +164,14 @@ def textured(context):
 
 
 def case(name, world=None, light=None, cam=CAM, services=None, actions=None, size=(640, 360), quality=21, settle=None, frames=None, scene="world", note=None,
-		tolerance=None, **context):
+		tolerance=None, time=None, **context):
 	"""One board case. `world` is a list of instance specs, `light` Lighting pairs (lighting()), `cam` a camera().
 	`frames`: how many frames 30 apart the client takes after `settle` frames (the last is kept, and must agree with
 	the one before): 3, or 1 at night or for what never stops moving; `settle` by default puts the last at KEPT_AT. A
-	`tolerance` looser than the client's own noise needs {"reason": "..."} and is counted apart on the page."""
+	`tolerance` looser than the client's own noise needs {"reason": "..."} and is counted apart on the page. `time`: the
+	moment ror's side is drawn (render --time, seconds after the build; 0 when not given). The client's moment is its
+	capture's, so a case with motion stops it in its builder (a task that freezes it after so many frames) and has ror
+	drawn past that moment."""
 	if frames is None:
 		frames = 1 if at_night(light) else 3
 	ctx = dict(context)
@@ -187,6 +190,8 @@ def case(name, world=None, light=None, cam=CAM, services=None, actions=None, siz
 		"settle": settle, "frames": frames}
 	if note:
 		out["note"] = note
+	if time is not None:
+		out["time"] = float(time)
 	if tolerance:
 		assert tolerance.get("reason"), f"{name}: a tolerance needs a reason"
 		out["tolerance"] = tolerance
