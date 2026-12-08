@@ -150,7 +150,7 @@ GUI objects and their modifiers draw them as a Roblox client does (measured on a
 | `UIPadding` right or bottom, or any side infinite | no content |
 | `UIAspectRatioConstraint.AspectRatio` NaN | nothing of the object |
 
-A camera's field of view is clamped as Roblox clamps it: `inf` is 120 and `-inf` is 1. `"nan"` holds the field of view before it (70 for a track's first key), as Roblox ignores a written NaN; a client whose camera does hold a NaN one (`DiagonalFieldOfView = math.huge`) crashed in the measured 0.749 build. Elsewhere (parts, lights, effects) a set holding one of these is passed over and the property keeps the value it had.
+A camera's field of view is clamped as Roblox clamps it: `inf` is 120 and `-inf` is 1. `"nan"` holds the field of view before it (70 for a track's first key), as Roblox ignores a written NaN. Elsewhere (parts, lights, effects) a set holding one of these is passed over and the property keeps the value it had.
 
 ## A recording drawn as it is made (`scene::live`)
 
