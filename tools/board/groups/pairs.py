@@ -133,4 +133,12 @@ def cases():
 	for k, row in enumerate(covering()):
 		v = {n: FACTORS[n][i] for n, i in zip(NAMES, row)}
 		out.append(build(f"row{k:02d}", v, label(v)))
+	# Singles: every factor at its first value, then each factor moved to each of its other values alone. A row that
+	# differs while all of its singles match breaks on an interaction; a single that differs breaks on its own.
+	base = {n: FACTORS[n][0] for n in NAMES}
+	out.append(build("single-base", base, label(base) or "base"))
+	for n in NAMES:
+		for x in FACTORS[n][1:]:
+			v = {**base, n: x}
+			out.append(build(f"single-{n}-{str(x).lower()}", v, label(v)))
 	return out
