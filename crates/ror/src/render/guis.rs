@@ -2638,7 +2638,7 @@ impl Renderer {
 	/// Draws the AlwaysOnTop GUIs and ScreenGuis of `view` into a pooled premultiplied RGBA8 overlay
 	/// texture (`None` without such GUIs).
 	#[allow(clippy::too_many_arguments)]
-	fn encode_gui_overlay_texture(&self, encoder: &mut wgpu::CommandEncoder, lease: &super::reuse::Lease, prepared: &Prepared, view: &ViewGuis, camera: &Camera, width: u32, height: u32, profile: &super::profile::Profile) -> Option<wgpu::Texture> {
+	pub(super) fn encode_gui_overlay_texture(&self, encoder: &mut wgpu::CommandEncoder, lease: &super::reuse::Lease, prepared: &Prepared, view: &ViewGuis, camera: &Camera, width: u32, height: u32, profile: &super::profile::Profile) -> Option<wgpu::Texture> {
 		let buffer = view.buffer.as_ref()?;
 		let mut overlays: Vec<&ViewGui> = view.draws.iter().filter(|draw| draw.overlay).collect();
 		if overlays.is_empty() {
@@ -2724,7 +2724,6 @@ impl Renderer {
 		profile: &super::profile::Profile,
 	) -> Option<(wgpu::Texture, wgpu::TextureView)> {
 		let overlay = self.encode_gui_overlay_texture(encoder, lease, prepared, view, camera, width, height, profile)?;
-		let overlay_view = overlay.create_view(&Default::default());
 		let out = lease.scratch(&wgpu::TextureDescriptor {
 			label: Some("output with gui overlay"),
 			size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -2736,6 +2735,14 @@ impl Renderer {
 			view_formats: &[],
 		});
 		let out_view = out.create_view(&Default::default());
+		self.composite_overlay_layer(encoder, base_view, &overlay, &out_view, profile);
+		Some((out, out_view))
+	}
+
+	/// Lays `overlay` ([`Renderer::encode_gui_overlay_texture`]'s layer) over the image `base_view` shows into `out_view`, on
+	/// the GPU (matching [`composite_overlays`] bit for bit).
+	pub(super) fn composite_overlay_layer(&self, encoder: &mut wgpu::CommandEncoder, base_view: &wgpu::TextureView, overlay: &wgpu::Texture, out_view: &wgpu::TextureView, profile: &super::profile::Profile) {
+		let overlay_view = overlay.create_view(&Default::default());
 		let group = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
 			label: Some("gui composite"),
 			layout: &self.guis.composite_layout,
@@ -2748,7 +2755,7 @@ impl Renderer {
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 				label: Some("gui composite"),
 				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-					view: &out_view,
+					view: out_view,
 					depth_slice: None,
 					resolve_target: None,
 					ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
@@ -2761,7 +2768,6 @@ impl Renderer {
 			pass.set_bind_group(0, &group, &[]);
 			pass.draw(0..3, 0..1);
 		}
-		Some((out, out_view))
 	}
 }
 
@@ -4531,6 +4537,59 @@ mod tests {
 		assert_eq!(stats_b.guis, 1);
 		assert_eq!(imgs_a[0].rgba, imgs_b[0].rgba, "kick_world_guis must match render_kept byte-for-byte");
 
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A kept image (ViewRequest::texture: rur play's window draws the world so) shows its AlwaysOnTop SurfaceGui as the
+	/// same view read back does, pixel for pixel. Before, a kept image left the AlwaysOnTop layer out: a board of
+	/// AlwaysOnTop SurfaceGuis drew in a screenshot and never in rur play's window.
+	#[test]
+	fn a_kept_image_shows_its_always_on_top_guis_as_a_read_back_one() {
+		use std::sync::Arc;
+
+		use crate::render::camera::CameraSpec;
+		use crate::render::{Background, ClipKept, Renderer, ViewRequest};
+		use crate::scene::build::{ModelBuilder, PartSpec};
+		use rbx_dom_weak::InstanceBuilder;
+		use rbx_dom_weak::types::Enum;
+
+		let dir = std::env::temp_dir().join(format!("ror-kept-overlay-test-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&dir) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let mut model = ModelBuilder::new("Board");
+		let part = model.part(&PartSpec { name: "Hex".into(), size: Vec3::new(4.0, 4.0, 1.0), transparency: 1.0, ..Default::default() });
+		let gui = model.child(part, InstanceBuilder::new("SurfaceGui").with_name("Hex").with_property("Face", Enum::from_u32(5)).with_property("AlwaysOnTop", true));
+		model.child(gui, InstanceBuilder::new("Frame").with_property("BackgroundTransparency", 0.0f32));
+		let scene = crate::scene::extract::extract(&model.into_document());
+		let view = |texture: bool| ViewRequest {
+			width: 64,
+			height: 64,
+			msaa: 1,
+			bloom: false,
+			texture,
+			background: Background::Color([0.0, 0.0, 0.0]),
+			camera: CameraSpec::LookAt { eye: [0.0, 0.0, -10.0], target: [0.0; 3], fov: 50.0 },
+			..Default::default()
+		};
+		let camera = view(false).camera.place(scene.bounds(), 64, 64);
+		let draws = plan(&scene, &camera, &view(false));
+		assert!(draws.len() == 1 && draws[0].overlay, "one AlwaysOnTop SurfaceGui");
+		let image = Arc::new(GuiImage::from_rgba(4, 4, [200u8, 120, 60, 255].repeat(16)).unwrap());
+		let (mut textures, mut warn, mut skipped) = (GuiTextures::new(), Vec::new(), HashMap::new());
+		renderer.upload_guis(vec![(draws[0].key, image, true)], &mut textures, &mut warn, &mut skipped);
+		assert!(warn.is_empty(), "{warn:?}");
+		let (read, _) = renderer.render_kept(&scene, &[view(false)], &ClipKept::live()).expect("a view read back");
+		let (mut kept, stats) = renderer.render_kept(&scene, &[view(true)], &ClipKept::live()).expect("a kept view");
+		assert_eq!(stats.guis, 1);
+		let texture = kept.pop().and_then(|image| image.texture).expect("the kept image's texture");
+		let shown = read_rgba(&renderer.gpu, &texture);
+		assert!(read[0].rgba.chunks_exact(4).any(|pixel| pixel[..3] != [0, 0, 0]), "the GUI is in the read-back image (the part is see-through, the sky black)");
+		assert_eq!(shown, read[0].rgba, "the kept image shows what the read-back one does");
+		renderer.give_back(texture);
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&dir);
 	}

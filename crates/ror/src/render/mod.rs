@@ -2201,6 +2201,13 @@ fn gpu_room_percent() -> u64 {
 /// The start of a load's error when the GPU has no room left for it ([`Renderer::gpu_room`]).
 pub const GPU_FULL: &str = "GPU memory nearly full: this scene needs more than this GPU holds; render fewer parts at a time";
 
+/// Whether a kept image (ViewRequest::texture, a window's) has its AlwaysOnTop GUIs laid over it, as a read-back image
+/// has: unless `ROR_KEPT_GUI_OVERLAY=0`.
+fn kept_gui_overlay() -> bool {
+	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ON.get_or_init(|| std::env::var("ROR_KEPT_GUI_OVERLAY").map_or(true, |value| value != "0"))
+}
+
 /// Whether `error` is the GPU's refusal of a load it has no room for ([`GPU_FULL`]).
 fn gpu_full(error: &anyhow::Error) -> bool {
 	format!("{error:#}").contains(GPU_FULL)
@@ -9148,6 +9155,11 @@ impl Renderer {
 
 		// a kept image is the caller's alone; any other is read back in this submission
 		let has_gui_overlays = !request.texture && view_guis.draws.iter().any(|draw| draw.overlay);
+		// a kept image's AlwaysOnTop GUIs (a window's: rur play draws the world so), their layer drawn now and laid over the
+		// image once it is finished, on the GPU as a read-back image's are: the image is then drawn into a scratch target
+		// and goes out in a texture of its own. Before, a kept image left them out: a board of AlwaysOnTop SurfaceGuis drew in a
+		// screenshot and never in rur play's window. `ROR_KEPT_GUI_OVERLAY=0`: left out.
+		let kept_overlay = (request.texture && kept_gui_overlay()).then(|| self.encode_gui_overlay_texture(&mut encoder, lease, prepared, view_guis, &camera, width, height, &profile)).flatten();
 		let output_desc = wgpu::TextureDescriptor {
 			label: Some("output"),
 			size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -9158,9 +9170,10 @@ impl Renderer {
 			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | if request.texture || video.is_some() || has_gui_overlays { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() },
 			view_formats: &[],
 		};
-		let mut output = if request.texture { lease.texture(&output_desc) } else { lease.scratch(&output_desc) };
+		let hand_out = request.texture && kept_overlay.is_none();
+		let mut output = if hand_out { lease.texture(&output_desc) } else { lease.scratch(&output_desc) };
 		// a kept image leaves with the caller, back once it is done with it (Renderer::give_back)
-		if request.texture {
+		if hand_out {
 			lease.hand_out(&output);
 		}
 		let mut output_view = output.create_view(&Default::default());
@@ -10056,6 +10069,14 @@ impl Renderer {
 		// Without CPU Highlights between the scene and AlwaysOnTop GUIs, composite the overlay layer
 		// directly on the GPU so video frames keep the compact GPU NV12 readback path.
 		let gui_layer = if keep {
+			// (its AlwaysOnTop GUIs laid over it into the texture that goes out)
+			if let Some(overlay) = &kept_overlay {
+				let kept = lease.texture(&output_desc);
+				lease.hand_out(&kept);
+				let kept_view = kept.create_view(&Default::default());
+				self.composite_overlay_layer(&mut encoder, &output_view, overlay, &kept_view, &profile);
+				(output, output_view) = (kept, kept_view);
+			}
 			None
 		} else if highlight_mask.is_none() {
 			if let Some((composited, composited_view)) = self.composite_gui_overlays_gpu(&mut encoder, lease, prepared, view_guis, &camera, &output_view, width, height, &profile) {
