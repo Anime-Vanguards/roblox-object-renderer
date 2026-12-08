@@ -221,11 +221,34 @@ def ror_side(c):
 	return ctx, "\n".join(out)
 
 
+# The board's client runs no core scripts, so it shows none of Roblox's own GUI. A script ror runs is a recording of
+# play, over which ror draws that GUI (the top bar, the player list) when rur is there, unless the script turns it off,
+# as a ree harness for the sim's view does (notes/render.md "Roblox's own GUI"). ror's side only: no case key changes.
+NO_CHROME = ('\tpcall(function()\n\t\tlocal starter = game:GetService("StarterGui")\n'
+	'\t\tstarter:SetCoreGuiEnabled(Enum.CoreGuiType.All, false)\n\t\tstarter:SetCore("TopbarEnabled", false)\n\tend)\n')
+
+
+# Lighting properties ror's scripts cannot write (the prelude's write is skipped there), given to ror as playback sets
+# instead, so its picture follows them as the client's does. LightingStyle's items by number (Realistic 0, Soft 1).
+SET_ON_ROR = {"LightingStyle": {"LightingStyle.Realistic": 0, "LightingStyle.Soft": 1}, "PrioritizeLightingQuality": None}
+
+
+def lighting_sets(c):
+	out = []
+	for name, value in c["context"].get("lighting") or []:
+		if name not in SET_ON_ROR:
+			continue
+		items = SET_ON_ROR[name]
+		text = str(items[value["$e"]]) if items else ("true" if value else "false")
+		out += ["--set", f"Lighting.{name}={text}"]
+	return out
+
+
 def ror_script(c, ctx=None):
 	"""The .luau input ror renders for a case: the prelude, the case's Context (ror's side of it) and its builder."""
 	ctx = ror_side(c)[0] if ctx is None else ctx
 	return (f"local board = (function()\n{source('_board')}\nend)()\nlocal CONTEXT = {luau(ctx)}\n"
-		f"local build = (function()\n{source(c['scene'])}\nend)()\nreturn function(_)\n\treturn build(CONTEXT)\nend\n")
+		f"local build = (function()\n{source(c['scene'])}\nend)()\nreturn function(_)\n{NO_CHROME}\treturn build(CONTEXT)\nend\n")
 
 
 def client_job(c, tag):
@@ -482,6 +505,7 @@ def render_case(c, ror, out):
 		"--quality", str(c["quality"]), "--out", str(vdir), "--json"]
 	if c.get("time") is not None:
 		cmd += ["--time", repr(c["time"])]
+	cmd += lighting_sets(c)
 	if place:
 		(d / f"{c['key']}.materials.rbxlx").write_text(place, encoding="utf-8")
 		cmd += ["--materials-from", str(d / f"{c['key']}.materials.rbxlx")]
