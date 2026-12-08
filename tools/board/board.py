@@ -452,27 +452,28 @@ def cmd_capture(a):
 	"""Each batch's first and second takes sit side by side in the queue (the second runs the batch in reverse order),
 	so with two sessions at once every round leaves a batch with both takes, ready to score. Takes past the second
 	come after all of those, for one case in --extra-every (picked by its key)."""
-	cases = all_cases(a.groups, a.per_group)
-	want = {}
-	for c in cases:
-		have = {int(p.stem.split("-")[1]) for p in takes(c)}
-		for t in range(1, a.takes + 1):
-			if t > 2 and int(c["key"], 16) % a.extra_every:
-				continue
-			if t not in have:
-				want.setdefault((tuple(c["size"]), c["quality"], t), []).append(c)
-	if not want:
-		log("board: every case has its takes")
-		return
+	# (a batch is a fixed slice of the cases at one size and level, whatever is already captured, so a capture resumed
+	# after a stop still finds each batch's two takes side by side)
+	by = {}
+	for c in all_cases(a.groups, a.per_group):
+		by.setdefault((tuple(c["size"]), c["quality"]), []).append(c)
 	work = []
-	for (size, quality, t), cs in want.items():
+	for (size, quality), cs in by.items():
 		if a.limit:
 			cs = cs[: a.limit]
 		for k in range(0, len(cs), a.batch):
 			batch = cs[k : k + a.batch]
-			batch = batch if t % 2 else list(reversed(batch))
-			label = f"q{quality}-{size[0]}x{size[1]}-t{t}-{k // a.batch}"
-			work.append(((t > 2, k, size, quality, t), (label, batch, t, size, quality)))
+			have = {c["key"]: {int(p.stem.split("-")[1]) for p in takes(c)} for c in batch}
+			for t in range(1, a.takes + 1):
+				need = [c for c in batch if t not in have[c["key"]] and (t <= 2 or int(c["key"], 16) % a.extra_every == 0)]
+				if not need:
+					continue
+				need = need if t % 2 else list(reversed(need))
+				label = f"q{quality}-{size[0]}x{size[1]}-t{t}-{k // a.batch}"
+				work.append(((t > 2, k, size, quality, t), (label, need, t, size, quality)))
+	if not work:
+		log("board: every case has its takes")
+		return
 	work = [w for _, w in sorted(work)]
 	log(f"board: {sum(len(w[1]) for w in work)} takes to capture in {len(work)} sessions")
 	failed = []
@@ -494,18 +495,25 @@ def render_case(c, ror, out):
 	d = out / c["group"]
 	d.mkdir(parents=True, exist_ok=True)
 	png = d / f"{c['key']}.png"
-	if png.exists():
-		return c, None
 	script = d / f"{c['key']}.luau"
 	ctx, place = ror_side(c)
-	script.write_text(ror_script(c, ctx), encoding="utf-8")
+	text = ror_script(c, ctx)
 	cam = {"mode": "lookAt", "eye": c["camera"]["eye"], "target": c["camera"]["target"], "fov": c["camera"]["fov"]}
 	vdir = d / c["key"]
-	cmd = [ror, "render", str(script), "--camera", json.dumps(cam), "--size", f"{c['size'][0]}x{c['size'][1]}@1",
-		"--quality", str(c["quality"]), "--out", str(vdir), "--json"]
+	args = ["--camera", json.dumps(cam), "--size", f"{c['size'][0]}x{c['size'][1]}@1", "--quality", str(c["quality"])]
 	if c.get("time") is not None:
-		cmd += ["--time", repr(c["time"])]
-	cmd += lighting_sets(c)
+		args += ["--time", repr(c["time"])]
+	args += lighting_sets(c)
+	# ror's side of a case is not all in its key (the script's chrome, the playback sets), so a frame is drawn again
+	# when what ror would be given now differs from what it was given then
+	given = d / f"{c['key']}.given.json"
+	now = {"script": text, "args": args, "place": place or ""}
+	if png.exists() and given.exists() and json.loads(given.read_text(encoding="utf-8")) == now:
+		return c, None
+	for old in (png, given, d / f"{c['key']}.errors.json"):
+		old.unlink(missing_ok=True)
+	script.write_text(text, encoding="utf-8")
+	cmd = [ror, "render", str(script), *args, "--out", str(vdir), "--json"]
 	if place:
 		(d / f"{c['key']}.materials.rbxlx").write_text(place, encoding="utf-8")
 		cmd += ["--materials-from", str(d / f"{c['key']}.materials.rbxlx")]
@@ -528,6 +536,7 @@ def render_case(c, ror, out):
 		shutil.copyfile(view, png)
 		if script_errors:
 			(d / f"{c['key']}.errors.json").write_text(json.dumps(script_errors, indent=1))
+		given.write_text(json.dumps(now), encoding="utf-8")
 		return c, None
 	except Exception as err:  # noqa: BLE001 - ror's failure is the case's result
 		return c, f"ror failed ({p.returncode}): {(p.stderr or p.stdout)[-400:]}"
