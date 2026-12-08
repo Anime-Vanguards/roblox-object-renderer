@@ -1,7 +1,7 @@
 """Lighting.Technology (Compatibility, Voxel, ShadowMap, Future, Legacy) against LightingStyle, on a scene with sun
 shadows and a local light, by day and at night."""
 
-from kit import c3, camera, case, cf, e, floor, inst, lighting, part, v3
+from kit import KEPT_AT_TEXTURED, KEPT_AT_VARIANT, c3, camera, case, cf, e, floor, inst, lighting, part, textured, v3
 
 TITLE = "Lighting technology"
 ORDER = 13
@@ -35,6 +35,14 @@ def cases():
 # --- lane 2: each Technology against one more Lighting term at a time on the same scene ---
 
 
+def kept_after_light_grid(c, grid_kept):
+	"""The frame a case kept after a Technology change keeps: the light grid's settle, or a textured case's later frame
+	when its scene shows network textures (kit.case), whichever is later."""
+	kept = max(grid_kept, {"variant": KEPT_AT_VARIANT, "textured": KEPT_AT_TEXTURED}.get(textured(c["context"]), 0))
+	c["settle"] = kept - 30 * (c["frames"] - 1)
+	return c
+
+
 def more():
 	out = []
 	terms = {
@@ -46,6 +54,6 @@ def more():
 	}
 	for tech in TECH:
 		for name, light in terms.items():
-			out.append(case(f"{tech}-{name}", world=scene(), cam=VIEW, settle=SETTLE, light=lighting(
-				Technology=e(f"Technology.{tech}")) + light))
+			out.append(kept_after_light_grid(case(f"{tech}-{name}", world=scene(), cam=VIEW, settle=SETTLE, light=lighting(
+				Technology=e(f"Technology.{tech}")) + light), SETTLE + 60))
 	return out

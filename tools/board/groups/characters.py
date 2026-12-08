@@ -1,7 +1,7 @@
 """Characters: R6 and R15-layout rigs built from parts with a Humanoid, BodyColors, a face, a ShirtGraphic, a hat,
 frozen poses, Model:ScaleTo, name display on and off, and several rigs at once."""
 
-from kit import c3, camera, case, e, floor, lighting, rgb, rng, v3
+from kit import KEPT_AT_TEXTURED, c3, camera, case, e, floor, lighting, rgb, rng, textured, v3
 
 TITLE = "Characters"
 ORDER = 26
@@ -115,4 +115,9 @@ def more():
 			spec["hat"] = {"color": c3(round(r.random(), 2), round(r.random(), 2), 0.3)}
 		out.append(case(f"fuzz-{seed:02d}", scene="character", world=[floor(Material=e("Material.Grass"), Color=c3(0.3, 0.6, 0.3))],
 			rigs=[spec], cam=r.choice([VIEW, camera((5, 4, -7), (0, 2.8, 0), 45)]), light=lighting(ClockTime=round(r.uniform(7, 18), 2))))
+	# (a hat's handle is Plastic in scenes/character.luau, where kit.textured cannot see it: those keep a textured
+	# case's frame)
+	for c in out:
+		if textured(c["context"]) is None and any("hat" in r for r in c["context"]["rigs"]):
+			c["settle"] = KEPT_AT_TEXTURED - 30 * (c["frames"] - 1)
 	return out

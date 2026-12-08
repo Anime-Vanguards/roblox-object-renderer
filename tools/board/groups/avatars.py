@@ -4,7 +4,7 @@ hand, faces with their own colour and transparency, head shapes, BodyColors at t
 and knees, body parts of other materials, and under other light. One property changes against a fixed rig where it
 can, so a failure points at that property."""
 
-from kit import camera, case, c3, cf, e, floor, inst, lighting, part, rgb, rng, v3
+from kit import KEPT_AT_TEXTURED, c3, camera, case, cf, e, floor, inst, lighting, part, rgb, rng, textured, v3
 
 TITLE = "Avatars: clothing, accessories, faces, poses"
 ORDER = 27
@@ -167,7 +167,15 @@ def cases():
 		spec["pose"] = {l: [round(r.uniform(-80, 80), 1), 0, round(r.uniform(-30, 30), 1)] for l in limbs if r.random() < 0.4}
 		out.append(one(f"fuzz-{seed:02d}", spec, r.choice([FRONT, THREE, SIDE]), light=lighting(ClockTime=round(r.uniform(8, 17), 2))))
 	# (R15 rigs here are Parts, which a dressed rig's composite may not reach: a few garments tell, the rest would repeat)
-	return [c for c in out if not (c["name"].startswith("R15-") and c["name"][4:] in R15_SAME)]
+	return [handles_textured(c) for c in out if not (c["name"].startswith("R15-") and c["name"][4:] in R15_SAME)]
+
+
+def handles_textured(c):
+	"""Accessory handles are Plastic, set in scenes/avatar.luau where kit.textured cannot see it: such a case keeps the
+	frame a textured case keeps."""
+	if textured(c["context"]) is None and any(r.get("accessories") for r in c["context"]["rigs"]):
+		c["settle"] = KEPT_AT_TEXTURED - 30 * (c["frames"] - 1)
+	return c
 
 
 R15_SAME = {"shirt-grid-whole", "pants-grid-whole", "shirt-and-pants-back", "shirt-and-pants-side", "shirt-photo",
