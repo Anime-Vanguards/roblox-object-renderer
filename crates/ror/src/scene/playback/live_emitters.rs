@@ -343,6 +343,9 @@ impl Resolved<'_> {
 				let steady_at = |t: f32| steady.enabled_from <= t + 1e-6 && steady.speed_from <= t + 1e-6;
 				if frames.first().is_none_or(|&first| steady_at(first)) && steady_at(time) {
 					for &frame in frames {
+						if !self.drawn_frame(frame) {
+							continue;
+						}
 						if !steady.enabled {
 							scan.offset = 0.0;
 							scan.previous = None;
