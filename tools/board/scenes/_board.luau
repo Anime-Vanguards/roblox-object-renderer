@@ -87,7 +87,8 @@ function board.reset(Context)
 	pcall(function()
 		Lighting.PrioritizeLightingQuality = true
 	end)
-	-- (a client keeps the Technology a case set into the next case; ror's scripts cannot set it and ror draws Future)
+	-- (a client keeps the Technology a case set into the next case; ror's scripts cannot set it, so board.py gives ror
+	-- a case's Technology as a set (SET_ON_ROR) and ror draws Future without one)
 	pcall(function()
 		(Lighting :: any).Technology = Enum.Technology.Future
 	end)
@@ -276,8 +277,8 @@ function board.world(Context)
 		local ok = pcall(function()
 			(Lighting :: any)[pair[1]] = board.value(pair[2])
 		end)
-		-- (ror's scripts cannot set Technology, and ror draws the same under every Technology: on its side the
-		-- write is skipped, and the board shows whether the client's picture depends on it)
+		-- (ror's scripts cannot set Technology: on ror's side the write is skipped, and board.py gives ror the
+		-- case's Technology as a set instead (SET_ON_ROR), as it does LightingStyle)
 		local skipped = pair[1] == "LightingStyle" or pair[1] == "PrioritizeLightingQuality"
 			or (pair[1] == "Technology" and Context.side == "ror")
 		if not ok and not skipped then
