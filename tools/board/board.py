@@ -2,7 +2,7 @@
 under the client's own noise floor.
 
     python tools/board/board.py list [--groups a,b]
-    python tools/board/board.py capture [--groups a,b] [--takes 2] [--parallel 2] [--limit N]
+    python tools/board/board.py capture [--groups a,b] [--takes 2] [--extra-every K] [--parallel 2] [--limit N]
     python tools/board/board.py render --ror <ror.exe> [--groups a,b] [--run <name>]
     python tools/board/board.py score [--groups a,b] [--run <name>] [--frames] [--write]
 
@@ -424,23 +424,31 @@ def extract(msg):
 
 
 def cmd_capture(a):
+	"""Each batch's first and second takes sit side by side in the queue (the second runs the batch in reverse order),
+	so with two sessions at once every round leaves a batch with both takes, ready to score. Takes past the second
+	come after all of those, for one case in --extra-every (picked by its key)."""
 	cases = all_cases(a.groups, a.per_group)
 	want = {}
 	for c in cases:
 		have = {int(p.stem.split("-")[1]) for p in takes(c)}
 		for t in range(1, a.takes + 1):
+			if t > 2 and int(c["key"], 16) % a.extra_every:
+				continue
 			if t not in have:
 				want.setdefault((tuple(c["size"]), c["quality"], t), []).append(c)
 	if not want:
 		log("board: every case has its takes")
 		return
 	work = []
-	for (size, quality, t), cs in sorted(want.items()):
-		cs = cs if t % 2 else list(reversed(cs))
+	for (size, quality, t), cs in want.items():
 		if a.limit:
 			cs = cs[: a.limit]
 		for k in range(0, len(cs), a.batch):
-			work.append((f"q{quality}-{size[0]}x{size[1]}-t{t}-{k // a.batch}", cs[k : k + a.batch], t, size, quality))
+			batch = cs[k : k + a.batch]
+			batch = batch if t % 2 else list(reversed(batch))
+			label = f"q{quality}-{size[0]}x{size[1]}-t{t}-{k // a.batch}"
+			work.append(((t > 2, k, size, quality, t), (label, batch, t, size, quality)))
+	work = [w for _, w in sorted(work)]
 	log(f"board: {sum(len(w[1]) for w in work)} takes to capture in {len(work)} sessions")
 	failed = []
 	with futures.ThreadPoolExecutor(max_workers=a.parallel) as pool:
@@ -768,7 +776,8 @@ def main():
 		if name == "capture":
 			s.add_argument("--takes", type=int, default=2)
 			s.add_argument("--parallel", type=int, default=2)
-			s.add_argument("--batch", type=int, default=400)
+			s.add_argument("--batch", type=int, default=200)
+			s.add_argument("--extra-every", type=int, default=1, help="takes past the second for one case in this many")
 		if name == "render":
 			s.add_argument("--ror", required=True)
 			s.add_argument("--parallel", type=int, default=2)

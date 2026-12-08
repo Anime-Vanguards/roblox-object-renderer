@@ -63,7 +63,10 @@ python tools/board/board.py score --run <name> --frames --write --ror-sha <sha>
 python tools/board/board.py check                               # board.json is for the cases as they are (CI runs it)
 ```
 
-`capture` takes only what the cache lacks, so a new case costs two client frames. References live outside the repo
+`capture` takes only what the cache lacks, so a new case costs two client frames. It captures in batches of 200 cases,
+each batch's two takes side by side, so every round of two sessions leaves a batch ready to score. `--takes 3
+--extra-every 4` adds a third take for one case in four, after the rest: `score --client-take 3` then scores that take
+against the other two as if it were ror, which measures how often the rule fails a frame from the client itself. References live outside the repo
 in `BOARD_CACHE`: `refs/<client build>/q<level>/<case key>/take-<n>.png`. A
 case's key hashes everything that decides its pixels on either side (the prelude, its scene's builder, its Context,
 camera, size, quality, settle frames and frames, the client job and how the client gets its assets; Luau comments and
