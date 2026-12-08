@@ -2704,6 +2704,30 @@ fn light_grid_enabled() -> bool {
 	*ENABLED.get_or_init(|| std::env::var("ROR_NO_LIGHT_GRID").is_err())
 }
 
+/// The thinnest a SpecialMesh draws along an axis, in studs: a Scale of 0 on an axis draws this thin.
+const THINNEST_MESH: f32 = 1e-6;
+
+/// A SpecialMesh's drawn scale, each axis at least [`THINNEST_MESH`] thick (a negative one keeps its sign). A Scale of 0
+/// on an axis flattens the mesh into a plate whose model matrix has no inverse, so its normal matrix (the inverse
+/// transpose) came out NaN and ror drew the plate as NaN light: white, blooming. A Roblox client draws the plate in the
+/// part's colour, lit as a face turned along the flattened axis (the scene board's meshes/Brick-zero-scale,
+/// Sphere-zero-scale and the Wedge, Head and Torso ones, client 0.747: Scale (1, 0, 1) draws an orange plate lit as an
+/// upward face, 210/169/128 where ror drew 255/255/255), which is the inverse transpose's limit as the scale goes to 0:
+/// a face's normal turns to the flattened axis. `ROR_NO_THIN_MESH_SCALE` draws a Scale of 0 as 0.
+fn thin_mesh_scale(scale: Vec3) -> Vec3 {
+	if !thin_mesh_scale_enabled() {
+		return scale;
+	}
+	let thin = |value: f32| if value.abs() >= THINNEST_MESH { value } else if value < 0.0 { -THINNEST_MESH } else { THINNEST_MESH };
+	Vec3::new(thin(scale.x), thin(scale.y), thin(scale.z))
+}
+
+/// [`thin_mesh_scale`]'s kill switch: `ROR_NO_THIN_MESH_SCALE` draws a SpecialMesh's Scale of 0 as 0.
+fn thin_mesh_scale_enabled() -> bool {
+	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ENABLED.get_or_init(|| std::env::var_os("ROR_NO_THIN_MESH_SCALE").is_none())
+}
+
 /// The key a scene's preparation is kept under (`Preparations`), none for a live scene: live skinning
 /// writes its vertex buffers in place, and such meshes must never enter an immutable preparation or
 /// shadow cache, even if a frame's pose matches an older one.
@@ -5347,29 +5371,29 @@ impl Renderer {
 				match *mesh_type {
 					kind::FILE_MESH => {
 						let uri = mesh.as_ref().context("FileMesh without MeshId")?;
-						(self.load_mesh(uri)?, Affine3A::from_translation(*offset) * Affine3A::from_scale(*scale), true)
+						(self.load_mesh(uri)?, Affine3A::from_translation(*offset) * Affine3A::from_scale(thin_mesh_scale(*scale)), true)
 					}
-					kind::SPHERE => (primitive(Primitive::Sphere), Affine3A::from_translation(*offset) * Affine3A::from_scale(size * abs_scale), false),
+					kind::SPHERE => (primitive(Primitive::Sphere), Affine3A::from_translation(*offset) * Affine3A::from_scale(thin_mesh_scale(size * abs_scale)), false),
 					// a Part Cylinder of the mesh's box: along X, round at the smaller of its Y and Z (specialmesh-sizes: its top
 					// view is a rectangle; fixtures/special-cylinders.luau in a Roblox client, 0.747: a 10 x 10 x 1 part draws
 					// a bar 1 across, Size 4 x 2 x 6 at Scale (1, 2, 0.5) one 3 across, as the Part Cylinder 4 x 4 x 3 beside it)
 					kind::CYLINDER => {
 						let scaled = size * abs_scale;
 						let diameter = scaled.y.min(scaled.z);
-						(primitive(Primitive::Cylinder), Affine3A::from_translation(*offset) * Affine3A::from_scale(Vec3::new(scaled.x, diameter, diameter)), false)
+						(primitive(Primitive::Cylinder), Affine3A::from_translation(*offset) * Affine3A::from_scale(thin_mesh_scale(Vec3::new(scaled.x, diameter, diameter))), false)
 					}
-					kind::WEDGE => (primitive(Primitive::Wedge), Affine3A::from_translation(*offset) * Affine3A::from_scale(size * abs_scale), false),
+					kind::WEDGE => (primitive(Primitive::Wedge), Affine3A::from_translation(*offset) * Affine3A::from_scale(thin_mesh_scale(size * abs_scale)), false),
 					kind::HEAD => {
 						// Studio's head mesh, sized by the part's smaller horizontal extent and its height
 						// (notes/render.md "SpecialMesh"); a block until the mesh is available
 						let horizontal = (size.x * abs_scale.x).min(size.z * abs_scale.z);
 						let vertical = size.y * abs_scale.y;
 						match self.load_mesh(HEAD_MESH) {
-							Ok(mesh) => (mesh, Affine3A::from_translation(*offset) * Affine3A::from_scale(Vec3::new(horizontal, vertical, horizontal) * HEAD_SCALE), false),
-							Err(_) => (primitive(Primitive::Cylinder), Affine3A::from_translation(*offset) * Affine3A::from_scale(Vec3::new(horizontal * 0.958, vertical * 0.962, horizontal * 0.958)) * Affine3A::from_rotation_z(std::f32::consts::FRAC_PI_2), false),
+							Ok(mesh) => (mesh, Affine3A::from_translation(*offset) * Affine3A::from_scale(thin_mesh_scale(Vec3::new(horizontal, vertical, horizontal) * HEAD_SCALE)), false),
+							Err(_) => (primitive(Primitive::Cylinder), Affine3A::from_translation(*offset) * Affine3A::from_scale(thin_mesh_scale(Vec3::new(horizontal * 0.958, vertical * 0.962, horizontal * 0.958))) * Affine3A::from_rotation_z(std::f32::consts::FRAC_PI_2), false),
 						}
 					}
-					_ => (primitive(Primitive::Block), Affine3A::from_translation(*offset) * Affine3A::from_scale(size * abs_scale), false),
+					_ => (primitive(Primitive::Block), Affine3A::from_translation(*offset) * Affine3A::from_scale(thin_mesh_scale(size * abs_scale)), false),
 				}
 			}
 		})
@@ -11355,6 +11379,40 @@ mod joint_and_fallback_tests {
 		let round = draw(Vec3::new(4.0, 2.0, 6.0), Vec3::new(1.0, 2.0, 0.5), [40.0, 0.0, 0.0]);
 		assert!(above(&round, 1.2) > 100, "inside the circle 3 across: {}", above(&round, 1.2));
 		assert_eq!(above(&round, 1.8), 0, "past the circle 3 across, inside the box's Y of 4");
+		drop(renderer);
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A SpecialMesh flattened by a Scale of 0 on an axis draws a plate lit as a face turned along that axis, as a Roblox
+	/// client draws it (`thin_mesh_scale`; board meshes/*-zero-scale), where ror drew NaN light.
+	#[test]
+	fn a_special_mesh_scaled_to_zero_draws_a_plate_lit_as_its_face() {
+		let state = std::env::temp_dir().join(format!("ror-special-zero-test-{}", std::process::id()));
+		std::fs::create_dir_all(&state).unwrap();
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let environment = crate::scene::Environment { brightness: 2.0, ambient: Vec3::splat(0.2), outdoor_ambient: Vec3::ZERO, environment_diffuse_scale: 0.0, environment_specular_scale: 0.0, global_shadows: false, ..Default::default() };
+		// the pixel at the view's centre, on a 4-stud part at the origin seen from above and in front
+		let size = 32u32;
+		let draw = |kind: u32, scale: Vec3| -> [u8; 3] {
+			let mut model = crate::scene::build::ModelBuilder::new("Special");
+			model.part(&crate::scene::build::PartSpec { name: "Part".into(), size: Vec3::splat(4.0), color: [200, 120, 60], cast_shadow: false, ..Default::default() });
+			let mut scene = crate::scene::extract::extract(&model.into_document());
+			scene.environment = environment.clone();
+			Arc::make_mut(&mut scene.parts[0]).geometry = Geometry::Special { mesh_type: kind, mesh: None, scale, offset: Vec3::ZERO };
+			let request = ViewRequest { width: size, height: size, camera: CameraSpec::LookAt { eye: [0.0, 40.0, -20.0], target: [0.0; 3], fov: 10.0 }, background: Background::Color([0.0; 3]), bloom: false, ..Default::default() };
+			let (images, _) = renderer.render(&scene, std::slice::from_ref(&request)).unwrap();
+			let at = ((size / 2) * size + size / 2) as usize * 4;
+			[images[0].rgba[at], images[0].rgba[at + 1], images[0].rgba[at + 2]]
+		};
+		use crate::scene::extract::mesh_type;
+		let top = draw(mesh_type::BRICK, Vec3::ONE);
+		assert!(top[0] > 60 && top[0] > top[2] + 20, "the block's top face: {top:?}");
+		for kind in [mesh_type::BRICK, mesh_type::SPHERE, mesh_type::WEDGE] {
+			let plate = draw(kind, Vec3::new(1.0, 0.0, 1.0));
+			assert!(plate.iter().zip(top).all(|(a, b)| a.abs_diff(b) <= 3), "mesh type {kind} at Scale (1, 0, 1): {plate:?}, lit as the block's top face {top:?}");
+		}
 		drop(renderer);
 		let _ = std::fs::remove_dir_all(&state);
 	}
