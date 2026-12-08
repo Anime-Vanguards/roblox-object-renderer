@@ -1039,12 +1039,16 @@ impl Filler {
 	}
 }
 
-/// The grid's fitted constants: `ROR_TUNE_GRID="sheet=0.6,sunpower=1.4,sunsheet=0.9"` overrides them (the fits'
-/// renders).
+/// The grid's fitted constants: `ROR_TUNE_GRID="sheet=0.6,sunpower=1.4,sunsheet=0.9,chunk=64,chunkwidth=128"` overrides
+/// them (the fits' renders).
 struct Tune {
 	sheet: f32,
 	sun_power: f32,
 	sun_sheet: f32,
+	/// [`CHUNK_HEIGHT`]
+	chunk: f32,
+	/// [`CHUNK_WIDTH`]
+	chunk_width: f32,
 }
 
 /// How many heights through a voxel's layer a leaning sheet's share is taken at ([`Filler::sheet_share_with_len`]).
@@ -1053,7 +1057,7 @@ const LEAN_SLICES: usize = 8;
 fn tune() -> &'static Tune {
 	static TUNE: std::sync::OnceLock<Tune> = std::sync::OnceLock::new();
 	TUNE.get_or_init(|| {
-		let mut tune = Tune { sheet: SHEET, sun_power: SUN_SHARE_POWER, sun_sheet: SUN_SHEET };
+		let mut tune = Tune { sheet: SHEET, sun_power: SUN_SHARE_POWER, sun_sheet: SUN_SHEET, chunk: CHUNK_HEIGHT, chunk_width: CHUNK_WIDTH };
 		for pair in std::env::var("ROR_TUNE_GRID").unwrap_or_default().split(',') {
 			let Some((key, value)) = pair.split_once('=') else {
 				continue;
@@ -1065,6 +1069,8 @@ fn tune() -> &'static Tune {
 				"sheet" => tune.sheet = value,
 				"sunpower" => tune.sun_power = value,
 				"sunsheet" => tune.sun_sheet = value,
+				"chunk" => tune.chunk = value,
+				"chunkwidth" => tune.chunk_width = value,
 				_ => {}
 			}
 		}
@@ -1767,7 +1773,7 @@ pub fn build_from(scene: &Scene, previous: Option<GridState>, keep: bool, sun: O
 				return Some(state);
 			}
 		} else {
-			same_size = Some(Propagated { values, sun: kept_sun, detail });
+			same_size = Some(Propagated { values, sun: kept_sun, detail, floors: chunk_floors(origin, kept_dims) });
 		}
 	}
 	Some(full(&fillers, (keys, ranges), (min, dims), keep, sun, same_size))
@@ -2242,6 +2248,8 @@ struct Propagated {
 	values: Vec<u8>,
 	sun: Option<Vec<u8>>,
 	detail: Detail,
+	/// Its chunk floors and sides ([`chunk_floors`]): its light holds only for a grid with the same
+	floors: ChunkFloors,
 }
 
 fn full(fillers: &[Filler], (keys, ranges): (Vec<u8>, Vec<std::ops::Range<usize>>), (min, dims): (Vec3, [usize; 3]), keep: bool, sun: Option<Vec3>, earlier: Option<Propagated>) -> GridState {
@@ -2261,7 +2269,8 @@ fn full(fillers: &[Filler], (keys, ranges): (Vec<u8>, Vec<std::ops::Range<usize>
 	// transmissions are these, bit for bit, propagated them already (a clip's grid moving with its fillers over open voxels)
 	let sun_from = sun.map(|sun| (sun, differs));
 	if keep
-		&& let Some(Propagated { values, sun: kept_sun, detail }) = earlier
+		&& let Some(Propagated { values, sun: kept_sun, detail, floors }) = earlier
+		&& floors == chunk_floors(min, dims)
 		&& !differs
 		&& detail.sun_from == sun_from
 		&& (sun.is_none() || (kept_sun.is_some() && detail.sun.as_ref().is_some_and(|kept| kept.own.is_none())))
@@ -2272,7 +2281,7 @@ fn full(fillers: &[Filler], (keys, ranges): (Vec<u8>, Vec<std::ops::Range<usize>
 		return GridState { origin: min, dims, values, sun: kept_sun, change: Change::NONE, fillers: fillers.len(), detail: Some(detail) };
 	}
 	let mut entering = keep.then(|| vec![0.0f32; nx * ny * nz]);
-	let values = propagate(&transmission, dims, entering.as_deref_mut());
+	let values = propagate(&transmission, dims, &chunk_floors(min, dims), entering.as_deref_mut());
 	let (sun_values, sun_detail, filled) = match sun {
 		Some(sun) if combined_sun => {
 			let through = sun_transmission.as_deref().unwrap_or(transmission.as_slice());
@@ -2788,6 +2797,7 @@ fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>])
 		}
 	}
 	let mut change = Change::NONE;
+	let floors = chunk_floors(min, dims);
 	// a layer's light reads the layer above's: from the highest changed layer down
 	let mut reached: Option<Columns> = None;
 	for y in (0..ny.saturating_sub(1)).rev() {
@@ -2799,9 +2809,10 @@ fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>])
 		let here = &mut lower[nx * nz * y..];
 		let above = &upper[..nx * nz];
 		let layer = &detail.transmission[nx * nz * (y + 1)..nx * nz * (y + 2)];
+		let on_floor = floors.layers[y + 1];
 		for z in region.z0..region.z1 {
 			for x in region.x0..region.x1 {
-				let light = entering_at(above, layer, x, z, nx, nz);
+				let light = if on_floor { floor_entering_at(above, layer, x, z, nx, nz, &floors) } else { entering_at(above, layer, x, z, nx, nz) };
 				here[x + nx * z] = light;
 				let value = visibility(light);
 				let at = &mut values[x + nx * (y + ny * z)];
@@ -2884,6 +2895,91 @@ fn own_again(fillers: &[Filler], changed: &[usize], affected: &[u32], own: &mut 
 	through
 }
 
+/// The height of a Roblox client's grid chunks (studs): their floors are the world heights that are a multiple of it
+/// ([`ChunkFloors`]).
+const CHUNK_HEIGHT: f32 = 64.0;
+/// The width of a Roblox client's grid chunks along X and Z (studs): their sides are the multiples of it.
+const CHUNK_WIDTH: f32 = 128.0;
+
+/// Where a grid's chunk floors and chunk sides fall. A Roblox client propagates the sky's light chunk by chunk: the layer
+/// just under a chunk's floor takes the light from the layer over the floor, but a neighbour there across one of the
+/// chunk's sides (X or Z a multiple of [`CHUNK_WIDTH`]) it reads at its own column along that axis, as if the chunk's
+/// edge went on. So beside a wall standing on a chunk side (z = 0 between the wall and the air before it) the air under
+/// the floor reads its own lit column where the wall is, and is more open, while a roof standing on the floor still
+/// closes the layer under it (its own column is the roof too). The client's frames (0.747, quality 21; the scene board's
+/// probes of its `banding` wall, 80 x 40 x 1 studs, its front face 2.5 studs short of z = 0): just below y = 0, 64 and
+/// -64 the wall reads more of the sky than its twin raised clear of the floor (by night under exposure +3 darker, by
+/// 1.2-6.2 of 255 in red just below the floor, about half that further down; by day and at dusk brighter, 1-3 of 255),
+/// a 4-stud-thick wall alike; nothing at y = 32; a 40-stud roof on the floor leaves the floor under it as its twin's; and
+/// the scene board's `edges` walls, 120 x 70 studs across y = 0 but 30 studs from z = 0, show no band.
+/// `ROR_NO_GRID_CHUNKS` leaves every layer as the others.
+#[derive(Clone, PartialEq, Debug)]
+struct ChunkFloors {
+	/// Per layer: whether it stands on a chunk floor (the light leaving it crosses the floor)
+	layers: Vec<bool>,
+	/// Per column along X and along Z: the index of its chunk, counted from the first column's (so a grid moved by whole
+	/// chunks has the same)
+	x: Vec<i64>,
+	z: Vec<i64>,
+}
+
+impl ChunkFloors {
+	/// None, for every layer
+	fn none(ny: usize) -> ChunkFloors {
+		ChunkFloors { layers: vec![false; ny], x: Vec::new(), z: Vec::new() }
+	}
+}
+
+/// The chunk floors and sides of a grid whose minimum corner is `min`, `dims` voxels.
+fn chunk_floors(min: Vec3, [nx, ny, nz]: [usize; 3]) -> ChunkFloors {
+	let (height, width) = (tune().chunk, tune().chunk_width);
+	if !grid_chunks_enabled() || height.is_nan() || height <= 0.0 || width.is_nan() || width <= 0.0 {
+		return ChunkFloors::none(ny);
+	}
+	let index = |from: f32, n: usize| {
+		let first = (from / width).floor() as i64;
+		(0..n).map(|i| ((from + i as f32 * VOXEL) / width).floor() as i64 - first).collect()
+	};
+	ChunkFloors {
+		layers: (0..ny).map(|layer| ((min.y + layer as f32 * VOXEL) / height).fract() == 0.0).collect(),
+		x: index(min.x, nx),
+		z: index(min.z, nz),
+	}
+}
+
+fn grid_chunks_enabled() -> bool {
+	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ENABLED.get_or_init(|| std::env::var_os("ROR_NO_GRID_CHUNKS").is_none())
+}
+
+/// The light entering voxel column (x, z) of the layer just under a chunk floor from the layer over it (`above`: its
+/// entering light; `layer`: its transmission), as [`entering_at`] sums it but for a neighbour across a chunk side, read at
+/// the column's own X or Z ([`ChunkFloors`]); outside the grid 1.
+fn floor_entering_at(above: &[f32], layer: &[f32], x: usize, z: usize, nx: usize, nz: usize, floors: &ChunkFloors) -> f32 {
+	let mut sum = 0.0f32;
+	for dz in -1isize..=1 {
+		for dx in -1isize..=1 {
+			if dx == 0 && dz == 0 {
+				continue;
+			}
+			let (mut xx, mut zz) = (x as isize + dx, z as isize + dz);
+			if xx < 0 || xx >= nx as isize || zz < 0 || zz >= nz as isize {
+				sum += 1.0;
+				continue;
+			}
+			if floors.x[xx as usize] != floors.x[x] {
+				xx = x as isize;
+			}
+			if floors.z[zz as usize] != floors.z[z] {
+				zz = z as isize;
+			}
+			let at = xx as usize + nx * zz as usize;
+			sum += above[at] * layer[at];
+		}
+	}
+	sum / 8.0
+}
+
 /// The light entering voxel column (x, z) of a layer from the one above it (its entering light and
 /// transmission), as [`propagate`] sums it: each row of three, then the three rows, less the
 /// centre, over 8; outside the grid 1 (the rows beyond it 3).
@@ -2912,8 +3008,9 @@ fn visibility(entering: f32) -> u8 {
 /// Visibility per voxel (0..255, X fastest, then Y, then Z) from transmissions (X fastest, then Z,
 /// then Y): the light entering each voxel from above, layer by layer from the top, is the 3 x 3 sum
 /// over the layer above (light times transmission, 1 outside: a border of open voxels) less its
-/// centre, over 8. `kept` (X fastest, then Z, then Y) takes each layer's entering light.
-fn propagate(transmission: &[f32], dims: [usize; 3], mut kept: Option<&mut [f32]>) -> Vec<u8> {
+/// centre, over 8; under a chunk floor its neighbours across a chunk side read at its own column (`floors`,
+/// [`ChunkFloors`]). `kept` (X fastest, then Z, then Y) takes each layer's entering light.
+fn propagate(transmission: &[f32], dims: [usize; 3], floors: &ChunkFloors, mut kept: Option<&mut [f32]>) -> Vec<u8> {
 	let [nx, ny, nz] = dims;
 	let size = nx * nz;
 	let mut values = vec![255u8; nx * ny * nz];
@@ -2927,20 +3024,26 @@ fn propagate(transmission: &[f32], dims: [usize; 3], mut kept: Option<&mut [f32]
 	let mut open = true;
 	let parallel = size >= 16_384;
 	for y in (0..ny).rev() {
-		if open
-			&& (y + 1 == ny
-				|| if parallel {
-					transmission[size * (y + 1)..size * (y + 2)].par_iter().all(|&through| through == 1.0)
-				} else {
-					transmission[size * (y + 1)..size * (y + 2)].iter().all(|&through| through == 1.0)
-				}) {
+		let layer: &[f32] = if y + 1 == ny { &[] } else { &transmission[size * (y + 1)..size * (y + 2)] };
+		if open && (y + 1 == ny || if parallel { layer.par_iter().all(|&through| through == 1.0) } else { layer.iter().all(|&through| through == 1.0) }) {
 			if let Some(kept) = kept.as_deref_mut() {
 				kept[size * y..size * (y + 1)].fill(1.0);
 			}
 			continue;
 		}
 		open = false;
-		let layer = &transmission[size * (y + 1)..size * (y + 2)];
+		if floors.layers.get(y + 1).copied().unwrap_or(false) {
+			// under a chunk floor: its own sums, a voxel at a time
+			let under: Vec<f32> = (0..size).map(|at| floor_entering_at(&entering, layer, at % nx, at / nx, nx, nz, floors)).collect();
+			for (at, &light) in under.iter().enumerate() {
+				values[at % nx + nx * (y + ny * (at / nx))] = visibility(light);
+			}
+			if let Some(kept) = kept.as_deref_mut() {
+				kept[size * y..size * (y + 1)].copy_from_slice(&under);
+			}
+			entering = under;
+			continue;
+		}
 		// Pass 1: compute each voxel's passed light and its 3-wide horizontal row sum while hot in cache.
 		let compute_row = |z: usize, pass_row: &mut [f32], sum_row: &mut [f32]| {
 			let ent_row = &entering[z * nx..(z + 1) * nx];
@@ -3799,7 +3902,7 @@ mod tests {
 				}
 			}
 		}
-		assert_eq!(propagate(&transmission, dims, None), expected);
+		assert_eq!(propagate(&transmission, dims, &ChunkFloors::none(dims[1]), None), expected);
 	}
 
 	#[test]
@@ -4288,15 +4391,57 @@ mod tests {
 					expected_kept[nx * nz * y..nx * nz * (y + 1)].copy_from_slice(&entering);
 				}
 				let mut kept = vec![0.0f32; nx * ny * nz];
-				assert_eq!(propagate(&transmission, dims, Some(&mut kept)), expected, "{dims:?} closed from layer {closed:?}");
-				assert_eq!(propagate(&transmission, dims, None), expected, "{dims:?} unkept closed from layer {closed:?}");
+				assert_eq!(propagate(&transmission, dims, &ChunkFloors::none(dims[1]), Some(&mut kept)), expected, "{dims:?} closed from layer {closed:?}");
+				assert_eq!(propagate(&transmission, dims, &ChunkFloors::none(dims[1]), None), expected, "{dims:?} unkept closed from layer {closed:?}");
 				assert!(kept.iter().map(|light| light.to_bits()).eq(expected_kept.iter().map(|light| light.to_bits())), "{dims:?} closed from layer {closed:?}: the kept light differs");
 			}
 		}
 	}
 
-	/// A clip's grid moved whole voxels with its fillers fills the same voxels at its new place: built from the one
-	/// before, it keeps what that one propagated (no voxel's values change), and is the grid built anew there.
+	/// A Roblox client propagates the sky's light chunk by chunk ([`ChunkFloors`]): beside a wall standing on a chunk side
+	/// (z = 0) across a chunk floor (y = 0) the air under the floor is more open than its twin's 20 studs higher, where no
+	/// floor cuts the wall (the scene board's `banding` wall, 80 x 40 studs, the client's band below y = 0), while above
+	/// the floor the two are the same voxel for voxel; the same wall 30 studs from the side has no band (the board's
+	/// `edges` walls); and under a roof standing on the floor (y 0..4) the layer below stays as closed as its twin's (the
+	/// client's frames of the floor under it, by day and by night, identical).
+	#[test]
+	fn the_sky_crosses_a_chunk_floor_as_a_client_does() {
+		let scene = |parts: Vec<Part>| Scene { parts: parts.into_iter().map(Arc::new).collect(), ..Default::default() };
+		let at = |grid: &GridState, point: Vec3| {
+			let v = ((point - grid.origin) / VOXEL).floor();
+			let [nx, ny, _] = grid.dims;
+			grid.values[v.x as usize + nx * (v.y as usize + ny * v.z as usize)]
+		};
+		let wall = |dy: f32, dz: f32| {
+			build_from(&scene(vec![block(Vec3::new(-40.0, -14.0 + dy, -3.5 + dz), Vec3::new(40.0, 26.0 + dy, -2.5 + dz))]), None, false, None).unwrap()
+		};
+		let (low, high) = (wall(0.0, 0.0), wall(20.0, 0.0));
+		for y in [2.0, 6.0, 14.0] {
+			assert_eq!(at(&low, Vec3::new(1.0, y, 2.0)), at(&high, Vec3::new(1.0, y + 20.0, 2.0)), "above the floor, y {y}");
+		}
+		for y in [-2.0, -6.0] {
+			let (under, twin) = (at(&low, Vec3::new(1.0, y, 2.0)), at(&high, Vec3::new(1.0, y + 20.0, 2.0)));
+			assert!(under >= twin + 2, "y {y}: {under} beside the wall under the floor against its twin's {twin}");
+		}
+		let (low, high) = (wall(0.0, -28.0), wall(20.0, -28.0));
+		for y in [2.0, -2.0, -6.0, -10.0] {
+			assert_eq!(at(&low, Vec3::new(1.0, y, -26.0)), at(&high, Vec3::new(1.0, y + 20.0, -26.0)), "away from the chunk's side, y {y}");
+		}
+		let roof = |dy: f32| {
+			build_from(&scene(vec![block(Vec3::new(-20.0, 1.5 + dy, -20.0), Vec3::new(20.0, 2.5 + dy, 20.0)), block(Vec3::new(-30.0, -13.0 + dy, -30.0), Vec3::new(30.0, -12.0 + dy, 30.0))]), None, false, None).unwrap()
+		};
+		let (low, high) = (roof(0.0), roof(20.0));
+		for y in [-2.0, -6.0] {
+			for (x, z) in [(1.0, 1.0), (-1.0, -1.0), (9.0, -13.0)] {
+				assert_eq!(at(&low, Vec3::new(x, y, z)), at(&high, Vec3::new(x, y + 20.0, z)), "under the roof, ({x}, {y}, {z})");
+			}
+		}
+	}
+
+	/// A clip's grid moved with its fillers by whole chunks (so its chunk floors and sides cut it where they did:
+	/// [`chunk_floors`]) fills the same voxels at its new place: built from the one before, it keeps what that one
+	/// propagated (no voxel's values change), and is the grid built anew there. Moved by a voxel, a chunk floor or side
+	/// cuts it elsewhere: it is propagated again, as the grid built anew there.
 	#[test]
 	fn a_grid_moved_with_its_fillers_keeps_what_it_propagated() {
 		let place = |offset: Vec3| {
@@ -4314,13 +4459,14 @@ mod tests {
 			let first = place(Vec3::ZERO);
 			let sun = |scene: &Scene| if sun_up { grid_sun(scene) } else { None };
 			let mut state = build_from(&first, None, true, sun(&first)).unwrap();
-			for (step, offset) in [Vec3::new(8.0, 0.0, 0.0), Vec3::new(8.0, 4.0, -12.0), Vec3::new(-16.0, 0.0, 4.0)].into_iter().enumerate() {
+			for (step, offset) in [Vec3::new(128.0, 0.0, 0.0), Vec3::new(128.0, 64.0, -128.0), Vec3::new(-256.0, 64.0, 128.0), Vec3::new(-256.0, 68.0, 128.0)].into_iter().enumerate() {
 				let moved = place(offset);
 				let expected = build_from(&moved, None, true, sun(&moved)).unwrap();
 				let origin = state.origin;
 				state = build_from(&moved, Some(state), true, sun(&moved)).unwrap();
 				assert_ne!(state.origin, origin, "step {step}: the grid moved");
-				assert!(state.change.none(), "step {step}: the grid moved whole kept what it propagated");
+				// (the last step moves it up a voxel: the floor at y = 64 cuts it elsewhere)
+				assert_eq!(state.change.none(), step < 3, "step {step}: the grid moved whole kept what it propagated");
 				assert_eq!((state.origin, state.dims), (expected.origin, expected.dims), "step {step}");
 				assert!(state.values == expected.values && state.sun == expected.sun, "step {step}: the kept propagation differs from the grid built anew");
 			}
@@ -4668,7 +4814,7 @@ mod tests {
 			}
 
 			// Full build_from (both keep=false and keep=true + incremental update)
-			let ref_values = propagate(&ref_sky_tx, dims, None);
+			let ref_values = propagate(&ref_sky_tx, dims, &chunk_floors(min, dims), None);
 			let ref_sun_values = propagate_sun(&ref_sun_tx, dims, sun_dir, None);
 			for keep in [false, true] {
 				let state = build_from(&scene, None, keep, Some(sun_dir)).unwrap();
