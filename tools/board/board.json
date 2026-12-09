@@ -1,7 +1,7 @@
 {
 "schema":1,
-"ror":"a969e9f0b0a5e59c651b60c4f1f990673474fcea",
-"measured":"2026-12-08T23:23:53Z",
+"ror":"170e6462b102cbae064fc681ae612f0d3c917f34",
+"measured":"2026-12-09T00:52:39Z",
 "client":{
 "build":"0.747.0.7471481",
 "studio":"Roblox Studio 0.747.0.7471481 (rendered, offscreen)",
@@ -51089,19 +51089,19 @@
 "quality":21,
 "clientShare":0.0,
 "clientMax":1,
-"pastShare":0.097747,
-"pastPixels":22521,
-"quietPast":22521,
-"within2":0.918937,
-"within8":0.956367,
-"maxDiff":133,
-"maxPast":132,
+"pastShare":0.0451,
+"pastPixels":10391,
+"quietPast":10391,
+"within2":0.967904,
+"within8":0.996385,
+"maxDiff":13,
+"maxPast":12,
 "maxAt":[
-300,
-201
+351,
+255
 ],
 "region":[
-217,
+226,
 0,
 526,
 358
@@ -51111,19 +51111,19 @@
 "frames":[
 {
 "src":"meshes/Brick-zero-scale.client.webp",
-"caption":"Roblox client, pixels 206-526 by 155-335 of 640x360",
+"caption":"Roblox client, pixels 206-526 by 178-358 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"meshes/Brick-zero-scale.ror.webp",
-"caption":"ror, pixels 206-526 by 155-335 of 640x360",
+"caption":"ror, pixels 206-526 by 178-358 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"meshes/Brick-zero-scale.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 206-526 by 155-335 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 206-526 by 178-358 of 640x360",
 "width":320,
 "height":180
 }
@@ -51401,19 +51401,19 @@
 "quality":21,
 "clientShare":0.0,
 "clientMax":1,
-"pastShare":0.066606,
-"pastPixels":15346,
-"quietPast":15346,
-"within2":0.948537,
-"within8":0.968529,
-"maxDiff":178,
-"maxPast":177,
+"pastShare":0.024744,
+"pastPixels":5701,
+"quietPast":5701,
+"within2":0.987452,
+"within8":0.999987,
+"maxDiff":10,
+"maxPast":9,
 "maxAt":[
-343,
-201
+436,
+317
 ],
 "region":[
-235,
+248,
 0,
 511,
 351
@@ -51423,19 +51423,19 @@
 "frames":[
 {
 "src":"meshes/Sphere-zero-scale.client.webp",
-"caption":"Roblox client, pixels 191-511 by 153-333 of 640x360",
+"caption":"Roblox client, pixels 191-511 by 171-351 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"meshes/Sphere-zero-scale.ror.webp",
-"caption":"ror, pixels 191-511 by 153-333 of 640x360",
+"caption":"ror, pixels 191-511 by 171-351 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"meshes/Sphere-zero-scale.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 191-511 by 153-333 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 191-511 by 171-351 of 640x360",
 "width":320,
 "height":180
 }
@@ -52025,19 +52025,19 @@
 "quality":21,
 "clientShare":0.0,
 "clientMax":1,
-"pastShare":0.097756,
-"pastPixels":22523,
-"quietPast":22523,
-"within2":0.918941,
-"within8":0.956363,
-"maxDiff":133,
-"maxPast":132,
+"pastShare":0.0451,
+"pastPixels":10391,
+"quietPast":10391,
+"within2":0.967904,
+"within8":0.996385,
+"maxDiff":13,
+"maxPast":12,
 "maxAt":[
-300,
-201
+351,
+255
 ],
 "region":[
-217,
+226,
 0,
 526,
 358
@@ -52047,19 +52047,19 @@
 "frames":[
 {
 "src":"meshes/Wedge-zero-scale.client.webp",
-"caption":"Roblox client, pixels 206-526 by 155-335 of 640x360",
+"caption":"Roblox client, pixels 206-526 by 178-358 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"meshes/Wedge-zero-scale.ror.webp",
-"caption":"ror, pixels 206-526 by 155-335 of 640x360",
+"caption":"ror, pixels 206-526 by 178-358 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"meshes/Wedge-zero-scale.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 206-526 by 155-335 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 206-526 by 178-358 of 640x360",
 "width":320,
 "height":180
 }
@@ -52337,19 +52337,19 @@
 "quality":21,
 "clientShare":0.0,
 "clientMax":1,
-"pastShare":0.062391,
-"pastPixels":14375,
-"quietPast":14375,
-"within2":0.951758,
-"within8":0.970239,
-"maxDiff":178,
-"maxPast":177,
+"pastShare":0.022218,
+"pastPixels":5119,
+"quietPast":5119,
+"within2":0.988798,
+"within8":0.999978,
+"maxDiff":10,
+"maxPast":9,
 "maxAt":[
-352,
-199
+441,
+312
 ],
 "region":[
-238,
+253,
 0,
 493,
 344
@@ -52359,19 +52359,19 @@
 "frames":[
 {
 "src":"meshes/Head-zero-scale.client.webp",
-"caption":"Roblox client, pixels 173-493 by 150-330 of 640x360",
+"caption":"Roblox client, pixels 173-493 by 164-344 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"meshes/Head-zero-scale.ror.webp",
-"caption":"ror, pixels 173-493 by 150-330 of 640x360",
+"caption":"ror, pixels 173-493 by 164-344 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"meshes/Head-zero-scale.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 173-493 by 150-330 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 173-493 by 164-344 of 640x360",
 "width":320,
 "height":180
 }
@@ -52649,19 +52649,19 @@
 "quality":21,
 "clientShare":0.0,
 "clientMax":1,
-"pastShare":0.097752,
-"pastPixels":22522,
-"quietPast":22522,
-"within2":0.918932,
-"within8":0.956363,
-"maxDiff":133,
-"maxPast":132,
+"pastShare":0.045095,
+"pastPixels":10390,
+"quietPast":10390,
+"within2":0.967904,
+"within8":0.996385,
+"maxDiff":13,
+"maxPast":12,
 "maxAt":[
-300,
-201
+351,
+255
 ],
 "region":[
-217,
+226,
 0,
 526,
 358
@@ -52671,19 +52671,19 @@
 "frames":[
 {
 "src":"meshes/Torso-zero-scale.client.webp",
-"caption":"Roblox client, pixels 206-526 by 155-335 of 640x360",
+"caption":"Roblox client, pixels 206-526 by 178-358 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"meshes/Torso-zero-scale.ror.webp",
-"caption":"ror, pixels 206-526 by 155-335 of 640x360",
+"caption":"ror, pixels 206-526 by 178-358 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"meshes/Torso-zero-scale.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 206-526 by 155-335 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 206-526 by 178-358 of 640x360",
 "width":320,
 "height":180
 }
@@ -63561,41 +63561,41 @@
 "quality":21,
 "clientShare":0.003199,
 "clientMax":14,
-"pastShare":0.998533,
-"pastPixels":230062,
-"quietPast":226780,
-"within2":0.003433,
-"within8":0.035113,
-"maxDiff":39,
-"maxPast":38,
+"pastShare":0.019948,
+"pastPixels":4596,
+"quietPast":4090,
+"within2":0.986536,
+"within8":0.997782,
+"maxDiff":27,
+"maxPast":26,
 "maxAt":[
-284,
+285,
 219
 ],
 "region":[
-0,
-0,
-640,
-360
+120,
+8,
+553,
+357
 ],
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"technology/Compatibility-Realistic-clock-14.5.client.webp",
-"caption":"Roblox client, pixels 308-628 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 232-552 by 107-287 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-Realistic-clock-14.5.ror.webp",
-"caption":"ror, pixels 308-628 by 0-180 of 640x360",
+"caption":"ror, pixels 232-552 by 107-287 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-Realistic-clock-14.5.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 308-628 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 232-552 by 107-287 of 640x360",
 "width":320,
 "height":180
 }
@@ -63613,20 +63613,20 @@
 "quality":21,
 "clientShare":0.003264,
 "clientMax":10,
-"pastShare":1.0,
-"pastPixels":230400,
-"quietPast":227770,
-"within2":0.0,
-"within8":0.01928,
-"maxDiff":133,
-"maxPast":132,
+"pastShare":0.377947,
+"pastPixels":87079,
+"quietPast":84519,
+"within2":0.763255,
+"within8":0.955386,
+"maxDiff":135,
+"maxPast":134,
 "maxAt":[
-343,
-198
+344,
+197
 ],
 "region":[
 0,
-0,
+8,
 640,
 360
 ],
@@ -63635,19 +63635,19 @@
 "frames":[
 {
 "src":"technology/Compatibility-Soft-clock-14.5.client.webp",
-"caption":"Roblox client, pixels 0-320 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 291-611 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-Soft-clock-14.5.ror.webp",
-"caption":"ror, pixels 0-320 by 0-180 of 640x360",
+"caption":"ror, pixels 291-611 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-Soft-clock-14.5.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 0-320 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 291-611 by 180-360 of 640x360",
 "width":320,
 "height":180
 }
@@ -63665,21 +63665,21 @@
 "quality":21,
 "clientShare":0.003464,
 "clientMax":63,
-"pastShare":0.999818,
-"pastPixels":230358,
-"quietPast":222699,
-"within2":1.3e-05,
-"within8":0.164774,
-"maxDiff":51,
-"maxPast":50,
+"pastShare":0.01714,
+"pastPixels":3949,
+"quietPast":3805,
+"within2":0.986315,
+"within8":0.994457,
+"maxDiff":50,
+"maxPast":49,
 "maxAt":[
 332,
-259
+260
 ],
 "region":[
-0,
-0,
-640,
+8,
+2,
+634,
 360
 ],
 "status":"differs",
@@ -63687,19 +63687,19 @@
 "frames":[
 {
 "src":"technology/Compatibility-Realistic-clock-18.client.webp",
-"caption":"Roblox client, pixels 0-320 by 70-250 of 640x360",
+"caption":"Roblox client, pixels 233-553 by 169-349 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-Realistic-clock-18.ror.webp",
-"caption":"ror, pixels 0-320 by 70-250 of 640x360",
+"caption":"ror, pixels 233-553 by 169-349 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-Realistic-clock-18.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 0-320 by 70-250 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 233-553 by 169-349 of 640x360",
 "width":320,
 "height":180
 }
@@ -63717,20 +63717,20 @@
 "quality":21,
 "clientShare":0.005434,
 "clientMax":62,
-"pastShare":0.999835,
-"pastPixels":230362,
-"quietPast":222605,
-"within2":9e-06,
-"within8":0.157326,
-"maxDiff":160,
-"maxPast":159,
+"pastShare":0.46737,
+"pastPixels":107682,
+"quietPast":105397,
+"within2":0.593967,
+"within8":0.949492,
+"maxDiff":156,
+"maxPast":155,
 "maxAt":[
 333,
 203
 ],
 "region":[
 0,
-0,
+2,
 640,
 360
 ],
@@ -63739,19 +63739,19 @@
 "frames":[
 {
 "src":"technology/Compatibility-Soft-clock-18.client.webp",
-"caption":"Roblox client, pixels 313-633 by 69-249 of 640x360",
+"caption":"Roblox client, pixels 263-583 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-Soft-clock-18.ror.webp",
-"caption":"ror, pixels 313-633 by 69-249 of 640x360",
+"caption":"ror, pixels 263-583 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-Soft-clock-18.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 313-633 by 69-249 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 263-583 by 180-360 of 640x360",
 "width":320,
 "height":180
 }
@@ -63769,41 +63769,41 @@
 "quality":21,
 "clientShare":0.006576,
 "clientMax":131,
-"pastShare":0.756957,
-"pastPixels":174403,
-"quietPast":163029,
-"within2":0.2477,
-"within8":0.38296,
-"maxDiff":102,
-"maxPast":101,
+"pastShare":0.017031,
+"pastPixels":3924,
+"quietPast":3715,
+"within2":0.985842,
+"within8":0.993685,
+"maxDiff":98,
+"maxPast":97,
 "maxAt":[
 302,
 2
 ],
 "region":[
-0,
-0,
-640,
-360
+8,
+2,
+634,
+359
 ],
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"technology/Compatibility-Realistic-clock-0.client.webp",
-"caption":"Roblox client, pixels 63-383 by 180-360 of 640x360",
+"caption":"Roblox client, pixels 232-552 by 167-347 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-Realistic-clock-0.ror.webp",
-"caption":"ror, pixels 63-383 by 180-360 of 640x360",
+"caption":"ror, pixels 232-552 by 167-347 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-Realistic-clock-0.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 63-383 by 180-360 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 232-552 by 167-347 of 640x360",
 "width":320,
 "height":180
 }
@@ -63821,20 +63821,20 @@
 "quality":21,
 "clientShare":0.005035,
 "clientMax":98,
-"pastShare":0.881758,
-"pastPixels":203157,
-"quietPast":195320,
-"within2":0.126897,
-"within8":0.263138,
-"maxDiff":163,
-"maxPast":162,
+"pastShare":0.459123,
+"pastPixels":105782,
+"quietPast":103531,
+"within2":0.60408,
+"within8":0.949622,
+"maxDiff":158,
+"maxPast":157,
 "maxAt":[
-307,
-205
+315,
+221
 ],
 "region":[
 0,
-0,
+2,
 640,
 360
 ],
@@ -63843,19 +63843,19 @@
 "frames":[
 {
 "src":"technology/Compatibility-Soft-clock-0.client.webp",
-"caption":"Roblox client, pixels 142-462 by 162-342 of 640x360",
+"caption":"Roblox client, pixels 256-576 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-Soft-clock-0.ror.webp",
-"caption":"ror, pixels 142-462 by 162-342 of 640x360",
+"caption":"ror, pixels 256-576 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-Soft-clock-0.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 142-462 by 162-342 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 256-576 by 180-360 of 640x360",
 "width":320,
 "height":180
 }
@@ -63873,20 +63873,20 @@
 "quality":21,
 "clientShare":0.003299,
 "clientMax":20,
-"pastShare":0.998832,
-"pastPixels":230131,
-"quietPast":226883,
-"within2":0.003255,
-"within8":0.029162,
-"maxDiff":39,
-"maxPast":38,
+"pastShare":0.021042,
+"pastPixels":4848,
+"quietPast":4336,
+"within2":0.98974,
+"within8":0.99809,
+"maxDiff":27,
+"maxPast":26,
 "maxAt":[
-285,
-219
+332,
+259
 ],
 "region":[
-0,
-0,
+1,
+8,
 640,
 360
 ],
@@ -63895,19 +63895,19 @@
 "frames":[
 {
 "src":"technology/Compatibility-no-global-shadows.client.webp",
-"caption":"Roblox client, pixels 308-628 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 232-552 by 130-310 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-no-global-shadows.ror.webp",
-"caption":"ror, pixels 308-628 by 0-180 of 640x360",
+"caption":"ror, pixels 232-552 by 130-310 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-no-global-shadows.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 308-628 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 232-552 by 130-310 of 640x360",
 "width":320,
 "height":180
 }
@@ -65381,41 +65381,41 @@
 "quality":21,
 "clientShare":0.005273,
 "clientMax":22,
-"pastShare":0.99908,
-"pastPixels":230188,
-"quietPast":226655,
-"within2":0.022973,
-"within8":0.309909,
-"maxDiff":42,
-"maxPast":41,
+"pastShare":0.018307,
+"pastPixels":4218,
+"quietPast":3959,
+"within2":0.985786,
+"within8":0.996944,
+"maxDiff":30,
+"maxPast":29,
 "maxAt":[
-308,
-200
+332,
+259
 ],
 "region":[
-0,
-0,
-640,
-360
+17,
+8,
+558,
+359
 ],
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"technology/Compatibility-diffuse-0.client.webp",
-"caption":"Roblox client, pixels 0-320 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 232-552 by 169-349 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-diffuse-0.ror.webp",
-"caption":"ror, pixels 0-320 by 0-180 of 640x360",
+"caption":"ror, pixels 232-552 by 169-349 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-diffuse-0.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 0-320 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 232-552 by 169-349 of 640x360",
 "width":320,
 "height":180
 }
@@ -65433,41 +65433,41 @@
 "quality":21,
 "clientShare":0.007661,
 "clientMax":170,
-"pastShare":0.997201,
-"pastPixels":229755,
-"quietPast":226176,
-"within2":0.003277,
-"within8":0.033737,
-"maxDiff":40,
-"maxPast":39,
+"pastShare":0.029987,
+"pastPixels":6909,
+"quietPast":6294,
+"within2":0.980907,
+"within8":0.997678,
+"maxDiff":31,
+"maxPast":30,
 "maxAt":[
-284,
-219
+332,
+259
 ],
 "region":[
-0,
-0,
-640,
-360
+6,
+8,
+553,
+356
 ],
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"technology/Compatibility-softness-1.client.webp",
-"caption":"Roblox client, pixels 308-628 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 232-552 by 99-279 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-softness-1.ror.webp",
-"caption":"ror, pixels 308-628 by 0-180 of 640x360",
+"caption":"ror, pixels 232-552 by 99-279 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-softness-1.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 308-628 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 232-552 by 99-279 of 640x360",
 "width":320,
 "height":180
 }
@@ -65485,21 +65485,21 @@
 "quality":21,
 "clientShare":0.00556,
 "clientMax":119,
-"pastShare":0.998385,
-"pastPixels":230028,
-"quietPast":227563,
-"within2":0.00056,
-"within8":0.133824,
-"maxDiff":33,
-"maxPast":32,
+"pastShare":0.011641,
+"pastPixels":2682,
+"quietPast":2494,
+"within2":0.993108,
+"within8":0.999271,
+"maxDiff":28,
+"maxPast":27,
 "maxAt":[
-289,
-223
+332,
+260
 ],
 "region":[
-0,
-0,
-640,
+148,
+8,
+550,
 360
 ],
 "status":"differs",
@@ -65507,19 +65507,19 @@
 "frames":[
 {
 "src":"technology/Compatibility-fog-30.client.webp",
-"caption":"Roblox client, pixels 0-320 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 229-549 by 99-279 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-fog-30.ror.webp",
-"caption":"ror, pixels 0-320 by 0-180 of 640x360",
+"caption":"ror, pixels 229-549 by 99-279 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-fog-30.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 0-320 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 229-549 by 99-279 of 640x360",
 "width":320,
 "height":180
 }
@@ -65537,41 +65537,41 @@
 "quality":21,
 "clientShare":0.008646,
 "clientMax":173,
-"pastShare":0.998563,
-"pastPixels":230069,
-"quietPast":226484,
-"within2":0.000586,
-"within8":0.335716,
-"maxDiff":38,
-"maxPast":37,
+"pastShare":0.016632,
+"pastPixels":3832,
+"quietPast":3336,
+"within2":0.987617,
+"within8":0.996602,
+"maxDiff":33,
+"maxPast":32,
 "maxAt":[
-292,
-220
+332,
+259
 ],
 "region":[
 0,
-0,
-640,
-360
+8,
+559,
+359
 ],
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"technology/Compatibility-low-sun.client.webp",
-"caption":"Roblox client, pixels 0-320 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 232-552 by 130-310 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-low-sun.ror.webp",
-"caption":"ror, pixels 0-320 by 0-180 of 640x360",
+"caption":"ror, pixels 232-552 by 130-310 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-low-sun.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 0-320 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 232-552 by 130-310 of 640x360",
 "width":320,
 "height":180
 }
@@ -65589,41 +65589,41 @@
 "quality":21,
 "clientShare":0.005404,
 "clientMax":146,
-"pastShare":0.998203,
-"pastPixels":229986,
-"quietPast":227341,
-"within2":0.002083,
-"within8":0.599332,
-"maxDiff":33,
-"maxPast":32,
+"pastShare":0.016745,
+"pastPixels":3858,
+"quietPast":3445,
+"within2":0.987995,
+"within8":0.998859,
+"maxDiff":25,
+"maxPast":24,
 "maxAt":[
-277,
-225
+332,
+260
 ],
 "region":[
-0,
-0,
-640,
-360
+188,
+8,
+552,
+306
 ],
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"technology/Compatibility-bright-5.client.webp",
-"caption":"Roblox client, pixels 272-592 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 230-550 by 126-306 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-bright-5.ror.webp",
-"caption":"ror, pixels 272-592 by 0-180 of 640x360",
+"caption":"ror, pixels 230-550 by 126-306 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"technology/Compatibility-bright-5.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 272-592 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 230-550 by 126-306 of 640x360",
 "width":320,
 "height":180
 }
@@ -67097,41 +67097,41 @@
 "quality":21,
 "clientShare":0.001194,
 "clientMax":16,
-"pastShare":0.999861,
-"pastPixels":230368,
-"quietPast":229668,
-"within2":0.00092,
-"within8":0.608789,
-"maxDiff":37,
-"maxPast":36,
+"pastShare":0.027912,
+"pastPixels":6431,
+"quietPast":6219,
+"within2":0.984583,
+"within8":0.999336,
+"maxDiff":18,
+"maxPast":17,
 "maxAt":[
-254,
-120
+243,
+117
 ],
 "region":[
-0,
-0,
-640,
-360
+60,
+6,
+627,
+331
 ],
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"lighting-style/yard-Compatibility-Realistic-quality.client.webp",
-"caption":"Roblox client, pixels 266-586 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 145-465 by 150-330 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/yard-Compatibility-Realistic-quality.ror.webp",
-"caption":"ror, pixels 266-586 by 0-180 of 640x360",
+"caption":"ror, pixels 145-465 by 150-330 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/yard-Compatibility-Realistic-quality.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 266-586 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 145-465 by 150-330 of 640x360",
 "width":320,
 "height":180
 }
@@ -67149,41 +67149,41 @@
 "quality":21,
 "clientShare":0.001194,
 "clientMax":16,
-"pastShare":0.999848,
-"pastPixels":230365,
-"quietPast":229693,
-"within2":0.000924,
-"within8":0.608798,
-"maxDiff":37,
-"maxPast":36,
+"pastShare":0.027878,
+"pastPixels":6423,
+"quietPast":6207,
+"within2":0.984596,
+"within8":0.999332,
+"maxDiff":18,
+"maxPast":17,
 "maxAt":[
-254,
-120
+243,
+117
 ],
 "region":[
-0,
-0,
-640,
-360
+60,
+6,
+627,
+331
 ],
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"lighting-style/yard-Compatibility-Realistic-speed.client.webp",
-"caption":"Roblox client, pixels 266-586 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 145-465 by 150-330 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/yard-Compatibility-Realistic-speed.ror.webp",
-"caption":"ror, pixels 266-586 by 0-180 of 640x360",
+"caption":"ror, pixels 145-465 by 150-330 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/yard-Compatibility-Realistic-speed.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 266-586 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 145-465 by 150-330 of 640x360",
 "width":320,
 "height":180
 }
@@ -67201,41 +67201,41 @@
 "quality":21,
 "clientShare":0.001081,
 "clientMax":13,
-"pastShare":0.999822,
-"pastPixels":230359,
-"quietPast":229751,
-"within2":0.00023,
-"within8":0.604236,
-"maxDiff":33,
-"maxPast":32,
+"pastShare":0.072526,
+"pastPixels":16710,
+"quietPast":16111,
+"within2":0.963273,
+"within8":0.994948,
+"maxDiff":27,
+"maxPast":26,
 "maxAt":[
-266,
-122
+368,
+204
 ],
 "region":[
-0,
-0,
-640,
-360
+60,
+6,
+627,
+331
 ],
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"lighting-style/yard-Compatibility-Soft-quality.client.webp",
-"caption":"Roblox client, pixels 270-590 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 142-462 by 147-327 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/yard-Compatibility-Soft-quality.ror.webp",
-"caption":"ror, pixels 270-590 by 0-180 of 640x360",
+"caption":"ror, pixels 142-462 by 147-327 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/yard-Compatibility-Soft-quality.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 270-590 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 142-462 by 147-327 of 640x360",
 "width":320,
 "height":180
 }
@@ -67253,41 +67253,41 @@
 "quality":21,
 "clientShare":0.001102,
 "clientMax":12,
-"pastShare":0.999818,
-"pastPixels":230358,
-"quietPast":229721,
-"within2":0.000191,
-"within8":0.634839,
-"maxDiff":43,
-"maxPast":42,
+"pastShare":0.070725,
+"pastPixels":16295,
+"quietPast":15679,
+"within2":0.957878,
+"within8":0.987066,
+"maxDiff":39,
+"maxPast":38,
 "maxAt":[
 325,
 253
 ],
 "region":[
-0,
-0,
-640,
-360
+60,
+6,
+595,
+284
 ],
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"lighting-style/yard-Compatibility-Soft-speed.client.webp",
-"caption":"Roblox client, pixels 270-590 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 141-461 by 101-281 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/yard-Compatibility-Soft-speed.ror.webp",
-"caption":"ror, pixels 270-590 by 0-180 of 640x360",
+"caption":"ror, pixels 141-461 by 101-281 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/yard-Compatibility-Soft-speed.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 270-590 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 141-461 by 101-281 of 640x360",
 "width":320,
 "height":180
 }
@@ -68137,13 +68137,13 @@
 "quality":21,
 "clientShare":0.001866,
 "clientMax":38,
-"pastShare":0.985378,
-"pastPixels":227031,
-"quietPast":223072,
-"within2":0.016632,
-"within8":0.04365,
-"maxDiff":78,
-"maxPast":77,
+"pastShare":0.028064,
+"pastPixels":6466,
+"quietPast":6108,
+"within2":0.977739,
+"within8":0.9926,
+"maxDiff":75,
+"maxPast":74,
 "maxAt":[
 274,
 204
@@ -68151,7 +68151,7 @@
 "region":[
 0,
 0,
-640,
+629,
 360
 ],
 "status":"differs",
@@ -68159,19 +68159,19 @@
 "frames":[
 {
 "src":"lighting-style/dusk-Compatibility-Realistic-quality.client.webp",
-"caption":"Roblox client, pixels 292-612 by 44-224 of 640x360",
+"caption":"Roblox client, pixels 201-521 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/dusk-Compatibility-Realistic-quality.ror.webp",
-"caption":"ror, pixels 292-612 by 44-224 of 640x360",
+"caption":"ror, pixels 201-521 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/dusk-Compatibility-Realistic-quality.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 292-612 by 44-224 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 201-521 by 180-360 of 640x360",
 "width":320,
 "height":180
 }
@@ -68189,13 +68189,13 @@
 "quality":21,
 "clientShare":0.001879,
 "clientMax":41,
-"pastShare":0.985373,
-"pastPixels":227030,
-"quietPast":223064,
-"within2":0.016636,
-"within8":0.043672,
-"maxDiff":78,
-"maxPast":77,
+"pastShare":0.028025,
+"pastPixels":6457,
+"quietPast":6097,
+"within2":0.977739,
+"within8":0.992591,
+"maxDiff":75,
+"maxPast":74,
 "maxAt":[
 274,
 204
@@ -68203,7 +68203,7 @@
 "region":[
 0,
 0,
-640,
+629,
 360
 ],
 "status":"differs",
@@ -68211,19 +68211,19 @@
 "frames":[
 {
 "src":"lighting-style/dusk-Compatibility-Realistic-speed.client.webp",
-"caption":"Roblox client, pixels 292-612 by 44-224 of 640x360",
+"caption":"Roblox client, pixels 201-521 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/dusk-Compatibility-Realistic-speed.ror.webp",
-"caption":"ror, pixels 292-612 by 44-224 of 640x360",
+"caption":"ror, pixels 201-521 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/dusk-Compatibility-Realistic-speed.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 292-612 by 44-224 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 201-521 by 180-360 of 640x360",
 "width":320,
 "height":180
 }
@@ -68241,13 +68241,13 @@
 "quality":21,
 "clientShare":0.001619,
 "clientMax":52,
-"pastShare":0.999905,
-"pastPixels":230378,
-"quietPast":226607,
-"within2":3e-05,
-"within8":0.000994,
-"maxDiff":62,
-"maxPast":61,
+"pastShare":0.628086,
+"pastPixels":144711,
+"quietPast":144245,
+"within2":0.385208,
+"within8":0.604332,
+"maxDiff":59,
+"maxPast":58,
 "maxAt":[
 292,
 163
@@ -68263,19 +68263,19 @@
 "frames":[
 {
 "src":"lighting-style/dusk-Compatibility-Soft-quality.client.webp",
-"caption":"Roblox client, pixels 83-403 by 27-207 of 640x360",
+"caption":"Roblox client, pixels 320-640 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/dusk-Compatibility-Soft-quality.ror.webp",
-"caption":"ror, pixels 83-403 by 27-207 of 640x360",
+"caption":"ror, pixels 320-640 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/dusk-Compatibility-Soft-quality.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 83-403 by 27-207 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 320-640 by 180-360 of 640x360",
 "width":320,
 "height":180
 }
@@ -68293,13 +68293,13 @@
 "quality":21,
 "clientShare":0.002174,
 "clientMax":47,
-"pastShare":0.999905,
-"pastPixels":230378,
-"quietPast":226382,
-"within2":3e-05,
-"within8":0.001081,
-"maxDiff":62,
-"maxPast":61,
+"pastShare":0.627847,
+"pastPixels":144656,
+"quietPast":144016,
+"within2":0.385473,
+"within8":0.605955,
+"maxDiff":59,
+"maxPast":58,
 "maxAt":[
 292,
 163
@@ -68315,19 +68315,19 @@
 "frames":[
 {
 "src":"lighting-style/dusk-Compatibility-Soft-speed.client.webp",
-"caption":"Roblox client, pixels 83-403 by 27-207 of 640x360",
+"caption":"Roblox client, pixels 0-320 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/dusk-Compatibility-Soft-speed.ror.webp",
-"caption":"ror, pixels 83-403 by 27-207 of 640x360",
+"caption":"ror, pixels 0-320 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/dusk-Compatibility-Soft-speed.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 83-403 by 27-207 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 0-320 by 180-360 of 640x360",
 "width":320,
 "height":180
 }
@@ -68761,13 +68761,13 @@
 "quality":21,
 "clientShare":0.002279,
 "clientMax":105,
-"pastShare":0.06158,
-"pastPixels":14188,
-"quietPast":13737,
-"within2":0.940087,
-"within8":0.944323,
-"maxDiff":135,
-"maxPast":134,
+"pastShare":0.066962,
+"pastPixels":15428,
+"quietPast":14931,
+"within2":0.935564,
+"within8":0.962552,
+"maxDiff":130,
+"maxPast":129,
 "maxAt":[
 442,
 189
@@ -68783,19 +68783,19 @@
 "frames":[
 {
 "src":"lighting-style/night-Legacy-Realistic-quality.client.webp",
-"caption":"Roblox client, pixels 161-481 by 96-276 of 640x360",
+"caption":"Roblox client, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Legacy-Realistic-quality.ror.webp",
-"caption":"ror, pixels 161-481 by 96-276 of 640x360",
+"caption":"ror, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Legacy-Realistic-quality.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 161-481 by 96-276 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 }
@@ -68813,13 +68813,13 @@
 "quality":21,
 "clientShare":0.002296,
 "clientMax":105,
-"pastShare":0.061545,
-"pastPixels":14180,
-"quietPast":13716,
-"within2":0.9401,
-"within8":0.944327,
-"maxDiff":135,
-"maxPast":134,
+"pastShare":0.067023,
+"pastPixels":15442,
+"quietPast":14913,
+"within2":0.935516,
+"within8":0.962556,
+"maxDiff":130,
+"maxPast":129,
 "maxAt":[
 442,
 189
@@ -68835,19 +68835,19 @@
 "frames":[
 {
 "src":"lighting-style/night-Legacy-Realistic-speed.client.webp",
-"caption":"Roblox client, pixels 161-481 by 96-276 of 640x360",
+"caption":"Roblox client, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Legacy-Realistic-speed.ror.webp",
-"caption":"ror, pixels 161-481 by 96-276 of 640x360",
+"caption":"ror, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Legacy-Realistic-speed.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 161-481 by 96-276 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 }
@@ -68969,13 +68969,13 @@
 "quality":21,
 "clientShare":0.002279,
 "clientMax":107,
-"pastShare":0.061554,
-"pastPixels":14182,
-"quietPast":13731,
-"within2":0.9401,
-"within8":0.944314,
-"maxDiff":135,
-"maxPast":134,
+"pastShare":0.067335,
+"pastPixels":15514,
+"quietPast":15017,
+"within2":0.935499,
+"within8":0.962539,
+"maxDiff":130,
+"maxPast":129,
 "maxAt":[
 442,
 189
@@ -68991,19 +68991,19 @@
 "frames":[
 {
 "src":"lighting-style/night-Voxel-Realistic-quality.client.webp",
-"caption":"Roblox client, pixels 161-481 by 96-276 of 640x360",
+"caption":"Roblox client, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Voxel-Realistic-quality.ror.webp",
-"caption":"ror, pixels 161-481 by 96-276 of 640x360",
+"caption":"ror, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Voxel-Realistic-quality.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 161-481 by 96-276 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 }
@@ -69021,13 +69021,13 @@
 "quality":21,
 "clientShare":0.003229,
 "clientMax":105,
-"pastShare":0.061528,
-"pastPixels":14176,
-"quietPast":13647,
-"within2":0.940104,
-"within8":0.944314,
-"maxDiff":135,
-"maxPast":134,
+"pastShare":0.067053,
+"pastPixels":15449,
+"quietPast":14873,
+"within2":0.935503,
+"within8":0.962543,
+"maxDiff":130,
+"maxPast":129,
 "maxAt":[
 442,
 189
@@ -69043,19 +69043,19 @@
 "frames":[
 {
 "src":"lighting-style/night-Voxel-Realistic-speed.client.webp",
-"caption":"Roblox client, pixels 161-481 by 96-276 of 640x360",
+"caption":"Roblox client, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Voxel-Realistic-speed.ror.webp",
-"caption":"ror, pixels 161-481 by 96-276 of 640x360",
+"caption":"ror, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Voxel-Realistic-speed.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 161-481 by 96-276 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 }
@@ -69177,21 +69177,21 @@
 "quality":21,
 "clientShare":0.00326,
 "clientMax":96,
-"pastShare":0.865972,
-"pastPixels":199520,
-"quietPast":190823,
-"within2":0.136181,
-"within8":0.346914,
-"maxDiff":155,
-"maxPast":154,
+"pastShare":0.071606,
+"pastPixels":16498,
+"quietPast":15861,
+"within2":0.933181,
+"within8":0.940247,
+"maxDiff":148,
+"maxPast":147,
 "maxAt":[
 442,
 189
 ],
 "region":[
-0,
-0,
-640,
+8,
+2,
+634,
 360
 ],
 "status":"differs",
@@ -69199,19 +69199,19 @@
 "frames":[
 {
 "src":"lighting-style/night-Compatibility-Realistic-quality.client.webp",
-"caption":"Roblox client, pixels 128-448 by 180-360 of 640x360",
+"caption":"Roblox client, pixels 173-493 by 85-265 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Compatibility-Realistic-quality.ror.webp",
-"caption":"ror, pixels 128-448 by 180-360 of 640x360",
+"caption":"ror, pixels 173-493 by 85-265 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Compatibility-Realistic-quality.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 128-448 by 180-360 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 173-493 by 85-265 of 640x360",
 "width":320,
 "height":180
 }
@@ -69229,21 +69229,21 @@
 "quality":21,
 "clientShare":0.002335,
 "clientMax":96,
-"pastShare":0.866589,
-"pastPixels":199662,
-"quietPast":193266,
-"within2":0.136176,
-"within8":0.346944,
-"maxDiff":155,
-"maxPast":154,
+"pastShare":0.071684,
+"pastPixels":16516,
+"quietPast":15926,
+"within2":0.933177,
+"within8":0.940247,
+"maxDiff":148,
+"maxPast":147,
 "maxAt":[
 442,
 189
 ],
 "region":[
-0,
-0,
-640,
+8,
+2,
+634,
 360
 ],
 "status":"differs",
@@ -69251,19 +69251,19 @@
 "frames":[
 {
 "src":"lighting-style/night-Compatibility-Realistic-speed.client.webp",
-"caption":"Roblox client, pixels 128-448 by 180-360 of 640x360",
+"caption":"Roblox client, pixels 173-493 by 85-265 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Compatibility-Realistic-speed.ror.webp",
-"caption":"ror, pixels 128-448 by 180-360 of 640x360",
+"caption":"ror, pixels 173-493 by 85-265 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Compatibility-Realistic-speed.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 128-448 by 180-360 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 173-493 by 85-265 of 640x360",
 "width":320,
 "height":180
 }
@@ -69281,20 +69281,20 @@
 "quality":21,
 "clientShare":0.002179,
 "clientMax":102,
-"pastShare":0.91635,
-"pastPixels":211127,
-"quietPast":205381,
-"within2":0.090087,
-"within8":0.163503,
-"maxDiff":102,
-"maxPast":101,
+"pastShare":0.576975,
+"pastPixels":132935,
+"quietPast":132864,
+"within2":0.46576,
+"within8":0.891159,
+"maxDiff":98,
+"maxPast":97,
 "maxAt":[
 302,
 2
 ],
 "region":[
 0,
-0,
+2,
 640,
 360
 ],
@@ -69303,19 +69303,19 @@
 "frames":[
 {
 "src":"lighting-style/night-Compatibility-Soft-quality.client.webp",
-"caption":"Roblox client, pixels 120-440 by 164-344 of 640x360",
+"caption":"Roblox client, pixels 112-432 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Compatibility-Soft-quality.ror.webp",
-"caption":"ror, pixels 120-440 by 164-344 of 640x360",
+"caption":"ror, pixels 112-432 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Compatibility-Soft-quality.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 120-440 by 164-344 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 112-432 by 180-360 of 640x360",
 "width":320,
 "height":180
 }
@@ -69333,20 +69333,20 @@
 "quality":21,
 "clientShare":0.002174,
 "clientMax":97,
-"pastShare":0.91645,
-"pastPixels":211150,
-"quietPast":205430,
-"within2":0.090095,
-"within8":0.163455,
-"maxDiff":102,
-"maxPast":101,
+"pastShare":0.577261,
+"pastPixels":133001,
+"quietPast":132955,
+"within2":0.46559,
+"within8":0.891159,
+"maxDiff":98,
+"maxPast":97,
 "maxAt":[
 302,
 2
 ],
 "region":[
 0,
-0,
+2,
 640,
 360
 ],
@@ -69355,19 +69355,19 @@
 "frames":[
 {
 "src":"lighting-style/night-Compatibility-Soft-speed.client.webp",
-"caption":"Roblox client, pixels 120-440 by 164-344 of 640x360",
+"caption":"Roblox client, pixels 112-432 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Compatibility-Soft-speed.ror.webp",
-"caption":"ror, pixels 120-440 by 164-344 of 640x360",
+"caption":"ror, pixels 112-432 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Compatibility-Soft-speed.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 120-440 by 164-344 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 112-432 by 180-360 of 640x360",
 "width":320,
 "height":180
 }
@@ -69385,13 +69385,13 @@
 "quality":21,
 "clientShare":0.002279,
 "clientMax":109,
-"pastShare":0.061528,
-"pastPixels":14176,
-"quietPast":13726,
-"within2":0.940104,
-"within8":0.944319,
-"maxDiff":135,
-"maxPast":134,
+"pastShare":0.067244,
+"pastPixels":15493,
+"quietPast":14997,
+"within2":0.935503,
+"within8":0.962543,
+"maxDiff":130,
+"maxPast":129,
 "maxAt":[
 442,
 189
@@ -69407,19 +69407,19 @@
 "frames":[
 {
 "src":"lighting-style/night-ShadowMap-Realistic-quality.client.webp",
-"caption":"Roblox client, pixels 161-481 by 96-276 of 640x360",
+"caption":"Roblox client, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-ShadowMap-Realistic-quality.ror.webp",
-"caption":"ror, pixels 161-481 by 96-276 of 640x360",
+"caption":"ror, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-ShadowMap-Realistic-quality.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 161-481 by 96-276 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 }
@@ -69437,13 +69437,13 @@
 "quality":21,
 "clientShare":0.002283,
 "clientMax":105,
-"pastShare":0.061541,
-"pastPixels":14179,
-"quietPast":13721,
-"within2":0.940104,
-"within8":0.94431,
-"maxDiff":135,
-"maxPast":134,
+"pastShare":0.067135,
+"pastPixels":15468,
+"quietPast":14964,
+"within2":0.935503,
+"within8":0.962539,
+"maxDiff":130,
+"maxPast":129,
 "maxAt":[
 442,
 189
@@ -69459,19 +69459,19 @@
 "frames":[
 {
 "src":"lighting-style/night-ShadowMap-Realistic-speed.client.webp",
-"caption":"Roblox client, pixels 161-481 by 96-276 of 640x360",
+"caption":"Roblox client, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-ShadowMap-Realistic-speed.ror.webp",
-"caption":"ror, pixels 161-481 by 96-276 of 640x360",
+"caption":"ror, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-ShadowMap-Realistic-speed.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 161-481 by 96-276 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 }
@@ -69593,13 +69593,13 @@
 "quality":21,
 "clientShare":0.002283,
 "clientMax":105,
-"pastShare":0.061506,
-"pastPixels":14171,
-"quietPast":13713,
-"within2":0.940095,
-"within8":0.944306,
-"maxDiff":135,
-"maxPast":134,
+"pastShare":0.067027,
+"pastPixels":15443,
+"quietPast":14921,
+"within2":0.935495,
+"within8":0.96253,
+"maxDiff":130,
+"maxPast":129,
 "maxAt":[
 442,
 189
@@ -69615,19 +69615,19 @@
 "frames":[
 {
 "src":"lighting-style/night-Future-Realistic-quality.client.webp",
-"caption":"Roblox client, pixels 161-481 by 96-276 of 640x360",
+"caption":"Roblox client, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Future-Realistic-quality.ror.webp",
-"caption":"ror, pixels 161-481 by 96-276 of 640x360",
+"caption":"ror, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Future-Realistic-quality.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 161-481 by 96-276 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 }
@@ -69645,13 +69645,13 @@
 "quality":21,
 "clientShare":0.002287,
 "clientMax":108,
-"pastShare":0.061476,
-"pastPixels":14164,
-"quietPast":13708,
-"within2":0.940109,
-"within8":0.944314,
-"maxDiff":135,
-"maxPast":134,
+"pastShare":0.066997,
+"pastPixels":15436,
+"quietPast":14933,
+"within2":0.935508,
+"within8":0.962539,
+"maxDiff":130,
+"maxPast":129,
 "maxAt":[
 442,
 189
@@ -69667,19 +69667,19 @@
 "frames":[
 {
 "src":"lighting-style/night-Future-Realistic-speed.client.webp",
-"caption":"Roblox client, pixels 161-481 by 96-276 of 640x360",
+"caption":"Roblox client, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Future-Realistic-speed.ror.webp",
-"caption":"ror, pixels 161-481 by 96-276 of 640x360",
+"caption":"ror, pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/night-Future-Realistic-speed.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 161-481 by 96-276 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 172-492 by 90-270 of 640x360",
 "width":320,
 "height":180
 }
@@ -70238,16 +70238,16 @@
 "quality":21,
 "clientShare":0.036632,
 "clientMax":12,
-"pastShare":0.992465,
-"pastPixels":228664,
-"quietPast":196967,
-"within2":0.022873,
-"within8":0.310664,
-"maxDiff":41,
-"maxPast":40,
+"pastShare":0.649401,
+"pastPixels":149622,
+"quietPast":119412,
+"within2":0.409696,
+"within8":0.765404,
+"maxDiff":24,
+"maxPast":23,
 "maxAt":[
-577,
-159
+592,
+104
 ],
 "region":[
 0,
@@ -70260,19 +70260,19 @@
 "frames":[
 {
 "src":"lighting-style/room-Compatibility-Realistic-quality.client.webp",
-"caption":"Roblox client, pixels 313-633 by 73-253 of 640x360",
+"caption":"Roblox client, pixels 135-455 by 0-180 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/room-Compatibility-Realistic-quality.ror.webp",
-"caption":"ror, pixels 313-633 by 73-253 of 640x360",
+"caption":"ror, pixels 135-455 by 0-180 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/room-Compatibility-Realistic-quality.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 313-633 by 73-253 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 135-455 by 0-180 of 640x360",
 "width":320,
 "height":180
 }
@@ -70290,16 +70290,16 @@
 "quality":21,
 "clientShare":0.000547,
 "clientMax":12,
-"pastShare":0.995534,
-"pastPixels":229371,
-"quietPast":227092,
-"within2":0.02286,
-"within8":0.310573,
-"maxDiff":41,
-"maxPast":40,
+"pastShare":0.657804,
+"pastPixels":151558,
+"quietPast":149586,
+"within2":0.409666,
+"within8":0.765412,
+"maxDiff":24,
+"maxPast":23,
 "maxAt":[
-577,
-159
+592,
+104
 ],
 "region":[
 0,
@@ -70312,19 +70312,19 @@
 "frames":[
 {
 "src":"lighting-style/room-Compatibility-Realistic-speed.client.webp",
-"caption":"Roblox client, pixels 311-631 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 114-434 by 0-180 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/room-Compatibility-Realistic-speed.ror.webp",
-"caption":"ror, pixels 311-631 by 0-180 of 640x360",
+"caption":"ror, pixels 114-434 by 0-180 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/room-Compatibility-Realistic-speed.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 311-631 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 114-434 by 0-180 of 640x360",
 "width":320,
 "height":180
 }
@@ -70342,16 +70342,16 @@
 "quality":21,
 "clientShare":0.01053,
 "clientMax":2,
-"pastShare":0.999076,
-"pastPixels":230187,
-"quietPast":219775,
-"within2":0.003225,
-"within8":0.124709,
-"maxDiff":63,
-"maxPast":62,
+"pastShare":0.997148,
+"pastPixels":229743,
+"quietPast":219334,
+"within2":0.00796,
+"within8":0.069852,
+"maxDiff":60,
+"maxPast":59,
 "maxAt":[
-429,
-177
+428,
+175
 ],
 "region":[
 0,
@@ -70364,19 +70364,19 @@
 "frames":[
 {
 "src":"lighting-style/room-Compatibility-Soft-quality.client.webp",
-"caption":"Roblox client, pixels 287-607 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 166-486 by 0-180 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/room-Compatibility-Soft-quality.ror.webp",
-"caption":"ror, pixels 287-607 by 0-180 of 640x360",
+"caption":"ror, pixels 166-486 by 0-180 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/room-Compatibility-Soft-quality.difference.webp",
-"caption":"Difference (x4; red: past the client's noise floor), pixels 287-607 by 0-180 of 640x360",
+"caption":"Difference (x4; red: past the client's noise floor), pixels 166-486 by 0-180 of 640x360",
 "width":320,
 "height":180
 }
@@ -70394,13 +70394,13 @@
 "quality":21,
 "clientShare":0.050694,
 "clientMax":3,
-"pastShare":0.998789,
-"pastPixels":230121,
-"quietPast":195138,
-"within2":0.005135,
-"within8":0.081571,
-"maxDiff":63,
-"maxPast":62,
+"pastShare":0.998186,
+"pastPixels":229982,
+"quietPast":194979,
+"within2":0.006641,
+"within8":0.109284,
+"maxDiff":60,
+"maxPast":59,
 "maxAt":[
 429,
 175
@@ -70414,8 +70414,8 @@
 "fit":{
 "windows":13,
 "failing":13,
-"median":19.46,
-"worst":28.338,
+"median":17.715,
+"worst":29.521,
 "own":0.65
 },
 "status":"differs",
@@ -71369,28 +71369,28 @@
 "quality":21,
 "clientShare":0.085612,
 "clientMax":144,
-"pastShare":0.952891,
-"pastPixels":219546,
-"quietPast":176300,
-"within2":0.001727,
-"within8":0.100647,
-"maxDiff":121,
-"maxPast":120,
+"pastShare":0.040777,
+"pastPixels":9395,
+"quietPast":2177,
+"within2":0.931571,
+"within8":0.965286,
+"maxDiff":126,
+"maxPast":124,
 "maxAt":[
 423,
 178
 ],
 "region":[
-0,
-96,
-624,
-240
+48,
+93,
+635,
+253
 ],
 "fit":{
 "windows":23,
-"failing":15,
-"median":3.671,
-"worst":40.531,
+"failing":0,
+"median":0.952,
+"worst":2.137,
 "own":4.09
 },
 "status":"differs",
@@ -71398,19 +71398,19 @@
 "frames":[
 {
 "src":"lighting-style/shiny-Compatibility-Realistic-quality.client.webp",
-"caption":"Roblox client, pixels 48-368 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 303-623 by 73-253 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/shiny-Compatibility-Realistic-quality.ror.webp",
-"caption":"ror, pixels 48-368 by 0-180 of 640x360",
+"caption":"ror, pixels 303-623 by 73-253 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/shiny-Compatibility-Realistic-quality.difference.webp",
-"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 48-368 by 0-180 of 640x360",
+"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 303-623 by 73-253 of 640x360",
 "width":320,
 "height":180
 }
@@ -71428,28 +71428,28 @@
 "quality":21,
 "clientShare":0.065616,
 "clientMax":142,
-"pastShare":0.968607,
-"pastPixels":223167,
-"quietPast":180712,
-"within2":0.00181,
-"within8":0.100425,
-"maxDiff":130,
-"maxPast":127,
+"pastShare":0.058438,
+"pastPixels":13464,
+"quietPast":3934,
+"within2":0.931871,
+"within8":0.96559,
+"maxDiff":132,
+"maxPast":129,
 "maxAt":[
 446,
 160
 ],
 "region":[
-0,
-96,
-576,
-240
+44,
+93,
+639,
+253
 ],
 "fit":{
 "windows":21,
-"failing":13,
-"median":3.308,
-"worst":18.676,
+"failing":0,
+"median":0.982,
+"worst":2.253,
 "own":4.99
 },
 "status":"differs",
@@ -71457,19 +71457,19 @@
 "frames":[
 {
 "src":"lighting-style/shiny-Compatibility-Realistic-speed.client.webp",
-"caption":"Roblox client, pixels 48-368 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 303-623 by 73-253 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/shiny-Compatibility-Realistic-speed.ror.webp",
-"caption":"ror, pixels 48-368 by 0-180 of 640x360",
+"caption":"ror, pixels 303-623 by 73-253 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/shiny-Compatibility-Realistic-speed.difference.webp",
-"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 48-368 by 0-180 of 640x360",
+"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 303-623 by 73-253 of 640x360",
 "width":320,
 "height":180
 }
@@ -71487,28 +71487,28 @@
 "quality":21,
 "clientShare":0.065486,
 "clientMax":144,
-"pastShare":0.970187,
-"pastPixels":223531,
-"quietPast":182525,
-"within2":0.001845,
-"within8":0.103438,
-"maxDiff":129,
-"maxPast":128,
+"pastShare":0.155438,
+"pastPixels":35813,
+"quietPast":17246,
+"within2":0.8574,
+"within8":0.944158,
+"maxDiff":132,
+"maxPast":131,
 "maxAt":[
 417,
 141
 ],
 "region":[
 0,
-96,
-576,
+192,
+48,
 240
 ],
 "fit":{
 "windows":20,
-"failing":12,
-"median":3.492,
-"worst":15.228,
+"failing":1,
+"median":1.126,
+"worst":4.079,
 "own":3.7
 },
 "status":"differs",
@@ -71516,19 +71516,19 @@
 "frames":[
 {
 "src":"lighting-style/shiny-Compatibility-Soft-quality.client.webp",
-"caption":"Roblox client, pixels 48-368 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 314-634 by 85-265 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/shiny-Compatibility-Soft-quality.ror.webp",
-"caption":"ror, pixels 48-368 by 0-180 of 640x360",
+"caption":"ror, pixels 314-634 by 85-265 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/shiny-Compatibility-Soft-quality.difference.webp",
-"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 48-368 by 0-180 of 640x360",
+"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 314-634 by 85-265 of 640x360",
 "width":320,
 "height":180
 }
@@ -71546,28 +71546,28 @@
 "quality":21,
 "clientShare":0.083941,
 "clientMax":144,
-"pastShare":0.957578,
-"pastPixels":220626,
-"quietPast":172274,
-"within2":0.002018,
-"within8":0.109149,
-"maxDiff":123,
-"maxPast":117,
+"pastShare":0.13622,
+"pastPixels":31385,
+"quietPast":13300,
+"within2":0.854718,
+"within8":0.938763,
+"maxDiff":130,
+"maxPast":123,
 "maxAt":[
-402,
+398,
 177
 ],
 "region":[
 0,
-96,
+192,
 624,
 240
 ],
 "fit":{
 "windows":25,
-"failing":17,
-"median":3.853,
-"worst":18.857,
+"failing":5,
+"median":1.057,
+"worst":12.277,
 "own":1.77
 },
 "status":"differs",
@@ -71575,19 +71575,19 @@
 "frames":[
 {
 "src":"lighting-style/shiny-Compatibility-Soft-speed.client.webp",
-"caption":"Roblox client, pixels 48-368 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 312-632 by 85-265 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/shiny-Compatibility-Soft-speed.ror.webp",
-"caption":"ror, pixels 48-368 by 0-180 of 640x360",
+"caption":"ror, pixels 312-632 by 85-265 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"lighting-style/shiny-Compatibility-Soft-speed.difference.webp",
-"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 48-368 by 0-180 of 640x360",
+"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 312-632 by 85-265 of 640x360",
 "width":320,
 "height":180
 }
@@ -83702,13 +83702,13 @@
 "pastShare":0.027227,
 "pastPixels":6273,
 "quietPast":6255,
-"within2":0.99424,
-"within8":0.994961,
+"within2":0.994275,
+"within8":0.998845,
 "maxDiff":227,
 "maxPast":226,
 "maxAt":[
-257,
-122
+329,
+144
 ],
 "region":[
 0,
@@ -83907,16 +83907,16 @@
 "quality":21,
 "clientShare":0.001228,
 "clientMax":107,
-"pastShare":0.024353,
-"pastPixels":5611,
-"quietPast":5598,
-"within2":0.994627,
-"within8":0.995786,
-"maxDiff":229,
-"maxPast":228,
+"pastShare":0.024032,
+"pastPixels":5537,
+"quietPast":5524,
+"within2":0.997001,
+"within8":0.998177,
+"maxDiff":151,
+"maxPast":150,
 "maxAt":[
-379,
-119
+381,
+120
 ],
 "region":[
 3,
@@ -84011,15 +84011,15 @@
 "quality":21,
 "clientShare":0.001228,
 "clientMax":90,
-"pastShare":0.010204,
-"pastPixels":2351,
-"quietPast":2338,
-"within2":0.989366,
-"within8":0.990065,
+"pastShare":0.001554,
+"pastPixels":358,
+"quietPast":345,
+"within2":0.998016,
+"within8":0.998715,
 "maxDiff":229,
 "maxPast":228,
 "maxAt":[
-377,
+380,
 118
 ],
 "region":[
@@ -84115,15 +84115,15 @@
 "quality":21,
 "clientShare":0.001823,
 "clientMax":104,
-"pastShare":0.043164,
-"pastPixels":9945,
-"quietPast":9927,
-"within2":0.990317,
-"within8":0.998941,
-"maxDiff":152,
-"maxPast":151,
+"pastShare":0.043121,
+"pastPixels":9935,
+"quietPast":9917,
+"within2":0.99036,
+"within8":0.998984,
+"maxDiff":151,
+"maxPast":150,
 "maxAt":[
-292,
+350,
 142
 ],
 "region":[
@@ -179186,25 +179186,25 @@
 {
 "group":"composite",
 "name":"campfire-night",
-"key":"beaca606f2230375f1cce128",
+"key":"66783743e0860349d9ad9c16",
 "takes":2,
 "size":[
 640,
 360
 ],
 "quality":21,
-"clientShare":0.215321,
-"clientMax":129,
-"pastShare":0.07467,
-"pastPixels":17204,
-"quietPast":781,
-"within2":0.803602,
-"within8":0.86569,
-"maxDiff":94,
-"maxPast":92,
+"clientShare":0.216176,
+"clientMax":130,
+"pastShare":0.075195,
+"pastPixels":17325,
+"quietPast":708,
+"within2":0.801827,
+"within8":0.862782,
+"maxDiff":98,
+"maxPast":93,
 "maxAt":[
-175,
-189
+83,
+194
 ],
 "region":[
 0,
@@ -179213,30 +179213,30 @@
 360
 ],
 "fit":{
-"windows":45,
+"windows":47,
 "failing":0,
-"median":0.949,
-"worst":1.322,
-"own":7.66
+"median":0.964,
+"worst":1.293,
+"own":7.24
 },
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"composite/campfire-night.client.webp",
-"caption":"Roblox client, pixels 191-511 by 180-360 of 640x360",
+"caption":"Roblox client, pixels 160-480 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"composite/campfire-night.ror.webp",
-"caption":"ror, pixels 191-511 by 180-360 of 640x360",
+"caption":"ror, pixels 160-480 by 180-360 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"composite/campfire-night.difference.webp",
-"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 191-511 by 180-360 of 640x360",
+"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 160-480 by 180-360 of 640x360",
 "width":320,
 "height":180
 }
@@ -179245,20 +179245,20 @@
 {
 "group":"composite",
 "name":"campfire-wide-night",
-"key":"eebfa6d742c7bf163ca5eb75",
+"key":"40232653aec2d42a5505ef50",
 "takes":2,
 "size":[
 640,
 360
 ],
 "quality":21,
-"clientShare":0.098216,
-"clientMax":135,
-"pastShare":0.034444,
-"pastPixels":7936,
-"quietPast":298,
-"within2":0.910469,
-"within8":0.940469,
+"clientShare":0.100269,
+"clientMax":137,
+"pastShare":0.032222,
+"pastPixels":7424,
+"quietPast":277,
+"within2":0.910825,
+"within8":0.940139,
 "maxDiff":121,
 "maxPast":120,
 "maxAt":[
@@ -179268,34 +179268,34 @@
 "region":[
 6,
 0,
-635,
-359
+640,
+360
 ],
 "fit":{
 "windows":30,
 "failing":0,
-"median":0.958,
-"worst":1.253,
-"own":6.69
+"median":0.89,
+"worst":1.188,
+"own":6.85
 },
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"composite/campfire-wide-night.client.webp",
-"caption":"Roblox client, pixels 65-385 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 51-371 by 0-180 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"composite/campfire-wide-night.ror.webp",
-"caption":"ror, pixels 65-385 by 0-180 of 640x360",
+"caption":"ror, pixels 51-371 by 0-180 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"composite/campfire-wide-night.difference.webp",
-"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 65-385 by 0-180 of 640x360",
+"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 51-371 by 0-180 of 640x360",
 "width":320,
 "height":180
 }
@@ -179304,25 +179304,25 @@
 {
 "group":"composite",
 "name":"campfire-dusk",
-"key":"d48fc7fcb868c78b3649435a",
+"key":"93b6b09bde508b2b4dacd955",
 "takes":2,
 "size":[
 640,
 360
 ],
 "quality":21,
-"clientShare":0.66684,
-"clientMax":116,
-"pastShare":0.219132,
-"pastPixels":50488,
-"quietPast":195,
-"within2":0.359358,
-"within8":0.57306,
+"clientShare":0.666189,
+"clientMax":112,
+"pastShare":0.220252,
+"pastPixels":50746,
+"quietPast":184,
+"within2":0.361536,
+"within8":0.57424,
 "maxDiff":112,
-"maxPast":97,
+"maxPast":107,
 "maxAt":[
-306,
-356
+276,
+330
 ],
 "region":[
 48,
@@ -179333,9 +179333,9 @@
 "fit":{
 "windows":89,
 "failing":0,
-"median":0.948,
-"worst":1.435,
-"own":11.48
+"median":0.941,
+"worst":1.602,
+"own":11.16
 },
 "status":"differs",
 "near":false,
@@ -179363,25 +179363,25 @@
 {
 "group":"composite",
 "name":"campfire-day",
-"key":"9535130e104a74ca8568b430",
+"key":"b2a8363b5dc07232dbb76a0f",
 "takes":2,
 "size":[
 640,
 360
 ],
 "quality":21,
-"clientShare":0.672799,
-"clientMax":103,
-"pastShare":0.213212,
-"pastPixels":49124,
+"clientShare":0.672279,
+"clientMax":78,
+"pastShare":0.205816,
+"pastPixels":47420,
 "quietPast":17,
-"within2":0.359718,
-"within8":0.616363,
-"maxDiff":75,
-"maxPast":68,
+"within2":0.359627,
+"within8":0.617526,
+"maxDiff":79,
+"maxPast":69,
 "maxAt":[
-368,
-353
+337,
+192
 ],
 "region":[
 303,
@@ -179392,9 +179392,9 @@
 "fit":{
 "windows":88,
 "failing":0,
-"median":0.97,
-"worst":1.104,
-"own":9.78
+"median":0.954,
+"worst":1.294,
+"own":9.85
 },
 "status":"differs",
 "near":false,
@@ -179422,20 +179422,20 @@
 {
 "group":"composite",
 "name":"campfire-night-atmosphere",
-"key":"aefc744ac31aa0a4feb69737",
+"key":"71a573e029d096dbab2605a8",
 "takes":2,
 "size":[
 640,
 360
 ],
 "quality":21,
-"clientShare":0.097778,
-"clientMax":120,
-"pastShare":0.033533,
-"pastPixels":7726,
-"quietPast":285,
-"within2":0.910022,
-"within8":0.939436,
+"clientShare":0.099436,
+"clientMax":130,
+"pastShare":0.030369,
+"pastPixels":6997,
+"quietPast":263,
+"within2":0.911914,
+"within8":0.943407,
 "maxDiff":121,
 "maxPast":120,
 "maxAt":[
@@ -179445,34 +179445,34 @@
 "region":[
 6,
 0,
-634,
+637,
 359
 ],
 "fit":{
 "windows":30,
 "failing":0,
-"median":0.928,
-"worst":1.541,
-"own":6.18
+"median":0.879,
+"worst":1.093,
+"own":7.22
 },
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"composite/campfire-night-atmosphere.client.webp",
-"caption":"Roblox client, pixels 51-371 by 0-180 of 640x360",
+"caption":"Roblox client, pixels 71-391 by 0-180 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"composite/campfire-night-atmosphere.ror.webp",
-"caption":"ror, pixels 51-371 by 0-180 of 640x360",
+"caption":"ror, pixels 71-391 by 0-180 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"composite/campfire-night-atmosphere.difference.webp",
-"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 51-371 by 0-180 of 640x360",
+"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 71-391 by 0-180 of 640x360",
 "width":320,
 "height":180
 }
@@ -180076,20 +180076,20 @@
 {
 "group":"composite",
 "name":"arena-day",
-"key":"83a3f0a1024025d226e1d71e",
+"key":"e7cd9084c39cff5bd64c5885",
 "takes":2,
 "size":[
 640,
 360
 ],
 "quality":21,
-"clientShare":0.427283,
-"clientMax":128,
-"pastShare":0.207313,
-"pastPixels":47765,
+"clientShare":0.439488,
+"clientMax":125,
+"pastShare":0.143477,
+"pastPixels":33057,
 "quietPast":24,
-"within2":0.598589,
-"within8":0.828915,
+"within2":0.652626,
+"within8":0.879796,
 "maxDiff":233,
 "maxPast":232,
 "maxAt":[
@@ -180100,33 +180100,33 @@
 48,
 96,
 528,
-288
+360
 ],
 "fit":{
 "windows":72,
 "failing":14,
-"median":0.99,
-"worst":9.721,
-"own":5.27
+"median":1.312,
+"worst":13.13,
+"own":4.68
 },
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"composite/arena-day.client.webp",
-"caption":"Roblox client, pixels 208-528 by 96-276 of 640x360",
+"caption":"Roblox client, pixels 64-384 by 60-240 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"composite/arena-day.ror.webp",
-"caption":"ror, pixels 208-528 by 96-276 of 640x360",
+"caption":"ror, pixels 64-384 by 60-240 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"composite/arena-day.difference.webp",
-"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 208-528 by 96-276 of 640x360",
+"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 64-384 by 60-240 of 640x360",
 "width":320,
 "height":180
 }
@@ -180135,20 +180135,20 @@
 {
 "group":"composite",
 "name":"arena-night",
-"key":"f8c4d3154f4479e956d460ff",
+"key":"cca1bb2968b7d88df9702d05",
 "takes":2,
 "size":[
 640,
 360
 ],
 "quality":21,
-"clientShare":0.002491,
-"clientMax":108,
-"pastShare":0.005838,
-"pastPixels":1345,
-"quietPast":1326,
-"within2":0.993129,
-"within8":0.993885,
+"clientShare":0.002682,
+"clientMax":141,
+"pastShare":0.005816,
+"pastPixels":1340,
+"quietPast":1302,
+"within2":0.992964,
+"within8":0.993733,
 "maxDiff":255,
 "maxPast":254,
 "maxAt":[
@@ -180187,20 +180187,20 @@
 {
 "group":"composite",
 "name":"arena-always-on-top",
-"key":"e7466108942cae78f2e73865",
+"key":"71fa7fcd32ed9a83d361d10d",
 "takes":2,
 "size":[
 640,
 360
 ],
 "quality":21,
-"clientShare":0.454141,
-"clientMax":137,
-"pastShare":0.127205,
-"pastPixels":29308,
+"clientShare":0.437565,
+"clientMax":141,
+"pastShare":0.133346,
+"pastPixels":30723,
 "quietPast":24,
-"within2":0.64526,
-"within8":0.874931,
+"within2":0.636063,
+"within8":0.870508,
 "maxDiff":233,
 "maxPast":232,
 "maxAt":[
@@ -180215,29 +180215,29 @@
 ],
 "fit":{
 "windows":72,
-"failing":11,
-"median":0.935,
-"worst":10.889,
-"own":5.3
+"failing":12,
+"median":0.884,
+"worst":8.499,
+"own":5.65
 },
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"composite/arena-always-on-top.client.webp",
-"caption":"Roblox client, pixels 208-528 by 96-276 of 640x360",
+"caption":"Roblox client, pixels 64-384 by 60-240 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"composite/arena-always-on-top.ror.webp",
-"caption":"ror, pixels 208-528 by 96-276 of 640x360",
+"caption":"ror, pixels 64-384 by 60-240 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"composite/arena-always-on-top.difference.webp",
-"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 208-528 by 96-276 of 640x360",
+"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 64-384 by 60-240 of 640x360",
 "width":320,
 "height":180
 }
@@ -180246,20 +180246,20 @@
 {
 "group":"composite",
 "name":"arena-behind-wall",
-"key":"7a02888491c48c0436cd9f75",
+"key":"6e276cf625e33757b868a16d",
 "takes":2,
 "size":[
 640,
 360
 ],
 "quality":21,
-"clientShare":0.453516,
-"clientMax":158,
-"pastShare":0.138767,
-"pastPixels":31972,
+"clientShare":0.435738,
+"clientMax":162,
+"pastShare":0.152669,
+"pastPixels":35175,
 "quietPast":0,
-"within2":0.646454,
-"within8":0.882721,
+"within2":0.636884,
+"within8":0.865278,
 "maxDiff":232,
 "maxPast":231,
 "maxAt":[
@@ -180268,16 +180268,16 @@
 ],
 "region":[
 48,
-144,
+192,
 624,
 288
 ],
 "fit":{
-"windows":77,
+"windows":76,
 "failing":12,
-"median":0.884,
-"worst":5.411,
-"own":4.66
+"median":0.883,
+"worst":6.406,
+"own":4.3
 },
 "status":"differs",
 "near":false,
@@ -180305,20 +180305,20 @@
 {
 "group":"composite",
 "name":"arena-behind-wall-on-top",
-"key":"7e333961aae3b56af01eb26d",
+"key":"d4c252ba89bb4a2e44c74995",
 "takes":2,
 "size":[
 640,
 360
 ],
 "quality":21,
-"clientShare":0.438012,
-"clientMax":172,
-"pastShare":0.131918,
-"pastPixels":30394,
+"clientShare":0.391562,
+"clientMax":129,
+"pastShare":0.188112,
+"pastPixels":43341,
 "quietPast":0,
-"within2":0.670438,
-"within8":0.895512,
+"within2":0.661354,
+"within8":0.891289,
 "maxDiff":232,
 "maxPast":231,
 "maxAt":[
@@ -180329,33 +180329,33 @@
 48,
 96,
 624,
-360
+336
 ],
 "fit":{
 "windows":77,
-"failing":17,
-"median":1.169,
-"worst":28.943,
-"own":4.89
+"failing":19,
+"median":0.994,
+"worst":17.713,
+"own":3.81
 },
 "status":"differs",
 "near":false,
 "frames":[
 {
 "src":"composite/arena-behind-wall-on-top.client.webp",
-"caption":"Roblox client, pixels 48-368 by 108-288 of 640x360",
+"caption":"Roblox client, pixels 256-576 by 108-288 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"composite/arena-behind-wall-on-top.ror.webp",
-"caption":"ror, pixels 48-368 by 108-288 of 640x360",
+"caption":"ror, pixels 256-576 by 108-288 of 640x360",
 "width":320,
 "height":180
 },
 {
 "src":"composite/arena-behind-wall-on-top.difference.webp",
-"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 48-368 by 108-288 of 640x360",
+"caption":"Fit of each window where the client varies (brighter: worse; red: past its limit), pixels 256-576 by 108-288 of 640x360",
 "width":320,
 "height":180
 }
