@@ -17,6 +17,12 @@ GRID = "rbxasset://textures/SurfacesDefault.png"
 CIRCLE = "rbxasset://textures/whiteCircle.png"
 
 
+def ring(a, r):
+	"""A point at angle a on a circle of radius r, rounded so that the case's key is the same on every platform: libm's
+	cos and sin differ in the last bit between Windows and Linux, which moved these cases' keys in public CI."""
+	return round(math.cos(a) * r, 6), round(math.sin(a) * r, 6)
+
+
 def box(size, at, color=(0.64, 0.64, 0.64), mat=None, rot=None, cls="Part", children=None, **props):
 	if mat:
 		props["Material"] = e(f"Material.{mat}")
@@ -98,8 +104,8 @@ STREET_HIGH = camera((10, 30, 30), (0, 0, -20), 55)
 def campfire():
 	w = [box((80, 1, 80), (0, -0.5, 0), (0.3, 0.45, 0.2), "Grass")]
 	for k in range(10):
-		a = k * math.tau / 10
-		w.append(ball(1.1, (math.cos(a) * 2.5, 0.25, math.sin(a) * 2.5), (0.45, 0.45, 0.47), "Slate"))
+		x, z = ring(k * math.tau / 10, 2.5)
+		w.append(ball(1.1, (x, 0.25, z), (0.45, 0.45, 0.47), "Slate"))
 	for a in (0, 60, 120):
 		w.append(cyl(3.2, 0.5, (0, 0.35, 0), (0.35, 0.22, 0.12), "Wood", rot=(0, a, 12)))
 	for a, h in ((0, 1.6), (90, 1.2), (45, 2)):
@@ -192,8 +198,8 @@ def arena(always_on_top=False):
 		c3(1, 1, 1), "FillTransparency": 0.6, "DepthMode": e("HighlightDepthMode." + ("AlwaysOnTop" if always_on_top
 		else "Occluded"))})]))
 	for k in range(8):
-		a = k * math.tau / 8
-		w.append(box((1, 1, 1), (math.cos(a) * 9, 1.2, math.sin(a) * 9), [(1, 0.8, 0.1), (0.2, 0.9, 1)][k % 2], "Neon",
+		x, z = ring(k * math.tau / 8, 9)
+		w.append(box((1, 1, 1), (x, 1.2, z), [(1, 0.8, 0.1), (0.2, 0.9, 1)][k % 2], "Neon",
 			rot=(45, k * 20, 45), children=[inst("Highlight", {"FillTransparency": 1, "OutlineColor": c3(1, 1, 0.5)})]))
 	return w
 

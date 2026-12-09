@@ -130,7 +130,9 @@ since then the client is failing rather than one case. References live outside t
 in `BOARD_CACHE`: `refs/<client build>/q<level>/<case key>/take-<n>.png`. A
 case's key hashes everything that decides its pixels on either side (the prelude, its scene's builder, its Context,
 camera, size, quality, settle frames and frames, the client job and how the client gets its assets; Luau comments and
-blank lines don't count), so changing any of them makes a new case to capture.
+blank lines don't count), so changing any of them makes a new case to capture. A case's Context must come out the
+same on every platform, since CI checks the keys on Linux: round what libm computes (cos, sin, exp), whose last bit
+differs between Windows and Linux.
 
 `score --write` writes `board.json` (per scene its scores, and for the board the ror commit, client build, flag
 snapshot and rule) and with `--frames` the page's frames in `frames/<group>/<scene>.<side>.webp`: the client's
