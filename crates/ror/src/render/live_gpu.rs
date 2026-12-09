@@ -2947,14 +2947,18 @@ mod tests {
 	#[test]
 	fn moving_parts_leave_the_draw_caches_at_the_scenes_size() {
 		use super::super::{CameraSpec, ClipKept, Renderer, ViewRequest};
-		if !super::super::indirect::gpu_driven_enabled() {
-			return;
-		}
 		let state = std::env::temp_dir().join(format!("ror-live-gpu-caches-{}", std::process::id()));
 		let _ = std::fs::create_dir_all(&state);
 		let gpu = crate::render::test_gpu();
 		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
 		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		// (the caches are the GPU-driven path's: a software adapter such as a CI runner's WARP, or ROR_GPU_DRIVEN=0, draws
+		// on the legacy path, which keeps none)
+		if !renderer.draws_gpu_driven() {
+			eprintln!("skipped: this device draws on the legacy path ({}), which keeps no indirect draw caches", renderer.gpu.adapter_info.name);
+			let _ = std::fs::remove_dir_all(&state);
+			return;
+		}
 		let part = |name: String, pos: Vec3| {
 			Arc::new(Part {
 				path: format!("Workspace.{name}"),

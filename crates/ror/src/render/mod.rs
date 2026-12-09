@@ -4093,6 +4093,17 @@ impl Renderer {
 		self.render_gated(scene, views, None)
 	}
 
+	/// Whether a frame draws its views on the GPU-driven path, which fills a kept view's indirect draw caches: the device
+	/// supports it (a software adapter such as a CI runner's WARP does not), `ROR_GPU_DRIVEN` allows it, and the bindless
+	/// tables and their layout were made.
+	pub(super) fn draws_gpu_driven(&self) -> bool {
+		self.gpu.supports_gpu_driven()
+			&& indirect::gpu_driven_enabled()
+			&& self.bindless.is_some()
+			&& self.cutout_bindless.is_some()
+			&& self.pipelines.bindless_material_layout().is_some()
+	}
+
 	/// [`Renderer::render`] for a frame of a view drawn frame after frame (a live scene's: [`crate::scene::live::Live`]),
 	/// starting from what `kept` keeps of the frame before: the parts prepared then that did not change, the
 	/// occlusion where its depths and normals held, the material maps' levels while the camera holds, and the
@@ -8282,7 +8293,8 @@ impl Renderer {
 				&temp_indirect
 			}
 		};
-		let gpu_driven = (self.gpu.supports_gpu_driven() && indirect::gpu_driven_enabled())
+		let gpu_driven = self
+			.draws_gpu_driven()
 			.then(|| {
 				let bindless = self.bindless.as_ref()?;
 				let cutout_bindless = self.cutout_bindless.as_ref()?;
