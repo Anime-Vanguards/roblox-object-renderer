@@ -50,6 +50,38 @@ pub(super) struct Extra {
 	pub(super) place_refs: Vec<Ref>,
 	/// Some channel is new (a property the playback had not set before)
 	pub(super) new_channels: bool,
+	/// What the last frame's live particles read of the past ([`Needs`])
+	pub(super) needs: parking_lot::Mutex<Needs>,
+}
+
+/// How far back the last frame's live particles read ([`Resolved::live_particles`]): an emitter worked out again reads its
+/// track and the properties of its place's chain at each live birth's frame, so a track keeps its keys, and a channel of
+/// those instances its states, back to the oldest of them ([`LiveState::forget_motion`], [`LiveState::forget_channel`]).
+#[derive(Default)]
+pub(super) struct Needs {
+	/// By track: the frame of the oldest live birth of an emitter on it
+	pub(super) tracks: HashMap<usize, f32>,
+	/// By instance (each emitter, and the instances its place is worked out from): the same
+	pub(super) refs: HashMap<Ref, f32>,
+	/// The oldest live birth of an emitter whose place is not known (every list keeps back to it)
+	pub(super) all: Option<f32>,
+}
+
+impl Needs {
+	/// A list's cut no later than what reads it: `cut`, or the oldest birth `track` or `referent` reads back to.
+	pub(super) fn floor(&self, cut: f32, track: Option<usize>, referent: Option<Ref>) -> f32 {
+		let mut floor = cut;
+		if let Some(all) = self.all {
+			floor = floor.min(all);
+		}
+		if let Some(at) = track.and_then(|track| self.tracks.get(&track)) {
+			floor = floor.min(*at);
+		}
+		if let Some(at) = referent.and_then(|referent| self.refs.get(&referent)) {
+			floor = floor.min(*at);
+		}
+		floor
+	}
 }
 
 impl Extra {
@@ -232,6 +264,7 @@ impl LiveState {
 			places: false,
 			place_refs: Vec::new(),
 			new_channels: false,
+			needs: Default::default(),
 		}));
 		let ref_by_key = resolved.refs.iter().enumerate().map(|(index, (referent, property, _))| ((*referent, *property), index)).collect();
 		let alias_of = resolved.channels.iter().enumerate().filter_map(|(index, channel)| channel.alias.map(|alias| ((channel.referent, alias), index))).collect();
@@ -363,6 +396,90 @@ impl LiveState {
 	/// Takes up what an earlier resolution's history kept ([`Resolved::resume`]).
 	pub(crate) fn resume(&mut self, kept: super::Scans) {
 		self.resolved.resume(kept);
+	}
+
+	/// Whether it cannot be extended at all (each frame is resolved anew from the whole recording, which then keeps it all).
+	pub(crate) fn unsupported(&self) -> bool {
+		self.unsupported.is_some()
+	}
+
+	/// How many of the playback's motion `index`'s keys it took in (None: not that motion yet).
+	pub(crate) fn keys_taken(&self, index: usize) -> Option<usize> {
+		self.keys.get(index).copied()
+	}
+
+	/// How many of the playback's actions it took in.
+	pub(crate) fn actions_taken(&self) -> usize {
+		self.actions
+	}
+
+	/// The playback's motion `index` forgot its first `count` keys ([`crate::scene::live::Live::forget_before`]): its tracks
+	/// forget theirs before `cut` too ([`forget_track`]). Returns the tracks' keys forgotten.
+	pub(crate) fn forget_motion(&mut self, index: usize, count: usize, cut: f32) -> usize {
+		if let Some(taken) = self.keys.get_mut(index) {
+			*taken -= count.min(*taken);
+		}
+		let Some(tracks) = self.resolved.motion_tracks.get(index).cloned() else {
+			return 0;
+		};
+		let needs = self.resolved.live.as_ref().map(|live| live.needs.lock());
+		let floor = |track: usize| needs.as_ref().map_or(cut, |needs| needs.floor(cut, Some(track), Some(self.resolved.tracks[track].referent)));
+		let floors: Vec<(usize, f32)> = tracks.map(|track| (track, floor(track))).collect();
+		drop(needs);
+		floors.into_iter().map(|(track, floor)| forget_track(&mut self.resolved.tracks[track], floor)).sum()
+	}
+
+	/// How far back the playback's motion `index` is read ([`Needs`]): `cut`, or its tracks' oldest live birth.
+	pub(crate) fn motion_floor(&self, index: usize, cut: f32) -> f32 {
+		let (Some(live), Some(tracks)) = (self.resolved.live.as_ref(), self.resolved.motion_tracks.get(index)) else {
+			return cut;
+		};
+		let needs = live.needs.lock();
+		tracks.clone().map(|track| needs.floor(cut, Some(track), Some(self.resolved.tracks[track].referent))).fold(cut, f32::min)
+	}
+
+	/// The keys its tracks hold, and the states and events its channels hold (tests).
+	#[cfg(test)]
+	pub(crate) fn held(&self) -> [usize; 3] {
+		let r = &self.resolved;
+		[r.tracks.iter().map(|track| track.keys.len()).sum(), r.channels.iter().map(|channel| channel.states.len()).sum(), r.channels.iter().map(|channel| channel.events.len()).sum()]
+	}
+
+	/// How many channels it holds.
+	pub(crate) fn channel_count(&self) -> usize {
+		self.resolved.channels.len()
+	}
+
+	/// Channel `index` forgets its states before `cut` ([`forget_channel`]). Returns the states forgotten.
+	pub(crate) fn forget_channel(&mut self, index: usize, cut: f32) -> usize {
+		let floor = match (self.resolved.live.as_ref(), self.resolved.channels.get(index)) {
+			(Some(live), Some(channel)) => live.needs.lock().floor(cut, None, Some(channel.referent)),
+			_ => cut,
+		};
+		self.resolved.channels.get_mut(index).map_or(0, |channel| forget_channel(channel, floor))
+	}
+
+	/// The playback's actions were kept as `kept` says (by their index before; [`crate::scene::live::Live::forget_before`]): the
+	/// actions it took in and those that reach under their targets are counted and named as they are now.
+	pub(crate) fn forgot_actions(&mut self, kept: &[bool]) {
+		let mut now = Vec::with_capacity(kept.len());
+		let mut next = 0usize;
+		for &keep in kept {
+			now.push(keep.then_some(next));
+			next += usize::from(keep);
+		}
+		let taken = self.actions.min(kept.len());
+		self.actions = kept[..taken].iter().filter(|&&keep| keep).count() + (self.actions - taken);
+		self.reaching.retain(|_, indices| {
+			indices.retain_mut(|index| match now.get(*index).copied().flatten() {
+				Some(moved) => {
+					*index = moved;
+					true
+				}
+				None => false,
+			});
+			!indices.is_empty()
+		});
 	}
 
 	/// Notes an action the resolution holds: what it reaches, what it needs.
@@ -1784,6 +1901,57 @@ fn extend(channel: &mut Channel, grid: &[f32], fast: bool) {
 		}
 	}
 	channel.done = channel.events.len();
+}
+
+/// How far before the cut an entry stands to be the state kept at it: later than this, a frame at the cut could read it
+/// apart from the one before (a key exactly at a frame lerps from the one before; a state within its 1e-6 of it).
+const FORGET_MARGIN: f32 = 1e-3;
+
+/// Forgets a track's keys before its last one before `cut` ([`FORGET_MARGIN`]), when they are at least half as many as
+/// those kept (so each key is moved about once and the track holds at most half again what it needs): its pose at `cut` and
+/// after is what it was ([`Track::pose`] holds the first key before it). Returns the keys forgotten.
+pub(super) fn forget_track(track: &mut Track, cut: f32) -> usize {
+	let before = track.keys.partition_point(|key| key.0 < cut - FORGET_MARGIN);
+	if before < 2 {
+		return 0;
+	}
+	let forgotten = before - 1;
+	if forgotten * 2 < track.keys.len() - forgotten || !track.keys[..before].windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+		return 0;
+	}
+	track.keys.drain(..forgotten);
+	forgotten
+}
+
+/// Forgets a channel's states before its last one before `cut` ([`FORGET_MARGIN`]), and its events up to that state's made
+/// one set of its value at its moment (what [`Channel::finalize`] works out again on from there), when they are at least half
+/// as many as those kept: its value at `cut` and after is what it was. A keyframe tween's channel, or one a tween plays,
+/// keeps all. Returns the states forgotten.
+pub(super) fn forget_channel(channel: &mut Channel, cut: f32) -> usize {
+	if channel.keyframes.is_some() || channel.tweens {
+		return 0;
+	}
+	let before = channel.states.partition_point(|(at, _)| *at < cut - FORGET_MARGIN);
+	if before < 2 {
+		return 0;
+	}
+	let forgotten = before - 1;
+	if forgotten * 2 < channel.states.len() - forgotten {
+		return 0;
+	}
+	let (at, ChannelState::Value { json: Some(value), .. }) = &channel.states[forgotten] else {
+		return 0;
+	};
+	let (at, value) = (*at, value.clone());
+	let done = channel.done.min(channel.events.len());
+	let through = channel.events[..done].partition_point(|(time, _)| *time <= at + 1e-6);
+	if through == 0 || !channel.events[..through].windows(2).all(|pair| pair[0].0 <= pair[1].0) || channel.events[..through].iter().any(|(_, event)| matches!(event, Event::Tween(_))) {
+		return 0;
+	}
+	channel.states.drain(..forgotten);
+	channel.events.splice(..through, [(at, Event::Set(value))]).for_each(drop);
+	channel.done = done - through + 1;
+	forgotten
 }
 
 /// Copies an instance and everything under it from `file` into `applied` with the same referents, under the parent it

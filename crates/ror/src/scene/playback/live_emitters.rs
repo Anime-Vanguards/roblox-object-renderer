@@ -26,6 +26,10 @@ use crate::scene::beams::Beam;
 use crate::scene::trails::Trail;
 use crate::scene::particles::ParticleEmitter;
 
+/// How much earlier than a live birth's frame its emitter's history reads its track and properties ([`live::Needs`]):
+/// the velocity's poses half a 60 Hz frame either side, and room.
+const NEED_MARGIN: f32 = 0.05;
+
 /// A live scene's emitters, in the drawn scene's order ([`Resolved::live_particles`]).
 #[derive(Default)]
 pub(super) struct LiveEmitters {
@@ -293,6 +297,29 @@ impl Resolved<'_> {
 				}
 			};
 		}
+		// how far back the live births read: their frames, and a velocity's half frame either side ([`live::Needs`])
+		let mut needs = live::Needs::default();
+		for (slot, emitter) in emitters.slots.iter().zip(particles.iter()) {
+			if slot.births.is_empty() {
+				continue;
+			}
+			// (births whose place is not known: every list keeps all)
+			let Some(worked) = slot.kept.worked.as_ref() else {
+				needs.all = Some(f32::NEG_INFINITY);
+				continue;
+			};
+			let Some(oldest) = worked.frames.iter().copied().reduce(f32::min) else { continue };
+			let oldest = oldest - NEED_MARGIN;
+			if let Some(track) = worked.track {
+				let at = needs.tracks.entry(track).or_insert(oldest);
+				*at = at.min(oldest);
+			}
+			for &referent in worked.chain.iter().chain(emitter.referent.iter()).chain(std::iter::once(&worked.parent)) {
+				let at = needs.refs.entry(referent).or_insert(oldest);
+				*at = at.min(oldest);
+			}
+		}
+		*live.needs.lock() = needs;
 		(substeps, kept)
 	}
 

@@ -12,6 +12,12 @@
 //! applied, extracted and undone, the history's scans taken up from the frame before: [`super::playback::Scans`]);
 //! `ROR_LIVE_CHECK=1` does both and says where they differ.
 //!
+//! A host that draws only the latest frames forgets the history before a moment behind them ([`Live::forget_before`]): each
+//! motion keeps its last key before that moment, each property its value then, each action that holds the latest of
+//! something it sets; the rest goes. The frames from that moment on are drawn as before. What still looks further back (an
+//! emitter's view worked out anew from the first frame, a resolution made anew) finds the world as it stood at that moment
+//! all along.
+//!
 //! Its frames draw what a clip of the recording draws, with the same differences from a client: where the written
 //! recording knows the future and the stream does not, they differ (a reference to an instance that comes later, which the
 //! file holds from the start; the first frame of a recording whose camera moves on frame 1, which `ror video` draws from
@@ -127,6 +133,28 @@ pub struct Live {
 	emitters_kept: u64,
 	/// Whether its history takes the fast forms ([`super::playback::history_fast`])
 	history_fast: bool,
+	/// Where [`Live::forget_before`] goes on from
+	forgetting: Forgetting,
+}
+
+/// Where [`Live::forget_before`] goes on from: the next motion and channel it looks at, and its calls.
+#[derive(Default)]
+struct Forgetting {
+	motion: usize,
+	channel: usize,
+	calls: u64,
+}
+
+/// The calls [`Live::forget_before`] spreads a sweep of the motion and the channels over (and forgets actions once in).
+const FORGET_SWEEP: usize = 240;
+
+/// What [`Live::forget_before`] forgot: motion keys (the playback's and its tracks'), channel states and actions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Forgot {
+	pub keys: usize,
+	pub track_keys: usize,
+	pub states: usize,
+	pub actions: usize,
 }
 
 /// Bit-exact signature of a [`CameraSpec::CFrame`] (what [`Live::camera`] always returns), for change detection.
@@ -193,6 +221,7 @@ impl Live {
 			emitters_drawn: 0,
 			emitters_kept: 0,
 			history_fast: super::playback::history_fast(),
+			forgetting: Forgetting::default(),
 		}
 	}
 
@@ -684,6 +713,114 @@ impl Live {
 			);
 		}
 		Ok(scene)
+	}
+
+	/// Forgets the recording's history before `cut` (seconds after its first frame; module docs): each motion's keys before
+	/// its last one before `cut`, each property's states before its value then, the actions before `cut` that hold the latest
+	/// of nothing they set (an Emit or a Clear, a value set again later). The scene and camera of every frame from `cut` on
+	/// stay as they were. Each call does a slice of the work ([`FORGET_SWEEP`] calls sweep the motion and the properties, and
+	/// forget actions once), so a host calls it every frame with `cut` a window behind its latest frame; a list is cut when
+	/// what it would forget is at least half what it keeps. Nothing the kept resolution has not taken in is forgotten, and
+	/// nothing under `ROR_LIVE=anew` or `ROR_LIVE_CHECK`, or while a playback it cannot extend (tweens, forced switches)
+	/// resolves each frame anew from the whole recording.
+	pub fn forget_before(&mut self, cut: f32) -> Forgot {
+		let mut forgot = Forgot::default();
+		if self.mode != Mode::Kept || !cut.is_finite() || cut <= 0.0 {
+			return forgot;
+		}
+		let Some((state, _, _)) = self.kept.as_mut() else {
+			return forgot;
+		};
+		if state.unsupported() {
+			return forgot;
+		}
+		let motions = self.playback.motion.len();
+		for _ in 0..motions.div_ceil(FORGET_SWEEP) {
+			let index = self.forgetting.motion % motions;
+			self.forgetting.motion = index + 1;
+			let Some(taken) = state.keys_taken(index) else { continue };
+			let keys = &mut self.playback.motion[index].keys;
+			let taken = taken.min(keys.len());
+			let floor = state.motion_floor(index, cut);
+			let before = keys[..taken].partition_point(|key| key.at < floor - 1e-3);
+			let count = before.saturating_sub(1);
+			let cut_keys = count > 0 && count * 2 >= keys.len() - count && keys[..before].windows(2).all(|pair| pair[0].at <= pair[1].at);
+			if cut_keys {
+				keys.drain(..count);
+				forgot.keys += count;
+			}
+			// (its tracks by their own keys: [`super::playback::LiveState::forget_motion`])
+			forgot.track_keys += state.forget_motion(index, if cut_keys { count } else { 0 }, cut);
+		}
+		let channels = state.channel_count();
+		for _ in 0..channels.div_ceil(FORGET_SWEEP) {
+			let index = self.forgetting.channel % channels;
+			self.forgetting.channel = index + 1;
+			forgot.states += state.forget_channel(index, cut);
+		}
+		self.forgetting.calls += 1;
+		if self.forgetting.calls.is_multiple_of(FORGET_SWEEP as u64) {
+			forgot.actions = self.forget_actions(cut);
+		}
+		forgot
+	}
+
+	/// The actions before `cut` that hold the latest of nothing they set, forgotten ([`Live::forget_before`]). Returns how many.
+	fn forget_actions(&mut self, cut: f32) -> usize {
+		let Some((state, _, _)) = self.kept.as_mut() else {
+			return 0;
+		};
+		let taken = state.actions_taken().min(self.playback.actions.len());
+		let before = self.playback.actions[..taken].partition_point(|action| action.at < cut - 1e-3);
+		if before == 0 {
+			return 0;
+		}
+		// what each action sets, latest first: (what, its target, its class, the property)
+		let mut latest: std::collections::HashSet<(u8, &str, Option<&str>, &str)> = std::collections::HashSet::new();
+		let mut relative: std::collections::HashSet<(&str, Option<&str>, &str)> = std::collections::HashSet::new();
+		for action in &self.playback.actions[..before] {
+			for (property, value) in &action.set {
+				// (a value relative to the one before: `{"add": ..}`, `{"initial": true}`; its property keeps every action)
+				if value.as_object().is_some_and(|map| map.contains_key("add") || map.contains_key("initial")) {
+					relative.insert((action.target.as_str(), action.class.as_deref(), property.as_str()));
+				}
+			}
+		}
+		let mut kept = vec![true; self.playback.actions.len()];
+		let mut forgotten = 0;
+		for (index, action) in self.playback.actions[..before].iter().enumerate().rev() {
+			let (target, class) = (action.target.as_str(), action.class.as_deref());
+			let mut holds = action.force;
+			for property in action.set.keys() {
+				holds |= relative.contains(&(target, class, property.as_str())) | latest.insert((0, target, class, property.as_str()));
+			}
+			if action.enabled.is_some() {
+				holds |= latest.insert((1, target, class, ""));
+			}
+			if action.time_scale.is_some() {
+				holds |= latest.insert((2, target, class, ""));
+			}
+			if action.parent.is_some() {
+				holds |= latest.insert((3, target, class, ""));
+			}
+			if !holds {
+				kept[index] = false;
+				forgotten += 1;
+			}
+		}
+		drop(latest);
+		drop(relative);
+		// (a few, against the actions kept: once their dropping would move as much as it frees)
+		if forgotten * 2 < self.playback.actions.len() - forgotten {
+			return 0;
+		}
+		let mut index = 0;
+		self.playback.actions.retain(|_| {
+			index += 1;
+			kept[index - 1]
+		});
+		state.forgot_actions(&kept);
+		forgotten
 	}
 
 	/// The recording so far: its document (the file's state) and its playback.
@@ -1297,6 +1434,68 @@ mod tests {
 			// bursts; the two on the moving rig are worked out again each frame, as the forms before work out every one)
 			assert!(fast.emitters_kept * 10 >= fast.emitters_drawn * 3, "seed {seed}: {} of {} emitters went on", fast.emitters_kept, fast.emitters_drawn);
 			assert_eq!(before.emitters_kept, 0, "seed {seed}");
+		}
+	}
+
+	/// A live scene that forgets its history behind a window draws every frame as one that keeps it all (the whole scene and
+	/// its history bit for bit: moving emitters, bursts, switches, clears, an emitter leaving the world and coming back, a
+	/// part's Transparency set every frame and its Color now and then), and holds at most half again the window's keys,
+	/// states and actions, while the other's grow with the frames.
+	#[test]
+	fn a_live_scene_forgetting_behind_a_window_draws_every_frame_as_before() {
+		// (cut at the latest frame: every list keeps only what the frame reads, a track back to its emitters' oldest live
+		// birth)
+		const WINDOW: f32 = 0.0;
+		let window_frames = (WINDOW * 60.0) as usize;
+		for seed in [5u64, 17] {
+			let mut forgetting = Live::new().with_mode(super::Mode::Kept).with_history_fast(true);
+			let mut keeping = Live::new().with_mode(super::Mode::Kept).with_history_fast(true);
+			let mut session = Session { seed, frame: 0, away: false, smoke_out: false };
+			let mut forgot = super::Forgot::default();
+			while session.frame < 1200 {
+				let frame = session.frame;
+				let (roots, refs, mut playback, camera) = session.take();
+				let t = at(frame);
+				let actions = playback["actions"].as_array_mut().unwrap();
+				actions.push(serde_json::json!({"at": t, "set": {"Transparency": (frame % 7) as f64 * 0.1}, "target": "World.Post"}));
+				if frame.is_multiple_of(10) {
+					actions.push(serde_json::json!({"at": t, "set": {"Color": [(frame % 3) as f64 * 0.3, 0.5, 0.2]}, "target": "World.Ground"}));
+				}
+				let parents: Vec<String> = roots.iter().map(|(_, parent)| parent.clone()).collect();
+				let scene = (!roots.is_empty()).then(|| model(roots.into_iter().map(|(root, _)| root).collect()));
+				let playback = serde_json::to_vec(&playback).unwrap();
+				let camera = serde_json::to_vec(&camera).unwrap();
+				for live in [&mut forgetting, &mut keeping] {
+					live.push(LiveFrame { scene: scene.as_deref(), parents: &parents, refs: &refs, playback: &playback, camera: &camera }).unwrap();
+				}
+				let time = forgetting.time();
+				let gone = forgetting.forget_before(time - WINDOW);
+				forgot = super::Forgot { keys: forgot.keys + gone.keys, track_keys: forgot.track_keys + gone.track_keys, states: forgot.states + gone.states, actions: forgot.actions + gone.actions };
+				let drawn = forgetting.frame().unwrap();
+				let drawn_kept = keeping.frame().unwrap();
+				if history_hash(drawn) != history_hash(drawn_kept) {
+					panic!("seed {seed}: frame {frame}: {}", history_difference(drawn, drawn_kept));
+				}
+				let (a, b) = (without_referents(&super::compared(drawn)), without_referents(&super::compared(drawn_kept)));
+				if a != b {
+					let at = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+					let near = |text: &str| String::from_utf8_lossy(&text.as_bytes()[at.saturating_sub(200)..(at + 200).min(text.len())]).into_owned();
+					panic!("seed {seed}: frame {frame}: the scenes differ at byte {at}: {} / {}", near(&a), near(&b));
+				}
+			}
+			assert!(forgot.keys > 0 && forgot.track_keys > 0 && forgot.states > 0 && forgot.actions > 0, "seed {seed}: {forgot:?}");
+			let keys = |live: &Live| live.playback.motion.iter().map(|motion| motion.keys.len()).sum::<usize>();
+			let held = |live: &Live| live.kept.as_ref().unwrap().0.held();
+			let _ = window_frames;
+			// (what the live births read back to, half again: the rig's emitters' particles live up to 2 s, longer while the
+			// camera looks away)
+			assert!(keys(&forgetting) * 3 <= keys(&keeping), "seed {seed}: {} of {} motion keys held", keys(&forgetting), keys(&keeping));
+			assert!(held(&forgetting)[0] * 3 <= held(&keeping)[0], "seed {seed}: {:?} / {:?}", held(&forgetting), held(&keeping));
+			assert!(held(&forgetting)[1] * 3 <= held(&keeping)[1], "seed {seed}: {:?} / {:?}", held(&forgetting), held(&keeping));
+			// (actions: forgotten once a sweep)
+			let actions = forgetting.playback.actions.len();
+			assert!(actions * 2 <= keeping.playback.actions.len(), "seed {seed}: {actions} actions held");
+			assert!(keys(&keeping) >= 800 && keeping.playback.actions.len() >= 1200, "seed {seed}: the other keeps every key and action");
 		}
 	}
 
