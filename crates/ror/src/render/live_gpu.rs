@@ -2940,4 +2940,78 @@ mod tests {
 		}
 		let _ = std::fs::remove_dir_all(&state);
 	}
+
+	/// A kept view whose parts move every frame keeps its GPU-driven draws' caches at what the scene draws: a part prepared
+	/// again (a new id each frame it moves) forgets its old id's draw records and occluder. Kept (`ROR_KEEP_REPLACED_DRAWS=1`),
+	/// they grow by every moving part's draws a frame, as they did without bound in a live session.
+	#[test]
+	fn moving_parts_leave_the_draw_caches_at_the_scenes_size() {
+		use super::super::{CameraSpec, ClipKept, Renderer, ViewRequest};
+		if !super::super::indirect::gpu_driven_enabled() {
+			return;
+		}
+		let state = std::env::temp_dir().join(format!("ror-live-gpu-caches-{}", std::process::id()));
+		let _ = std::fs::create_dir_all(&state);
+		let gpu = crate::render::test_gpu();
+		let assets = ror_assets::Assets::new(ror_assets::AssetConfig { offline: true, ..ror_assets::AssetConfig::new(&state) });
+		let renderer = Renderer::new(gpu, assets).expect("a renderer");
+		let part = |name: String, pos: Vec3| {
+			Arc::new(Part {
+				path: format!("Workspace.{name}"),
+				class: "Part".into(),
+				cframe: Affine3A::from_translation(pos),
+				size: Vec3::splat(2.0),
+				geometry: Geometry::Block,
+				color: Vec3::new(0.8, 0.3, 0.2),
+				material: 256,
+				material_variant: String::new(),
+				transparency: 0.0,
+				reflectance: 0.0,
+				cast_shadow: true,
+				shadow_only: false,
+				double_sided: false,
+				texture: None,
+				vertex_color: Vec3::ONE,
+				surface_appearance: None,
+				decals: Vec::new(),
+				surfaces: [0; 6],
+				skeleton: None,
+				body_part: None,
+				composite: None,
+				in_character: false,
+				seed: 7,
+				collision: None,
+				referent: None,
+			})
+		};
+		let views = [ViewRequest { width: 64, height: 36, camera: CameraSpec::LookAt { eye: [14.0, 11.0, -14.0], target: [0.0, 1.5, 0.0], fov: 65.0 }, ..Default::default() }];
+		let movers = 8;
+		let frames = 90;
+		let run = |keep: bool| {
+			super::super::keep_replaced_draws(keep);
+			let mut scene = Scene { live: true, play: true, ..Default::default() };
+			scene.parts.push(Arc::new(Part { size: Vec3::new(40.0, 2.0, 40.0), ..(*part("Floor".into(), Vec3::new(0.0, -1.0, 0.0))).clone() }));
+			for i in 0..movers {
+				scene.parts.push(part(format!("Mover{i}"), Vec3::new(i as f32 * 2.0 - 8.0, 2.0, 0.0)));
+			}
+			let kept = ClipKept::live();
+			// (the most it held: a texture's residency changing, as other tests' loads do, clears the cache at any frame)
+			let mut most = 0;
+			for frame in 0..frames {
+				for (i, mover) in scene.parts.iter_mut().enumerate().skip(1) {
+					Arc::make_mut(mover).cframe = Affine3A::from_translation(Vec3::new(i as f32 * 2.0 - 8.0, 2.0 + frame as f32 * 0.05, 0.0));
+				}
+				renderer.render_kept(&scene, &views, &kept).expect("a frame");
+				most = most.max(kept.indirect.cache_lens().0);
+			}
+			most
+		};
+		let kept = run(true);
+		let forgotten = run(false);
+		super::super::keep_replaced_draws(false);
+		eprintln!("draw cache over {frames} frames of {movers} moving parts, at most: kept {kept} records, forgotten {forgotten}");
+		assert!(forgotten <= (movers + 1) * 4, "the cache holds the scene's draws, not every frame's ({forgotten} records)");
+		assert!(kept > forgotten * 4, "kept: the cache grows by the moving parts' draws each frame ({kept} records)");
+		let _ = std::fs::remove_dir_all(&state);
+	}
 }

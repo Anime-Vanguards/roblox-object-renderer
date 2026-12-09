@@ -76,6 +76,22 @@ pub fn gpu_occlude_enabled() -> bool {
 	*ON.get_or_init(|| !std::env::var("ROR_GPU_OCCLUDE").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off")))
 }
 
+/// A host's [`super::keep_replaced_draws`].
+static KEEP_REPLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps (or not) the cached draws and occluders of the ids parts had before they were prepared again ([`super::keep_replaced_draws`]).
+pub(super) fn set_keep_replaced(keep: bool) {
+	KEEP_REPLACED.store(keep, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a part prepared again (a new prepared id, as each frame a part moves gives it) forgets its old id's
+/// cached draws and occluder, which nothing looks up again. Kill switch: `ROR_KEEP_REPLACED_DRAWS=1` (or a host's
+/// [`super::keep_replaced_draws`]) keeps them, as before: the caches then grow by every moving part's draws each frame.
+fn forget_replaced_ids() -> bool {
+	static KEEP: OnceLock<bool> = OnceLock::new();
+	!(*KEEP.get_or_init(|| std::env::var("ROR_KEEP_REPLACED_DRAWS").is_ok_and(|v| v == "1")) || KEEP_REPLACED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Kill switch: `ROR_GPU_PARTICLES=0` disables GPU particle & beam expansion.
 pub fn gpu_particles_enabled() -> bool {
 	static ON: OnceLock<bool> = OnceLock::new();
@@ -581,6 +597,13 @@ fn upload_ranges<T: Pod>(gpu: &Gpu, buf: &wgpu::Buffer, slice: &[T], ranges: &[R
 impl IndirectScene {
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	/// The cached draw records and occluders it holds (tests).
+	#[cfg(test)]
+	pub(super) fn cache_lens(&self) -> (usize, usize) {
+		let st = self.inner.lock();
+		(st.draw_cache.len(), st.occ_cache.len())
 	}
 
 	/// Runs a beam-building closure holding the cache lock ONCE per frame, with a reusable
@@ -1164,8 +1187,17 @@ impl IndirectScene {
 
 		if fast_same_shape {
 			let mut changed_list: Vec<usize> = Vec::new();
+			let forget = forget_replaced_ids();
 			for (i, part) in prepared.parts.iter().enumerate() {
 				if st.part_ids[i] != part.id {
+					// (a part prepared again has a new id and never its old one: the old id's draws are looked up no more)
+					let old = st.part_ids[i];
+					if forget && old != 0 {
+						let (start, end) = st.part_draw_ranges[i];
+						for sub in 0..end.saturating_sub(start) {
+							st.draw_cache.remove(&(old, sub as u16));
+						}
+					}
 					st.part_ids[i] = part.id;
 					changed_list.push(i);
 				}
@@ -1638,9 +1670,15 @@ impl IndirectScene {
 		} else if same_shape {
 			let mut dirty = std::mem::take(&mut st.dirty_ranges);
 			dirty.clear();
+			let forget = forget_replaced_ids();
 			for i in 0..part_count {
 				let pid = prepared.parts[i].id;
 				if st.occ_part_ids[i] != pid {
+					// (the old id is looked up no more: [`IndirectScene::sync`]'s draws)
+					let old = st.occ_part_ids[i];
+					if forget && old != 0 {
+						st.occ_cache.remove(&old);
+					}
 					st.occ_part_ids[i] = pid;
 					let occ = Self::build_occluder(&scene.parts[i], i, prepared, megabuffer, (cube_ic, cube_fi, cube_bv)).unwrap_or(empty_occ);
 					if pid != 0 {

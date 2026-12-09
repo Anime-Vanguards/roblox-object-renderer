@@ -2736,6 +2736,13 @@ pub fn inner_pool_started() -> bool {
 	INNER_POOL.get().is_some()
 }
 
+/// Keeps the GPU-driven draws' cached records of the ids parts had before they were prepared again (`keep`), as before
+/// they were forgotten: a host's own kill switch for that (ror's: `ROR_KEEP_REPLACED_DRAWS=1`). Kept, a kept view's caches
+/// grow by every moving part's draws each frame.
+pub fn keep_replaced_draws(keep: bool) {
+	indirect::set_keep_replaced(keep);
+}
+
 /// Roblox's colour decode: a square (gamma 2.0), measured against Studio (notes/render.md).
 fn linear(color: Vec3) -> Vec3 {
 	color * color
