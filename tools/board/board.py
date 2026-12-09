@@ -682,21 +682,101 @@ def load_rgb(path):
 	return np.asarray(Image.open(path).convert("RGB"), dtype=np.int16)
 
 
-def dilate(mask, r):
-	"""A boolean mask grown by r pixels each way (a square)."""
+def grow_max(a, r):
+	"""Each value the largest within r pixels of it (a square; the edges held)."""
 	import numpy as np
-	h, w = mask.shape
-	pad = np.pad(mask, r)
-	out = np.zeros_like(mask)
+	h, w = a.shape
+	pad = np.pad(a, r, mode="edge")
+	out = a.copy()
 	for dy in range(2 * r + 1):
 		for dx in range(2 * r + 1):
-			out |= pad[dy:dy + h, dx:dx + w]
+			np.maximum(out, pad[dy:dy + h, dx:dx + w], out=out)
 	return out
 
 
-# How far the client's noisy pixels reach: ror may differ past the floor only within this many pixels of where the
-# client's takes differ.
-NOISE_REACH = 2
+def tile_starts(n, size):
+	"""Where the tiles of `size` start along n px: every `size`, the last against the far edge (one tile when n is
+	smaller)."""
+	if n <= size:
+		return [0]
+	t = list(range(0, n - size + 1, size))
+	return t if t[-1] == n - size else t + [n - size]
+
+
+def integral(a):
+	"""The summed-area table of a 2-D array (one row and column of zeros before it)."""
+	import numpy as np
+	out = np.zeros((a.shape[0] + 1, a.shape[1] + 1), dtype=np.int64)
+	out[1:, 1:] = a.astype(np.int64).cumsum(0).cumsum(1)
+	return out
+
+
+def box_sum(sums, y0, y1, x0, x1):
+	return int(sums[y1, x1] - sums[y0, x1] - sums[y1, x0] + sums[y0, x0])
+
+
+def calibration_half(key):
+	"""1 for the half of the scenes held out of the rule's calibration, 0 for the half it was fitted on."""
+	return int(hashlib.sha1(key.encode()).hexdigest(), 16) % 2
+
+
+def tile_tests(frames, dists, past, spread):
+	"""The rule's two tests in every tile (README.md "The rule"): `dists` are the frame's channel distances to each take,
+	`past` its pixels past the floor that count, `spread` the client's own. Returns the tiles as (x0, y0, x1, y1), the
+	ones that hold too many pixels past the floor and the ones too far from the takes, each as (tile, figure, limit)."""
+	import numpy as np
+	h, w = past.shape
+	ys, xs = tile_starts(h, TILE), tile_starts(w, TILE)
+	boxes = [[(x, y, min(x + TILE, w), min(y + TILE, h)) for x in xs] for y in ys]
+	pasts, noisy = integral(past), integral(spread > 1)
+	mine = [integral(d) for d in dists]
+	pair = {}
+	for i in range(len(frames)):
+		for j in range(i + 1, len(frames)):
+			pair[(i, j)] = pair[(j, i)] = integral(np.abs(frames[i] - frames[j]).max(axis=2))
+	own = np.zeros((len(ys), len(xs)))
+	for a, row in enumerate(boxes):
+		for b, (x0, y0, x1, y1) in enumerate(row):
+			n = (y1 - y0) * (x1 - x0)
+			own[a, b] = max(min(box_sum(pair[(i, j)], y0, y1, x0, x1) for j in range(len(frames)) if j != i)
+				for i in range(len(frames))) / n
+	own = grow_max(own, 1)
+	crowded, far = [], []
+	for a, row in enumerate(boxes):
+		for b, (x0, y0, x1, y1) in enumerate(row):
+			n = (y1 - y0) * (x1 - x0)
+			count = box_sum(pasts, y0, y1, x0, x1)
+			if count:
+				X0, Y0, X1, Y1 = max(0, x0 - TILE), max(0, y0 - TILE), min(w, x1 + TILE), min(h, y1 + TILE)
+				allowed = COUNT_K * box_sum(noisy, Y0, Y1, X0, X1) * n / ((Y1 - Y0) * (X1 - X0)) + COUNT_C
+				if count > allowed:
+					crowded.append(((x0, y0, x1, y1), count, allowed))
+			dist = min(box_sum(m, y0, y1, x0, x1) for m in mine) / n
+			allowed = DIST_K * own[a, b] + DIST_A
+			if dist > allowed:
+				far.append(((x0, y0, x1, y1), dist, allowed))
+	return [t for row in boxes for t in row], crowded, far
+
+
+# The rule's constants are fitted on the client's own takes (README.md "Calibration"): the client's take 3 of half the
+# scenes (calibration_half 0), scored against its takes 1 and 2 exactly as ror's frame is, had to match at least
+# 97.5 % of them, and of the settings that did these pass the fewest of ror's frames. On the other half, held out of
+# the fit, that take matched 96.2 %.
+# A pixel's noise floor: the largest channel difference between the client's takes within FLOOR_REACH px of it, at
+# least 1/255 (one take's edge or speck can sit a pixel off another's).
+FLOOR_REACH = 1
+# The frame is judged in tiles of TILE px, the last row and column of them against the far edge.
+TILE = 64
+# A tile may hold at most COUNT_K pixels past the floor for each pixel whose takes differ by more than 1/255 (per tile,
+# counted over the 3 x 3 tiles around it), plus COUNT_C: the client places its specks, stars and texture edges anew in
+# each session, so a third take lands past the first two's floor about as often as they differ from each other.
+COUNT_K = 3.0
+COUNT_C = 16
+# A tile's mean distance to the nearest take may be at most DIST_K x the client's own (each take's mean distance to its
+# nearest other take, the largest of them, and the largest of the 3 x 3 tiles around it) plus DIST_A levels: a frame a
+# little off everywhere can stay within the floor at most pixels, and fails this.
+DIST_K = 1.5
+DIST_A = 2.0
 # Past this share of pixels whose takes differ, the client does not repeat itself closely enough for each pixel to be
 # held to its floor (README.md "When the client varies"): the client places some 2022 material textures anew in every
 # session (take 2 is take 1 shifted), so the floor covers most of a textured floor and ror would match with any pattern.
@@ -707,12 +787,10 @@ VARIES_SHARE = 0.05
 FIT_WIN = 48
 FIT_JUDGED = 0.05
 # A window fails when ror's fit is worse than FIT_K times the client's own fit plus FIT_A levels. A scene matches when
-# at most FIT_FAILING of its windows fail, the median of ror's fit over the client's own is at most FIT_MEDIAN, and no
-# pixel outside the judged windows is past the floor. Measured on the 300 varying scenes with a third take, that take
-# scored as ror would be: the windows pass 289 (the pixels outside them fail 115 of those, as a third take fails the
-# exact rule on many scenes); ror's 24 varying scenes under its rolled straight-down camera fail every one, by the
-# windows alone.
-FIT_K = 1.5
+# at most FIT_FAILING of its windows fail, the median of ror's fit over the client's own is at most FIT_MEDIAN, and
+# its tiles pass (the count test outside the judged windows). FIT_K is the calibration's (above): at 1.5 the client's
+# third take failed 18 of the varying scenes it was tried on.
+FIT_K = 3.0
 FIT_A = 2.0
 FIT_FAILING = 0.1
 FIT_MEDIAN = 1.2
@@ -818,14 +896,14 @@ def score_case(c, run, held=None):
 	for i in range(len(frames)):
 		for j in range(i + 1, len(frames)):
 			spread = np.maximum(spread, np.abs(frames[i] - frames[j]).max(axis=2))
-	floor = np.maximum(spread, 1)
-	d = np.min(np.stack([np.abs(r - f).max(axis=2) for f in frames]), axis=0)
+	floor = np.maximum(grow_max(spread, FLOOR_REACH), 1)
+	dists = [np.abs(r - f).max(axis=2) for f in frames]
+	d = np.min(np.stack(dists), axis=0)
 	past = d > floor
 	n = h * w
 	client_share = float((spread > 1).sum()) / n
 	past_share = float(past.sum()) / n
-	quiet_past = past & ~dilate(spread > 1, NOISE_REACH)
-	d0 = np.abs(r - frames[0]).max(axis=2)
+	d0 = dists[0]
 	at = np.unravel_index(int(np.argmax(d - floor)), d.shape)
 	out.update({
 		"size": [w, h],
@@ -833,73 +911,64 @@ def score_case(c, run, held=None):
 		"clientMax": int(spread.max()),
 		"pastShare": round(past_share, 6),
 		"pastPixels": int(past.sum()),
-		"quietPast": int(quiet_past.sum()),
 		"within2": round(float((d0 <= 2).sum()) / n, 6),
 		"within8": round(float((d0 <= 8).sum()) / n, 6),
 		"maxDiff": int(d.max()),
 		"maxPast": int((d - floor).max()),
 		"maxAt": [int(at[1]), int(at[0])],
 	})
-	if past.any():
-		ys, xs = np.nonzero(past)
-		out["region"] = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+	# (a varying scene, README.md "When the client varies": inside a judged window the fit decides, not the count of
+	# pixels, as two takes can agree there by chance)
+	judged = np.zeros((h, w), dtype=bool)
+	fit_fails = False
 	if client_share > VARIES_SHARE:
-		return decide_varying(out, frames, r, spread, quiet_past, errs)
+		fits = fit_windows(frames, r, spread > 1)
+		if not fits:
+			out.update(status="varies", reason="the client's takes differ on most pixels, and the frame is too small to "
+				"compare in windows")
+			return out
+		ratio = np.array([f / max(o, 0.5) for _, _, f, o in fits])
+		own = float(np.median([o for _, _, _, o in fits]))
+		failing = [(x, y) for x, y, f, o in fits if f > FIT_K * o + FIT_A]
+		out["fit"] = {"windows": len(fits), "failing": len(failing), "median": round(float(np.median(ratio)), 3),
+			"worst": round(float(ratio.max()), 3), "own": round(own, 2)}
+		out["_windows"] = fits  # (for frame_images; not written out)
+		if own > FIT_OWN_MAX:
+			out.update(status="varies", reason=f"the client's takes do not fit each other at any shift (RMS {own:.0f}/255 "
+				"at the median window): pixels cannot decide this scene")
+			return out
+		for x, y, _, _ in fits:
+			judged[y:y + FIT_WIN, x:x + FIT_WIN] = True
+		fit_fails = len(failing) > FIT_FAILING * len(fits) or out["fit"]["median"] > FIT_MEDIAN
+	tiles, crowded, far = tile_tests(frames, dists, past & ~judged, spread)
+	out["tiles"] = {"size": TILE, "count": len(tiles), "crowded": len(crowded), "far": len(far)}
+	if crowded:
+		_, count, allowed = max(crowded, key=lambda t: t[1] - t[2])
+		out["tiles"]["mostPast"] = [count, round(allowed, 1)]
+	if far:
+		_, dist, allowed = max(far, key=lambda t: t[1] - t[2])
+		out["tiles"]["furthest"] = [round(dist, 2), round(allowed, 2)]
+	# (what the page's difference shows red, and where it crops to: ror's pixels past the floor in the tiles that fail)
+	bad = np.zeros((h, w), dtype=bool)
+	for (x0, y0, x1, y1), _, _ in crowded + far:
+		bad[y0:y1, x0:x1] = True
+	out["_bad"] = bad & past  # (for frame_images; not written out)
+	if "fit" in out:
+		for x, y, f, o in out["_windows"]:
+			if f > FIT_K * o + FIT_A:
+				bad[y:y + FIT_WIN, x:x + FIT_WIN] = True
+	if bad.any():
+		ys, xs = np.nonzero(bad)
+		out["region"] = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
 	tol = c.get("tolerance")
-	exact = past_share <= client_share and not quiet_past.any()
-	if exact:
+	if not crowded and not far and not fit_fails:
 		out["status"] = "matches"
-	elif tol and past_share <= tol.get("share", 0) and out["maxPast"] <= tol.get("levels", 255):
+	elif tol and "fit" not in out and past_share <= tol.get("share", 0) and out["maxPast"] <= tol.get("levels", 255):
 		out["status"] = "tolerated"
 		out["tolerance"] = tol
 	else:
 		out["status"] = "differs"
-		out["near"] = past_share < NEAR_SHARE or out["maxPast"] <= NEAR_LEVELS
-	if errs.exists():
-		out["rorErrors"] = json.loads(errs.read_text())[:3]
-	return out
-
-
-def decide_varying(out, frames, r, spread, quiet_past, errs):
-	"""A scene whose takes differ too widely for each pixel to be held to its floor (README.md "When the client
-	varies"): where the client repeats itself the exact rule still holds; where it varies, ror's windows must fit the
-	takes at some shift about as well as the takes fit each other."""
-	import numpy as np
-	fits = fit_windows(frames, r, spread > 1)
-	if not fits:
-		out.update(status="varies", reason="the client's takes differ on most pixels, and the frame is too small to "
-			"compare in windows")
-		return out
-	ratio = np.array([f / max(o, 0.5) for _, _, f, o in fits])
-	own = float(np.median([o for _, _, _, o in fits]))
-	failing = [[x, y] for x, y, f, o in fits if f > FIT_K * o + FIT_A]
-	out["fit"] = {"windows": len(fits), "failing": len(failing), "median": round(float(np.median(ratio)), 3),
-		"worst": round(float(ratio.max()), 3), "own": round(own, 2)}
-	out["_windows"] = fits  # (for frame_images; not written out)
-	if own > FIT_OWN_MAX:
-		out.update(status="varies", reason=f"the client's takes do not fit each other at any shift (RMS {own:.0f}/255 at "
-			"the median window): pixels cannot decide this scene")
-		return out
-	# (inside a judged window the fit decides, not the pixels: two takes can agree there by chance)
-	judged = np.zeros(quiet_past.shape, dtype=bool)
-	for x, y, _, _ in fits:
-		judged[y:y + FIT_WIN, x:x + FIT_WIN] = True
-	outside = quiet_past & ~judged
-	out["quietPast"] = int(outside.sum())
-	if failing:
-		xs, ys = [x for x, _ in failing], [y for _, y in failing]
-		out["region"] = [min(xs), min(ys), max(xs) + FIT_WIN, max(ys) + FIT_WIN]
-	elif outside.any():
-		ys, xs = np.nonzero(outside)
-		out["region"] = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
-	else:
-		out.pop("region", None)
-	fails = len(failing) > FIT_FAILING * len(fits) or out["fit"]["median"] > FIT_MEDIAN
-	if not fails and not outside.any():
-		out["status"] = "matches"
-	else:
-		out["status"] = "differs"
-		out["near"] = False
+		out["near"] = "fit" not in out and (past_share < NEAR_SHARE or out["maxPast"] <= NEAR_LEVELS)
 	if errs.exists():
 		out["rorErrors"] = json.loads(errs.read_text())[:3]
 	return out
@@ -947,25 +1016,20 @@ def frame_images(c, run, res, folder, held=None):
 		r = load_rgb(png)
 		if r.shape == a.shape:
 			frames = [load_rgb(p) for p in tk]
-			spread = np.zeros((h, w), dtype=np.int16)
-			for i in range(len(frames)):
-				for j in range(i + 1, len(frames)):
-					spread = np.maximum(spread, np.abs(frames[i] - frames[j]).max(axis=2))
 			d = np.min(np.stack([np.abs(r - f).max(axis=2) for f in frames]), axis=0)
-			past = d > np.maximum(spread, 1)
-			caption = "Difference (x4; red: past the client's noise floor)"
+			past = res.get("_bad")
+			past = np.zeros((h, w), dtype=bool) if past is None else past.copy()
+			level = np.clip(d * 4, 0, 255).astype(np.uint8)
+			caption = "Difference (x4; red: past the client's noise floor, in the tiles that fail)"
 			if "_windows" in res:
-				# (a varying scene: each judged window grey by ror's fit over its limit, red where it fails; elsewhere
-				# the pixels past the floor where the client repeats itself)
-				past = past & ~dilate(spread > 1, NOISE_REACH)
-				level = np.clip(d * 4, 0, 255).astype(np.uint8)
+				# (a varying scene: each judged window grey by ror's fit over its limit, red where it fails)
 				for x, y, fit, own in res["_windows"]:
 					over = fit / (FIT_K * own + FIT_A)
 					level[y:y + FIT_WIN, x:x + FIT_WIN] = min(255, int(160 * over))
-					past[y:y + FIT_WIN, x:x + FIT_WIN] = over > 1
-				caption = "Fit of each window where the client varies (brighter: worse; red: past its limit)"
-			else:
-				level = np.clip(d * 4, 0, 255).astype(np.uint8)
+					if over > 1:
+						past[y:y + FIT_WIN, x:x + FIT_WIN] = True
+				caption = ("Difference (x4; red: past the floor in the tiles that fail; where the client varies, each "
+					"window by ror's fit over its limit, red past it)")
 			heat = np.stack([level, level, level], axis=2)
 			heat[past] = np.stack([np.maximum(level[past], 96), level[past] // 5, level[past] // 5], axis=1)
 			shown += [("ror", "ror", r), ("difference", caption, heat)]
@@ -1005,6 +1069,7 @@ def cmd_score(a):
 		if a.frames and res["status"] not in UNSCORED:
 			res["frames"] = frame_images(c, run, res, HERE / "frames", a.client_take)
 		res.pop("_windows", None)
+		res.pop("_bad", None)
 		return res
 
 	# (on threads: a varying scene's window search is FFTs, which numpy runs without the GIL)
@@ -1041,23 +1106,33 @@ def cmd_score(a):
 
 
 RULE = ("A scene matches when ror differs from the Roblox client no more than the client differs from itself. Each "
-	"scene is captured in two fresh client sessions, the second running the scenes in reverse order. The client's "
-	"noise floor at a pixel is the largest channel difference between its takes, at least 1/255. ror matches when "
-	"its share of pixels further than the floor from the nearest take is at most the client's own share of pixels "
-	"whose takes differ by more than 1/255, and none of those pixels is where the client repeats itself (more than "
-	f"{NOISE_REACH} px from any pixel whose takes differ).")
+	"scene is captured in fresh client sessions, the second running the scenes in reverse order. A pixel's noise floor "
+	f"is the largest channel difference between the client's takes within {FLOOR_REACH} px of it, at least 1/255. In "
+	f"every {TILE} px tile, ror may have at most {COUNT_K:g} pixels further than the floor from the nearest take for "
+	"each pixel whose takes differ by more than 1/255 (counted over the 3 x 3 tiles around it), plus "
+	f"{COUNT_C}, and its mean distance to the nearest take may be at most {DIST_K:g} times the client's own, plus "
+	f"{DIST_A:g}/255. Where the client places textures anew in each session (its takes differ on more than "
+	f"{VARIES_SHARE * 100:g} % of the pixels), ror's {FIT_WIN} px windows must also fit the takes at some shift: at "
+	f"most {FIT_FAILING * 100:g} % of them worse than {FIT_K:g} times the client's own fit plus {FIT_A:g}/255, the "
+	f"median at most {FIT_MEDIAN:g} times. These constants are fitted on the client's own third take of half the "
+	"scenes.")
 
 
 def client_check(path, results):
 	"""The rule tried on the client itself (README.md "Tried on the client"): a score --client-take file of these cases,
-	as how many scenes with that take it matches, and how many more of them sit near the floor."""
+	as how many scenes with that take it matches and how many more of them sit near the floor, over every scene with
+	that take and over the half held out of the rule's calibration (calibration_half)."""
 	doc = json.loads(path.read_text())
 	keys = {(r["group"], r["name"]): r["key"] for r in results}
 	held = [r for r in doc["cases"] if keys.get((r["group"], r["name"])) == r["key"] and r["status"] not in UNSCORED]
 	if not doc.get("heldTake") or len(held) < 100:
 		raise SystemExit(f"board: {path} scores {len(held)} of these scenes with a held client take: run score --client-take again")
-	return {"take": doc["heldTake"], "scored": len(held), "matches": sum(r["status"] == "matches" for r in held),
-		"near": sum(r["status"] == "differs" and bool(r.get("near")) for r in held)}
+
+	def counts(rs):
+		return {"scored": len(rs), "matches": sum(r["status"] == "matches" for r in rs),
+			"near": sum(r["status"] == "differs" and bool(r.get("near")) for r in rs)}
+
+	return {"take": doc["heldTake"], **counts(held), "heldOut": counts([r for r in held if calibration_half(r["key"])])}
 
 
 # The frame paths the parity page takes (tools/parity-page/render.mjs FRAME_SRC), and a scene name made into one: a

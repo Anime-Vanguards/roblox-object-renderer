@@ -1,18 +1,25 @@
 // The scene board's part of the parity page (tools/board/README.md): board.json as the Scenes category of parity.json
-// and its cases' results, for tools/parity-page/collect.mjs. Each scene has three results, the checks of the board's
-// rule: ror draws a frame of the client's size, its share of pixels past the client's noise floor is at most the
-// client's own share, and none of them is where the client repeats itself. Its frames are the page's pictures of it.
+// and its cases' results, for tools/parity-page/collect.mjs. Each scene's results are the checks of the board's rule:
+// ror draws a frame of the client's size, and in every tile it has no more pixels past the client's noise floor than
+// the client's own differences allow there and is no further from the client's takes than they are from each other;
+// a scene where the client varies has a fourth, its windows' fit. Its frames are the page's pictures of it.
 
 const SHARE_DIGITS = 2;
-// board.py's window rule for scenes where the client varies (FIT_K, FIT_A, FIT_FAILING, FIT_MEDIAN there)
-const FIT_K = 1.5;
+// board.py's rule (TILE, COUNT_K, COUNT_C, DIST_K, DIST_A, and for scenes where the client varies FIT_K, FIT_A,
+// FIT_FAILING, FIT_MEDIAN there)
+const TILE = 64;
+const COUNT_K = 3;
+const COUNT_C = 16;
+const DIST_K = 1.5;
+const DIST_A = 2;
+const FIT_K = 3;
 const FIT_A = 2;
 const FIT_FAILING = 0.1;
 const FIT_MEDIAN = 1.2;
 
-// A share as a percentage with two significant digits: 0.001636 is "0.16 %"
-export function percent(share) {
-	return share === 0 ? '0 %' : `${Number((share * 100).toPrecision(SHARE_DIGITS))} %`;
+// A share as a percentage with two significant digits (or `digits`): 0.001636 is "0.16 %"
+export function percent(share, digits = SHARE_DIGITS) {
+	return share === 0 ? '0 %' : `${Number((share * 100).toPrecision(digits))} %`;
 }
 
 // The case's results: the client's three lines, and ror's in place of the ones it fails
@@ -20,22 +27,22 @@ export function caseResults(c) {
 	const [w, h] = c.size ?? [c.frames?.[0]?.width, c.frames?.[0]?.height];
 	const lines = [
 		`Draws a ${w}x${h} frame`,
-		`Pixels past the client's noise floor: at most ${percent(c.clientShare ?? 0)}, the client's own share`,
-		'Pixels past the floor where the client repeats itself: none',
+		`Pixels past the client's noise floor, in every ${TILE} px tile: at most ${COUNT_K} for each pixel whose takes differ around it, plus ${COUNT_C}`,
+		`Mean distance to the nearest take, in every ${TILE} px tile: at most ${DIST_K}x the client's own, plus ${DIST_A}/255`,
 	];
 	const differ = [];
 	const fit = c.fit;
 	if (fit) {
-		// (a scene where the client varies, decided window by window: README.md "When the client varies")
-		lines[1] = `Where the client varies, ror fits its takes at some shift as well as they fit each other: at most ${percent(FIT_FAILING)} of ${fit.windows} windows past ${FIT_K}x their fit + ${FIT_A}/255, median at most ${FIT_MEDIAN}x`;
+		// (a scene where the client varies, its windows fitted at any shift: README.md "When the client varies")
+		lines.push(`Where the client varies, ror fits its takes at some shift as well as they fit each other: at most ${percent(FIT_FAILING)} of ${fit.windows} windows past ${FIT_K}x their fit + ${FIT_A}/255, median at most ${FIT_MEDIAN}x`);
 	}
 	if (c.reason) {
-		differ.push([0, c.reason], [1, null], [2, null]);
+		differ.push(...lines.map((_, i) => [i, i === 0 ? c.reason : null]));
 	} else {
-		if (fit) {
-			if (fit.failing > FIT_FAILING * fit.windows || fit.median > FIT_MEDIAN) differ.push([1, `Where the client varies: ${fit.failing} of ${fit.windows} windows past their limit, median ${fit.median}x the client's own fit`]);
-		} else if (c.pastShare > c.clientShare) differ.push([1, `Pixels past the client's noise floor: ${percent(c.pastShare)}, up to ${c.maxPast}/255 past it`]);
-		if (c.quietPast > 0) differ.push([2, `Pixels past the floor where the client repeats itself: ${c.quietPast}`]);
+		const t = c.tiles;
+		if (t.crowded) differ.push([1, `${t.crowded} of ${t.count} tiles hold more: up to ${t.mostPast[0]} pixels past the floor where the client allows ${Math.floor(t.mostPast[1])}`]);
+		if (t.far) differ.push([2, `${t.far} of ${t.count} tiles are further: up to ${t.furthest[0]}/255 where the client allows ${t.furthest[1]}/255`]);
+		if (fit && (fit.failing > FIT_FAILING * fit.windows || fit.median > FIT_MEDIAN)) differ.push([3, `Where the client varies: ${fit.failing} of ${fit.windows} windows past their limit, median ${fit.median}x the client's own fit`]);
 	}
 	if ((c.status === 'matches') !== (differ.length === 0)) {
 		throw new Error(`board: ${c.group}/${c.name} is scored ${c.status}, but its checks say otherwise: run the board again`);
@@ -86,10 +93,12 @@ export function boardCategory(board) {
 	const notScored = apart.length
 		? ` ${apart.reduce((n, [, k]) => n + k, 0)} scenes are not scored and are listed apart: ${apart.map(([status, n]) => `${n} ${UNSCORED[status][1]}`).join(', ')}.`
 		: '';
-	// (the rule tried on the client itself: how often a fresh client session passes it, the most ror could expect)
+	// (the rule's check, tried on the client itself: how often a fresh client session passes it, on the scenes held out
+	// of the rule's calibration and on all that have that take; the most ror could expect)
 	const cc = board.clientCheck;
+	const ho = cc?.heldOut;
 	const tried = cc
-		? ` Tried on the client itself: its take ${cc.take}, scored against its other takes as ror is, matches ${cc.matches} of the ${cc.scored} scenes that have one (${percent(cc.matches / cc.scored)}), and ${cc.near} more of them sit near the floor.`
+		? ` The rule's check, on the client itself: its take ${cc.take}, scored against its other takes as ror is, matches ${ho ? `${ho.matches} of the ${ho.scored} scenes held out of the calibration (${percent(ho.matches / ho.scored, 3)}), and ` : ''}${cc.matches} of all ${cc.scored} scenes that have one (${percent(cc.matches / cc.scored, 3)}); ${cc.near} more of them sit near the floor.`
 		: '';
 	return {
 		category: {

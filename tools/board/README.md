@@ -11,11 +11,18 @@ A scene matches when ror differs from the client no more than the client differs
 
 - Each scene is captured in two fresh client sessions. The second runs the scenes in reverse order, so anything one
   scene leaves behind for the next shows up as client noise instead of hiding in both takes.
-- The client's noise floor at a pixel is the largest channel difference between its takes, at least 1/255.
-- ror matches when its share of pixels further than the floor from the nearest take is at most the client's own
-  share of pixels whose takes differ by more than 1/255, and none of those pixels is where the client repeats itself
-  (more than 2 px from any pixel whose takes differ). Where the client repeats itself exactly, every pixel must be
-  within 1/255.
+- A pixel's noise floor is the largest channel difference between the client's takes within 1 px of it
+  (`FLOOR_REACH`), at least 1/255. A pixel of ror's is past the floor when it is further than that from the nearest
+  take.
+- The frame is judged in 64 px tiles (`TILE`; the last row and column of them against the far edge), with two tests in
+  each:
+  - count: at most 3 pixels past the floor (`COUNT_K`) for each pixel whose takes differ by more than 1/255, counted
+    over the 3 x 3 tiles around it and scaled to one tile, plus 16 (`COUNT_C`);
+  - distance: ror's mean distance to the nearest take at most 1.5 times the client's own (`DIST_K`; each take's mean
+    distance to its nearest other take, the largest of them, and the largest of the 3 x 3 tiles around it), plus
+    2/255 (`DIST_A`). A frame a little off everywhere can stay within the floor at most pixels; this test catches it.
+- ror matches when every tile passes both. A scene where the client varies widely is also judged by its windows' fit
+  (below). The constants are fitted on the client's own takes (Calibration, below).
 - A scene that differs is "near the floor" when under 0.1 % of its pixels are past the floor, or none is more than
   3/255 past it.
 - A case may state a looser `tolerance` only with a written `reason`; such cases are counted apart, never as exact.
@@ -76,25 +83,22 @@ px, Slate by 15,36 in one pair). The noise floor then covers most of a textured 
 any pattern, turned or not. So a scene whose takes differ on more than `VARIES_SHARE` of their pixels (5 %; the textured
 materials measure 5.8-96 %, everything else at most 3.9 %) is decided window by window instead (`decide_varying`):
 
-- Where the takes agree, the exact rule holds as for any scene: no pixel of ror's past the floor.
-- Where they differ, the frame is cut into `FIT_WIN` (48) px windows. Each of ror's windows is looked up in every take at
+- The tiles' tests hold as for any scene, but pixels inside a judged window (below) are not counted.
+- Where the takes differ, the frame is cut into `FIT_WIN` (48) px windows. Each of ror's windows is looked up in every take at
   any shift (FFT correlation of the grey; the fit is the RMS colour difference at the best place), and each take's window
   in the other takes the same way: that is the client's own fit, how well the client matches itself once shifted.
-- A window fails when ror's fit is past `FIT_K` times the client's own plus `FIT_A` levels. The scene matches when at
-  most `FIT_FAILING` (10 %) of its windows fail, ror's median fit over the client's own is at most `FIT_MEDIAN` (1.2),
-  and no pixel outside the judged windows is past the floor. Inside a judged window the fit decides, not the pixels: two
-  takes can agree there by chance.
+- A window fails when ror's fit is past `FIT_K` (3) times the client's own plus `FIT_A` (2) levels. The scene matches
+  when at most `FIT_FAILING` (10 %) of its windows fail, ror's median fit over the client's own is at most `FIT_MEDIAN`
+  (1.2), and its tiles pass. Inside a judged window the fit decides, not the count of pixels: two takes can agree there
+  by chance.
 - A scene whose takes do not fit each other at any shift (median own fit past `FIT_OWN_MAX`) still `varies`: not scored.
   Takes that show different things measure 87-111; a texture placed anew, on a
   ball or per tile, at most 54.
 
 The page shows a decided scene's windows over the difference: brighter where ror fits worse, red past the limit.
 
-Measured on the 300 varying scenes that have a third take, that take scored as ror would be (`score --client-take 3`):
-the windows pass 289. The pixels outside them fail 115 of those, as a third take fails the exact rule on many scenes
-(the `quality` group's local-light, neon-bloom and glass cases too): two takes make a narrow floor. ror's 24 varying
-scenes under its rolled straight-down camera fail every one by the windows alone, the weakest (Slate) at a median of
-1.35-1.53.
+At `FIT_K` 1.5 the client's own third take failed the windows of 18 varying scenes (grazing views of Cobblestone,
+Slate and Sand, the legacy Brick and WoodPlanks, explosions at age 9); the calibration set it to 3.
 
 ### Not scored
 
@@ -107,8 +111,39 @@ board's share is of the scenes that are scored, and the Scenes page says how man
 `score --client-take 3` scores a third client take against the other two exactly as ror's frame is scored, and so
 measures how often the rule fails the client itself. Kept with `score --write --client-check <that scores file>`, it is
 in `board.json` as `clientCheck` (the take, how many scenes it scored, how many match and how many more are near the
-floor), and the Scenes page states it beside the rule: it is the most ror could expect to match, and a scene that
-fails it there is one where the rule is too strict rather than ror wrong.
+floor, over all of them and as `heldOut` over the half held out of the calibration), and the Scenes page states it
+beside the rule as the rule's check: it is the most ror could expect to match, and a scene that fails it there is one
+where the rule is too strict rather than ror wrong.
+
+### Calibration
+
+The rule's constants come from the client's own takes, not from ror. One case in four has a third take, from a later
+session, and that take scored against takes 1 and 2 exactly as ror's frame is must pass: it is the client. The scenes
+are split in two by their key (`calibration_half`: the key's SHA-1, even or odd). On the even half the constants were
+swept (floor reach 1-2 px, floor at least 1-2/255, tiles of 32 and 64 px, a count of 1-3 per noisy pixel in the tile or
+the 3 x 3 around it plus 8-32, a distance of 1.25-3 times the client's own plus 1-6/255 in the tile or the 3 x 3 around
+it, the windows' fit at 1.5-3 times plus 2-4/255). Of the settings that passed the third take on at least 97.5 % of
+that half, the one that passes the fewest of ror's frames was kept. On the odd half, which the constants were not
+fitted on, the third take then matches 505 of 525 scenes (96.2 %); over both halves 1,005 of 1,037 (96.9 %). (The 97.5 % was chosen
+with the odd half's figures for 95.5-97.5 % in view: 93.9-96.2 %.) That held-out figure is the rule's check:
+`score --client-take 3` and the page give it again on every run.
+
+The two-take rule this replaced (ror's share of pixels past a per-pixel floor at most the client's own share, and none
+of them more than 2 px from a pixel whose takes differ) passed the client's third take on 516 of 1,037 scenes (50 %).
+Two takes make a narrow floor: it covers only the pixels where those two happened to differ, and the client's noise
+falls somewhere else in each session. Of the 353 scenes the client repeats closely (not varying) that its third take
+failed, 132 were 1/255 past the floor and no more, at a median of 2 pixels (rounding that lands on other pixels each
+session); 159 were further past it over small areas (0.16 % of the frame and 12/255 at the median scene): grain on
+curved, lit plastic and soft lighting that differ between sessions (the ambient, sun, lights, colour, neon, quality and
+glass groups), the lighting-style rooms 1-3/255 darker over 3-4 % of the frame, and a few avatars whose clothing
+differs by up to 200/255 between takes (likely a texture late in one session); 28 were the night sky's stars, placed
+anew in each session; 18 isolated specks; 14 random particles. A tile's count scales with how much the client's own
+takes differ around it, which is what these have in common.
+
+What it costs: the client's take 3 with a defect added, on the 668 scenes it repeats closely, scored against takes 1
+and 2. Both rules fail all but a few of them made 2/255 brighter, 3 % darker, shifted 1 px or blurred. The calibrated rule passes 51 % of them made 1/255 brighter (the two-take rule 13 %), and where the busiest
+6, 12 or 24 px patch is filled with the colour around it, 32 %, 16 % and 2.4 % (the two-take rule 2.1 %, 1.0 % and
+0.1 %): a small detail lost where the client's own takes differ, or one of little contrast, can pass.
 
 ## Running it
 
@@ -136,8 +171,8 @@ differs between Windows and Linux.
 
 `score --write` writes `board.json` (per scene its scores, and for the board the ror commit, client build, flag
 snapshot and rule) and with `--frames` the page's frames in `frames/<group>/<scene>.<side>.webp`: the client's
-frame, and for a scene that differs ror's frame and their difference (grey within the client's noise floor, red past
-it, x4), all three cropped alike to at most 320x180 at native pixels where most of the pixels past the floor are.
+frame, and for a scene that differs ror's frame and their difference (x4 in grey, red where it is past the client's
+noise floor in a tile that fails), all three cropped alike to at most 320x180 at native pixels where most of the red is.
 They are lossy WebP for looking at; the verdicts come from the lossless frames. Commit `board.json` and `frames/`
 together.
 
