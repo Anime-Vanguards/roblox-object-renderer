@@ -50,6 +50,7 @@ without scripts; `page.js` only shows a tapped result square's line on a touch s
 		"name": "Physics",
 		"match": "One sentence: what counts as a match.",
 		"roblox": "Roblox Studio 0.747, default solver",
+		"how": ["How it is measured, a paragraph each."],
 		"groups": [{
 			"name": "drop",
 			"total": 38,
@@ -60,6 +61,10 @@ without scripts; `page.js` only shows a tapped result square's line on a touch s
 	}]
 }
 ```
+
+A category's `match` is the sentence its page opens with, and `roblox`, when given, follows it. `how`, when given, is
+the detail behind that sentence (the rule, what it is measured against, its checks): the page links it as "How it's
+measured", a page of its own.
 
 A category's bar is the sum of its groups. `failing` may list fewer cases than `total - match`, and `passing` (which
 older data does not have) fewer than `match`; the page says how many it leaves out. A failing case may give `match`

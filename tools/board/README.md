@@ -111,8 +111,8 @@ board's share is of the scenes that are scored, and the Scenes page says how man
 `score --client-take 3` scores a third client take against the other two exactly as ror's frame is scored, and so
 measures how often the rule fails the client itself. Kept with `score --write --client-check <that scores file>`, it is
 in `board.json` as `clientCheck` (the take, how many scenes it scored, how many match and how many more are near the
-floor, over all of them and as `heldOut` over the half held out of the calibration), and the Scenes page states it
-beside the rule as the rule's check: it is the most ror could expect to match, and a scene that fails it there is one
+floor, over all of them and as `heldOut` over the half held out of the calibration), and the Scenes page's "How it's
+measured" states it beside the rule as the rule's check: it is the most ror could expect to match, and a scene that fails it there is one
 where the rule is too strict rather than ror wrong.
 
 ### Calibration

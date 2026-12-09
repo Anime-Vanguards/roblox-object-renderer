@@ -91,21 +91,29 @@ export function boardCategory(board) {
 	const quality = new Set(board.cases.map((c) => c.quality ?? 21));
 	const apart = Object.keys(UNSCORED).map((status) => [status, board.cases.filter((c) => c.status === status).length]).filter(([, n]) => n);
 	const notScored = apart.length
-		? ` ${apart.reduce((n, [, k]) => n + k, 0)} scenes are not scored and are listed apart: ${apart.map(([status, n]) => `${n} ${UNSCORED[status][1]}`).join(', ')}.`
-		: '';
+		? [`${apart.reduce((n, [, k]) => n + k, 0)} scenes are not scored and are listed apart: ${apart.map(([status, n]) => `${n} ${UNSCORED[status][1]}`).join(', ')}.`]
+		: [];
 	// (the rule's check, tried on the client itself: how often a fresh client session passes it, on the scenes held out
 	// of the rule's calibration and on all that have that take; the most ror could expect)
 	const cc = board.clientCheck;
 	const ho = cc?.heldOut;
 	const tried = cc
-		? ` The rule's check, on the client itself: its take ${cc.take}, scored against its other takes as ror is, matches ${ho ? `${ho.matches} of the ${ho.scored} scenes held out of the calibration (${percent(ho.matches / ho.scored, 3)}), and ` : ''}${cc.matches} of all ${cc.scored} scenes that have one (${percent(cc.matches / cc.scored, 3)}); ${cc.near} more of them sit near the floor.`
-		: '';
+		? [`The rule's check, on the client itself: its take ${cc.take}, scored against its other takes as ror is, matches ${ho ? `${ho.matches} of the ${ho.scored} scenes held out of the calibration (${percent(ho.matches / ho.scored, 3)}), and ` : ''}${cc.matches} of all ${cc.scored} scenes that have one (${percent(cc.matches / cc.scored, 3)}); ${cc.near} more of them sit near the floor.`]
+		: [];
+	// (the page says what a match is in one plain sentence; the rule, what it is measured on and its checks are behind
+	// its "How it's measured" link)
 	return {
 		category: {
 			id: 'scenes',
 			name: 'Scenes',
-			match: `${board.rule}${tried} Measured on ror ${board.ror.slice(0, 7)}. ${near} of the ${differs.length} scenes that differ are near the floor: under 0.1 % of their pixels past it, or none more than 3/255 past it.${notScored}`,
-			roblox: `${board.client.studio}, graphics quality ${quality.size > 1 ? '21 but in the quality scenes' : [...quality][0]}`,
+			match: 'Scenes ror draws the same as Roblox.',
+			how: [
+				board.rule,
+				`Measured on ror ${board.ror.slice(0, 7)} against ${board.client.studio}, at graphics quality ${quality.size > 1 ? '21 but in the quality scenes' : [...quality][0]}.`,
+				...tried,
+				`${near} of the ${differs.length} scenes that differ are near the floor: under 0.1 % of their pixels past it, or none more than 3/255 past it.`,
+				...notScored,
+			],
 			groups,
 		},
 		results,

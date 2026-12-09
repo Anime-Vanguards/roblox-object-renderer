@@ -117,6 +117,25 @@ test('a category\'s page: breadcrumb, its own row, its match rule and its groups
 	assert.match(html, /<a href="..\/..\/roblox-ui-renderer\/">rur<\/a>/);
 });
 
+test('a category may say how it is measured, on a page of its own, and leave out its Roblox line', () => {
+	const data = sample();
+	const { roblox, ...cat } = data.categories[0];
+	// (a group named How keeps its folder; the page of how it is measured takes the next free one)
+	data.categories[0] = { ...cat, match: 'Scenes <b> drawn alike.', how: ['A pixel\'s floor <i>.', 'Second.'], groups: [...cat.groups, { name: 'How', total: 1, match: 1, failing: [] }] };
+	assert.deepEqual(validate(data), []);
+	const pages = renderSite(data);
+	assert.match(pageAt(pages, 'script-api/'), /<p class="rule">Scenes &lt;b&gt; drawn alike\. <a href="how-2\/">How it's measured<\/a><\/p>/);
+	assert.ok(pages.some((p) => p.dir === 'script-api/how/'));
+	const how = pageAt(pages, 'script-api/how-2/');
+	assert.match(how, /<li><a href="..\/">Script API &lt;b&gt;<\/a><\/li><li aria-current="page">How it&#39;s measured<\/li>/);
+	assert.match(how, /<h1 class="name">How it&#39;s measured<\/h1><\/div>/);
+	assert.match(how, /<p>A pixel&#39;s floor &lt;i&gt;\.<\/p><p>Second\.<\/p>/);
+	for (const bad of [[], [''], 'text', [1]]) {
+		assert.match(validate({ ...data, categories: [{ ...data.categories[0], how: bad }] }).join('\n'), /bad how/);
+	}
+	assert.match(validate({ ...data, categories: [{ ...data.categories[0], roblox: '' }] }).join('\n'), /bad roblox/);
+});
+
 // A category with a coverage matrix: three graded cells (one covered, one thin, one with no scenes) and a parked one
 const covered = () => {
 	const data = sample();

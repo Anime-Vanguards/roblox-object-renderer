@@ -90,16 +90,20 @@ test('the Scenes category counts each group and lists its scenes, and says how m
 	assert.deepEqual(category.groups.map((g) => [g.name, g.match, g.total]), [['Part shapes', 1, 2], ['Mesh parts', 0, 1]]);
 	assert.deepEqual(category.groups[0].failing, [{ name: 'wedge', path: 'tools/board/groups/shapes.py', match: 2, total: 3 }]);
 	assert.deepEqual(category.groups[1].failing[0].path, 'tools/board/groups/mesh_parts.py');
-	assert.match(category.match, /^The rule\. Measured on ror 0123456\. 1 of the 2 scenes that differ are near the floor/);
+	assert.equal(category.match, 'Scenes ror draws the same as Roblox.');
+	assert.equal(category.roblox, undefined);
+	assert.equal(category.how[0], 'The rule.');
+	assert.match(category.how[1], /^Measured on ror 0123456 against Roblox Studio 0\.747\.0\.7471481, at graphics quality 21\.$/);
+	assert.match(category.how.at(-1), /^1 of the 2 scenes that differ are near the floor/);
 	assert.deepEqual(Object.keys(results), ['Part shapes', 'Mesh parts']);
 });
 
 test('the rule\'s check on the client itself is stated beside it, on the scenes held out of its calibration', () => {
 	const tried = board([scene('shapes', 'block')]);
 	tried.clientCheck = { take: 3, scored: 1037, matches: 1005, near: 9, heldOut: { scored: 512, matches: 493, near: 5 } };
-	assert.match(boardCategory(tried).category.match, /^The rule\. The rule's check, on the client itself: its take 3, scored against its other takes as ror is, matches 493 of the 512 scenes held out of the calibration \(96\.3 %\), and 1005 of all 1037 scenes that have one \(96\.9 %\); 9 more of them sit near the floor\. Measured on ror/);
+	assert.equal(boardCategory(tried).category.how[2], "The rule's check, on the client itself: its take 3, scored against its other takes as ror is, matches 493 of the 512 scenes held out of the calibration (96.3 %), and 1005 of all 1037 scenes that have one (96.9 %); 9 more of them sit near the floor.");
 	delete tried.clientCheck.heldOut;
-	assert.match(boardCategory(tried).category.match, /matches 1005 of all 1037 scenes that have one \(96\.9 %\);/);
+	assert.match(boardCategory(tried).category.how[2], /matches 1005 of all 1037 scenes that have one \(96\.9 %\);/);
 });
 
 test('a scene the client\'s frames cannot decide is listed apart with its reason, and the share is of the rest', () => {
@@ -116,7 +120,8 @@ test('a scene the client\'s frames cannot decide is listed apart with its reason
 		{ name: 'spin', path: 'tools/board/groups/shapes.py', reason: 'the client was still changing when its frames were taken' },
 	]);
 	assert.deepEqual(category.groups[1].unscored.map((u) => u.reason), ['the client\'s takes do not fit each other at any shift']);
-	assert.match(category.match, /0 of the 1 scenes that differ are near the floor.*\. 3 scenes are not scored and are listed apart: 1 where the client's own takes differ too widely for pixels to decide them, 1 where the client was still changing when its frames were taken, 1 with no client frames yet\.$/);
+	assert.match(category.how.at(-2), /^0 of the 1 scenes that differ are near the floor/);
+	assert.match(category.how.at(-1), /^3 scenes are not scored and are listed apart: 1 where the client's own takes differ too widely for pixels to decide them, 1 where the client was still changing when its frames were taken, 1 with no client frames yet\.$/);
 	assert.deepEqual(Object.keys(results['Part shapes']), ['block', 'wedge']);
 	assert.deepEqual(results['Mesh parts'], {});
 	assert.doesNotMatch(boardCategory(board([scene('shapes', 'block')])).category.match, /not scored/);

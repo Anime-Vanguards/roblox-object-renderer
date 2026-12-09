@@ -77,8 +77,12 @@ export function collect(results, { repo, commit, measured = new Date().toISOStri
 		categories: [...(scenes ? [scenes.category] : []), {
 			id: 'rendering',
 			name: 'Measured rules',
-			match: 'A test matches when its pixels are within tolerance of a Roblox client\'s. These tests must pass for a change to land, so they cannot show a failure on main.',
-			roblox: `Roblox ${[...clients].sort().join(' and ')} client`,
+			match: 'Rules measured on Roblox that ror follows.',
+			how: [
+				'A test matches when its pixels are within tolerance of a Roblox client\'s.',
+				'These tests must pass for a change to land, so they cannot show a failure on main.',
+				`Measured on the Roblox ${[...clients].sort().join(' and ')} client.`,
+			],
 			groups,
 		}],
 	};

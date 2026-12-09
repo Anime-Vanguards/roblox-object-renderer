@@ -35,7 +35,9 @@ export function validate(data) {
 		if (!cat || typeof cat.id !== 'string' || !/^[a-z0-9-]+$/.test(cat.id)) { problems.push(`bad category id ${cat?.id}`); continue; }
 		if (ids.has(cat.id)) problems.push(`${where} appears twice`);
 		ids.add(cat.id);
-		for (const field of ['name', 'match', 'roblox']) if (typeof cat[field] !== 'string' || !cat[field]) problems.push(`${where}: missing ${field}`);
+		for (const field of ['name', 'match']) if (typeof cat[field] !== 'string' || !cat[field]) problems.push(`${where}: missing ${field}`);
+		if (cat.roblox !== undefined && (typeof cat.roblox !== 'string' || !cat.roblox)) problems.push(`${where}: bad roblox`);
+		if (cat.how !== undefined && (!Array.isArray(cat.how) || !cat.how.length || cat.how.some((p) => typeof p !== 'string' || !p))) problems.push(`${where}: bad how`);
 		if (!Array.isArray(cat.groups) || cat.groups.length === 0) { problems.push(`${where}: no groups`); continue; }
 		for (const g of cat.groups) {
 			if (!g || typeof g.name !== 'string') { problems.push(`${where}: a group has no name`); continue; }
@@ -250,9 +252,10 @@ const tally = (match, total) => `${count(match)} / ${count(total)}`;
 // The one row of every level: a name, a bar in its standing's color, the share and N / M. A row with a page below it
 // is a link to that page. A failing case without counts has its one-word note in place of the bar, or a red square; a
 // matching case without counts (`whole`) has a full green bar and 100%, with no N / M.
-function row({ label, match, total, href, note, whole, tag = 'span' }) {
+function row({ label, match, total, href, note, whole, plain, tag = 'span' }) {
 	const head = `<${tag} class="name">${label}</${tag}>`;
-	const figures = Number.isInteger(total)
+	const figures = plain ? ''
+		: Number.isInteger(total)
 		? `${meter(match, total)}<span class="share">${percent(match, total)}</span><span class="count">${tally(match, total)}</span>`
 		: whole ? `${meter(1, 1)}<span class="share">100%</span><span class="count"></span>`
 		: note ? `<span class="note">${esc(note)}</span>` : '<span class="differs" role="img" aria-label="differs"></span>';
@@ -434,8 +437,13 @@ export function renderSite(data, results = null) {
 		const cov = cat.coverage ? coverageCrumb(cat, slugs([...cat.groups.map((g) => g.name), 'Coverage']).at(-1)) : null;
 		// (the category's own row and its groups' share one N / M width, so all their bars line up)
 		const width = countWidth([catCrumb, ...groupKids, ...(cov ? [cov] : [])]);
-		page(`${cat.id}/`, [catCrumb], `<p class="rule">${esc(cat.match)} ${esc(cat.roblox)}.</p>${list(metLast(groupKids), 'rows', width)}${notScored(unscored(cat))}${cov ? list([cov], 'rows coverage', width) : ''}`, width);
+		// (how it is measured, when the category says: a page of its own beside the groups', its folder unique among
+		// theirs and the coverage matrix's)
+		const howDir = cat.how ? slugs([...cat.groups.map((g) => g.name), 'Coverage', 'How']).at(-1) : null;
+		const rule = `${esc(cat.match)}${cat.roblox ? ` ${esc(cat.roblox)}.` : ''}${howDir ? ` <a href="${howDir}/">How it's measured</a>` : ''}`;
+		page(`${cat.id}/`, [catCrumb], `<p class="rule">${rule}</p>${list(metLast(groupKids), 'rows', width)}${notScored(unscored(cat))}${cov ? list([cov], 'rows coverage', width) : ''}`, width);
 		if (cov) coveragePages(data, cat, catCrumb, cov, page);
+		if (howDir) page(`${cat.id}/${howDir}/`, [catCrumb, { label: "How it's measured", plain: true }], cat.how.map((p) => `<p>${esc(p)}</p>`).join(''));
 
 		for (const [i, { g }] of groupKids.entries()) {
 			const groupDir = `${cat.id}/${groupSlugs[i]}/`;
@@ -472,7 +480,7 @@ function shell(data, engine, crumbs, body, width) {
 		? `<li aria-current="page">${name(c.label)}</li>`
 		: `<li><a href="${up(depth - k)}">${name(c.label)}</a></li>`)).join('');
 	const current = crumbs.at(-1);
-	const ownRow = current ? row({ label: name(current.label), match: current.match, total: current.total, note: current.note, tag: 'h1' }) : '';
+	const ownRow = current ? row({ label: name(current.label), match: current.match, total: current.total, note: current.note, plain: current.plain, tag: 'h1' }) : '';
 	const site = depth ? `<a class="site" href="${up(depth)}">Parity with Roblox</a>` : '<h1 class="site">Parity with Roblox</h1>';
 	const title = [...trail].reverse().map((c) => c.label).join(' · ');
 	const repoHref = `https://github.com/${data.repo}`;
