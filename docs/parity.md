@@ -38,7 +38,7 @@ ror compare Map.rbxm --camera-from out/map-cost --views path1-0-far --lod roblox
 - `report.json`: percentage of pixels within `2/255` and `8/255` of Studio per view.
 - `studio.png`, `ror.png`, `diff.png`, and `side-by-side.png`.
 
-To keep comparisons deterministic, `ror compare` freezes `Beam.TextureSpeed` to `0` and disables Terrain `Clouds` on both sides (Studio clouds drift continuously).
+To keep comparisons deterministic, `ror compare` freezes `Beam.TextureSpeed` to `0` and disables Terrain `Clouds` on both sides (Studio clouds drift continuously). Every capture also sets Studio's `Camera.Focus` 1 stud in front of the camera on its view line: Studio's edit camera turns to look at `Focus` before it draws, so one left elsewhere would turn the capture away from the view.
 
 **Batch comparison and caching:**
 - Studio captures are cached in `<state dir>/captures` keyed by model, lighting, camera, resolution, Studio version, and material generation, so reruns only re-render `ror`.

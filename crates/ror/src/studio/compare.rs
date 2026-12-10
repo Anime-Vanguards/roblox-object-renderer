@@ -172,6 +172,30 @@ for _, name in {"ViewSelectorScreenGui", "RojoNotifications"} do
 end
 game:GetService("Selection"):Set({})"#;
 
+/// How far in front of the camera the capture Studio's Camera.Focus goes ([`camera_script`]).
+const FOCUS_AHEAD: f32 = 1.0;
+
+/// Luau that points the capture Studio's camera at `camera`, with [`HIDE_OVERLAYS`]. Camera.Focus goes on the view
+/// line `FOCUS_AHEAD` studs in front: Studio's edit camera takes the camera back (CameraType Fixed) after the script
+/// and, by the next capture, turns it to look at Camera.Focus from where it stands, so a Focus left elsewhere by
+/// an earlier run turned the capture away from ror's view (the shapes fixture's default view, Studio 0.750, a
+/// Focus left at (0, 30, 30): 0.08 % of pixels exact, 94.3 % with Focus on the view line). Not at the camera
+/// itself, where ror's own side keeps its focus (render::view_focus): Studio then turns it another way.
+pub fn camera_script(camera: &crate::render::camera::Camera) -> String {
+	let c = camera.cframe_components();
+	let focus = camera.eye - Vec3::from(camera.world.matrix3.z_axis) * FOCUS_AHEAD;
+	format!(
+		"{HIDE_OVERLAYS}
+local camera = workspace.CurrentCamera
+camera.CameraType = Enum.CameraType.Scriptable
+camera.FieldOfView = {}
+camera.CFrame = CFrame.new({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
+camera.Focus = CFrame.new({}, {}, {})
+return 0",
+		camera.fov, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], focus.x, focus.y, focus.z
+	)
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewReport {
@@ -516,16 +540,7 @@ return 0")).context("setting the capture lighting")?;
 	}
 
 	pub fn set_camera(&mut self, camera: &crate::render::camera::Camera) -> Result<()> {
-		let c = camera.cframe_components();
-		self.studio()?.luau(&format!(
-			"{HIDE_OVERLAYS}
-local camera = workspace.CurrentCamera
-camera.CameraType = Enum.CameraType.Scriptable
-camera.FieldOfView = {}
-camera.CFrame = CFrame.new({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
-return 0",
-			camera.fov, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]
-		))?;
+		self.studio()?.luau(&camera_script(camera))?;
 		Ok(())
 	}
 
@@ -706,4 +721,25 @@ pub fn compare_files(a: &Path, b: &Path) -> Result<PixelMetrics> {
 		bail!("sizes differ: {wa}x{ha} vs {wb}x{hb}");
 	}
 	Ok(metrics(&pa, &pb))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::render::camera::CameraSpec;
+
+	/// The capture Studio's Camera.Focus goes on the view line in front of the camera ([`camera_script`]): Studio turns
+	/// its camera to look at Focus before the capture, so one left anywhere else turns the capture away from the view.
+	#[test]
+	fn the_capture_camera_keeps_its_focus_on_the_view_line() {
+		let eye = [10.0, 9.0, -17.7];
+		let camera = CameraSpec::LookAt { eye, target: [0.8, 2.1, -1.5], fov: 70.0 }.place(None, 1644, 1116);
+		let script = camera_script(&camera);
+		let line = script.lines().find_map(|line| line.strip_prefix("camera.Focus = CFrame.new(")).expect("the script sets Camera.Focus");
+		let focus: Vec<f32> = line.trim_end_matches(')').split(',').map(|value| value.trim().parse().unwrap()).collect();
+		let from_eye = Vec3::new(focus[0], focus[1], focus[2]) - Vec3::from(eye);
+		let look = -Vec3::from(camera.world.matrix3.z_axis);
+		assert!((from_eye.length() - FOCUS_AHEAD).abs() < 1e-4, "{from_eye:?}");
+		assert!(from_eye.normalize().dot(look) > 0.99999, "{from_eye:?} against the look {look:?}");
+	}
 }
