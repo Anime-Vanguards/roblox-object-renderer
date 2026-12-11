@@ -1,4 +1,4 @@
-"""particle-envelope: each particle's size (or opacity, or squash) in Studio's and ror's grids of 10 x
+"""particle-envelope: each particle's size (or opacity, or squash) in Studio's and r-object's grids of 10 x
 10 single particles (4 studs apart, 80 studs from the camera through a 35 degree field of view),
 their distributions side by side, and what they say about how envelopes vary a keypoint.
 
@@ -44,19 +44,19 @@ def describe(name, values):
 
 for run in sorted(os.listdir(ROOT)):
 	directory = os.path.join(ROOT, run)
-	if not os.path.exists(os.path.join(directory, "ror.png")):
+	if not os.path.exists(os.path.join(directory, "r-object.png")):
 		continue
 	studio = cells(os.path.join(directory, "studio.png"))
-	ror = cells(os.path.join(directory, "ror.png"))
+	r_object = cells(os.path.join(directory, "r-object.png"))
 	print(run)
 	if run == "transparency":
-		for name, data in (("studio", studio), ("ror", ror)):
+		for name, data in (("studio", studio), ("r-object", r_object)):
 			print("  brightness", describe(name, data[:, 3]))
 	elif run == "squash":
-		for name, data in (("studio", studio), ("ror", ror)):
+		for name, data in (("studio", studio), ("r-object", r_object)):
 			lit = data[:, 2] > 0
 			print("  height/width", describe(name, data[lit, 2] / np.maximum(data[lit, 1], 1e-3)))
 	else:
-		for name, data in (("studio", studio), ("ror", ror)):
+		for name, data in (("studio", studio), ("r-object", r_object)):
 			# Size is the half side of the square
 			print("  size", describe(name, data[:, 1] / 2), "invisible", int((data[:, 0] == 0).sum()))

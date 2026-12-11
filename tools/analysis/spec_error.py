@@ -1,5 +1,5 @@
 """Specular error for SmoothPlastic fits: the black sphere of every specular-spheres view and the
-sun3 backdrop of neon-rows (black SmoothPlastic under the sun), Studio vs ror, in radiance.
+sun3 backdrop of neon-rows (black SmoothPlastic under the sun), Studio vs r-object, in radiance.
 
     python tools/analysis/spec_error.py
 """
@@ -42,19 +42,19 @@ def sphere_mask(view, index, row):
 errors = []
 for row, view in enumerate([10, 40, 80]):
 	studio = radiance(np.asarray(Image.open(f"out/calibrate/specular-spheres/view{view}/studio.png").convert("L")).astype(float))
-	ror = radiance(np.asarray(Image.open(f"out/calibrate/specular-spheres/view{view}/ror.png").convert("L")).astype(float))
+	r_object = radiance(np.asarray(Image.open(f"out/calibrate/specular-spheres/view{view}/r-object.png").convert("L")).astype(float))
 	mask = sphere_mask(view, 0, row)
-	errors.append(np.mean(np.abs(studio[mask] - ror[mask])))
-	print(f"black sphere view {view}: mean |x| error {errors[-1]:.4f}  studio mean {studio[mask].mean():.4f} ror mean {ror[mask].mean():.4f}")
+	errors.append(np.mean(np.abs(studio[mask] - r_object[mask])))
+	print(f"black sphere view {view}: mean |x| error {errors[-1]:.4f}  studio mean {studio[mask].mean():.4f} r-object mean {r_object[mask].mean():.4f}")
 studio = radiance(np.asarray(Image.open("out/calibrate/neon-rows/sun3/studio.png").convert("L")).astype(float))[:350]
-ror = radiance(np.asarray(Image.open("out/calibrate/neon-rows/sun3/ror.png").convert("L")).astype(float))[:350]
-errors.append(np.mean(np.abs(studio - ror)))
-print(f"sun3 backdrop top band: mean |x| error {errors[-1]:.4f}  studio mean {studio.mean():.4f} ror mean {ror.mean():.4f}")
+r_object = radiance(np.asarray(Image.open("out/calibrate/neon-rows/sun3/r-object.png").convert("L")).astype(float))[:350]
+errors.append(np.mean(np.abs(studio - r_object)))
+print(f"sun3 backdrop top band: mean |x| error {errors[-1]:.4f}  studio mean {studio.mean():.4f} r-object mean {r_object.mean():.4f}")
 plastic = []
 for row, view in enumerate([10, 40, 80]):
 	studio = radiance(np.asarray(Image.open(f"out/calibrate/specular-spheres/view{view}/studio.png").convert("L")).astype(float))
-	ror = radiance(np.asarray(Image.open(f"out/calibrate/specular-spheres/view{view}/ror.png").convert("L")).astype(float))
+	r_object = radiance(np.asarray(Image.open(f"out/calibrate/specular-spheres/view{view}/r-object.png").convert("L")).astype(float))
 	mask = sphere_mask(view, 4, row)
-	plastic.append(np.mean(np.abs(studio[mask] - ror[mask])))
+	plastic.append(np.mean(np.abs(studio[mask] - r_object[mask])))
 print(f"plastic spheres: {' '.join(f'{e:.4f}' for e in plastic)} mean {np.mean(plastic):.4f}")
 print(f"TOTAL {np.mean(errors):.5f}")

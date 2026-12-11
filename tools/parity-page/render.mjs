@@ -7,9 +7,9 @@ export const SCHEMA = 1;
 
 // The three engines, in the order of the tabs at the top of each page.
 export const ENGINES = [
-	{ key: 'ree', repo: 'roblox-engine-emulator', title: 'Engine emulator' },
-	{ key: 'ror', repo: 'roblox-object-renderer', title: 'Object renderer' },
-	{ key: 'rur', repo: 'roblox-ui-renderer', title: 'UI renderer' },
+	{ key: 'r-engine', repo: 'r-engine', title: 'Engine emulator' },
+	{ key: 'r-object', repo: 'r-object', title: 'Object renderer' },
+	{ key: 'r-interface', repo: 'r-interface', title: 'UI renderer' },
 ];
 
 export function esc(value) {
@@ -67,7 +67,7 @@ export function validate(data) {
 	return problems;
 }
 
-// A category may carry a coverage matrix (ree's physics: tools/physics/coverage-matrix.mjs): the scenes it counts, and
+// A category may carry a coverage matrix (r-engine's physics: tools/physics/coverage-matrix.mjs): the scenes it counts, and
 // cells in groups, each with a level, its scenes (indices into the scenes) and how many of them are exact. A cell may
 // also name boards this page does not show that score scenes for it (`elsewhere`: { boards, scenes }, names).
 const LEVELS = { 0: 'none', thin: 'thin', covered: 'covered', parked: 'parked' };

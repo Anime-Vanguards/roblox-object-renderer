@@ -78,13 +78,13 @@ fn main() {
 	let model_bytes = legacy(&model());
 	write("place.rbxl", &place_bytes);
 	write("model.rbxm", &model_bytes);
-	write("plain.rbx", &ror_archive::Builder::place(place_bytes.clone()).build().unwrap());
-	write("externalized.rbx", &ror_archive::Builder::place(place_bytes.clone()).externalize(16).build().unwrap());
-	write("everything.rbx", &ror_archive::Builder::place(place_bytes.clone()).externalize_all(16).build().unwrap());
-	write("zip64.rbx", &ror_archive::Builder::place(place_bytes.clone()).externalize(16).zip64(true).build().unwrap());
-	write("model.rbx", &ror_archive::Builder::model(model_bytes.clone()).externalize(16).build().unwrap());
+	write("plain.rbx", &r_object_archive::Builder::place(place_bytes.clone()).build().unwrap());
+	write("externalized.rbx", &r_object_archive::Builder::place(place_bytes.clone()).externalize(16).build().unwrap());
+	write("everything.rbx", &r_object_archive::Builder::place(place_bytes.clone()).externalize_all(16).build().unwrap());
+	write("zip64.rbx", &r_object_archive::Builder::place(place_bytes.clone()).externalize(16).zip64(true).build().unwrap());
+	write("model.rbx", &r_object_archive::Builder::model(model_bytes.clone()).externalize(16).build().unwrap());
 	let xml = b"<roblox version=\"4\"><Item class=\"Folder\" referent=\"RBX0\"><Properties><string name=\"Name\">Plain</string></Properties></Item></roblox>";
-	write("xml-model.rbx", &ror_archive::Builder::model(xml.to_vec()).build().unwrap());
+	write("xml-model.rbx", &r_object_archive::Builder::model(xml.to_vec()).build().unwrap());
 	// content kept as an opaque object: the draft rbx-dom writer's archive
 	let opaque = place(true);
 	let mut theirs = Cursor::new(Vec::new());

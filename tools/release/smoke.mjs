@@ -3,7 +3,7 @@
 // nothing was written outside the redirected cache and the folders the run was given, in the workspace
 // or in the folder the binary was extracted to.
 //
-//   node smoke.mjs --binary <extracted ror> --fixture <shapes.rbxmx> --version <version> [--workspace <folder>]
+//   node smoke.mjs --binary <extracted r-object> --fixture <shapes.rbxmx> --version <version> [--workspace <folder>]
 //
 // `--workspace` defaults to GITHUB_WORKSPACE, else this checkout.
 import assert from "node:assert/strict";
@@ -19,7 +19,7 @@ const RENDER_SIZE = 128;
 
 // Folders that a graphics driver may fill in the redirected home, named one by one: a parent such as
 // `.cache` or `NVIDIA` is not allowed as a whole, or a stray write next to a driver cache would pass.
-// ror's own cache is allowed too.
+// r-object's own cache is allowed too.
 const DRIVER_CACHE_FOLDERS = [
 	// Mesa
 	"mesa_shader_cache",
@@ -45,12 +45,12 @@ const DRIVER_CACHE_FOLDERS = [
 	"AppData/LocalLow/NVIDIA/DXCache",
 ];
 
-/** Whether an environment variable is a ror, rur, ree or Roblox setting, which the run must not inherit. */
+/** Whether an environment variable is an r-object, r-interface, r-engine or Roblox setting, which the run must not inherit. */
 function isToolSetting(name) {
 	return /^(ROR_|RUR_|REE_|ROBLOX_|ROBLOSECURITY)/.test(name) || name === ".ROBLOSECURITY";
 }
 
-/** The run's environment: the real one without ror or Roblox settings, with every user folder redirected. */
+/** The run's environment: the real one without r-object or Roblox settings, with every user folder redirected. */
 function smokeEnvironment({ root, home, tmp }) {
 	const env = { ...process.env };
 	for (const name of Object.keys(env)) {
@@ -159,7 +159,7 @@ function checkPng(file) {
 	assert.equal(png.readUInt32BE(20), RENDER_SIZE, "PNG height");
 }
 
-/** Only ror's cache folder and the known graphics-driver cache folders may appear in the redirected home. */
+/** Only r-object's cache folder and the known graphics-driver cache folders may appear in the redirected home. */
 export function checkHome(home, cache) {
 	// Windows file names do not differ by case
 	const comparable = (file) => (process.platform === "win32" ? file.toLowerCase() : file);
@@ -176,7 +176,7 @@ export function checkHome(home, cache) {
 
 /** The temporary folders of a run, each made for it, and the copies of the binary and the fixture in them. */
 function createFolders(options) {
-	const root = fs.mkdtempSync(path.join(os.tmpdir(), "ror-release-smoke-"));
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "r-object-release-smoke-"));
 	const folders = { root };
 	for (const name of ["working", "home", "tmp", "output", "bin", "input"]) {
 		folders[name] = path.join(root, name);
@@ -194,7 +194,7 @@ function createFolders(options) {
 function binaryRunner({ binary, cwd, env }) {
 	return function run(argv) {
 		const child = spawnSync(binary, argv, { cwd, env, encoding: "utf8", timeout: 240_000, windowsHide: true });
-		if (child.error || child.status !== 0) throw new Error(`ror ${argv.join(" ")}: ${child.error ?? child.stderr}`);
+		if (child.error || child.status !== 0) throw new Error(`r-object ${argv.join(" ")}: ${child.error ?? child.stderr}`);
 		return child.stdout;
 	};
 }
@@ -215,8 +215,8 @@ async function smoke(options) {
 	const { root, home, tmp, output: out } = folders;
 	const run = binaryRunner({ binary: folders.binary, cwd: folders.working, env: smokeEnvironment(folders) });
 
-	// where a standalone ror keeps its files, given the redirected home
-	const cache = process.platform === "darwin" ? path.join(home, "Library/Caches/ror") : path.join(home, "ror");
+	// where a standalone r-object keeps its files, given the redirected home
+	const cache = process.platform === "darwin" ? path.join(home, "Library/Caches/r-object") : path.join(home, "r-object");
 	const state = path.join(cache, "state");
 	const pids = new Set();
 
@@ -236,7 +236,7 @@ async function smoke(options) {
 	const checkOutside = watchFolders([workspace, extraction]);
 
 	try {
-		assert.equal(run(["--version"]).trim(), `ror ${options.version}`);
+		assert.equal(run(["--version"]).trim(), `r-object ${options.version}`);
 		assert.ok(run(["service", "status"]).includes(state), "service status does not name the standalone state dir");
 
 		// the same render twice: in this process, then through the render service

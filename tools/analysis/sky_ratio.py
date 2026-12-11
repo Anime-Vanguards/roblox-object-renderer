@@ -1,4 +1,4 @@
-"""Studio / ror radiance per probe and channel in a calibration run's samples: both display values
+"""Studio / r-object radiance per probe and channel in a calibration run's samples: both display values
 taken back through the sRGB-style square and the tone curve, so a ratio is a ratio of light.
 
     python tools/analysis/sky_ratio.py out/calibrate/sky-light [--runs a-d1-s0,b-d1-s0] [--min 20]
@@ -32,12 +32,12 @@ def main():
 		print(f"== {run['label']}")
 		for sample in run["samples"]:
 			studio = np.asarray(sample["studio"], dtype=float)
-			ror = np.asarray(sample["ror"], dtype=float)
+			r_object = np.asarray(sample["r_object"], dtype=float)
 			if studio.max() < floor:
 				continue
-			ratio = radiance(studio) / np.maximum(radiance(ror), 1e-6)
+			ratio = radiance(studio) / np.maximum(radiance(r_object), 1e-6)
 			normal = sample.get("inputs", {}).get("normal")
-			print(f"{sample['probe']:22s} n={normal}  studio {np.round(studio, 1)}  ror {np.round(ror, 1)}  studio/ror {np.round(ratio, 3)}")
+			print(f"{sample['probe']:22s} n={normal}  studio {np.round(studio, 1)}  r-object {np.round(r_object, 1)}  studio/r-object {np.round(ratio, 3)}")
 
 
 if __name__ == "__main__":

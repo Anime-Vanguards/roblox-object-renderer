@@ -1,17 +1,17 @@
-"""Roblox's KTX2 transcodes of the built-in packs' maps against the PNG sources ror downloads
+"""Roblox's KTX2 transcodes of the built-in packs' maps against the PNG sources r-object downloads
 (notes/materials.md "Transcodes"): Studio draws the transcodes, which Roblox's HTTP cache
 (%LOCALAPPDATA%/Roblox/rbx-storage, RBXH entries) holds after Studio has shown them. The cached
 transcodes are found by thumbnail correlation, so a pack whose maps show the same image (the 4096²
 table's and the 2022 table's) matches either: the large differences this once fitted were between
 those packs. Against the 2022 table's own PNGs (PACKS) the fits are near 1 (colour means 0.99-1.00,
 slopes 1.00-1.06), a check that Roblox has not re-transcoded the packs. The maps must be in the asset
-cache: crates/ror/examples/tools/pack_layers.rs fetches a pack's maps and its layers.
+cache: crates/r-object/examples/tools/pack_layers.rs fetches a pack's maps and its layers.
 
 	python tools/analysis/transcodes.py index                 # KTX2 entries and their key/values -> out/transcodes/index.json
 	python tools/analysis/transcodes.py color [material ...]  # colour maps: per channel gain / offset (linear) on 8 x 8 texel means
 	python tools/analysis/transcodes.py normal [material ...] # normal maps: slope gains (x, y)
 
-Thumbnails and full decodes come from ror's `transcode_thumbs` and `decode_image` tools
+Thumbnails and full decodes come from r-object's `transcode_thumbs` and `decode_image` tools
 (target/release/examples/tools, built by `cargo build --release --example tools`). Reads content only: the
 asset cache under ROR_STATE_DIR (or .cache) and Roblox's HTTP cache.
 """
@@ -48,7 +48,7 @@ PACKS = dict(
 
 
 def asset(uri_id):
-	"""Bytes of a cached asset (ror-assets' disk cache: FNV-1a 128 of the canonical URI)."""
+	"""Bytes of a cached asset (r-object-assets' disk cache: FNV-1a 128 of the canonical URI)."""
 	h = 0x6C62272E07BB014262B821756295C58D
 	for b in f"rbxassetid://{uri_id}".encode():
 		h = ((h ^ b) * 0x0000000001000000000000000000013B) & ((1 << 128) - 1)

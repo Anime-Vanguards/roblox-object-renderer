@@ -22,7 +22,7 @@
 -- tiles of 4-30 studs, halves, strips, bands, over a plate, 0.05-16 thick, casting no shadow, turned 45
 -- degrees, and Range 16 and 30 (notes/render.md "Local lights", a point light's warped variance shadow map).
 --
--- ror render fixtures/local-lights.luau --lighting-from <a dark place> --context '{"Phase":"graze"}' ...
+-- r-object render fixtures/local-lights.luau --lighting-from <a dark place> --context '{"Phase":"graze"}' ...
 return function(Context)
 	local Phase = Context and Context.Phase or "carriers"
 	local Root = Instance.new("Model")

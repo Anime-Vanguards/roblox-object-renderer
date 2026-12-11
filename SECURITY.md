@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Report security issues privately through GitHub's **Security** tab by clicking **Report a vulnerability** ([direct link](https://github.com/Anime-Vanguards/roblox-object-renderer/security/advisories/new)). Only maintainers can view these reports.
+Report security issues privately through GitHub's **Security** tab by clicking **Report a vulnerability** ([direct link](https://github.com/Anime-Vanguards/r-object/security/advisories/new)). Only maintainers can view these reports.
 
 Do not open public issues, pull requests, or discussions for security vulnerabilities.
 
@@ -29,7 +29,7 @@ Security fixes apply only to the latest commit on `main`. There are no long-term
 
 ### Roblox cookie (`.ROBLOSECURITY`)
 
-`ror` can use a `.ROBLOSECURITY` cookie to download authenticated assets. It reads the cookie at runtime only from:
+`r-object` can use a `.ROBLOSECURITY` cookie to download authenticated assets. It reads the cookie at runtime only from:
 1. `ROBLOX_ASSET_DELIVERY_COOKIE` or `ROBLOSECURITY` environment variables
 2. The file path in `ROR_COOKIE_ENV`
 3. A local `.env` file in the checkout (git-ignored)
@@ -43,24 +43,24 @@ Handling rules:
 
 ### Open Cloud API key
 
-`ror` can use an Open Cloud API key (scope `legacy-asset:manage`) instead of, or before, a cookie or broker ([docs/assets.md](docs/assets.md#open-cloud-api-key)). It reads the key at runtime only from the `ROBLOX_ASSET_DELIVERY_API_KEY` environment variable, or a `ROBLOX_ASSET_DELIVERY_API_KEY=` line in the same env files as the cookie.
+`r-object` can use an Open Cloud API key (scope `legacy-asset:manage`) instead of, or before, a cookie or broker ([docs/assets.md](docs/assets.md#open-cloud-api-key)). It reads the key at runtime only from the `ROBLOX_ASSET_DELIVERY_API_KEY` environment variable, or a `ROBLOX_ASSET_DELIVERY_API_KEY=` line in the same env files as the cookie.
 
 Handling rules:
 - Sent **only** as the `x-api-key` header, over HTTPS to `https://apis.roblox.com/asset-delivery-api/v1/assetId/{id}[/version/{n}]`, after a request without credentials was refused. Never to another host or path, and never across redirects.
 - Held in the same memory type as the cookie (cannot be printed or logged, zeroed on drop). Never part of URLs, errors, cache keys, file names or cached files; error messages from Roblox that could echo the key are withheld.
-- Removed from the environment of every child process `ror` starts (ffmpeg, Studio, rur, ree), except its own render service, which downloads for it.
+- Removed from the environment of every child process `r-object` starts (ffmpeg, Studio, r-interface, r-engine), except its own render service, which downloads for it.
 - Give the key only the `legacy-asset:manage` scope, and an IP allowlist if you can.
 
 ### Account broker
 
-Instead of storing a cookie locally, `ror` supports an account broker that holds the Roblox session and proxies asset requests using personal bearer tokens ([docs/assets.md](docs/assets.md#account-broker)).
+Instead of storing a cookie locally, `r-object` supports an account broker that holds the Roblox session and proxies asset requests using personal bearer tokens ([docs/assets.md](docs/assets.md#account-broker)).
 
-`ror` looks for broker credentials in `ROBLOX_BROKER_TOKEN` + `ROBLOX_BROKER_URL`, then in the JSON file at `ROBLOX_BROKER_CREDENTIALS` (defaulting to `~/.config/roblox-broker/credentials.json`). When broker credentials are present, `ror` does not read any cookie. Tokens are sent only to the configured broker over HTTPS (or HTTP to `127.0.0.1` / `localhost`), never forwarded across redirects, and never logged. Because the broker sees every asset ID you request, only configure a broker you trust.
+`r-object` looks for broker credentials in `ROBLOX_BROKER_TOKEN` + `ROBLOX_BROKER_URL`, then in the JSON file at `ROBLOX_BROKER_CREDENTIALS` (defaulting to `~/.config/roblox-broker/credentials.json`). When broker credentials are present, `r-object` does not read any cookie. Tokens are sent only to the configured broker over HTTPS (or HTTP to `127.0.0.1` / `localhost`), never forwarded across redirects, and never logged. Because the broker sees every asset ID you request, only configure a broker you trust.
 
 ### Local HTTP listeners and Studio bridge
 
-- **Render service:** Binds to `127.0.0.1` only. Every request needs an `X-ROR: 1` header and a local `Host`, which block browser cross-site requests. It also needs an `X-ROR-Token` proof made from this account's service token (`<state dir>/services/service.token`, readable by this account alone), which keeps out other programs and accounts that can reach the port but cannot read the file. A request without them is refused before any of its body is read. The proof is an HMAC of the service's port and nonce, so it is good for that one service and the token itself is never sent ([docs/service.md](docs/service.md#http-api)). Jobs can reference arbitrary local file paths, so a program running as your own account, which can read the token, can still read your files through the service, as it can directly.
-- **rur's render service:** `ror` sends rur's service the same kind of proof, made from rur's token in rur's state dir.
+- **Render service:** Binds to `127.0.0.1` only. Every request needs an `X-R-Object: 1` header and a local `Host`, which block browser cross-site requests. It also needs an `X-R-Object-Token` proof made from this account's service token (`<state dir>/services/service.token`, readable by this account alone), which keeps out other programs and accounts that can reach the port but cannot read the file. A request without them is refused before any of its body is read. The proof is an HMAC of the service's port and nonce, so it is good for that one service and the token itself is never sent ([docs/service.md](docs/service.md#http-api)). Jobs can reference arbitrary local file paths, so a program running as your own account, which can read the token, can still read your files through the service, as it can directly.
+- **r-interface's render service:** `r-object` sends r-interface's service the same kind of proof, made from r-interface's token in r-interface's state dir.
 - **Studio MCP bridge:** Configured via `ROR_STUDIO_MCP`. Because the bridge can execute arbitrary Luau inside your open Roblox Studio, bind it to `localhost` only.
 
 ### Accidental leaks

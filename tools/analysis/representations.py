@@ -1,9 +1,9 @@
 """Which representation of an asset Studio fetched to draw it: the uploaded image, or Roblox's KTX2
 texture transcode, and which of the transcode's progressive packs (notes/image.md "Texture
 transcodes"). Looks the asset up in Roblox's HTTP cache (%LOCALAPPDATA%/Roblox/rbx-storage files and
-the small entries inline in rbx-storage.db) by content: the upload by the MD5 of ror's cached copy,
-the transcode by the contentHash of ror's cached pack 0 (render the asset with ror first, so both are
-in ror's cache). Reads content only.
+the small entries inline in rbx-storage.db) by content: the upload by the MD5 of r-object's cached copy,
+the transcode by the contentHash of r-object's cached pack 0 (render the asset with r-object first, so both are
+in r-object's cache). Reads content only.
 
 	python tools/analysis/representations.py image:<asset id> ... pack:<TexturePack id> ...
 
@@ -28,7 +28,7 @@ KTX2_ID = b"\xabKTX 20\xbb\r\n\x1a\n"
 
 
 def cached(key):
-	"""Bytes ror-assets cached under a key (FNV-1a 128 of the canonical URI), or None."""
+	"""Bytes r-object-assets cached under a key (FNV-1a 128 of the canonical URI), or None."""
 	h = 0x6C62272E07BB014262B821756295C58D
 	for b in key.encode():
 		h = ((h ^ b) * 0x0000000001000000000000000000013B) & ((1 << 128) - 1)
@@ -38,7 +38,7 @@ def cached(key):
 
 
 def fidelity(layer, pack=0):
-	"""ror_assets::Transcode::fidelity: images FF FF FF FC (pack + 1); TexturePack layers a 3-bit layer,
+	"""r_object_assets::Transcode::fidelity: images FF FF FF FC (pack + 1); TexturePack layers a 3-bit layer,
 	4 option bits, a 3-bit pack + 1."""
 	if layer is None:
 		return base64.b64encode(bytes([0xFF, 0xFF, 0xFF, 0xFC, pack + 1])).decode()
@@ -110,7 +110,7 @@ def main():
 		for name, layer in layers:
 			pack0 = cached(f"{uri}#ktx2/7rdo/{fidelity(layer)}")
 			if pack0 is None or pack0[:12] != KTX2_ID:
-				print(f"{asset} {name} transcode: not in ror's cache (render it with ror first)")
+				print(f"{asset} {name} transcode: not in r-object's cache (render it with r-object first)")
 				continue
 			keys = ktx2_keys(pack0)
 			total = sum(1 for key in keys if key.startswith("pack_")) or 1

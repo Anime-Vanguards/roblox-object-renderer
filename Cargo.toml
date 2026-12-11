@@ -1,21 +1,21 @@
 [workspace]
 resolver = "3"
-members = ["crates/ror", "crates/ror-mesh", "crates/ror-image", "crates/ror-assets", "crates/ror-archive"]
-default-members = ["crates/ror"]
+members = ["crates/r-object", "crates/r-object-mesh", "crates/r-object-image", "crates/r-object-assets", "crates/r-object-archive"]
+default-members = ["crates/r-object"]
 
 [workspace.package]
 version = "0.24.0"
 edition = "2024"
 rust-version = "1.90"
 license = "GPL-2.0-or-later"
-repository = "https://github.com/Anime-Vanguards/roblox-object-renderer"
+repository = "https://github.com/Anime-Vanguards/r-object"
 publish = false
 
 [workspace.dependencies]
-ror-mesh = { path = "crates/ror-mesh" }
-ror-image = { path = "crates/ror-image" }
-ror-assets = { path = "crates/ror-assets" }
-ror-archive = { path = "crates/ror-archive" }
+r-object-mesh = { path = "crates/r-object-mesh" }
+r-object-image = { path = "crates/r-object-image" }
+r-object-assets = { path = "crates/r-object-assets" }
+r-object-archive = { path = "crates/r-object-archive" }
 
 anyhow = "1.0.100"
 thiserror = "2"
@@ -41,7 +41,7 @@ debug = "line-tables-only"
 [profile.release.package."*"]
 codegen-units = 1
 
-# Iteration (`cargo test --profile iter <filter>`): release semantics, with ror's crates built cheaply. It inherits
+# Iteration (`cargo test --profile iter <filter>`): release semantics, with r-object's crates built cheaply. It inherits
 # release, so debug assertions and overflow checks stay off and the panic strategy is the same: tests take release's
 # code paths. Only the crates named below drop to opt-level 1 without ThinLTO (`lto = "off"` covers the whole profile;
 # name each new workspace crate here, or it builds at opt-level 3). Dependencies build as release builds them, one unit
@@ -53,19 +53,19 @@ lto = "off"
 debug-assertions = false
 overflow-checks = false
 
-[profile.iter.package.ror]
+[profile.iter.package.r-object]
 opt-level = 1
 
-[profile.iter.package.ror-mesh]
+[profile.iter.package.r-object-mesh]
 opt-level = 1
 
-[profile.iter.package.ror-image]
+[profile.iter.package.r-object-image]
 opt-level = 1
 
-[profile.iter.package.ror-assets]
+[profile.iter.package.r-object-assets]
 opt-level = 1
 
-[profile.iter.package.ror-archive]
+[profile.iter.package.r-object-archive]
 opt-level = 1
 
 # Slower whole-program build for distribution and benchmarks

@@ -27,7 +27,7 @@
 --   dots and a square of known pixel sizes (or one alone: Context.Layout), before a black or gray backdrop
 --   (Context.Backdrop): DepthOfFieldEffect's share, disc and resolve by distance, read from a client's passes.
 --
--- Measured in a Roblox client (0.747, quality level 21, 1644 x 1116, lossless frames) against ror's render
+-- Measured in a Roblox client (0.747, quality level 21, 1644 x 1116, lossless frames) against r-object's render
 -- of the same place from the camera the client returned. Returns each group's items: name, centre and
 -- size (studs), and what they are.
 return function(Context)

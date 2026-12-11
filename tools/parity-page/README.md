@@ -3,14 +3,14 @@
 A static site, published to GitHub Pages from main: the share of this repository's parity cases that match Roblox in
 its public CI, one level per page. The engine's page lists its categories, a category's page its groups, a group's
 page its cases, and a case with results has a page of them: a square per result, green where it matches Roblox and red
-where it differs, then Roblox's line beside the engine's for each that differs. Each of the three repositories (ree,
-ror, rur) publishes its own site; the tabs at the top of every page link to the other two.
+where it differs, then Roblox's line beside the engine's for each that differs. Each of the three repositories (r-engine,
+r-object, r-interface) publishes its own site; the tabs at the top of every page link to the other two.
 
 ## Files
 
-- `collect.mjs`: this repository's part. It reads what CI's parity tests wrote and writes `parity.json` (and, in ree,
-  the probes' results; in rur, the Play scenarios' steps, `tools/play/README.md`). The comment at its top says which
-  tests, and what a case and a match are. ree and rur test theirs in `collect.test.mjs`.
+- `collect.mjs`: this repository's part. It reads what CI's parity tests wrote and writes `parity.json` (and, in r-engine,
+  the probes' results; in r-interface, the Play scenarios' steps, `tools/play/README.md`). The comment at its top says which
+  tests, and what a case and a match are. r-engine and r-interface test theirs in `collect.test.mjs`.
 - `render.mjs`, `build.mjs`, `page.css`, `page.js`, `test.mjs`: the site itself. They are the same in all three
   repositories, so change them in all three together.
 
@@ -31,7 +31,7 @@ node tools/parity-page/build.mjs --data parity.json --out site/<repo> [--results
 node --test tools/parity-page/
 ```
 
-(ror's `collect.mjs` takes `--logs <dir>` instead of `--records`, and only ree's and rur's write results.) Serve
+(r-object's `collect.mjs` takes `--logs <dir>` instead of `--records`, and only r-engine's and r-interface's write results.) Serve
 `site/` over HTTP to follow the links between levels: a folder's link opens its `index.html` there. Every page reads
 without scripts; `page.js` only shows a tapped result square's line on a touch screen, which shows no titles.
 
@@ -40,7 +40,7 @@ without scripts; `page.js` only shows a tapped result square's line on a touch s
 ```json
 {
 	"schema": 1,
-	"engine": "ree",
+	"engine": "r-engine",
 	"repo": "<owner>/<repo>",
 	"commit": "<sha>",
 	"version": "0.19.0",
@@ -81,11 +81,11 @@ scored" in place of a bar.
 ```json
 {
 	"schema": 1,
-	"engine": "ree",
+	"engine": "r-engine",
 	"commit": "<the same sha as parity.json's>",
 	"categories": { "scripts": { "Client": { "animation_clips": {
 		"lines": ["Roblox's first line", "..."],
-		"differ": [[17, "ree's line in place of line 17"], [40, null, [{ "site": "ror", "href": "rendering/fog/#bloom", "label": "ror › Rendering › fog › bloom" }]]]
+		"differ": [[17, "r-engine's line in place of line 17"], [40, null, [{ "site": "r-object", "href": "rendering/fog/#bloom", "label": "r-object › Rendering › fog › bloom" }]]]
 	} } } }
 }
 ```

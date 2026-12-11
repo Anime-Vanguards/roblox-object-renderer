@@ -1,7 +1,7 @@
 """Counts the corners of a Ball / Cylinder silhouette in the tessellation captures: the boundary's
 radius around the centroid peaks at the polygon's vertices and dips at mid-edge.
 
-    python tools/analysis/tessellation.py tessellation-ball [studio|ror]
+    python tools/analysis/tessellation.py tessellation-ball [studio|r-object]
 """
 
 import sys

@@ -1,7 +1,7 @@
 """Texture phase of each material-offsets run: the slab's top face resampled into its own (u, v)
 plane (u along the part's -X, v along its -Z, 32 px per stud), matched against the material's
 colour map (or normal map when the colour map is flat), giving the texture coordinate at the
-face's centre. Studio and ror side by side; ror puts the corner-origin rule's value there.
+face's centre. Studio and r-object side by side; r-object puts the corner-origin rule's value there.
 
     python tools/analysis/material_phase.py [material ...]
 """
@@ -24,7 +24,7 @@ MATERIALS = ["WoodPlanks", "Marble", "CrackedLava", "Pavement", "Brick", "Pebble
 
 
 def packs():
-	source = open("crates/ror/src/render/materials.rs", encoding="utf-8").read()
+	source = open("crates/r-object/src/render/materials.rs", encoding="utf-8").read()
 	table = {}
 	for value, pack, comment in re.findall(r"\((\d+), \"(\d+)\", (?:true|false)\),\s*// (\w+)", source):
 		table[comment] = pack
@@ -81,7 +81,7 @@ for index, material in enumerate(MATERIALS):
 	tex = texture(table[material]) if material in table else None
 	line = f"{material:13s}"
 	for variant in ("a", "b"):
-		for who in ("studio", "ror"):
+		for who in ("studio", "r-object"):
 			result = centre_uv(f"{material}-{variant}", who, index, variant, tex)
 			line += f"  {variant}/{who} " + (f"({result[1]:.3f},{result[2]:.3f}) {result[0]:.2f}" if result else "-")
 	print(line, flush=True)

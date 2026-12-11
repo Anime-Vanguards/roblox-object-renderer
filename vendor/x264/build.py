@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Builds ror_x264.lib, the H.264 encoder ror links with the `x264` feature (docs/building.md):
-x264 at the commit below with its assembly, 8-bit only, and ror_x264.c (ror's entry points into it),
+"""Builds ror_x264.lib, the H.264 encoder r-object links with the `x264` feature (docs/building.md):
+x264 at the commit below with its assembly, 8-bit only, and ror_x264.c (r-object's entry points into it),
 into the folder given last (vendor/x264/x86_64-pc-windows-msvc by default); point ROR_X264_LIB_DIR at
-that folder when you build ror. x264 is GPL-2.0-or-later, like ror (THIRD_PARTY_NOTICES.md).
+that folder when you build r-object. x264 is GPL-2.0-or-later, like r-object (THIRD_PARTY_NOTICES.md).
 
     git clone https://code.videolan.org/videolan/x264.git x264
     git -C x264 checkout c24e06c2e184345ceb33eb20a15d1024d9fd3497
@@ -15,11 +15,11 @@ x264's configure; there is no make: the Makefile's `lib-static` is done here, ev
 every .asm through nasm, one lib.exe archive. cl, nasm and lib run with /Brepro / --reproducible, so the
 same tools make the same bytes (BUILD.txt records them and the library's SHA-256).
 
-The commit is the x264 in ffmpeg 7.1 (gyan.dev's build, "core 164 r3192 c24e06c"), which encoded ror's
+The commit is the x264 in ffmpeg 7.1 (gyan.dev's build, "core 164 r3192 c24e06c"), which encoded r-object's
 MP4s through a pipe until in-process encoding: the same encoder, set up as ffmpeg sets it up.
 
 One change to x264: common/win32thread.c starts each thread at `x264_win32_thread_priority`
-(ror_x264_thread_priority), so the encoder's threads run below ror's draws as ffmpeg's process did.
+(ror_x264_thread_priority), so the encoder's threads run below r-object's draws as ffmpeg's process did.
 """
 
 import hashlib
@@ -74,7 +74,7 @@ WORKER = """static unsigned __stdcall win32thread_worker( void *arg )
 {
     x264_pthread_t *h = arg;
 """
-PATCHED = """/* ror: the priority each thread x264 starts runs at (vendor/x264/ror_x264.c) */
+PATCHED = """/* r-object: the priority each thread x264 starts runs at (vendor/x264/ror_x264.c) */
 int x264_win32_thread_priority = 0;
 
 static unsigned __stdcall win32thread_worker( void *arg )
@@ -158,7 +158,7 @@ def main():
     bash = git_bash()
     # a path without spaces for configure, the same every build (the objects and the archive name their
     # paths), and a clone of the checkout (its history gives the version)
-    work = Path(tempfile.gettempdir()) / "ror-x264-build"
+    work = Path(tempfile.gettempdir()) / "r-object-x264-build"
     remove(work)
     work.mkdir()
     try:

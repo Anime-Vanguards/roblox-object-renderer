@@ -1,6 +1,6 @@
 -- m6: two blocks far apart: where copies stop sharing a draw
 local SS = game:GetService("ServerStorage")
-local map = workspace:FindFirstChild("RorCapture")
+local map = workspace:FindFirstChild("RObjectCapture")
 if map then map.Parent = SS end
 local ok, err = pcall(function()
 	local function at(points)

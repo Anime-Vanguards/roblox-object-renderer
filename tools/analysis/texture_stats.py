@@ -1,6 +1,6 @@
-"""Texture statistics of ror against Studio where the placement cannot be aligned (Studio's random
+"""Texture statistics of r-object against Studio where the placement cannot be aligned (Studio's random
 offsets, Wang cells, Organic regions, far tilings): mean display value and contrast (std) over the
-centre crop with the view centre masked, and the ratio ror / Studio of the amplitude spectrum in four
+centre crop with the view centre masked, and the ratio r-object / Studio of the amplitude spectrum in four
 bands (about 9, 3, 1 and 0.3 studs per cycle at the swatch camera).
 
     python tools/analysis/texture_stats.py <experiment> [run filter]
@@ -37,9 +37,9 @@ for run in sorted(os.listdir(root)):
 	if not os.path.isdir(directory) or needle not in run:
 		continue
 	studio = load(os.path.join(directory, "studio.png"))
-	ror = load(os.path.join(directory, "ror.png"))
+	r_object = load(os.path.join(directory, "r-object.png"))
 	mask = np.ones_like(studio, bool)
 	mask[380:420, 580:620] = False
-	ratios = [np.sqrt(b / a) if a > 0 else float("nan") for a, b in zip(band_power(studio), band_power(ror))]
-	s, r = studio[mask].std(), ror[mask].std()
-	print(f"{run:22s} {studio[mask].mean():7.1f} {ror[mask].mean():7.1f} {s:6.1f} {r:6.1f} {r / max(s, 1e-6):5.2f}   " + "  ".join(f"{v:5.2f}" for v in ratios))
+	ratios = [np.sqrt(b / a) if a > 0 else float("nan") for a, b in zip(band_power(studio), band_power(r_object))]
+	s, r = studio[mask].std(), r_object[mask].std()
+	print(f"{run:22s} {studio[mask].mean():7.1f} {r_object[mask].mean():7.1f} {s:6.1f} {r:6.1f} {r / max(s, 1e-6):5.2f}   " + "  ".join(f"{v:5.2f}" for v in ratios))

@@ -3,7 +3,7 @@
     python tools/analysis/lightgrid_fit.py grid     # fit the curve's exponent K and the sample offset d (8-neighbour mean)
     python tools/analysis/lightgrid_fit.py free     # the same with a free 3 x 3 kernel (edges e, corners c, centre 1 - 4e - 4c)
     python tools/analysis/lightgrid_fit.py shapes   # lg-shapes: a factor on the volume share or on the horizontal coverage
-    python tools/analysis/lightgrid_fit.py terms    # lg-terms: roofed / open per lighting term, Studio and ror
+    python tools/analysis/lightgrid_fit.py terms    # lg-terms: roofed / open per lighting term, Studio and r-object
 
 Readings: OutdoorAmbient on white floors (green channel through radiance()) divided by the open floor's
 0.953; walls divided by the same wall under Ambient alone (which the grid leaves alone) to cancel the
@@ -261,14 +261,14 @@ def fit_terms():
 		h, w = image.shape[:2]
 		return image[int(h * 0.4) : int(h * 0.6), int(w * 0.4) : int(w * 0.6)]
 
-	print(f"{'term':20s} {'Studio roof/open':>18s} {'ror roof/open':>15s}   Studio open, ror open (x, per channel)")
+	print(f"{'term':20s} {'Studio roof/open':>18s} {'r-object roof/open':>15s}   Studio open, r-object open (x, per channel)")
 	for term in ["outdoor", "ambient", "sky", "specular", "outdoor-noshadows"]:
 		roof, open_ = Run("lg-terms", f"roof-{term}"), Run("lg-terms", f"open-{term}")
 		s_roof, s_open = radiance(centre(roof.studio)).mean(axis=(0, 1)), radiance(centre(open_.studio)).mean(axis=(0, 1))
-		r_roof, r_open = radiance(centre(roof.ror)).mean(axis=(0, 1)), radiance(centre(open_.ror)).mean(axis=(0, 1))
+		r_roof, r_open = radiance(centre(roof.r_object)).mean(axis=(0, 1)), radiance(centre(open_.r_object)).mean(axis=(0, 1))
 		print(f"{term:20s} {s_roof[1] / s_open[1]:18.3f} {r_roof[1] / r_open[1]:15.3f}   {np.round(s_open, 3)} {np.round(r_open, 3)}")
 	roof, open_ = Run("lg-terms", "roof-light"), Run("lg-terms", "open-light")
-	print(f"{'PointLight':20s} {radiance(roof.studio[..., 1]).mean() / radiance(open_.studio[..., 1]).mean():18.3f} {radiance(roof.ror[..., 1]).mean() / radiance(open_.ror[..., 1]).mean():15.3f}")
+	print(f"{'PointLight':20s} {radiance(roof.studio[..., 1]).mean() / radiance(open_.studio[..., 1]).mean():18.3f} {radiance(roof.r_object[..., 1]).mean() / radiance(open_.r_object[..., 1]).mean():15.3f}")
 
 
 if __name__ == "__main__":

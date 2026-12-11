@@ -1,4 +1,4 @@
-"""A long exposure's whole average around its effect, enlarged: Studio | ror | the signed difference of
+"""A long exposure's whole average around its effect, enlarged: Studio | r-object | the signed difference of
 what the effect adds (128 is equal, 2x gain), over the effect's footprint's bounding box (or a given
 box), each pixel `zoom` times (out/exposures/<experiment>-crop.png).
 
@@ -28,9 +28,9 @@ def main():
 		if window != wanted:
 			continue
 		s = blend([(images[("studio", group)], counts[group]) for group in range(exposure.groups)])
-		r = blend([(images[("ror", group)], counts[group]) for group in range(exposure.groups)])
-		sb = images.get(("studio", None)) or images[("ror", None)]
-		rb = images[("ror", None)]
+		r = blend([(images[("r-object", group)], counts[group]) for group in range(exposure.groups)])
+		sb = images.get(("studio", None)) or images[("r-object", None)]
+		rb = images[("r-object", None)]
 		if box is None:
 			footprint = (np.abs(s.shown - sb.shown).max(axis=2) > THRESHOLD) | (np.abs(r.shown - rb.shown).max(axis=2) > THRESHOLD)
 			ys, xs = np.nonzero(footprint)

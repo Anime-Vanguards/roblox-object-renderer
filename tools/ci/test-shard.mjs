@@ -1,4 +1,4 @@
-// The runner behind the CI jobs that share ror's library tests (.github/workflows/ci.yml). Cargo starts the test binary
+// The runner behind the CI jobs that share r-object's library tests (.github/workflows/ci.yml). Cargo starts the test binary
 // through test-entry.mjs, which calls run() here:
 //
 //   node tools/ci/test-entry.mjs <index> <count> <binary> [test arguments]
@@ -125,7 +125,7 @@ export function run(argv, { cwd = process.cwd(), env = process.env, spawn = spaw
 	const names = parseTestList(listing.output);
 	const all = shares(names, weights, count);
 	const mine = all[index];
-	log(`ror tests, part ${index + 1} of ${count}: ${mine.names.length} of ${names.length} tests, about ${Math.round(mine.ms / 1000)} s (the parts: ${all.map((share) => Math.round(share.ms / 1000)).join(" / ")} s)`);
+	log(`r-object tests, part ${index + 1} of ${count}: ${mine.names.length} of ${names.length} tests, about ${Math.round(mine.ms / 1000)} s (the parts: ${all.map((share) => Math.round(share.ms / 1000)).join(" / ")} s)`);
 	// A share with no tests runs nothing: libtest with no names would run every test
 	let exitCode = 0;
 	// (with ROR_TEST_LOG_DIR set, each command also writes libtest's `ok|failed|ignored <test>` lines to a log of its own

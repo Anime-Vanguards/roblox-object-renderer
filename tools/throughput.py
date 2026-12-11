@@ -1,4 +1,4 @@
-"""Many agents at once: renders the given models `--rounds` times each, `--jobs` concurrent `ror render`
+"""Many agents at once: renders the given models `--rounds` times each, `--jobs` concurrent `r-object render`
 processes through the warm service, and reports wall time, renders per second and per-render latency
 (client wall clock and the service's render time).
 
@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-ROR = os.path.join("target", "release", "ror.exe")
+ROR = os.path.join("target", "release", "r-object.exe")
 
 
 def main():

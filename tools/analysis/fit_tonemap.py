@@ -58,7 +58,7 @@ def load(path, prefixes, max_brightness, with_exposure):
 				continue
 			for channel in range(3):
 				albedo = sample["inputs"]["color"][channel] / 255.0
-				rows.append((b, exposure, albedo, sample["inputs"].get("ndotl", 1.0), sample["studio"][channel] / 255.0, sample["ror"][channel] / 255.0))
+				rows.append((b, exposure, albedo, sample["inputs"].get("ndotl", 1.0), sample["studio"][channel] / 255.0, sample["r_object"][channel] / 255.0))
 	return np.array(rows)
 
 
@@ -69,7 +69,7 @@ def main():
 	args = parser.parse_args()
 
 	data = load(args.path, ("gray", "dark"), args.max_brightness, with_exposure=False)
-	b, exposure, g, ndotl, studio, ror = data.T
+	b, exposure, g, ndotl, studio, r_object = data.T
 	albedo = g * g
 
 	def model(params, b, exposure, albedo, ndotl):

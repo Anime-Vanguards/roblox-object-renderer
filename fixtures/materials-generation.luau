@@ -8,7 +8,7 @@
 -- Context.Phase "sun": white slabs 30 x 2 x 30 in rows of four, 40 studs apart, each row 400 studs from the next, seen
 -- straight down from 200 studs (fov 45) under a low sun (ClockTime 8) with the sky's specular at several
 -- EnvironmentSpecularScale values, under flat ambient light and under the sky alone: how much light each material
--- keeps, as `ror studio calibrate metal-diffuse` measures it in Studio.
+-- keeps, as `r-object studio calibrate metal-diffuse` measures it in Studio.
 -- Context.Phase "organic": a white 200-stud slab of each Organic material seen straight down from 236 studs (fov 20,
 -- 1644 x 1116), as `organic-builtin`: the Organic pattern's noise frequency (tools/analysis/organic.py offsets --far).
 -- Context.Phase "far": a white 1000-stud slab of each far-tiled material and two others, seen straight down from 30 to
@@ -22,8 +22,8 @@
 --
 -- Measured in a Roblox client (0.747, quality level 21, LightingStyle Realistic, Technology Future) in places written
 -- with and without a MaterialService (a place file without one loads the pre-2022 materials), the case's parts built
--- by the job; against ror's render of the same, from that place file:
--- ror render fixtures/materials-generation.luau --lighting-from <the place> --materials-from <the place>
+-- by the job; against r-object's render of the same, from that place file:
+-- r-object render fixtures/materials-generation.luau --lighting-from <the place> --materials-from <the place>
 --   --size 1600x900 --no-service --camera '{"mode":"lookAt","eye":[<x - 30>,5,<z>],"target":[<x>,0,<z>],"fov":70}'
 -- (notes/materials.md "Which generation a file gets"; ROR_REE: the engine emulator's checkout). It returns each case's
 -- name and where it is: a floor's middle and its light's height (light), a slab's middle (sun, organic, far), a row's
@@ -91,7 +91,7 @@ return function(Context)
 		end
 	elseif Phase == "organic" then
 		-- the Organic pattern's noise frequency: a white 200-stud slab of each Organic material, 400 studs apart,
-		-- seen straight down from 236 studs (fov 20) under flat ambient light, as `ror studio calibrate
+		-- seen straight down from 236 studs (fov 20) under flat ambient light, as `r-object studio calibrate
 		-- organic-builtin` does
 		local MATERIALS = { "Basalt", "Limestone", "Rock", "Sandstone", "LeafyGrass", "Snow", "Mud", "Ground", "Asphalt", "Glacier" }
 		for Index, Name in MATERIALS do

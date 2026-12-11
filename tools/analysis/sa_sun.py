@@ -1,18 +1,18 @@
 """The direct specular law as it stood until the metal round (notes/render.md "Direct specular")
-against sa-sun's spheres, and meshpart-terms per part (notes/render.md "MeshParts"). The law ror draws
+against sa-sun's spheres, and meshpart-terms per part (notes/render.md "MeshParts"). The law r-object draws
 now was read in a client's scene target (SUNBRDF, 2026-11-29); tools/analysis/direct_specular.py scores
 it on sa-sun, metal-sun, ibl-scale and sun-grazing.
 
     python tools/analysis/sa_sun.py fit [lowest roughness]     fit [w, g, c, kk] bin by bin
-    python tools/analysis/sa_sun.py law [w,g,c,kk]              a law's ratios per sphere and band (default: ror's)
-    python tools/analysis/sa_sun.py material                    SmoothPlastic's and Plastic's roughness under ror's law
-    python tools/analysis/sa_sun.py terms                       meshpart-terms: Studio's radiance and Studio / ror per part
+    python tools/analysis/sa_sun.py law [w,g,c,kk]              a law's ratios per sphere and band (default: r-object's)
+    python tools/analysis/sa_sun.py material                    SmoothPlastic's and Plastic's roughness under r-object's law
+    python tools/analysis/sa_sun.py terms                       meshpart-terms: Studio's radiance and Studio / r-object per part
 
 The law: GGX of width a = w + (1 - w) r^2, Schlick-GGX visibility with k = kk (r + 1)^2 / 8, the
 dielectric reflectance 0.039 g (1 + c a^2), times 1 + F0 (1 / E - 1) with E Studio's split-sum table at
 the prefiltered level's roughness (0.075 + 0.9 r). Each bin is one view, sphere and 10-degree band of
 the half angle (sa-sun's black spheres: the sun's specular alone), weighted alike in log ratio, so the
-lobe's tail counts as much as its core. Replay the experiments first (`ror studio calibrate sa-sun`,
+lobe's tail counts as much as its core. Replay the experiments first (`r-object studio calibrate sa-sun`,
 `meshpart-terms`).
 """
 
@@ -30,7 +30,7 @@ from scipy.optimize import least_squares
 
 from tone import GRID as _xs, TONED as _ys
 
-ROR = os.path.join("target", "release", "ror.exe")
+ROR = os.path.join("target", "release", "r-object.exe")
 ROOT = os.path.join("out", "calibrate")
 LUT = np.interp((np.arange(256) / 255.0) ** 2, _ys, _xs)
 BRIGHTNESS = 2.0
@@ -131,7 +131,7 @@ def law(p, rough, ndh, ndv, ndl):
 
 
 def old_law(rough, ndh, ndv, ndl):
-	"""ror before the law: GGX of width r^2, Schlick-GGX with k = a / 2, F0 alone."""
+	"""r-object before the law: GGX of width r^2, Schlick-GGX with k = a / 2, F0 alone."""
 	a = rough * rough
 	d = ndh * ndh * (a * a - 1) + 1
 	k = a / 2
@@ -186,8 +186,8 @@ def command_terms():
 	ids = ids[..., 0] + 256 * ids[..., 1] + 65536 * ids[..., 2]
 	parts = json.load(open(os.path.join(out, "parts.json")))
 	runs = [m["label"] for m in metas]
-	images = {run: (LUT[np.asarray(Image.open(os.path.join(directory, run, "studio.png")).convert("RGB"))].mean(axis=2), LUT[np.asarray(Image.open(os.path.join(directory, run, "ror.png")).convert("RGB"))].mean(axis=2)) for run in runs}
-	print("Studio's mean radiance / Studio over ror, per part and run")
+	images = {run: (LUT[np.asarray(Image.open(os.path.join(directory, run, "studio.png")).convert("RGB"))].mean(axis=2), LUT[np.asarray(Image.open(os.path.join(directory, run, "r-object.png")).convert("RGB"))].mean(axis=2)) for run in runs}
+	print("Studio's mean radiance / Studio over r-object, per part and run")
 	print(f"{'part':18s}" + "".join(f"{run:>16s}" for run in runs))
 	for index, part in enumerate(parts):
 		mask = ndimage.binary_erosion(ids == index + 1, iterations=2)
@@ -195,8 +195,8 @@ def command_terms():
 			continue
 		cells = []
 		for run in runs:
-			studio, ror = images[run]
-			cells.append(f"{studio[mask].mean():8.4f} {studio[mask].mean() / max(ror[mask].mean(), 1e-6):5.3f}")
+			studio, r_object = images[run]
+			cells.append(f"{studio[mask].mean():8.4f} {studio[mask].mean() / max(r_object[mask].mean(), 1e-6):5.3f}")
 		print(f"{part['path'].split('.')[-1]:18s}" + "".join(f"{cell:>16s}" for cell in cells))
 
 

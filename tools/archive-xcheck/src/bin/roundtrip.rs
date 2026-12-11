@@ -1,4 +1,4 @@
-//! Real files through ror-archive: wrap with values moved out, flatten, and compare what a DOM
+//! Real files through r-object-archive: wrap with values moved out, flatten, and compare what a DOM
 //! parser reads before and after. Also feeds the archive to the draft rbx-dom reader.
 //!
 //!   roundtrip <min_bytes> <file>...
@@ -73,18 +73,18 @@ fn main() {
 
 		// an archive with nothing moved out must flatten to the very same bytes
 		let untouched = {
-			let plain = ror_archive::Builder::place(original.clone()).build().unwrap();
-			&*ror_archive::unwrap(&plain).unwrap().bytes == original.as_slice()
+			let plain = r_object_archive::Builder::place(original.clone()).build().unwrap();
+			&*r_object_archive::unwrap(&plain).unwrap().bytes == original.as_slice()
 		};
 		for all in [false, true] {
 			let t = Instant::now();
-			let builder = ror_archive::Builder::place(original.clone());
+			let builder = r_object_archive::Builder::place(original.clone());
 			let archive = if all { builder.externalize_all(min_bytes) } else { builder.externalize(min_bytes) }.build().unwrap();
 			let pack_ms = t.elapsed().as_millis();
-			let objects = ror_archive::Archive::open(&archive).unwrap().objects().count();
+			let objects = r_object_archive::Archive::open(&archive).unwrap().objects().count();
 
 			let t = Instant::now();
-			let scene = ror_archive::unwrap(&archive).unwrap();
+			let scene = r_object_archive::unwrap(&archive).unwrap();
 			let flatten_ms = t.elapsed().as_millis();
 			let (restored_values, restored_bytes, flat_len) = (scene.report.restored_values, scene.report.restored_bytes, scene.bytes.len());
 			let same = digest(&rbx_binary::from_reader(&*scene.bytes).unwrap()).0 == before;

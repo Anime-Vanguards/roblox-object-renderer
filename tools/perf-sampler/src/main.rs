@@ -178,8 +178,8 @@ fn main() {
 						*inclusive.entry(frame.clone()).or_default() += weight;
 					}
 				}
-				// the leaf with its nearest ror frame
-				let caller = frames.iter().find(|frame| frame.starts_with("ror::") || frame.starts_with("ror_")).cloned().unwrap_or_default();
+				// the leaf with its nearest r-object frame
+				let caller = frames.iter().find(|frame| frame.starts_with("r_object::") || frame.starts_with("r_object_")).cloned().unwrap_or_default();
 				*stacks_by_leaf.entry((frames[0].clone(), caller)).or_default() += weight;
 			}
 			std::thread::sleep(Duration::from_millis(interval));
@@ -197,7 +197,7 @@ fn main() {
 		print("inclusive", &inclusive);
 		let mut rows: Vec<_> = stacks_by_leaf.iter().collect();
 		rows.sort_by(|a, b| b.1.total_cmp(a.1));
-		println!("\nleaf <- nearest ror frame");
+		println!("\nleaf <- nearest r-object frame");
 		for ((leaf, caller), ms) in rows.into_iter().take(top) {
 			println!("{:7.0} ms  {leaf}  <-  {caller}", ms);
 		}

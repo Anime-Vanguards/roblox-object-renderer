@@ -3,13 +3,13 @@ after prof.luau (MicroProfiler timings through Roblox's LibMP, `require("@rbx/Li
 (scene builders), its lines printed. The measurements behind notes/occlusion.md; the case names are
 the notes'.
 
-    ROR_CAPTURE_PLACE=ror-capture-drawcalls ror studio open --technology future
-    python tools/occlusion_probes.py a1 b2      # Edit mode, through `ror studio luau`
+    ROR_CAPTURE_PLACE=r-object-capture-drawcalls r-object studio open --technology future
+    python tools/occlusion_probes.py a1 b2      # Edit mode, through `r-object studio luau`
 
-A case builds in Workspace.OccProbe, with the loaded map (Workspace.RorCapture) moved to
+A case builds in Workspace.OccProbe, with the loaded map (Workspace.RObjectCapture) moved to
 ServerStorage meanwhile, and reports queryOcclusion (the culling jobs' occlusion work), CullJob, the
 render thread's Perform and the counters per rendered frame. `ablate` and `ablate2` instead take
-apart a map loaded by `ror cost <map> --cameras <one view> --check`, in that view: what share of
+apart a map loaded by `r-object cost <map> --cameras <one view> --check`, in that view: what share of
 queryOcclusion is rasterizing, and which classes of parts it goes to.
 Timings are CPU milliseconds of this machine: compare cases of one run, not runs of two machines.
 """
@@ -22,7 +22,7 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 PROBES = HERE / "occlusion-probes"
-ROR = HERE.parent / "target" / "release" / ("ror.exe" if os.name == "nt" else "ror")
+ROR = HERE.parent / "target" / "release" / ("r-object.exe" if os.name == "nt" else "r-object")
 
 
 def script(case):

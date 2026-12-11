@@ -2,9 +2,9 @@
 "Bloom").
 
 Every source is a flat square, line or beam ribbon facing a camera that looks straight at its
-plane, over a black, unlit backdrop. The fits compare displayed values (0-255): ror's bloom-free
+plane, over a black, unlit backdrop. The fits compare displayed values (0-255): r-object's bloom-free
 source through the model below, against Studio's capture. The source is the exposed radiance x of
-ror's render, each sample clamped as Studio clamps it: run the experiment with
+r-object's render, each sample clamped as Studio clamps it: run the experiment with
 `ROR_CALIBRATE_SOURCE=1` for each run's `linear2.png` and `linear16.png`.
 
     python tools/analysis/bloom_fit.py threshold   # halo onset per material (bloom-threshold)
@@ -15,7 +15,7 @@ ror's render, each sample clamped as Studio clamps it: run the experiment with
     python tools/analysis/bloom_fit.py halos <experiment> ...  # halo pixels within 2 / 8 of 255
     python tools/analysis/bloom_fit.py fov         # halos through 20, 40 and 70 degree views
 
-The model is the chain ror drew until 2026-11-29 (now the client's own passes, notes/render.md "Bloom"): x clamped at CAP, a half float (`half`); level 1 at half
+The model is the chain r-object drew until 2026-11-29 (now the client's own passes, notes/render.md "Bloom"): x clamped at CAP, a half float (`half`); level 1 at half
 resolution, each texel the 4 x 4 pixels around its centre (a pixel corner) weighted per axis (a, 0.5 -
 a, 0.5 - a, a), a LEVEL_TAPS[0], and by 1 / (1 + s m), m a pixel's brightest channel (normalised: a
 weighted Karis average, s WEIGHTING[0]), then its brightest channel's excess over the threshold (soft
@@ -39,7 +39,7 @@ from tone import display, radiance
 
 ROOT = "out/calibrate"
 
-# the ror constants (render/bloom.rs, shaders/bloom.wgsl); the built-in's fourth weight is the level's
+# the r-object constants (render/bloom.rs, shaders/bloom.wgsl); the built-in's fourth weight is the level's
 # full weight times the 0.685 of it the built-in keeps
 TAPS = np.array([0.3103, 0.1897, 0.1897, 0.3103])
 # each level's outer tap weight a, the first level's first (BLOOM_TAPS)
@@ -54,7 +54,7 @@ def image(path):
 
 
 def source_x(directory):
-	"""ror's exposed radiance without the bloom (ROR_CALIBRATE_SOURCE=1): √(x / 2) where x is under 2,
+	"""r-object's exposed radiance without the bloom (ROR_CALIBRATE_SOURCE=1): √(x / 2) where x is under 2,
 	√(x / 16) above."""
 	low = (image(os.path.join(directory, "linear2.png")) / 255.0) ** 2 * 2
 	high = (image(os.path.join(directory, "linear16.png")) / 255.0) ** 2 * 16
@@ -74,7 +74,7 @@ class Run:
 		self.fov = meta["fov"]
 		self.ev = meta["environment"]["exposureCompensation"]
 		self.studio = self.image("studio.png")
-		self.ror = self.image("ror.png")
+		self.r_object = self.image("r-object.png")
 		self.H, self.W = self.studio.shape[:2]
 
 	def image(self, name):
@@ -105,7 +105,7 @@ class Run:
 		return min(xs), max(xs), min(ys), max(ys)
 
 	def x(self, image="studio"):
-		return radiance(self.studio if image == "studio" else self.ror)
+		return radiance(self.studio if image == "studio" else self.r_object)
 
 
 def edge_band(run, name, near, far, image="studio"):
@@ -133,11 +133,11 @@ def threshold():
 		run = Run(experiment, label)
 		for name, sample in run.samples.items():
 			inputs = sample["inputs"]
-			rows.append((inputs["kind"], inputs["x"] * 2**run.ev, edge_band(run, name, 4, 10)[1], edge_band(run, name, 4, 10, "ror")[1]))
+			rows.append((inputs["kind"], inputs["x"] * 2**run.ev, edge_band(run, name, 4, 10)[1], edge_band(run, name, 4, 10, "r-object")[1]))
 	for kind in ("neon", "plastic", "beam"):
 		near = sorted([r for r in rows if r[0] == kind and 3.6 < r[1] < 4.8], key=lambda r: r[1])
 		print(f"{kind:8s}", " ".join(f"{r[1]:.2f}:{r[2]:.3f}/{r[3]:.3f}" for r in near))
-	print("(exposed x : halo Studio / ror)")
+	print("(exposed x : halo Studio / r-object)")
 
 
 def scales():
@@ -157,7 +157,7 @@ def scales():
 
 
 def half(a):
-	"""What an Rgba16Float texture keeps of a float as ror's GPU writes it: 10 mantissa bits, rounded
+	"""What an Rgba16Float texture keeps of a float as r-object's GPU writes it: 10 mantissa bits, rounded
 	towards zero (the scene target's √x and the bloom's working grid: 7.78 becomes 7.777)."""
 	bits = np.ascontiguousarray(np.maximum(a, 0), dtype=np.float32).view(np.uint32).copy()
 	bits &= np.uint32(0xFFFFE000)
@@ -219,7 +219,7 @@ def upsample(a, shape):
 
 
 def tent(a, radius):
-	"""A tent blur of `radius` texels: across (a half float, as ror's horizontal pass keeps it), then
+	"""A tent blur of `radius` texels: across (a half float, as r-object's horizontal pass keeps it), then
 	down."""
 	reach = max(int(np.ceil(radius)) - 1, 0)
 	i = np.arange(-reach, reach + 1)
@@ -253,14 +253,14 @@ def chain(first, threshold, knee, tents, weights, weighting=None):
 
 
 class Case:
-	"""One run: the first level before the threshold (ror's source clamped at CAP) and the pixels to
+	"""One run: the first level before the threshold (r-object's source clamped at CAP) and the pixels to
 	compare, the halo pixels the metric counts (Studio's largest channel 3..250 outside the sources)
 	or, `inside`, the unsaturated channels inside large sources (neon-slabs-bloom)."""
 
 	def __init__(self, experiment, label, channels=(1,), inside=False, step=3):
 		directory = os.path.join(ROOT, experiment, label)
 		studio = image(os.path.join(directory, "studio.png"))
-		ror = image(os.path.join(directory, "ror.png"))
+		r_object = image(os.path.join(directory, "r-object.png"))
 		source = source_x(directory)
 		H, W = source.shape[:2]
 		self.label = f"{experiment}/{label}"
@@ -277,7 +277,7 @@ class Case:
 		self.firsts = {}
 		self.source = source[self.ys, self.xs][:, self.channels].astype(float)
 		self.studio = studio[self.ys, self.xs][:, self.channels]
-		self.ror = ror[self.ys, self.xs][:, self.channels]
+		self.r_object = r_object[self.ys, self.xs][:, self.channels]
 
 	def first(self, weighting):
 		"""The first level before the threshold (the last two weightings asked for kept)."""
@@ -314,10 +314,10 @@ def report(cases, params):
 	total = np.zeros(3)
 	for case in cases:
 		d = np.abs(np.round(case.shown(params)) - case.studio).ravel()
-		r = np.abs(case.ror - case.studio).ravel()
+		r = np.abs(case.r_object - case.studio).ravel()
 		total += [(d <= 2).sum(), (r <= 2).sum(), d.size]
-		print(f"  {case.label:32s} within 2 {100 * (d <= 2).mean():5.1f} %  within 8 {100 * (d <= 8).mean():5.1f} %   (ror.png {100 * (r <= 2).mean():5.1f} %)")
-	print(f"  all: within 2 {100 * total[0] / total[2]:.1f} % (ror.png {100 * total[1] / total[2]:.1f} %)")
+		print(f"  {case.label:32s} within 2 {100 * (d <= 2).mean():5.1f} %  within 8 {100 * (d <= 8).mean():5.1f} %   (r-object.png {100 * (r <= 2).mean():5.1f} %)")
+	print(f"  all: within 2 {100 * total[0] / total[2]:.1f} % (r-object.png {100 * total[1] / total[2]:.1f} %)")
 
 
 def built_in():
@@ -361,15 +361,15 @@ def effect():
 
 def phase():
 	"""The halo energy (x summed over +-40 px across the line, the middle 80 px of its length) of the
-	bloom-phase lines by width and the phase of their top / left edge, Studio / model / ror."""
+	bloom-phase lines by width and the phase of their top / left edge, Studio / model / r-object."""
 	for label in ["h-ev0", "h-ev-2", "h-ev-2.5", "v-ev-2"]:
 		directory = os.path.join(ROOT, "bloom-phase", label)
 		source = source_x(directory)
-		studio, ror = radiance(image(os.path.join(directory, "studio.png")))[..., 1], radiance(image(os.path.join(directory, "ror.png")))[..., 1]
+		studio, r_object = radiance(image(os.path.join(directory, "studio.png")))[..., 1], radiance(image(os.path.join(directory, "r-object.png")))[..., 1]
 		H, W = source.shape[:2]
 		ys, xs = np.mgrid[0:H, 0:W]
 		model = at_pixels(chain(down(half(np.minimum(source, CAP)), WEIGHTING[0]), *built_in()[1:]), ys.ravel(), xs.ravel())[:, 1].reshape(H, W)
-		print(label, "(phase: Studio / model / ror)")
+		print(label, "(phase: Studio / model / r-object)")
 		for row, px in enumerate([2.5, 3.0, 3.5, 4.0, 5.0, 6.0]):
 			cells = []
 			for k in range(8):
@@ -380,13 +380,13 @@ def phase():
 					start, along = 60 + k * 201, slice(60 + row * 184 + 20, 60 + row * 184 + 100)
 					window = (along, slice(start - 40, start + int(np.ceil(px)) + 40))
 				outside = source[window][..., 1] < 0.02
-				energy = [((image_x[window] - source[window][..., 1]) * outside).sum() / 80 for image_x in (studio, model + source[..., 1], ror)]
+				energy = [((image_x[window] - source[window][..., 1]) * outside).sum() / 80 for image_x in (studio, model + source[..., 1], r_object)]
 				cells.append(f"{start % 8}:" + "/".join(f"{e:.2f}" for e in energy))
 			print(f"  {px:4.1f} px", "  ".join(cells))
 
 
 def halos(experiments):
-	"""Halo pixels (Studio or ror between 3 and 250 in the largest channel) within 2 and 8 of 255,
+	"""Halo pixels (Studio or r-object between 3 and 250 in the largest channel) within 2 and 8 of 255,
 	per experiment over all its runs."""
 	for experiment in experiments:
 		counts = np.zeros(3)
@@ -395,10 +395,10 @@ def halos(experiments):
 			if not os.path.isfile(os.path.join(directory, "studio.png")):
 				continue
 			studio = image(os.path.join(directory, "studio.png")).astype(int)
-			ror = image(os.path.join(directory, "ror.png")).astype(int)
-			s, r = studio.max(axis=2), ror.max(axis=2)
+			r_object = image(os.path.join(directory, "r-object.png")).astype(int)
+			s, r = studio.max(axis=2), r_object.max(axis=2)
 			mask = ((s >= 3) & (s <= 250)) | ((r >= 3) & (r <= 250))
-			difference = np.abs(studio - ror).max(axis=2)[mask]
+			difference = np.abs(studio - r_object).max(axis=2)[mask]
 			counts += [(difference <= 2).sum(), (difference <= 8).sum(), mask.sum()]
 		print(f"{experiment:18s} within 2 {100 * counts[0] / counts[2]:5.1f} %  within 8 {100 * counts[1] / counts[2]:5.1f} %  ({int(counts[2])} halo pixels)")
 

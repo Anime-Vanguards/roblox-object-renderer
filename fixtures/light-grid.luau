@@ -34,7 +34,7 @@
 --
 -- Measured in a Roblox client (0.747) at 1600 x 900 and 1024 x 1024 (region on), the job writing each arm's Lighting
 -- and, at identity 4, its LightingStyle (a ClockTime write, even of the value it holds, makes the client clear its
--- grid and refill it over some seconds: write only what changes). ror renders the same views with the arm's Lighting through
+-- grid and refill it over some seconds: write only what changes). r-object renders the same views with the arm's Lighting through
 -- --lighting-from (a place with Layout.Base) and --set Lighting.<Property>=<value> (notes/render.md "Light
 -- grid", "Ambient occlusion").
 return function(Context)
@@ -250,7 +250,7 @@ return function(Context)
 			{ name = "diffuse", lighting = { EnvironmentDiffuseScale = 1 } },
 		}
 	elseif Phase == "crease" then
-		-- ror's ao-depth crease: a white floor (top at 0) meeting a white wall (face at z = 1), a white unit
+		-- r-object's ao-depth crease: a white floor (top at 0) meeting a white wall (face at z = 1), a white unit
 		-- cube a stud out, a black bar 0.5 off the wall and the floor, a white step 0.25 high
 		local Options = { CastShadow = false }
 		Span("Floor", Vector3.new(-8, -1, -8), Vector3.new(8, 0, 2), Options)

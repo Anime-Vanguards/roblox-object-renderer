@@ -1236,6 +1236,100 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "r-object"
+version = "0.24.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "blake3",
+ "bytemuck",
+ "clap",
+ "crc32fast",
+ "dhat",
+ "foldhash 0.2.0",
+ "glam",
+ "libloading",
+ "libmimalloc-sys",
+ "lz4_flex",
+ "mimalloc",
+ "parking_lot",
+ "png",
+ "pollster",
+ "r-object-archive",
+ "r-object-assets",
+ "r-object-image",
+ "r-object-mesh",
+ "rayon",
+ "rbx_binary",
+ "rbx_dom_weak",
+ "rbx_reflection",
+ "rbx_reflection_database",
+ "rbx_xml",
+ "serde",
+ "serde_json",
+ "wgpu",
+ "windows-sys 0.61.2",
+ "zstd",
+]
+
+[[package]]
+name = "r-object-archive"
+version = "0.24.0"
+dependencies = [
+ "blake3",
+ "crc32fast",
+ "lz4_flex",
+ "rbx_binary",
+ "rbx_dom_weak",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zstd",
+]
+
+[[package]]
+name = "r-object-assets"
+version = "0.24.0"
+dependencies = [
+ "blake3",
+ "flate2",
+ "parking_lot",
+ "r-object-archive",
+ "rbx_binary",
+ "rbx_dom_weak",
+ "rbx_xml",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ureq",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "r-object-image"
+version = "0.24.0"
+dependencies = [
+ "bcdec_rs",
+ "flate2",
+ "image",
+ "png",
+ "rayon",
+ "thiserror 2.0.21",
+ "zstd",
+]
+
+[[package]]
+name = "r-object-mesh"
+version = "0.24.0"
+dependencies = [
+ "draco-core",
+ "lz4_flex",
+ "rusqlite",
+ "thiserror 2.0.21",
+ "zstd",
+]
+
+[[package]]
 name = "rand"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1436,100 +1530,6 @@ checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
 dependencies = [
  "rmp",
  "serde",
-]
-
-[[package]]
-name = "ror"
-version = "0.24.0"
-dependencies = [
- "anyhow",
- "ash",
- "blake3",
- "bytemuck",
- "clap",
- "crc32fast",
- "dhat",
- "foldhash 0.2.0",
- "glam",
- "libloading",
- "libmimalloc-sys",
- "lz4_flex",
- "mimalloc",
- "parking_lot",
- "png",
- "pollster",
- "rayon",
- "rbx_binary",
- "rbx_dom_weak",
- "rbx_reflection",
- "rbx_reflection_database",
- "rbx_xml",
- "ror-archive",
- "ror-assets",
- "ror-image",
- "ror-mesh",
- "serde",
- "serde_json",
- "wgpu",
- "windows-sys 0.61.2",
- "zstd",
-]
-
-[[package]]
-name = "ror-archive"
-version = "0.24.0"
-dependencies = [
- "blake3",
- "crc32fast",
- "lz4_flex",
- "rbx_binary",
- "rbx_dom_weak",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "zstd",
-]
-
-[[package]]
-name = "ror-assets"
-version = "0.24.0"
-dependencies = [
- "blake3",
- "flate2",
- "parking_lot",
- "rbx_binary",
- "rbx_dom_weak",
- "rbx_xml",
- "ror-archive",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "ureq",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "ror-image"
-version = "0.24.0"
-dependencies = [
- "bcdec_rs",
- "flate2",
- "image",
- "png",
- "rayon",
- "thiserror 2.0.21",
- "zstd",
-]
-
-[[package]]
-name = "ror-mesh"
-version = "0.24.0"
-dependencies = [
- "draco-core",
- "lz4_flex",
- "rusqlite",
- "thiserror 2.0.21",
- "zstd",
 ]
 
 [[package]]

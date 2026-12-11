@@ -18,8 +18,8 @@
 -- "all" (the default) builds every phase, each in its own place, far from the others.
 --
 -- Measured in a Roblox client (0.747, quality level 21, LightingStyle Realistic, Technology Future, a 2022
--- MaterialService) with each view's Lighting set from `Arms` before its capture; against ror's render of the same:
--- ror render fixtures/glass-client.luau --context '{"Phase":"alpha"}' --size 1644x1116 --no-service
+-- MaterialService) with each view's Lighting set from `Arms` before its capture; against r-object's render of the same:
+-- r-object render fixtures/glass-client.luau --context '{"Phase":"alpha"}' --size 1644x1116 --no-service
 --   --camera '{"mode":"lookAt","eye":[0,52.5,60],"target":[0,52.5,0],"fov":40}' --set Lighting.Ambient=0.7,0.7,0.7 ...
 -- (ROR_REE: the engine emulator's checkout). It returns { Views = { { Tag, Eye, Target, Fov, Arm } }, Arms = { [name] =
 -- Lighting values } }.

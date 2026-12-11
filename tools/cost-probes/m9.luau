@@ -1,6 +1,6 @@
 -- m9: a row of copies partly hidden: occlusion per instance
 local SS = game:GetService("ServerStorage")
-local map = workspace:FindFirstChild("RorCapture")
+local map = workspace:FindFirstChild("RObjectCapture")
 if map then map.Parent = SS end
 local RS = game:GetService("RunService")
 local Stats = game:GetService("Stats")

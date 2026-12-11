@@ -1,12 +1,12 @@
 -- ablate2: which occluders a loaded map view's rasterizing time goes to. Each class of opaque parts is
 -- made non-occluding in turn (Transparency 0.02: still tested, never rasterized) and the change in
 -- queryOcclusion is what that class costs to rasterize. Every change is undone.
--- run after prof.luau, with the map loaded by `ror cost <map> --cameras <one view> --check`
+-- run after prof.luau, with the map loaded by `r-object cost <map> --cameras <one view> --check`
 local RS = game:GetService("RunService")
 local Stats = game:GetService("Stats")
 local out = {}
 local cam = workspace.CurrentCamera
-local root = workspace:FindFirstChild("RorCapture")
+local root = workspace:FindFirstChild("RObjectCapture")
 local function measure()
 	for _ = 1, 30 do RS.RenderStepped:Wait() end
 	local r = PROF.capture(150, {})

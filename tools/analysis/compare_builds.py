@@ -1,4 +1,4 @@
-"""Per experiment, the share of pixels within 2 and 8 of 255 (studio.png against ror.png) for two
+"""Per experiment, the share of pixels within 2 and 8 of 255 (studio.png against r-object.png) for two
 checkouts' re-renders of the same captures: a regression check between builds.
 
     python tools/analysis/compare_builds.py <before checkout> <after checkout> <experiment>...
@@ -16,11 +16,11 @@ def stats(root, experiment):
 	directory = os.path.join(root, "out", "calibrate", experiment)
 	for run in sorted(os.listdir(directory)):
 		path = os.path.join(directory, run)
-		if not os.path.isdir(path) or not os.path.exists(os.path.join(path, "ror.png")):
+		if not os.path.isdir(path) or not os.path.exists(os.path.join(path, "r-object.png")):
 			continue
 		studio = np.asarray(Image.open(os.path.join(path, "studio.png")).convert("RGB"), dtype=np.int32)
-		ror = np.asarray(Image.open(os.path.join(path, "ror.png")).convert("RGB"), dtype=np.int32)
-		largest = np.abs(ror - studio).max(axis=2)
+		r_object = np.asarray(Image.open(os.path.join(path, "r-object.png")).convert("RGB"), dtype=np.int32)
+		largest = np.abs(r_object - studio).max(axis=2)
 		rows[run] = ((largest <= 2).mean() * 100, (largest <= 8).mean() * 100)
 	return rows
 

@@ -1,20 +1,20 @@
 # Third-party notices
 
-ror is licensed under the GNU General Public License, version 2 or (at your option) any later version
+r-object is licensed under the GNU General Public License, version 2 or (at your option) any later version
 ([LICENSE](LICENSE)), GPL-2.0-or-later for short. It builds on the third-party components below, each under its own license. Nothing from Roblox is bundled: Roblox's built-in
 textures, meshes, skies, cloud volumes and fonts are read from the user's own Roblox install (the Player or
 Studio) at run time, and assets are downloaded from Roblox on demand into the user's cache.
 
 ## x264 (only with the `x264` feature)
 
-- What: the H.264 encoder ror links in the process when built with `--features x264`
+- What: the H.264 encoder r-object links in the process when built with `--features x264`
   ([docs/video.md](docs/video.md)). It is not in this repository: `vendor/x264/build.py` builds it
   from upstream x264 (https://code.videolan.org/videolan/x264, commit
   c24e06c2e184345ceb33eb20a15d1024d9fd3497) with one change to `common/win32thread.c` (each thread
-  starts at a priority ror sets), together with `vendor/x264/ror_x264.c`, ror's entry points into it.
+  starts at a priority r-object sets), together with `vendor/x264/ror_x264.c`, r-object's entry points into it.
 - License: GPL-2.0-or-later. x264's license text is [vendor/x264/COPYING](vendor/x264/COPYING), the
   same file x264 ships.
-- What it means: x264's license is the same as ror's. If you distribute a binary built with the
+- What it means: x264's license is the same as r-object's. If you distribute a binary built with the
   feature, the corresponding source you provide includes x264's (with `build.py` and `ror_x264.c`),
   and the rest of "Distributing a binary" below applies. A build without the feature contains no
   x264 code.
@@ -23,7 +23,7 @@ Studio) at run time, and assets are downloaded from Roblox on demand into the us
 
 ## Code adapted from other projects
 
-- `crates/ror-mesh/src/union.rs`: the union mesh data layouts are adapted from
+- `crates/r-object-mesh/src/union.rs`: the union mesh data layouts are adapted from
   [rbx_mesh](https://github.com/krakow10/rbx_mesh) by krakow10, licensed MIT OR Apache-2.0; used here
   under its MIT license, below (the license names no holder; the crate's author is krakow10).
 
@@ -51,19 +51,19 @@ Studio) at run time, and assets are downloaded from Roblox on demand into the us
 > IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 > DEALINGS IN THE SOFTWARE.
 
-- `crates/ror/src/nvenc.rs`: the structure layouts, constants and identifiers of NVIDIA's encoder
+- `crates/r-object/src/nvenc.rs`: the structure layouts, constants and identifiers of NVIDIA's encoder
   interface follow `nvEncodeAPI.h` (NVENC API 12.0, as
   [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) n12.0.16.1 carries it), Copyright (c)
   2010-2022 NVIDIA Corporation, under the MIT license above. The encoder itself is the installed
-  driver's; none of it is distributed with ror.
+  driver's; none of it is distributed with r-object.
 
-- `crates/ror-image/src/bc.rs`: the BCn decoders follow the arithmetic of
+- `crates/r-object-image/src/bc.rs`: the BCn decoders follow the arithmetic of
   [bcdec](https://github.com/iOrange/bcdec) by iOrange, licensed MIT OR Unlicense; used here
   under the Unlicense. The tests compare against the `bcdec_rs` crate (MIT), a dev-dependency.
 
 ## Distributing a binary
 
-ror's own code is GPL-2.0-or-later. A built ror also links Rust crates that are licensed under
+r-object's own code is GPL-2.0-or-later. A built r-object also links Rust crates that are licensed under
 Apache-2.0 alone (among them draco-core, ring, and wgpu's codespan-reporting and spirv). The Free
 Software Foundation considers Apache-2.0 compatible with version 3 of the GPL but not version 2, so
 distribute a binary under GPL-3.0-or-later, which the "or later" allows. Include its text
@@ -88,7 +88,7 @@ license text in their package. All are permissive or weak copyleft:
 | CC0-1.0 or Unicode-3.0 options | hexf-parse, blake3, constant_time_eq, unicode-ident |
 
 Development only, not in a release binary: rusqlite (MIT) with SQLite (public domain) bundled, used by
-`ror-mesh`'s cache scan tool and test; bcdec_rs (MIT); dhat (MIT OR Apache-2.0, the `dhat-heap`
+`r-object-mesh`'s cache scan tool and test; bcdec_rs (MIT); dhat (MIT OR Apache-2.0, the `dhat-heap`
 feature). A full inventory with every license text can be generated with
 [cargo-about](https://github.com/EmbarkStudios/cargo-about) or checked with
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo deny check licenses`).
@@ -96,7 +96,7 @@ feature). A full inventory with every license text can be generated with
 ## Build tools (not distributed)
 
 NASM 2.16.03 (BSD-2-Clause) and Visual Studio's C compiler build x264 when you use the `x264`
-feature; they are not part of any ror binary.
+feature; they are not part of any r-object binary.
 
 ## Trademarks
 

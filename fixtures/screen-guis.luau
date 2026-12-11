@@ -11,7 +11,7 @@
 -- framed one's background, a CanvasGroup, studs on balls and cylinders, ladders of Neon, Glass and Metal,
 -- Neon with a channel at 0, and the light's glint on plates and balls.
 --
--- ror render fixtures/screen-guis.luau --context '{"Case":"inset-None"}' --size 1644x1116@1 --camera ...
+-- r-object render fixtures/screen-guis.luau --context '{"Case":"inset-None"}' --size 1644x1116@1 --camera ...
 -- (ROR_REE, ROR_RUR; Lighting from a place with black light)
 local Players = game:GetService("Players")
 local Lighting = game:GetService("Lighting")
@@ -451,7 +451,7 @@ Cases.viewports = {
 		end
 		return { Gui }
 	end,
-	-- VPF-3: studs on blocks, balls and cylinders in a frame (rur's viewport-models), and the same in the world
+	-- VPF-3: studs on blocks, balls and cylinders in a frame (r-interface's viewport-models), and the same in the world
 	["vp-studs"] = function()
 		local Gui = Screen("Vp", { IgnoreGuiInset = true })
 		local Root = Instance.new("Model")

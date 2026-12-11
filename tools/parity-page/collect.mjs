@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// ror's parity data for the parity page (README.md here), from the libtest logs CI's library test jobs wrote with
+// r-object's parity data for the parity page (README.md here), from the libtest logs CI's library test jobs wrote with
 // ROR_TEST_LOG_DIR set (tools/ci/test-shard.mjs: one `ok <test>` / `failed <test>` / `ignored <test>` line per test).
 //
 //   node tools/parity-page/collect.mjs --logs <dir> --out <parity.json> [--board <board.json> --results <results.json>]
 //     [--repo <owner/name>] [--commit <sha>]
 //
-// Two categories. Scenes: the scene board's (tools/board/README.md), scenes built alike in a Roblox client and in ror
+// Two categories. Scenes: the scene board's (tools/board/README.md), scenes built alike in a Roblox client and in r-object
 // and compared pixel by pixel, from --board, with each scene's results and frames written to --results. Measured
-// rules: the render tests that hold ror's pixels to a Roblox client's frames of the same scene, the modules below, each
+// rules: the render tests that hold r-object's pixels to a Roblox client's frames of the same scene, the modules below, each
 // of which names the client it was measured in at its top. --repo and --commit default to CI's GITHUB_REPOSITORY and
 // GITHUB_SHA.
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { boardCategory } from '../board/page.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const SRC = 'crates/ror/src/render';
+const SRC = 'crates/r-object/src/render';
 
 export const MODULES = [
 	['tone_tests', 'Tone curve, fog and bloom'],
@@ -69,7 +69,7 @@ export function collect(results, { repo, commit, measured = new Date().toISOStri
 	const scenes = board ? boardCategory(board) : null;
 	const data = {
 		schema: 1,
-		engine: 'ror',
+		engine: 'r-object',
 		repo,
 		commit,
 		version,
@@ -77,7 +77,7 @@ export function collect(results, { repo, commit, measured = new Date().toISOStri
 		categories: [...(scenes ? [scenes.category] : []), {
 			id: 'rendering',
 			name: 'Measured rules',
-			match: 'Rules measured on Roblox that ror follows.',
+			match: 'Rules measured on Roblox that r-object follows.',
 			how: [
 				'A test matches when its pixels are within tolerance of a Roblox client\'s.',
 				'These tests must pass for a change to land, so they cannot show a failure on main.',
@@ -86,7 +86,7 @@ export function collect(results, { repo, commit, measured = new Date().toISOStri
 			groups,
 		}],
 	};
-	return { data, results: scenes ? { schema: 1, engine: 'ror', commit, categories: { scenes: scenes.results } } : null };
+	return { data, results: scenes ? { schema: 1, engine: 'r-object', commit, categories: { scenes: scenes.results } } : null };
 }
 
 const USAGE = 'usage: collect.mjs --logs <dir> --out <parity.json> [--board <board.json> --results <results.json>] [--repo <owner/name>] [--commit <sha>]';

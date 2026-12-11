@@ -12,7 +12,7 @@
     python tools/analysis/swatch_wang.py <material>-flat <pack id> <studs per tile>
 
 Env: ROR_STATE_DIR, SWATCH_ROOT; WANG_INDEX, a PNG of PlatformContent/pc/textures/wangIndex.dds
-(default out/wangIndex.png; `cargo run -p ror --release --example tools -- decode_image out <that file>`).
+(default out/wangIndex.png; `cargo run -p r-object --release --example tools -- decode_image out <that file>`).
 """
 
 import os

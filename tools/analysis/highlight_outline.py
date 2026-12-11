@@ -1,5 +1,5 @@
 """Which outline model reproduces Studio's Highlight outlines (experiment `highlights`): the object's
-mask is taken from ror's render of the same scene (a pixel is inside when it is nearer the object's
+mask is taken from r-object's render of the same scene (a pixel is inside when it is nearer the object's
 colour than the background's), then each model predicts Studio's outline pixels.
 
     python tools/analysis/highlight_outline.py [run ...]
@@ -25,21 +25,21 @@ RUNS = {
 OBJECT = np.array([82.0, 82.0, 82.0])
 
 
-def mask_from_ror(ror):
-	h, w, _ = ror.shape
-	distance_object = np.abs(ror - OBJECT).max(axis=2)
+def mask_from_r_object(r_object):
+	h, w, _ = r_object.shape
+	distance_object = np.abs(r_object - OBJECT).max(axis=2)
 	inside = distance_object <= 3
 	labels, _ = ndimage.label(inside)
 	inside = labels == labels[h // 2, w // 2]
 	# the background next to the object, for edge pixels' coverage
 	ring = ndimage.binary_dilation(inside, iterations=3) & ~ndimage.binary_dilation(inside, iterations=1)
-	background = np.median(ror[ring], axis=0)
+	background = np.median(r_object[ring], axis=0)
 	edge = ndimage.binary_dilation(inside, iterations=1) & ~inside
 	coverage = np.zeros(inside.shape)
 	span = background - OBJECT
 	usable = np.abs(span) > 10
 	for y, x in zip(*np.nonzero(edge)):
-		pixel = ror[y, x]
+		pixel = r_object[y, x]
 		coverage[y, x] = np.mean(((background - pixel) / np.where(usable, span, 1.0))[usable])
 	coverage[inside] = 1.0
 	return coverage
@@ -89,9 +89,9 @@ def main():
 	totals = {}
 	for run in runs:
 		studio = np.asarray(Image.open(BASE + run + "/studio.png").convert("RGB"), dtype=float)
-		ror = np.asarray(Image.open(BASE + run + "/ror.png").convert("RGB"), dtype=float)
+		r_object = np.asarray(Image.open(BASE + run + "/r-object.png").convert("RGB"), dtype=float)
 		actual = np.abs(studio - np.array(RUNS[run], float)).max(axis=2) <= 10
-		coverage = mask_from_ror(ror)
+		coverage = mask_from_r_object(r_object)
 		# only near this object
 		near = ndimage.binary_dilation(coverage > 0, iterations=6)
 		actual &= near

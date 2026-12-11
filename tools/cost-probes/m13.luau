@@ -1,6 +1,6 @@
 -- m13: beams in the transparent queue: which merge with their neighbours
 local SS = game:GetService("ServerStorage")
-local map = workspace:FindFirstChild("RorCapture")
+local map = workspace:FindFirstChild("RObjectCapture")
 if map then map.Parent = SS end
 local RS = game:GetService("RunService")
 local Stats = game:GetService("Stats")

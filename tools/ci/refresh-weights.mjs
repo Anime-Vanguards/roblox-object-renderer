@@ -1,5 +1,5 @@
-// Rewrites test-weights.json, the seconds each of ror's library tests takes in CI, from the logs of the library jobs
-// (.github/workflows/ci.yml, "Test ror's library, part <n> of 6"):
+// Rewrites test-weights.json, the seconds each of r-object's library tests takes in CI, from the logs of the library jobs
+// (.github/workflows/ci.yml, "Test r-object's library, part <n> of 6"):
 //
 //   node tools/ci/refresh-weights.mjs --repo <owner>/<name> <run id>...   the runs' library jobs' logs, through gh
 //   node tools/ci/refresh-weights.mjs --log <file>...                     job logs saved before (gh api .../logs)
@@ -13,7 +13,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const WEIGHTS = fileURLToPath(new URL("./test-weights.json", import.meta.url));
-const LIBRARY_JOB = /^Test ror's library, part \d+ of \d+/;
+const LIBRARY_JOB = /^Test r-object's library, part \d+ of \d+/;
 const STAMP = /(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) (.*)$/;
 
 // The seconds each test of one job's log took, by name

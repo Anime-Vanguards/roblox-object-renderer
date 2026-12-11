@@ -1,12 +1,12 @@
 """Image-based lighting fits (notes/render.md "Sky specular", "Metals").
 
     python tools/analysis/ibl.py lut                        Studio's brdfLUT.dds against split-sum variants
-    python tools/analysis/ibl.py spheres <experiment> [run]  per sphere: Studio / ror and rms per pixel
+    python tools/analysis/ibl.py spheres <experiment> [run]  per sphere: Studio / r-object and rms per pixel
     python tools/analysis/ibl.py collapse <probe>           ibl-spheres split sky: one sphere binned by R.up, N.up, n.v
     python tools/analysis/ibl.py kernel                     ibl-spheres split sky: Studio's prefilter kernel per roughness
     python tools/analysis/ibl.py scale                      ibl-scale: the specular against s, the diffuse attenuation fit
 
-Reads out/calibrate/<experiment>/ (studio.png, ror.png, samples.json; sphere probes carry their
+Reads out/calibrate/<experiment>/ (studio.png, r-object.png, samples.json; sphere probes carry their
 centre and radius) and Studio's install for the table.
 """
 
@@ -121,14 +121,14 @@ def command_spheres(experiment, needle=""):
 	for label, run in load_runs(experiment).items():
 		if needle not in label:
 			continue
-		studio, ror = load_image(experiment, label, "studio"), load_image(experiment, label, "ror")
+		studio, r_object = load_image(experiment, label, "studio"), load_image(experiment, label, "r-object")
 		eye, rays = camera_rays(run)
 		print(f"== {label}")
 		for probe, inputs in spheres_in_view(run):
 			mask, n, v = sphere_pixels(eye, rays, inputs["center"], inputs["radius"])
 			mask &= (n * v).sum(-1) > 0.25
-			s, r = studio[mask], ror[mask]
-			print(f"  {probe:20s} studio {s.mean():.4f}  studio / ror {s.mean() / r.mean():.3f}  rms {np.sqrt(np.mean((s - r) ** 2)) / s.mean():.3f}")
+			s, r = studio[mask], r_object[mask]
+			print(f"  {probe:20s} studio {s.mean():.4f}  studio / r-object {s.mean() / r.mean():.3f}  rms {np.sqrt(np.mean((s - r) ** 2)) / s.mean():.3f}")
 
 
 def command_collapse(probe_name):

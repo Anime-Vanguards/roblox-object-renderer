@@ -1,34 +1,34 @@
 # The cost optimization loop
 
-`ror cost` breaks every view's rendering cost down to individual Roblox instances, estimates the impact in phone frame milliseconds, suggests ranked edits, tests those edits in memory with visual diffs, and exports accepted changes as Lune scripts for your `.rbxl` place.
+`r-object cost` breaks every view's rendering cost down to individual Roblox instances, estimates the impact in phone frame milliseconds, suggests ranked edits, tests those edits in memory with visual diffs, and exports accepted changes as Lune scripts for your `.rbxl` place.
 
 All JSON outputs include a schema version and use deterministic sorting and rounding so identical inputs produce byte-identical files and clean diffs.
 
-Implementation: `crates/ror/src/cost/` (`agent.rs`, `attribute.rs`, `pixels.rs`, `findings.rs`, `edits.rs`, `prices.rs`, `ids.rs`).
+Implementation: `crates/r-object/src/cost/` (`agent.rs`, `attribute.rs`, `pixels.rs`, `findings.rs`, `edits.rs`, `prices.rs`, `ids.rs`).
 
 ## End-to-end workflow
 
 ```sh
 # 1. Measure all views for a phone target
-ror cost Map.rbxl --cameras cameras.json --preset phone --no-images --out out/map
+r-object cost Map.rbxl --cameras cameras.json --preset phone --no-images --out out/map
 # Writes: out/map/analysis.txt (start here), analysis.json, tree.json
 
 # 2. Inspect a specific expensive instance across every view
-ror cost Map.rbxl --cameras cameras.json --preset phone --no-images --out out/map \
+r-object cost Map.rbxl --cameras cameras.json --preset phone --no-images --out out/map \
   --explain "Workspace.Map.Backdrop"
 
 # 3. Test candidate edits in memory and check visual impact
-ror cost Map.rbxl --cameras cameras.json --preset phone --no-images --out out/map \
+r-object cost Map.rbxl --cameras cameras.json --preset phone --no-images --out out/map \
   --edits trials.json --look
 # Writes: out/map/whatif.txt, whatif.json, look/<trial>/<view>.crop1.png ...
 
 # 4. Export accepted edits and apply them to a copy of the place
-ror cost Map.rbxl --cameras cameras.json --preset phone --no-images --out out/map \
+r-object cost Map.rbxl --cameras cameras.json --preset phone --no-images --out out/map \
   --edits keep.json --export out/map/kit
 lune run out/map/kit/edits/apply.luau Map.rbxl Map-cut.rbxl out/map/kit/edits/changes.json
 
 # 5. Verify the patched place against a budget
-ror cost Map-cut.rbxl --cameras cameras.json --preset phone --no-images --out out/map-cut \
+r-object cost Map-cut.rbxl --cameras cameras.json --preset phone --no-images --out out/map-cut \
   --budget phone --fail-over-budget
 ```
 
@@ -51,7 +51,7 @@ Note: `--grid STUDS` only generates top-down maps ([cost.md](cost.md)) and does 
 
 - `--preset phone`: 2532 x 1170 px (844 x 390 pt at 3x) at Studio edit graphics quality **2** (300-stud culling horizon; pass `--client-quality 2` for the Roblox client 10-bar slider bar 2, which maps to engine quality 4 / 450 studs with shadows and bloom still off).
 - `--preset desktop`: 1920 x 1080 px at graphics quality **21**.
-- Without `--preset`, `ror` uses `--size` and `--quality` (or `--client-quality <1-10>`) and prices the frame with the calibrated phone model so baselines and the ranking of GPU-led findings change only when `--preset desktop` is requested. `analysis.json` records `quality.scale` (`"edit"` or `"client"`), `quality.clientLevel` (when client-scale), and `quality.viewDistance`.
+- Without `--preset`, `r-object` uses `--size` and `--quality` (or `--client-quality <1-10>`) and prices the frame with the calibrated phone model so baselines and the ranking of GPU-led findings change only when `--preset desktop` is requested. `analysis.json` records `quality.scale` (`"edit"` or `"client"`), `quality.clientLevel` (when client-scale), and `quality.viewDistance`.
 
 What Roblox renders at each graphics quality level under `Future` lighting (measured in Studio):
 
@@ -83,7 +83,7 @@ Every unit of work in each view is billed back to the instance responsible (`att
 | Environment & post FX | Sky pixels and each enabled full-screen effect pass (`Sky`, `Clouds`, `Atmosphere`, post effects) | The `Lighting` child (or `(shared passes)` if lent via `--lighting-from`) |
 | Legacy effects | Particle draws and fill from `Fire`, `Smoke`, `Sparkles`, and `Explosion` | The effect instance |
 
-`tree.json` rolls costs up through parent models and folders so you can drill down from the top of the hierarchy. Raw counts (draws, triangles, blended pixels) are kept alongside milliseconds so findings can be checked against Studio's counters with `ror cost --check`.
+`tree.json` rolls costs up through parent models and folders so you can drill down from the top of the hierarchy. Raw counts (draws, triangles, blended pixels) are kept alongside milliseconds so findings can be checked against Studio's counters with `r-object cost --check`.
 
 ## Pricing model
 
@@ -103,23 +103,23 @@ Because GPU shader weights are estimates, treat small differences (under ~0.05 m
 
 ## Output files and schemas
 
-### `analysis.json` (`ror-cost-analysis/1`)
+### `analysis.json` (`r-object-cost-analysis/1`)
 
 Top-level fields: `preset`, `quality` (active features), `prices`, `fidelity`, `unmodeled`, optional `memory` (included when `--memory` is passed; omitted by default so runs without `--memory` do not read or download texture packs; upper-bound asset memory estimate, deduplicated by canonical asset id/URI — two spellings of one id count once, two distinct files with identical bytes count twice: `kind`, `partial`, `deduplicatedBy`, `basis`, `unmodeled`, `missing`, `meshes`, `textures` including `sources` provenance by transcode/upload/local/studio and `missingPacks`, and `totalGpuBytes` for `rgba8`, `desktopBc`, and `mobileEtc2`; no ASTC figure is emitted because no ASTC transcode is recorded), `pixelsCounted`, `views` (per view: `name`, Roblox `draws`/`triangles` excluding Shadows, `work`, `overBudget`), `mean`, `worst`, `topInstances`, and `findings`.
 
 Every `work` object (in `analysis.json` and `tree.json`) contains: `draws`, `triangles`, `pixels`, `blended` (at preset resolution), `lightPixels`, `litPixels`, `shadowTriangles`, `parts`, `gpuUnits`, `cpuMs`, `gpuMs` (`null` on `--preset desktop`), and `ms` (`cpuMs + gpuMs share` on phone/custom; `cpuMs` on desktop).
 
-### `tree.json` (`ror-cost-tree/1`)
+### `tree.json` (`r-object-cost-tree/1`)
 
 Contains `nodes` sorted by `mean.ms` descending then `id` ascending on calibrated runs (default and `--preset phone`, matching the historical order); on `--preset desktop` where `gpuMs` is `null`, ties on `mean.ms` break by `mean.gpuUnits` descending then `id` ascending. Every instance with non-zero cost in any view plus all its ancestors is listed. Each node holds `id`, `uid`, `class`, `name`, `parent`, `mean` (self + descendants), `worstView`, `worst`, `views`, and `leaves`. Unowned full-screen passes (particle pass, built-in bloom) appear under `(shared passes)`.
 
-### `timeline.json` (`ror-cost-timeline/1`)
+### `timeline.json` (`r-object-cost-timeline/1`)
 
 Written by multi-frame timeline runs (`--duration SECONDS|auto`, `--start`, `--fps`, `--times`, optional `--camera-track`, optional `--all-emitters-running`). A timeline run steps one loaded document through each sampled moment. By default, `Playback.viewer` follows `--camera-track` (or the fixed camera) so emitters out of the camera's view stand still (neither emit nor age, matching Roblox's client rule); pass `--all-emitters-running` for the worst case where every emitter runs regardless of view. Every run records the active rule in `offscreenEmitters`, `fidelity.offscreenEmitters`, and `analysis.txt`.
 
 `durationSource` records where the end time came from (`actions`, `tweens`, `infinite-tween`, `motion`, `looping-emitters`, `looping-emitters-and-playback`, `fallback-empty` 2 s default, `explicit-duration`, or `explicit-times`). When continuous emitters (`ParticleEmitter` with `Rate > 0`, `Fire`, `Smoke`, `Sparkles`) stay enabled past the playback's last event, `looping` records them (`emittersStillRunning`, `emitterPaths`, `steadyStateAt`, `steadyStateReached`, `fileEnabledStartEmpty`) and splits sampled frames into `climb` (`t < steadyStateAt`) and `steadyState` (`t >= steadyStateAt`). `--duration auto` extends to `steadyStateAt + 1 s` so the run reaches the looping effects' steady state; in `analysis.txt`, the steady-state mean is the headline figure and climb is reported separately, with a note that file-enabled emitters start empty at `t=0` unless `prewarm > 0`. If an explicit `--duration` or `--times` ends before `steadyStateAt`, `analysis.txt` prints a prominent `WARNING: steady state NOT reached` line and labels the numbers `climb-only`.
 
-Top-level fields: `schema`, `input`, `start`, `duration`, `fps`, `frameCount`, `preset`, `quality`, `technology`, `prices`, `fidelity`, `unmodeled`, `durationSource`, `offscreenEmitters`, optional `looping`, `pixelsCounted`, optional `memory` (only when `--memory` is passed, in the same `upper-bound-estimate` format; each missing texture ID gets a warning line on stdout and in `analysis.txt`, as missing meshes do), optional `budget` (`--budget` / `--fail-over-budget` checked against both `worstFrame` and the named steady/climb/overall `mean`, exiting status `2` when `--fail-over-budget` trips), `summary` (`mean`, `peak`, `peakTime`, `peakFrame`, nearest-rank `p50`/`p95`/`p99`, `top1PctMean`, `integral` for `draws`, `triangles`, `particles`, `particleFill`, `blendedViewports`, `gpuUnits`, `cpuMs`, `gpuMs` [`null` on desktop], `ms`), `topInstances` (capped by `--top`), and `frames`. `--times` requires moments in non-decreasing order (out-of-order lists are refused). Timelines also honour `--explain ID` (`explain-<id>.json`, `ror-cost-timeline-explain/1`) and `--compare DIR` (comparing two timeline output directories), and refuse single-frame / multi-view flags (`--edits`/`--look`/`--export`, `--check`/`--profile`, `--items`, `--heat`, `--grid`/`--region`, `--all-emitters`, `--paths`/`--sweep`/`--cameras`/multi-`--views`, `--duration`+`--times`).
+Top-level fields: `schema`, `input`, `start`, `duration`, `fps`, `frameCount`, `preset`, `quality`, `technology`, `prices`, `fidelity`, `unmodeled`, `durationSource`, `offscreenEmitters`, optional `looping`, `pixelsCounted`, optional `memory` (only when `--memory` is passed, in the same `upper-bound-estimate` format; each missing texture ID gets a warning line on stdout and in `analysis.txt`, as missing meshes do), optional `budget` (`--budget` / `--fail-over-budget` checked against both `worstFrame` and the named steady/climb/overall `mean`, exiting status `2` when `--fail-over-budget` trips), `summary` (`mean`, `peak`, `peakTime`, `peakFrame`, nearest-rank `p50`/`p95`/`p99`, `top1PctMean`, `integral` for `draws`, `triangles`, `particles`, `particleFill`, `blendedViewports`, `gpuUnits`, `cpuMs`, `gpuMs` [`null` on desktop], `ms`), `topInstances` (capped by `--top`), and `frames`. `--times` requires moments in non-decreasing order (out-of-order lists are refused). Timelines also honour `--explain ID` (`explain-<id>.json`, `r-object-cost-timeline-explain/1`) and `--compare DIR` (comparing two timeline output directories), and refuse single-frame / multi-view flags (`--edits`/`--look`/`--export`, `--check`/`--profile`, `--items`, `--heat`, `--grid`/`--region`, `--all-emitters`, `--paths`/`--sweep`/`--cameras`/multi-`--views`, `--duration`+`--times`).
 
 ### Instance IDs
 
@@ -148,11 +148,11 @@ Each finding includes: `id`, `rank`, `kind`, `title`, `targets` (sample) and `ta
 
 ## Testing edits (`--edits` and `--look`)
 
-Pass a JSON file (`ror-edits/1`) containing one or more trials:
+Pass a JSON file (`r-object-edits/1`) containing one or more trials:
 
 ```json
 {
-  "schema": "ror-edits/1",
+  "schema": "r-object-edits/1",
   "trials": [
     { "name": "fog off", "edits": [{ "op": "hide", "targets": ["mesh:1234567890"] }] },
     { "name": "lamps", "edits": [{ "op": "set", "targets": ["under:Workspace.Map.Lamps"], "classes": ["PointLight"], "properties": { "Shadows": false, "Range": 12 } }] },
@@ -174,11 +174,11 @@ Pass a JSON file (`ror-edits/1`) containing one or more trials:
 
 Edits to the place's own `Lighting` (`GlobalShadows`, `Technology`, post effects) and `Terrain.Clouds` apply during trials; environments lent via `--lighting-from` or `--materials-from` stay fixed.
 
-### `whatif.json` (`ror-cost-whatif/1`)
+### `whatif.json` (`r-object-cost-whatif/1`)
 
 Records each trial's `edits`, `changes` count, `mean` (`before`, `after`, `delta`), `worstSaving`, `worstLook`, `changedInstances`, and per-view `before`/`after`/`delta` draws and triangles.
 
-With `--look`, `ror` renders before/after comparisons at **quality 21 and full mesh detail** (so any visual change visible on desktop is caught) and adds a `look` object per view:
+With `--look`, `r-object` renders before/after comparisons at **quality 21 and full mesh detail** (so any visual change visible on desktop is caught) and adds a `look` object per view:
 - `changed`: fraction of pixels differing by more than 8/255 in any channel.
 - `max`: maximum channel delta.
 - `crops`: paths to the 3 most-changed regions (`before | after | diff in red`) in `look/<trial>/`, alongside full `before.png` and `after.png`.
@@ -187,11 +187,11 @@ With `--look`, `ror` renders before/after comparisons at **quality 21 and full m
 
 - **`--explain ID`:** Prints and writes `explain-<id>.json` detailing per-view work, counts of drawn/occluded/culled parts, batch membership, and the most expensive descendants under `ID`.
 - **`--export DIR`:** Writes a self-contained patch kit per trial under `DIR/<trial>/`:
-  - `changes.json` (`ror-cost-changes/1`, with unique keys, ops, IDs, paths, classes, properties, before/after values, and predicted savings)
+  - `changes.json` (`r-object-cost-changes/1`, with unique keys, ops, IDs, paths, classes, properties, before/after values, and predicted savings)
   - `changes.tsv`
   - `apply.luau` and `revert.luau` (requires Lune 0.10.5+)
   - `README.md`
-  `apply.luau` validates every target path before modifying anything, moves removed instances to `ServerStorage.RorCostRemoved`, and tags edited instances with `RorCostKeys` so `revert.luau` can undo individual keys or everything. Merge ops are listed in the manifest but not auto-built.
+  `apply.luau` validates every target path before modifying anything, moves removed instances to `ServerStorage.RObjectCostRemoved`, and tags edited instances with `RObjectCostKeys` so `revert.luau` can undo individual keys or everything. Merge ops are listed in the manifest but not auto-built.
 - **`--budget SPEC` / `--fail-over-budget`:** Flags views exceeding thresholds (exits with status `2` when `--fail-over-budget` is set). Presets:
   - `phone`: 600 draws, 800,000 triangles, 10 ms frame time.
   - `desktop`: double the phone limits.
@@ -208,4 +208,4 @@ With `--look`, `ror` renders before/after comparisons at **quality 21 and full m
 - Transparent parts use fixed shading weights; local lighting on transparent surfaces is not counted.
 - `merge` reduces draw calls only; triangles and pixel fill remain unchanged.
 - Pixel attribution defaults to 1/3 resolution on phone (1/2 on desktop), so sub-3-pixel details may be missed. Pass `--pixel-scale 1` for full-resolution pixel attribution and heatmaps (slower).
-- `ror cost --check` validates draw and triangle counts against Studio; millisecond estimates remain model outputs.
+- `r-object cost --check` validates draw and triangle counts against Studio; millisecond estimates remain model outputs.

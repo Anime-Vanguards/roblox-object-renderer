@@ -1,6 +1,6 @@
 -- m14: beams against occlusion and their culling box
 local SS = game:GetService("ServerStorage")
-local map = workspace:FindFirstChild("RorCapture")
+local map = workspace:FindFirstChild("RObjectCapture")
 if map then map.Parent = SS end
 local RS = game:GetService("RunService")
 local Stats = game:GetService("Stats")

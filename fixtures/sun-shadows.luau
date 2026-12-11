@@ -19,9 +19,9 @@
 --
 -- Measured in a Roblox client (0.747, quality level 21, LightingStyle Realistic) under ClockTime 16.2,
 -- GeographicLatitude 38, Brightness 2, Ambient 0.3 grey, OutdoorAmbient black and EnvironmentDiffuseScale
--- and EnvironmentSpecularScale 0 (ShadowSoftness 0.2, and 1 for the posts), against ror's render of the
+-- and EnvironmentSpecularScale 0 (ShadowSoftness 0.2, and 1 for the posts), against r-object's render of the
 -- same:
--- ror render fixtures/sun-shadows.luau --lighting-from <a place with that Lighting> --size 1600x900 --   --camera '{"mode":"lookAt","eye":[0,55,-0.05],"target":[0,0,0],"fov":40}' --no-service --   --context '{"Phase":"patterns","Mesh":"file:///<Studio>/content/avatar/compositing/CompositQuad.mesh"}'
+-- r-object render fixtures/sun-shadows.luau --lighting-from <a place with that Lighting> --size 1600x900 --   --camera '{"mode":"lookAt","eye":[0,55,-0.05],"target":[0,0,0],"fov":40}' --no-service --   --context '{"Phase":"patterns","Mesh":"file:///<Studio>/content/avatar/compositing/CompositQuad.mesh"}'
 -- (docs/rendering.md "Sun shadows"; ROR_REE: the engine emulator's checkout). It returns each case's name
 -- and where to read it on the floor: the middles of its shadowed squares and holes, or a plate's shadow
 -- and a lit point beside it, or a post's shadow and the floor beside that.

@@ -1,4 +1,4 @@
-"""A contact sheet of a calibration experiment's runs: Studio | ror per run, centre-cropped and
+"""A contact sheet of a calibration experiment's runs: Studio | r-object per run, centre-cropped and
 labelled, for eyeballing geometry.
 
     python tools/analysis/pair_sheet.py <experiment> [run filter] [crop fraction, default 0.6] [columns, default 3]
@@ -22,18 +22,18 @@ for run in sorted(os.listdir(root)):
 	if not os.path.isdir(directory) or needle not in run:
 		continue
 	studio = Image.open(os.path.join(directory, "studio.png")).convert("RGB")
-	ror = Image.open(os.path.join(directory, "ror.png")).convert("RGB")
+	r_object = Image.open(os.path.join(directory, "r-object.png")).convert("RGB")
 	w, h = studio.size
 	cw, ch = int(w * crop), int(h * crop)
 	box = ((w - cw) // 2, (h - ch) // 2, (w + cw) // 2, (h + ch) // 2)
 	tile_w = 300
 	tile_h = int(tile_w * ch / cw)
 	a = studio.crop(box).resize((tile_w, tile_h))
-	b = ror.crop(box).resize((tile_w, tile_h))
+	b = r_object.crop(box).resize((tile_w, tile_h))
 	row = Image.new("RGB", (tile_w * 2 + 4, tile_h + 16), "white")
 	row.paste(a, (0, 16))
 	row.paste(b, (tile_w + 4, 16))
-	ImageDraw.Draw(row).text((4, 2), f"{run} (studio | ror)", fill="black")
+	ImageDraw.Draw(row).text((4, 2), f"{run} (studio | r-object)", fill="black")
 	rows.append(row)
 tw, th = rows[0].size
 sheet = Image.new("RGB", ((tw + 8) * columns, th * ((len(rows) + columns - 1) // columns)), "white")

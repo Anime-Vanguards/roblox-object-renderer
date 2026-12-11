@@ -1,5 +1,5 @@
-"""Long exposures (notes/render.md "Playback", "Long exposures"): Studio's and ror's averages of an
-effect over its timeline (`ror studio calibrate exposure:<timeline experiment>`, which writes each
+"""Long exposures (notes/render.md "Playback", "Long exposures"): Studio's and r-object's averages of an
+effect over its timeline (`r-object studio calibrate exposure:<timeline experiment>`, which writes each
 time window's average per group of plays as 16-bit images of the displayed values), compared in linear
 light per window and over the whole exposure, against the noise floor.
 
@@ -8,31 +8,31 @@ light per window and over the whole exposure, against the noise floor.
     python tools/analysis/exposure_metrics.py noise <experiment>...   # the floor against the plays
     python tools/analysis/exposure_metrics.py table [<filter>]        # the ranking as a markdown table
 
-Over the effect's footprint (pixels where Studio's or ror's average differs from its own effect-free
+Over the effect's footprint (pixels where Studio's or r-object's average differs from its own effect-free
 average by more than 3 of 255, the union of the two):
 - `iou`: the two footprints' overlap; `fx8` / `fx2`: pixels within 8 / 2 of 255; `image2` / `image8`:
   the same over the whole image;
-- `light`: ror's summed light above its effect-free average over Studio's, in linear light (the tone
+- `light`: r-object's summed light above its effect-free average over Studio's, in linear light (the tone
   curve inverted, resolve.wgsl's), and per channel (`light_rgb`); `dark`: the same for light taken
   away (smoke, negative LightEmission);
 - `shift`: the distance between the two lights' centroids (a share of the image height), `spread`:
-  ror's RMS radius of its light about its centroid over Studio's;
+  r-object's RMS radius of its light about its centroid over Studio's;
 - `studio_failures`: the model's assets the capture Studio could not fetch (whatever uses them draws
-  nothing there, while ror draws it: a capture artefact, flagged in `rank` and the table);
+  nothing there, while r-object draws it: a capture artefact, flagged in `rank` and the table);
 - `fx_rms`: the RMS difference of what the effect adds to each side's own effect-free average (in
-  displayed levels), `z`: that over the RMS the noise alone would give (Studio's and ror's groups of
+  displayed levels), `z`: that over the RMS the noise alone would give (Studio's and r-object's groups of
   plays against each other, scaled to the whole exposure's plays), `excess`: the part of `fx_rms`
   beyond the noise. Both only where the two effect-free averages agree within 4 of 255: where they do
   not, an effect covering the scene would carry the scene's difference as its own (an effect's black disc
-  ends 1-2 px sooner in ror's scene; under the white disc the effect draws that ring was 98.5 % of
+  ends 1-2 px sooner in r-object's scene; under the white disc the effect draws that ring was 98.5 % of
   the squared difference); `static` is the share of the footprint left out, `image_rms` the RMS of
   the images' difference over all of it.
 
 Three comparisons per window and for the whole exposure: `floor`, Studio's group a against group b
 (two independent exposures of half the plays each: how close any renderer could get at that count);
-`half`, ror's groups against Studio's other groups (the same counts: comparable to the floor metric by
-metric); `full`, all of Studio's plays against all of ror's (the systematic difference, with `z`).
-`--sheets` writes Studio | ror | signed difference of what the effect adds (128 is equal, 2x gain),
+`half`, r-object's groups against Studio's other groups (the same counts: comparable to the floor metric by
+metric); `full`, all of Studio's plays against all of r-object's (the systematic difference, with `z`).
+`--sheets` writes Studio | r-object | signed difference of what the effect adds (128 is equal, 2x gain),
 one row for the whole exposure and one per window, to out/exposures/<experiment>.jpg. `noise` (for
 exposures of 4 or more groups) gives the floor's metrics at a quarter and at half the plays.
 """
@@ -121,7 +121,7 @@ class Exposure:
 			if counts.sum() == 0:
 				continue
 			images = {}
-			for side in ("studio", "ror"):
+			for side in ("studio", "r-object"):
 				for group in range(self.groups):
 					images[(side, group)] = self.image(side, group, window)
 				images[(side, None)] = self.image(side, None, window)
@@ -202,17 +202,17 @@ def measure(exposure, sheets=False):
 	g = exposure.groups
 	rows = []
 	for window, images, counts in exposure.slices():
-		rb = images[("ror", None)]
+		rb = images[("r-object", None)]
 		sb = images.get(("studio", None)) or rb
 		s_all = blend([(images[("studio", group)], counts[group]) for group in range(g)])
-		r_all = blend([(images[("ror", group)], counts[group]) for group in range(g)])
+		r_all = blend([(images[("r-object", group)], counts[group]) for group in range(g)])
 		full, delta, union = compare(s_all, r_all, sb, rb)
 		floor, _, _ = compare(images[("studio", 0)], images[("studio", 1)], sb, sb)
-		halves = [compare(images[("studio", a)], images[("ror", b)], sb, rb)[0] for a, b in ((0, 1), (1, 0))]
+		halves = [compare(images[("studio", a)], images[("r-object", b)], sb, rb)[0] for a, b in ((0, 1), (1, 0))]
 		half = {key: float(np.mean([h[key] for h in halves])) for key in halves[0] if all(isinstance(h.get(key), (int, float)) for h in halves)}
 		if union.any() and "fx_rms" in full:
 			noise_s = pair_noise([images[("studio", group)] for group in range(g)], union)
-			noise_r = pair_noise([images[("ror", group)] for group in range(g)], union)
+			noise_r = pair_noise([images[("r-object", group)] for group in range(g)], union)
 			# var(S - S') between groups of N / G plays is 2 G σ² / N; the full comparison's noise is
 			# σ_S² / N + σ_R² / N
 			if noise_s is not None and noise_r is not None and noise_s + noise_r > 0:
@@ -220,7 +220,7 @@ def measure(exposure, sheets=False):
 				full["noise_rms"] = float(np.sqrt(expected))
 				full["z"] = float(full["fx_rms"] / np.sqrt(expected))
 				full["excess"] = float(np.sqrt(max(full["fx_rms"] ** 2 - expected, 0.0)))
-				full["noise_ror_over_studio"] = float(np.sqrt(noise_r / max(noise_s, 1e-9)))
+				full["noise_r_object_over_studio"] = float(np.sqrt(noise_r / max(noise_s, 1e-9)))
 		static = compare(sb, rb, sb, sb)[0] if images.get(("studio", None)) is not None else {}
 		entry = {"window": window, "span": exposure.label(window), "frames": int(counts.sum()), "full": full, "half": half, "floor": floor, "static_image2": static.get("image2")}
 		if window is None:
@@ -241,7 +241,7 @@ def noise(exposure):
 	print(f"{exposure.name}: {exposure.info['plays']} plays in {g} groups")
 	print(f"  {'window':14s} {'plays':>5s} | {'fx_rms':>6s} {'iou':>5s} {'light':>6s} {'fx8':>5s} {'fx2':>5s} {'shift':>6s} {'spread':>6s}")
 	for window, images, counts in exposure.slices():
-		sb = images.get(("studio", None)) or images[("ror", None)]
+		sb = images.get(("studio", None)) or images[("r-object", None)]
 		pairs = [compare(images[("studio", a)], images[("studio", b)], sb, sb)[0] for a in range(g) for b in range(a + 1, g)]
 		even = blend([(images[("studio", group)], counts[group]) for group in range(0, g, 2)])
 		odd = blend([(images[("studio", group)], counts[group]) for group in range(1, g, 2)])
@@ -261,7 +261,7 @@ def sheet(name, rows):
 	tiles = []
 	for label, s, r, delta in rows:
 		row = []
-		for caption, image in (("Studio", np.round(s.shown)), ("ror", np.round(r.shown)), ("ror - Studio (effect)", 128 + 2 * delta)):
+		for caption, image in (("Studio", np.round(s.shown)), ("r-object", np.round(r.shown)), ("r-object - Studio (effect)", 128 + 2 * delta)):
 			tile = Picture.fromarray(np.clip(image, 0, 255).astype(np.uint8))
 			tile = tile.resize((tile.width // 2, tile.height // 2), Picture.LANCZOS)
 			draw = ImageDraw.Draw(tile)

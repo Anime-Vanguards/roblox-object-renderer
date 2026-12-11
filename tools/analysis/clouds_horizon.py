@@ -1,4 +1,4 @@
-"""Terrain Clouds towards the horizon: per `clouds-horizon` run, Studio's and ror's clouded share by
+"""Terrain Clouds towards the horizon: per `clouds-horizon` run, Studio's and r-object's clouded share by
 bands of rows (a pixel more than 24 of 255 off the same view without clouds), the clouded pixels'
 mean colour and brightness at the 10th / 50th / 90th percentile, how sharp they are (mean gradient
 of the brightness, of 255 a pixel) and how streaky (the horizontal gradient's share against the
@@ -46,7 +46,7 @@ def summary(root: Path) -> dict:
 		if label.endswith("none"):
 			continue
 		clear = root / f"{label.split('-')[0]}-none-{view}"
-		for side in ("studio", "ror"):
+		for side in ("studio", "r-object"):
 			if not (root / run / f"{side}.png").exists():
 				continue
 			measures = measure(load(root / run / f"{side}.png"), load(clear / f"{side}.png"))

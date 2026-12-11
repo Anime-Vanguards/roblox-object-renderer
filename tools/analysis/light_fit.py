@@ -41,7 +41,7 @@ class Run:
 		self.fov = meta["fov"]
 		self.ev = meta["environment"]["exposureCompensation"]
 		self.studio = np.asarray(Image.open(os.path.join(self.dir, "studio.png")).convert("RGB")).astype(float)
-		self.ror = np.asarray(Image.open(os.path.join(self.dir, "ror.png")).convert("RGB")).astype(float)
+		self.r_object = np.asarray(Image.open(os.path.join(self.dir, "r-object.png")).convert("RGB")).astype(float)
 		self.H, self.W = self.studio.shape[:2]
 
 	def rays(self):
@@ -102,7 +102,7 @@ def falloff():
 			ndl = to[..., 1] / dist
 			for channel in range(3):
 				x = radiance(run.studio[..., channel]) / 2**ev
-				xr = radiance(run.ror[..., channel]) / 2**ev
+				xr = radiance(run.r_object[..., channel]) / 2**ev
 				ok = on & (run.studio[..., channel] > 3) & (run.studio[..., channel] < 245)
 				rows.append(np.stack([dist[ok], ndl[ok], x[ok], xr[ok], np.full(ok.sum(), channel), np.full(ok.sum(), ev)], axis=1))
 		data = np.concatenate(rows)
@@ -118,7 +118,7 @@ def falloff():
 
 
 def collect_range(label, ev, channel=1):
-	"""light-range floor pixels: per light the distance, n.l and specular; x measured and ror's."""
+	"""light-range floor pixels: per light the distance, n.l and specular; x measured and r-object's."""
 	run = Run("light-range", f"{label}-ev{ev:g}" if ev is not None else label)
 	inputs = run.samples[label if ev is not None else "pair"]["inputs"]
 	origin = np.array(inputs["origin"])
@@ -136,7 +136,7 @@ def collect_range(label, ev, channel=1):
 		l = to / dist[:, None]
 		lights.append(dict(dist=dist, ndl=l[:, 1], spec=spec(n, v, l)))
 	x = radiance(run.studio[..., channel][ok]) / 2**run.ev
-	xr = radiance(run.ror[..., channel][ok]) / 2**run.ev
+	xr = radiance(run.r_object[..., channel][ok]) / 2**run.ev
 	return dict(x=x, xr=xr, lights=lights, range=inputs["range"], brightness=inputs["brightness"], p=p)
 
 
@@ -326,7 +326,7 @@ def surface_receiver():
 
 def shadow():
 	"""light-materials g2 (Shadows on) against g0: the lit share across the slab's shadow edge on the
-	floor, by distance (studs) outside its geometric boundary, Studio and ror."""
+	floor, by distance (studs) outside its geometric boundary, Studio and r-object."""
 	light = np.array([0.0, 8.0, -6.0])
 	top, half = 5.2, 1.5
 	for ev in (0.0, -2.0):
@@ -340,7 +340,7 @@ def shadow():
 		qz = light[2] + (p[..., 2] - light[2]) * t
 		beyond = (np.abs(qx - light[0]) - half) / t
 		m = on & (np.abs(qz - light[2]) < half - 0.3) & (np.abs(beyond) < 0.4)
-		for name, image, reference in (("studio", shadowed.studio, lit.studio), ("ror", shadowed.ror, lit.ror)):
+		for name, image, reference in (("studio", shadowed.studio, lit.studio), ("r-object", shadowed.r_object, lit.r_object)):
 			base = radiance(reference[..., 1])
 			share = radiance(image[..., 1]) / np.maximum(base, 1e-6)
 			k = m & (base > 0.02)

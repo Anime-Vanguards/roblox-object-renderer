@@ -4,16 +4,16 @@ sphere's unlit side as its floor), ibl-scale (sun-s1 less specular-s1, sun-s0.5 
 sun-grazing (horizontal tiles seen 5-35 degrees up, the sun run less the sky run).
 
 The law itself was not fitted to these: it was read in a Roblox client's scene target (the notes), and
-this shows what it leaves on Studio's displays. A prediction for a pixel is ror's own render times the
-law over itself with the parameters given (so the tone curve, the bloom and ror's other terms stay as
+this shows what it leaves on Studio's displays. A prediction for a pixel is r-object's own render times the
+law over itself with the parameters given (so the tone curve, the bloom and r-object's other terms stay as
 rendered). A bin is a sphere's 10-degree band of the half angle or a tile's 5-degree band; its residual
 is the log of Studio's mean over the prediction's. Spheres whose render departs from the law by over 4 %
 (the bloom of bright smooth highlights) and bins under 0.003 of radiance in Studio are left out.
 
     python tools/analysis/direct_specular.py [name=value ...]          rms per experiment, tiles per view
 
-Parameters, ror's in shaders/mesh.wgsl: floor (the width's, 0.089), gain (1 + gain a^2), p and w (the
-visibility's 8 / ((1 + p n.h)(1 + w v.h))), f0, rise. Replay the experiments first (`ror studio calibrate
+Parameters, r-object's in shaders/mesh.wgsl: floor (the width's, 0.089), gain (1 + gain a^2), p and w (the
+visibility's 8 / ((1 + p n.h)(1 + w v.h))), f0, rise. Replay the experiments first (`r-object studio calibrate
 metal-sun`, `sa-sun`, `ibl-scale`, `sun-grazing`; captures are cached): the prediction assumes they were
 drawn with the law.
 """
@@ -93,9 +93,9 @@ def sphere_rows():
 				continue
 			meta = metas[with_sun]
 			l = sun_direction(meta["environment"]["clockTime"], meta["environment"]["latitude"])
-			S, R = load(experiment, with_sun, "studio").mean(-1), load(experiment, with_sun, "ror").mean(-1)
+			S, R = load(experiment, with_sun, "studio").mean(-1), load(experiment, with_sun, "r-object").mean(-1)
 			if without:
-				S, R = S - load(experiment, without, "studio").mean(-1), R - load(experiment, without, "ror").mean(-1)
+				S, R = S - load(experiment, without, "studio").mean(-1), R - load(experiment, without, "r-object").mean(-1)
 			height, width = S.shape
 			eye, d = rays(meta, width, height)
 			forward = -np.array(meta["camera"][3:]).reshape(3, 3)[:, 2]
@@ -123,7 +123,7 @@ def sphere_rows():
 				h = -d + l
 				h /= np.linalg.norm(h, axis=-1, keepdims=True)
 				rows.append(dict(experiment=experiment, group=group, label=sample["probe"], kind="sphere", albedo=found[0], metal=found[1], rough=found[2], s=scale,
-					ndh=(n * h).sum(-1)[mask], ndv=ndv[mask], ndl=ndl[mask], depth=((p - eye) * forward).sum(-1)[mask], studio=S[mask] - floor_s, ror=R[mask] - floor_r))
+					ndh=(n * h).sum(-1)[mask], ndv=ndv[mask], ndl=ndl[mask], depth=((p - eye) * forward).sum(-1)[mask], studio=S[mask] - floor_s, r_object=R[mask] - floor_r))
 	return rows
 
 
@@ -139,9 +139,9 @@ def tile_rows(margin=0.6):
 		view = meta["label"][:-4]
 		l = sun_direction(meta["environment"]["clockTime"], meta["environment"]["latitude"])
 		shown_s = np.asarray(Image.open(os.path.join(ROOT, "sun-grazing", meta["label"], "studio.png")).convert("RGB")).astype(float)
-		shown_r = np.asarray(Image.open(os.path.join(ROOT, "sun-grazing", meta["label"], "ror.png")).convert("RGB")).astype(float)
+		shown_r = np.asarray(Image.open(os.path.join(ROOT, "sun-grazing", meta["label"], "r-object.png")).convert("RGB")).astype(float)
 		S = radiance(shown_s).mean(-1) - load("sun-grazing", f"{view}-sky", "studio").mean(-1)
-		R = radiance(shown_r).mean(-1) - load("sun-grazing", f"{view}-sky", "ror").mean(-1)
+		R = radiance(shown_r).mean(-1) - load("sun-grazing", f"{view}-sky", "r-object").mean(-1)
 		unsaturated = (shown_s.max(-1) < 245) & (shown_r.max(-1) < 245)
 		height, width = S.shape
 		eye, d = rays(meta, width, height)
@@ -160,7 +160,7 @@ def tile_rows(margin=0.6):
 			if mask.sum() < 30 or S[mask].mean() < 0.003:
 				continue
 			rows.append(dict(experiment="sun-grazing", group=view, label=sample["probe"][len(view) + 1 :], kind="tile", albedo=float(inputs["albedo"]), metal=float(inputs["metalness"]), rough=float(inputs["roughness"]), s=1.0,
-				ndh=h[..., 1][mask], ndv=-d[..., 1][mask], ndl=np.full(mask.sum(), l[1]), depth=((p - eye) * forward).sum(-1)[mask], studio=S[mask], ror=R[mask]))
+				ndh=h[..., 1][mask], ndv=-d[..., 1][mask], ndl=np.full(mask.sum(), l[1]), depth=((p - eye) * forward).sum(-1)[mask], studio=S[mask], r_object=R[mask]))
 	return rows
 
 
@@ -184,12 +184,12 @@ def law(row, p):
 
 
 def rows():
-	"""Every sphere and tile row; those whose render is not ror's law (over 4 % off their experiment's
+	"""Every sphere and tile row; those whose render is not r-object's law (over 4 % off their experiment's
 	median scale: a bright smooth highlight's bloom, a dim tile's noise) left out."""
 	every = sphere_rows() + tile_rows()
 	scales = {}
 	for row in every:
-		row["scale"] = float(np.median(row["ror"] / np.maximum(law(row, ROR), 1e-9)))
+		row["scale"] = float(np.median(row["r_object"] / np.maximum(law(row, ROR), 1e-9)))
 		scales.setdefault(row["experiment"], []).append(row["scale"])
 	reference = {experiment: float(np.median(values)) for experiment, values in scales.items()}
 	return [row for row in every if abs(row["scale"] / reference[row["experiment"]] - 1) < 0.04]
@@ -199,7 +199,7 @@ def cells(rows, predict):
 	"""(experiment, group, label, band, Studio's mean, the prediction's mean) per bin."""
 	out = []
 	for row in rows:
-		prediction = row["ror"] * predict(row) / np.maximum(law(row, ROR), 1e-9)
+		prediction = row["r_object"] * predict(row) / np.maximum(law(row, ROR), 1e-9)
 		angle = np.degrees(np.arccos(np.clip(row["ndh"], -1, 1)))
 		step, least = (5, 200) if row["kind"] == "tile" else (10, 40)
 		for band in range(0, 90, step):

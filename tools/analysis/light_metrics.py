@@ -1,6 +1,6 @@
 """Agreement of the local light experiments (notes/render.md "Local lights"): per run and per experiment,
 the share of pixels within 2 and within 8 of 255 (largest channel difference) over the pixels Studio or
-ror shows brighter than 3 of 255 (the light's own pixels; the dark rest agrees anyway), and over the
+r-object shows brighter than 3 of 255 (the light's own pixels; the dark rest agrees anyway), and over the
 whole frame.
 
     python tools/analysis/light_metrics.py <experiment> [...] [--runs] [--filter text] [--root out/calibrate]
@@ -15,13 +15,13 @@ from PIL import Image
 
 def pair(directory):
 	studio = np.asarray(Image.open(os.path.join(directory, "studio.png")).convert("RGB"), dtype=np.int32)
-	ror = np.asarray(Image.open(os.path.join(directory, "ror.png")).convert("RGB"), dtype=np.int32)
-	return studio, ror
+	r_object = np.asarray(Image.open(os.path.join(directory, "r-object.png")).convert("RGB"), dtype=np.int32)
+	return studio, r_object
 
 
-def metrics(studio, ror):
-	largest = np.abs(ror - studio).max(axis=2)
-	lit = (studio.max(axis=2) > 3) | (ror.max(axis=2) > 3)
+def metrics(studio, r_object):
+	largest = np.abs(r_object - studio).max(axis=2)
+	lit = (studio.max(axis=2) > 3) | (r_object.max(axis=2) > 3)
 	share = lit.mean() * 100
 	# a run both draw dark (its light out of reach) agrees everywhere
 	if not lit.any():
@@ -32,7 +32,7 @@ def metrics(studio, ror):
 		"lit8": (largest[lit] <= 8).sum() / n * 100,
 		"all2": (largest <= 2).mean() * 100,
 		"all8": (largest <= 8).mean() * 100,
-		"signed": (ror - studio)[lit].mean(axis=0),
+		"signed": (r_object - studio)[lit].mean(axis=0),
 		"lit": share,
 	}
 
@@ -61,7 +61,7 @@ def main():
 			m = metrics(*pair(directory))
 			rows.append((run, m))
 			if show_runs:
-				print(f"  {experiment}/{run:28s} lit {m['lit2']:6.2f} / {m['lit8']:6.2f}   all {m['all2']:6.2f} / {m['all8']:6.2f}   lit share {m['lit']:5.1f}%  ror-studio {np.round(m['signed'], 2)}")
+				print(f"  {experiment}/{run:28s} lit {m['lit2']:6.2f} / {m['lit8']:6.2f}   all {m['all2']:6.2f} / {m['all8']:6.2f}   lit share {m['lit']:5.1f}%  r-object-studio {np.round(m['signed'], 2)}")
 		if not rows:
 			continue
 		mean = lambda key: np.mean([m[key] for _, m in rows])

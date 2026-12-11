@@ -8,8 +8,8 @@
 --
 -- Measured in a Roblox client (0.747) under flat light (Lighting.Ambient 0.7, OutdoorAmbient black,
 -- Brightness 0, EnvironmentDiffuseScale and EnvironmentSpecularScale 0, GlobalShadows off) from
--- (0, 22.5, 125) looking down -Z with a field of view of 20, against ror's render of the same:
--- ror render fixtures/vertex-colour-maps.luau --lighting-from <a place with that Lighting> --size 2000x1250 \
+-- (0, 22.5, 125) looking down -Z with a field of view of 20, against r-object's render of the same:
+-- r-object render fixtures/vertex-colour-maps.luau --lighting-from <a place with that Lighting> --size 2000x1250 \
 --   --camera '{"mode":"lookAt","eye":[0,22.5,125],"target":[0,22.5,0],"fov":20}' --no-bloom
 -- (docs/materials.md "MeshPart colour"; ROR_REE: the engine emulator's checkout). It returns each
 -- quad's name and centre. A client allows a few EditableMeshes at once, so the quads share three.

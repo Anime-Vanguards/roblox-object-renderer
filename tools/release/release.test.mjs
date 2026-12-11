@@ -16,18 +16,18 @@ import { notes } from "./notes.mjs";
 
 /** A new temporary folder, removed after the test (kept when it is a git repository, to look at a failure). */
 function temporaryFolder(t) {
-	const root = fs.mkdtempSync(path.join(os.tmpdir(), "ror-release-test-"));
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "r-object-release-test-"));
 	t.after(() => {
 		if (!fs.existsSync(path.join(root, ".git"))) fs.rmSync(root, { recursive: true, force: true });
 	});
 	return root;
 }
 
-/** A workspace in `root` with one member, `crates/ror`. `memberVersion` is the member's version line. */
+/** A workspace in `root` with one member, `crates/r-object`. `memberVersion` is the member's version line. */
 function writeWorkspace(root, memberVersion = "version.workspace = true") {
-	fs.mkdirSync(path.join(root, "crates/ror"), { recursive: true });
-	fs.writeFileSync(path.join(root, "Cargo.toml"), '[workspace]\nmembers = ["crates/ror"]\n[workspace.package]\nversion = "0.1.0"\n');
-	fs.writeFileSync(path.join(root, "crates/ror/Cargo.toml"), `[package]\nname = "ror"\n${memberVersion}\n`);
+	fs.mkdirSync(path.join(root, "crates/r-object"), { recursive: true });
+	fs.writeFileSync(path.join(root, "Cargo.toml"), '[workspace]\nmembers = ["crates/r-object"]\n[workspace.package]\nversion = "0.1.0"\n');
+	fs.writeFileSync(path.join(root, "crates/r-object/Cargo.toml"), `[package]\nname = "r-object"\n${memberVersion}\n`);
 }
 
 test("version reads every manifest and rejects a mismatching tag or member", (t) => {
@@ -47,7 +47,7 @@ test("repo manifest versions agree", () => {
 
 test("ZIP preserves order, content, fixed timestamps and Unix permissions", () => {
 	const entries = [
-		{ name: "ror", mode: 0o755, bytes: Buffer.from("binary") },
+		{ name: "r-object", mode: 0o755, bytes: Buffer.from("binary") },
 		{ name: "LICENSE", mode: 0o644, bytes: Buffer.from("licence") },
 	];
 	assert.equal(crc32(Buffer.from("123456789")), 0xcbf43926); // the standard CRC-32 check value
@@ -85,24 +85,24 @@ test("packages contain exactly one executable first on every platform", (t) => {
 		}, root);
 
 		const entries = inspect(fs.readFileSync(file));
-		const exe = platform === "windows" ? "ror.exe" : "ror";
+		const exe = platform === "windows" ? "r-object.exe" : "r-object";
 		assert.deepEqual(entries.map((entry) => entry.name), [exe, "LICENSE", "LICENSE-GPL-3.0.txt", "NOTICE", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.txt", "SOURCE.md"]);
 		assert.equal(entries.filter((entry) => entry.mode & 0o111).length, 1);
 		assert.match(entries.at(-1).bytes.toString(), /a{40}/);
 	}
 });
 
-/** Cargo metadata for a build graph: ror depends on `normal` (which needs `transitive`), `dev` and `build`. */
+/** Cargo metadata for a build graph: r-object depends on `normal` (which needs `transitive`), `dev` and `build`. */
 function writeMetadata(root) {
 	/** A required dependency a manifest declares, for every target. `kind` is null for a normal one. */
 	const declared = (name, kind) => ({ name, kind, target: null, optional: false });
 	const declaredDependencies = {
-		ror: [declared("normal", null), declared("dev", "dev"), declared("build", "build")],
+		"r-object": [declared("normal", null), declared("dev", "dev"), declared("build", "build")],
 		normal: [declared("transitive", null)],
 	};
 	function packageOf(id, license = "MIT") {
 		fs.mkdirSync(path.join(root, id), { recursive: true });
-		const source = id === "ror" ? null : "registry+https://github.com/rust-lang/crates.io-index";
+		const source = id === "r-object" ? null : "registry+https://github.com/rust-lang/crates.io-index";
 		const dependencies = declaredDependencies[id] ?? [];
 		return { id, name: id, version: "1.0.0", source, license, dependencies, manifest_path: path.join(root, id, "Cargo.toml") };
 	}
@@ -110,11 +110,11 @@ function writeMetadata(root) {
 	const dependency = (pkg, kind) => ({ name: pkg, pkg, dep_kinds: [{ kind, target: null }] });
 	return {
 		workspace_root: root,
-		workspace_members: ["ror"],
-		packages: ["ror", "normal", "transitive", "dev", "build"].map((id) => packageOf(id)),
+		workspace_members: ["r-object"],
+		packages: ["r-object", "normal", "transitive", "dev", "build"].map((id) => packageOf(id)),
 		resolve: {
 			nodes: [
-				{ id: "ror", deps: [dependency("normal", null), dependency("dev", "dev"), dependency("build", "build")] },
+				{ id: "r-object", deps: [dependency("normal", null), dependency("dev", "dev"), dependency("build", "build")] },
 				{ id: "normal", deps: [dependency("transitive", null)] },
 				{ id: "transitive", deps: [] },
 				{ id: "dev", deps: [] },
@@ -128,7 +128,7 @@ test("licence inventory walks normal edges only, keeps notices and fills absent 
 	const root = temporaryFolder(t);
 	const metadata = writeMetadata(root);
 	const write = (file, text) => fs.writeFileSync(path.join(root, file), text);
-	write("ror/LICENSE", "MIT licence text");
+	write("r-object/LICENSE", "MIT licence text");
 	write("normal/LICENSE-MIT", "MIT licence text");
 	fs.mkdirSync(path.join(root, "normal/LICENSES"));
 	write("normal/LICENSES/component.txt", "component notice");
@@ -136,7 +136,7 @@ test("licence inventory walks normal edges only, keeps notices and fills absent 
 	write("normal/vendor/COPYING", "native source licence");
 	write("transitive/NOTICE", "a notice without licence terms"); // a notice is no licence text
 
-	assert.deepEqual(normalPackages(metadata).map((pkg) => pkg.name), ["normal", "ror", "transitive"]);
+	assert.deepEqual(normalPackages(metadata).map((pkg) => pkg.name), ["normal", "r-object", "transitive"]);
 	const text = inventory(metadata);
 	assert.match(text, /component notice/);
 	assert.match(text, /native source licence/);
@@ -152,7 +152,7 @@ test("licence inventory walks normal edges only, keeps notices and fills absent 
 test("licence inventory covers this repo from locked target metadata", { skip: !process.env.ROR_RELEASE_METADATA }, () => {
 	const metadata = JSON.parse(fs.readFileSync(process.env.ROR_RELEASE_METADATA, "utf8"));
 	const text = inventory(metadata);
-	assert.ok(text.includes(`## ror ${version()}\n`));
+	assert.ok(text.includes(`## r-object ${version()}\n`));
 	assert.match(text, /## wgpu /);
 	assert.doesNotMatch(text, /## (rcl-core|dhat|rusqlite|bcdec_rs|zlib-rs) /); // private or dev-only crates
 });
@@ -250,7 +250,7 @@ test("source notice links the exact commit, names its version, and records the p
 	assert.match(text, /release\.yml at this commit/);
 	assert.match(text, /SHA-256/);
 	assert.match(text, /Rust 1\.90\.0/);
-	assert.match(text, /--locked --profile dist --bin ror/);
+	assert.match(text, /--locked --profile dist --bin r-object/);
 });
 
 const workflow = fs.readFileSync(path.join(ROOT, ".github/workflows/release.yml"), "utf8");
@@ -288,7 +288,7 @@ test("workflow pins every action to a full commit SHA and uses no build cache", 
 		assert.match(step, /\n {10}path: ~\/apt-archives(?:\n|$)/);
 	}
 	assert.match(steps[0], /if: \$\{\{ runner\.os == 'Linux' && github\.ref == 'refs\/heads\/main' \}\}/);
-	assert.match(steps[0], /key: ror-apt-v1-/);
+	assert.match(steps[0], /key: r-object-apt-v1-/);
 });
 
 test("workflow keeps the publish job free of repository code", () => {
@@ -343,11 +343,11 @@ test("smoke detects writes in the workspace and original extraction outside its 
 
 test("licence inventory ignores weak optional references and follows active renamed edges", (t) => {
 	const metadata = writeMetadata(temporaryFolder(t));
-	const root = metadata.packages.find((pkg) => pkg.id === "ror");
-	const rootNode = metadata.resolve.nodes.find((node) => node.id === "ror");
+	const root = metadata.packages.find((pkg) => pkg.id === "r-object");
+	const rootNode = metadata.resolve.nodes.find((node) => node.id === "r-object");
 	const packageNames = () => normalPackages(metadata).map((pkg) => pkg.name);
 
-	// ror depends on `normal`, and on `transitive` only as the optional dependency `codec-alias`
+	// r-object depends on `normal`, and on `transitive` only as the optional dependency `codec-alias`
 	root.dependencies = [
 		{ name: "normal", kind: null, target: null, optional: false },
 		{ name: "transitive", rename: "codec-alias", kind: null, target: null, optional: true },
@@ -361,16 +361,16 @@ test("licence inventory ignores weak optional references and follows active rena
 	metadata.resolve.nodes.find((node) => node.id === "normal").deps = [];
 
 	// `codec-alias?/std` does not turn the dependency on
-	assert.deepEqual(packageNames(), ["normal", "ror"]);
+	assert.deepEqual(packageNames(), ["normal", "r-object"]);
 	// `dep:codec-alias` does
 	rootNode.features.push("codec");
-	assert.deepEqual(packageNames(), ["normal", "ror", "transitive"]);
+	assert.deepEqual(packageNames(), ["normal", "r-object", "transitive"]);
 	// so does `codec-alias/std`
 	root.features.codec = ["codec-alias/std"];
-	assert.deepEqual(packageNames(), ["normal", "ror", "transitive"]);
+	assert.deepEqual(packageNames(), ["normal", "r-object", "transitive"]);
 	// an enabled dependency with no resolved edge is not for this target
 	rootNode.deps.pop();
-	assert.deepEqual(packageNames(), ["normal", "ror"]);
+	assert.deepEqual(packageNames(), ["normal", "r-object"]);
 });
 
 test("smoke waits for service exit after its record is removed", async (t) => {
@@ -447,7 +447,7 @@ main(import.meta.url, () => console.log("started directly"));
 
 test("smoke accepts the redirected low-integrity driver cache and rejects nearby paths", (t) => {
 	const home = temporaryFolder(t);
-	const cache = path.join(home, "ror");
+	const cache = path.join(home, "r-object");
 	// Windows file names do not differ by case, so the folder is spelled in lower case there
 	const driver = process.platform === "win32" ? "appdata/locallow/nvidia/dxcache" : "AppData/LocalLow/NVIDIA/DXCache";
 	const folder = path.join(home, driver);
@@ -460,7 +460,7 @@ test("smoke accepts the redirected low-integrity driver cache and rejects nearby
 
 test("smoke allows named driver caches but rejects other home cache writes", (t) => {
 	const home = temporaryFolder(t);
-	const cache = path.join(home, "ror");
+	const cache = path.join(home, "r-object");
 	const driverCaches = ["mesa_shader_cache", ".cache/mesa_shader_cache_db", ".cache/nvidia/GLCache", "NVIDIA/DXCache", "AMD/VkCache"];
 	for (const driver of driverCaches) {
 		const folder = path.join(home, driver);
@@ -469,7 +469,7 @@ test("smoke allows named driver caches but rejects other home cache writes", (t)
 	}
 	checkHome(home, cache);
 	// the parent folders exist now, but only the named caches inside them are allowed
-	for (const unexpected of [".cache/ror", "NVIDIA/ror", "AMD/ror"]) {
+	for (const unexpected of [".cache/r-object", "NVIDIA/r-object", "AMD/r-object"]) {
 		const folder = path.join(home, unexpected);
 		fs.mkdirSync(folder);
 		assert.throws(() => checkHome(home, cache), /unexpected user-home write/);

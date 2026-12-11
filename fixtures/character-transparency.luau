@@ -35,8 +35,8 @@
 --   then untextured red cards alone and in a character, the vertex-alpha quad alone and in a character, and
 --   SurfaceAppearances in Transparency under W0 alone and in a character.
 --
--- Measured in a Roblox client (0.747, quality level 21, LightingStyle Realistic, Technology Future) against ror's
--- render of the same with each view's Lighting: ror render fixtures/character-transparency.luau --context '{"W0": ...}'
+-- Measured in a Roblox client (0.747, quality level 21, LightingStyle Realistic, Technology Future) against r-object's
+-- render of the same with each view's Lighting: r-object render fixtures/character-transparency.luau --context '{"W0": ...}'
 -- --size 1644x1116 --no-service --camera ... (ROR_REE: the engine emulator's checkout; ROR_ROBLOX_CONTENT: the
 -- content the client read). Returns { Views = { { Tag, Eye, Target, Fov, Arm } }, Arms = { [name] = Lighting values },
 -- Cases = { { name, kind, x, y, z, w?, h? } } }: where to read each case (a point; for outlines the card's middle and

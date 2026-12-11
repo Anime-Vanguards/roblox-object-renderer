@@ -31,11 +31,11 @@ export function notes(options, root = ROOT) {
 
 	const bullets = changelog(previousReleaseTag(tag, commit, root), root);
 	const sections = [
-		`# ror ${tag}`,
+		`# r-object ${tag}`,
 		bullets || "No commit subjects.",
 		"## Installing",
-		"Download the zip for your platform from this release and extract ror, or add to rokit.toml:",
-		`${FENCE}toml\nror = "${info.repository}@${manifestVersion}"\n${FENCE}`,
+		"Download the zip for your platform from this release and extract r-object, or add to rokit.toml:",
+		`${FENCE}toml\nr-object = "${info.repository}@${manifestVersion}"\n${FENCE}`,
 		"Use rokit 1.0 or later on Linux and macOS; 0.2.x cannot identify this executable by the repository name. Built-in Roblox content is read from your own Roblox install or ROR_ROBLOX_CONTENT. See docs/building.md at the tag for standalone commands and cache paths.",
 		"## Verifying",
 		"Check the zip against SHA256SUMS, then run:",

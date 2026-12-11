@@ -11,7 +11,7 @@
 -- issue: an 8 x 1 x 8 plate at (0, 400, 0) with Context.Arrow as its Top Decal, seen from (0, 410.5, -6) towards
 -- (0, 400.5, 0) at field of view 70; issue-q: the same plate 60 studs along -Z with Context.Quad.
 --
--- ror render fixtures/decal-faces.luau --context '{"Quad": ..., "Arrow": ...}' --camera ... (ROR_REE: the engine
+-- r-object render fixtures/decal-faces.luau --context '{"Quad": ..., "Arrow": ...}' --camera ... (ROR_REE: the engine
 -- emulator's checkout). Returns { Views = { { Tag, Eye, Target, Up, Fov, Arm } }, Arms = { [name] = Lighting values },
 -- Cases = { [Tag] = { Kind, Face, CFrame (the part's components) } } }.
 local ARMS = {

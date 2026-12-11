@@ -1,6 +1,6 @@
 -- m7: two blocks at pairs of positions: where copies stop sharing a draw
 local SS = game:GetService("ServerStorage")
-local map = workspace:FindFirstChild("RorCapture")
+local map = workspace:FindFirstChild("RObjectCapture")
 if map then map.Parent = SS end
 local RS = game:GetService("RunService")
 local Stats = game:GetService("Stats")

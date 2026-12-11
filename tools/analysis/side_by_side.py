@@ -1,12 +1,12 @@
-"""diff.png and side-by-side.png of comparison runs, drawn again from their studio.png and ror.png as
-ror draws them (`studio/compare.rs` write_comparison: diff |Studio - ror| x 4 per channel, opaque; the
-strip Studio | ror | diff). Calibration runs write only studio.png and ror.png unless
-ROR_DIFF_IMAGES=1, and `ror clean --older-than` removes old diff and side-by-side images.
+"""diff.png and side-by-side.png of comparison runs, drawn again from their studio.png and r-object.png as
+r-object draws them (`studio/compare.rs` write_comparison: diff |Studio - r-object| x 4 per channel, opaque; the
+strip Studio | r-object | diff). Calibration runs write only studio.png and r-object.png unless
+ROR_DIFF_IMAGES=1, and `r-object clean --older-than` removes old diff and side-by-side images.
 
     python tools/analysis/side_by_side.py <experiment or folder>...   # e.g. material-swatches, out/compare/r15
 
-An experiment name means out/calibrate/<name>; every folder below holding studio.png and ror.png is a
-run. Pixels match ror's own images exactly (the PNG encoding differs).
+An experiment name means out/calibrate/<name>; every folder below holding studio.png and r-object.png is a
+run. Pixels match r-object's own images exactly (the PNG encoding differs).
 """
 
 import os
@@ -21,7 +21,7 @@ def runs(target):
 	if not os.path.isdir(root):
 		raise SystemExit(f"no folder {target} (nor out/calibrate/{target})")
 	for directory, _, files in os.walk(root):
-		if "studio.png" in files and "ror.png" in files:
+		if "studio.png" in files and "r-object.png" in files:
 			yield directory
 
 
@@ -34,15 +34,15 @@ def save(pixels, path):
 
 def draw(directory):
 	studio = np.asarray(Image.open(os.path.join(directory, "studio.png")).convert("RGBA"))
-	ror = np.asarray(Image.open(os.path.join(directory, "ror.png")).convert("RGBA"))
-	if studio.shape != ror.shape:
-		print(f"{directory}: studio.png {studio.shape[1]}x{studio.shape[0]} and ror.png {ror.shape[1]}x{ror.shape[0]} differ, skipped")
+	r_object = np.asarray(Image.open(os.path.join(directory, "r-object.png")).convert("RGBA"))
+	if studio.shape != r_object.shape:
+		print(f"{directory}: studio.png {studio.shape[1]}x{studio.shape[0]} and r-object.png {r_object.shape[1]}x{r_object.shape[0]} differ, skipped")
 		return False
 	diff = np.empty_like(studio)
-	diff[..., :3] = np.minimum(np.abs(studio[..., :3].astype(np.int16) - ror[..., :3]) * 4, 255)
+	diff[..., :3] = np.minimum(np.abs(studio[..., :3].astype(np.int16) - r_object[..., :3]) * 4, 255)
 	diff[..., 3] = 255
 	save(diff, os.path.join(directory, "diff.png"))
-	save(np.concatenate([studio, ror, diff], axis=1), os.path.join(directory, "side-by-side.png"))
+	save(np.concatenate([studio, r_object, diff], axis=1), os.path.join(directory, "side-by-side.png"))
 	return True
 
 

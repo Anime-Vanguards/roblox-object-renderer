@@ -1,4 +1,4 @@
-"""SurfaceAppearance metalness / roughness levels (experiment `sa-metal`): Studio against ror at each
+"""SurfaceAppearance metalness / roughness levels (experiment `sa-metal`): Studio against r-object at each
 head's probes, per lighting run, as display values and as the ratio of radiances (through the
 inverse tone curve).
 
@@ -24,11 +24,11 @@ def main():
 			rough = sample["inputs"]["roughness"]
 			where = sample["probe"].rsplit("-", 1)[1]
 			studio = np.mean(sample["studio"])
-			ror = np.mean(sample["ror"])
-			ratio = radiance(studio) / max(radiance(ror), 1e-6)
-			rows.setdefault((rough, where), []).append((metal, studio, ror, ratio))
+			r_object = np.mean(sample["r_object"])
+			ratio = radiance(studio) / max(radiance(r_object), 1e-6)
+			rows.setdefault((rough, where), []).append((metal, studio, r_object, ratio))
 		for (rough, where), values in sorted(rows.items()):
-			cells = "  ".join(f"m{metal:3d} {studio:5.1f}/{ror:5.1f} ({ratio:4.2f})" for metal, studio, ror, ratio in sorted(values))
+			cells = "  ".join(f"m{metal:3d} {studio:5.1f}/{r_object:5.1f} ({ratio:4.2f})" for metal, studio, r_object, ratio in sorted(values))
 			print(f"r{rough:3d} {where:6s} {cells}")
 
 

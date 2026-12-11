@@ -1,7 +1,7 @@
 """Measures each SpecialMesh case's extent (studs) in the specialmesh-sizes captures by flood-filling
 from its projected centre: front view gives width (x) and height (y), top view width and depth (z).
 
-    python tools/analysis/specialmesh_sizes.py [studio|ror]
+    python tools/analysis/specialmesh_sizes.py [studio|r-object]
 """
 
 import json

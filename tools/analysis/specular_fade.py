@@ -1,13 +1,13 @@
 """The sky specular's and the metalness's fade with the view depth (notes/render.md "Specular fade") and
 the tone curve's toe (notes/render.md "Colour pipeline and tone curve"). Replay the experiments first
-(`ror studio calibrate ibl-panels`, `ibl-fade`, `tone-toe`; captures are cached).
+(`r-object studio calibrate ibl-panels`, `ibl-fade`, `tone-toe`; captures are cached).
 
-    python tools/analysis/specular_fade.py panels    ibl-panels: Studio's radiance per strip and distance, relative to 6 studs, and Studio / ror
-    python tools/analysis/specular_fade.py spheres   ibl-fade: Studio / ror per sphere and distance (green), sky specular alone
+    python tools/analysis/specular_fade.py panels    ibl-panels: Studio's radiance per strip and distance, relative to 6 studs, and Studio / r-object
+    python tools/analysis/specular_fade.py spheres   ibl-fade: Studio / r-object per sphere and distance (green), sky specular alone
     python tools/analysis/specular_fade.py score     log ratio rms over the bright cases (both), for fits with ROR_TUNE_SPECULAR_FADE
     python tools/analysis/specular_fade.py toe       tone-toe: the toe B and input scale k against Studio's gray tiles
 
-Displays are turned back into radiance through ror's tone curve (shaders/resolve.wgsl).
+Displays are turned back into radiance through r-object's tone curve (shaders/resolve.wgsl).
 """
 
 import json
@@ -50,10 +50,10 @@ def view_rays(meta, width, height):
 
 
 def strips():
-	"""ibl-panels: {strip: [(distance, studio rgb, ror rgb)]}, each strip's middle (head-on)."""
+	"""ibl-panels: {strip: [(distance, studio rgb, r-object rgb)]}, each strip's middle (head-on)."""
 	rows = {}
 	for meta in json.load(open(os.path.join(ROOT, "ibl-panels", "samples.json"))):
-		studio, ror = load("ibl-panels", meta["label"], "studio"), load("ibl-panels", meta["label"], "ror")
+		studio, r_object = load("ibl-panels", meta["label"], "studio"), load("ibl-panels", meta["label"], "r-object")
 		eye, d = view_rays(meta, studio.shape[1], studio.shape[0])
 		for sample in meta["samples"]:
 			center, size = np.array(sample["inputs"]["center"]), np.array(sample["inputs"]["size"])
@@ -63,18 +63,18 @@ def strips():
 			if mask.sum() < 500:
 				continue
 			name = sample["probe"].split("_", 1)[1]
-			rows.setdefault(name, []).append((float(meta["label"][1:]), studio[mask].mean(axis=0), ror[mask].mean(axis=0)))
+			rows.setdefault(name, []).append((float(meta["label"][1:]), studio[mask].mean(axis=0), r_object[mask].mean(axis=0)))
 	return rows
 
 
 def spheres(limits=None):
-	"""ibl-fade's sky runs: {sphere: [(distance, studio green, ror green)]} over each sphere (n.v > 0.15)."""
+	"""ibl-fade's sky runs: {sphere: [(distance, studio green, r-object green)]} over each sphere (n.v > 0.15)."""
 	rows = {}
 	for meta in json.load(open(os.path.join(ROOT, "ibl-fade", "samples.json"))):
 		if not meta["label"].startswith("sky-d"):
 			continue
 		distance = float(meta["label"][5:])
-		studio, ror = load("ibl-fade", meta["label"], "studio"), load("ibl-fade", meta["label"], "ror")
+		studio, r_object = load("ibl-fade", meta["label"], "studio"), load("ibl-fade", meta["label"], "r-object")
 		eye, d = view_rays(meta, studio.shape[1], studio.shape[0])
 		for sample in meta["samples"]:
 			prefix, name = sample["probe"].split("_", 1)
@@ -87,7 +87,7 @@ def spheres(limits=None):
 			mask = disc > 0
 			if mask.sum() < 500:
 				continue
-			rows.setdefault(name, []).append((distance, studio[mask].mean(axis=0)[1], ror[mask].mean(axis=0)[1]))
+			rows.setdefault(name, []).append((distance, studio[mask].mean(axis=0)[1], r_object[mask].mean(axis=0)[1]))
 	return rows
 
 
@@ -97,19 +97,19 @@ def main():
 		for name, items in strips().items():
 			first = items[0][1].mean()
 			print(name)
-			for distance, studio, ror in items:
-				print(f"   {distance:5.0f} studs: Studio {studio.round(4)} ({studio.mean() / first:.3f} of the nearest)  Studio / ror {(studio / ror).round(3)}")
+			for distance, studio, r_object in items:
+				print(f"   {distance:5.0f} studs: Studio {studio.round(4)} ({studio.mean() / first:.3f} of the nearest)  Studio / r-object {(studio / r_object).round(3)}")
 	elif command == "spheres":
 		for name, items in spheres().items():
-			print(f"{name:22s} " + "  ".join(f"{distance:.0f}: {studio / ror:.3f}" for distance, studio, ror in sorted(items)))
+			print(f"{name:22s} " + "  ".join(f"{distance:.0f}: {studio / r_object:.3f}" for distance, studio, r_object in sorted(items)))
 	elif command == "score":
 		errors = {}
 		for name, items in strips().items():
 			group = "metal wall" if name == "sa_metal" else "dielectric walls"
-			errors.setdefault(group, []).extend(math.log(studio.mean() / ror.mean()) for _, studio, ror in items)
+			errors.setdefault(group, []).extend(math.log(studio.mean() / r_object.mean()) for _, studio, r_object in items)
 		# the bright spheres, out to where the fog's grey is still small against them
 		for name, items in spheres({"sa_c255_m255_r43": 700, "sa_c130_m255_r149": 450}).items():
-			errors.setdefault(name, []).extend(math.log(studio / ror) for _, studio, ror in items)
+			errors.setdefault(name, []).extend(math.log(studio / r_object) for _, studio, r_object in items)
 		total = [value for values in errors.values() for value in values]
 		print(f"rms {math.sqrt(np.mean(np.square(total))):.4f}")
 		for group, values in errors.items():

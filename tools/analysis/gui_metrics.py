@@ -1,13 +1,13 @@
 """GUI parity per calibration run, before and after: the share of pixels within 2 and 8 of 255
-(largest channel difference, as `ror compare` reports) of ror-before.png (ROR_NO_GUIS=1) and
-ror.png against studio.png, over the whole image and over the GUIs' footprint (pixels ror's GUIs
+(largest channel difference, as `r-object compare` reports) of r-object-before.png (ROR_NO_GUIS=1) and
+r-object.png against studio.png, over the whole image and over the GUIs' footprint (pixels r-object's GUIs
 change, two pixels around them, and pixels where Studio differs from the image without GUIs by more
-than 24: the sky's own differences stay out). `--own` keeps only what ror's GUIs change (and the two
+than 24: the sky's own differences stay out). `--own` keeps only what r-object's GUIs change (and the two
 pixels around it): for scenes whose other pixels already differ by more than 24 (`gui-lobby`).
 
     python tools/analysis/gui_metrics.py <experiment> [run filter] [--own]
 
-Make ror-before.png first: run the experiment with ROR_NO_GUIS=1 and rename each run's ror.png.
+Make r-object-before.png first: run the experiment with ROR_NO_GUIS=1 and rename each run's r-object.png.
 """
 
 import os
@@ -39,13 +39,13 @@ def score(a, b, mask=None):
 rows = []
 for run in sorted(os.listdir(root)):
 	directory = os.path.join(root, run)
-	if not os.path.isdir(directory) or needle not in run or not os.path.exists(os.path.join(directory, "ror-before.png")):
+	if not os.path.isdir(directory) or needle not in run or not os.path.exists(os.path.join(directory, "r-object-before.png")):
 		continue
 	studio = load(os.path.join(directory, "studio.png"))
-	after = load(os.path.join(directory, "ror.png"))
-	before = load(os.path.join(directory, "ror-before.png"))
+	after = load(os.path.join(directory, "r-object.png"))
+	before = load(os.path.join(directory, "r-object-before.png"))
 	drawn = np.abs(after - before).max(axis=2) > 2
-	# two pixels around what ror drew
+	# two pixels around what r-object drew
 	grown = drawn.copy()
 	for dy in range(-2, 3):
 		for dx in range(-2, 3):

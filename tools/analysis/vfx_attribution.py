@@ -1,11 +1,11 @@
-"""Which of an effect's emitters ror draws too bright, too dim, or that Studio does not show: each
+"""Which of an effect's emitters r-object draws too bright, too dim, or that Studio does not show: each
 timeline run's effect groups are drawn alone by `examples/tools/vfx_groups.rs` (the emitters sharing a
 name and texture, the trails, the beams), and Studio's frame is fitted as the bare background plus a
 gain times each group's light (blurred over boxes wider than particles are apart, so random positions
-average out), with a weak prior pulling every gain to 1. ror's own image is fitted the same way
-(overlaps and clipping keep its gains under 1); a group's ratio is Studio's gain over ror's. Then
+average out), with a weak prior pulling every gain to 1. r-object's own image is fitted the same way
+(overlaps and clipping keep its gains under 1); a group's ratio is Studio's gain over r-object's. Then
 the ratios of every group that adds a fair share of a run's light, pooled by property value, rank
-what makes ror's image differ.
+what makes r-object's image differ.
 
     python tools/analysis/vfx_attribution.py [experiment filter] [--groups] [--min-share 0.04] [--json out.json]
 
@@ -60,7 +60,7 @@ def attribute(run_dir, group_dir, factor=6):
 	bare = load(os.path.join(group_dir, "bare.png"))
 	size = (bare.shape[1], bare.shape[0])
 	studio = load(os.path.join(run_dir, "studio.png"), size)
-	ror = load(os.path.join(group_dir, "all.png"))
+	r_object = load(os.path.join(group_dir, "all.png"))
 	entries, columns = [], []
 	for entry in listing:
 		path = os.path.join(group_dir, entry["file"] + ".png")
@@ -74,10 +74,10 @@ def attribute(run_dir, group_dir, factor=6):
 	if not columns:
 		return []
 	target_s = pool(studio - bare, factor).ravel()
-	target_r = pool(ror - bare, factor).ravel()
+	target_r = pool(r_object - bare, factor).ravel()
 	gains_s = fit(target_s, columns)
 	gains_r = fit(target_r, columns)
-	# the control: ror's own effect from other random streams, fitted the same way (what random
+	# the control: r-object's own effect from other random streams, fitted the same way (what random
 	# positions alone do to the gains)
 	alt_path = os.path.join(group_dir, "alt.png")
 	gains_c = fit(pool(load(alt_path) - bare, factor).ravel(), columns) if os.path.exists(alt_path) else gains_r
@@ -85,24 +85,24 @@ def attribute(run_dir, group_dir, factor=6):
 	share = energy / energy.sum()
 	residual = target_s - np.stack(columns, axis=1) @ gains_s
 	unexplained = float(np.abs(residual).sum() / max(np.abs(target_s).sum(), 1e-9))
-	# where a group draws most of ror's light (its region): Studio's excess there over ror's, of the
+	# where a group draws most of r-object's light (its region): Studio's excess there over r-object's, of the
 	# group's own sign (light, or darkening for smoke and negative LightEmission)
 	pixels = len(target_s) // 3
 	magnitude = np.stack([np.abs(column).reshape(pixels, 3).sum(axis=1) for column in columns])
 	total = magnitude.sum(axis=0) + 1e-9
 	studio_px = target_s.reshape(pixels, 3).sum(axis=1)
-	ror_px = target_r.reshape(pixels, 3).sum(axis=1)
-	alt_px = pool(load(alt_path) - bare, factor).ravel().reshape(pixels, 3).sum(axis=1) if os.path.exists(alt_path) else ror_px
+	r_object_px = target_r.reshape(pixels, 3).sum(axis=1)
+	alt_px = pool(load(alt_path) - bare, factor).ravel().reshape(pixels, 3).sum(axis=1) if os.path.exists(alt_path) else r_object_px
 	rows = []
 	for index, (entry, a, b, c, s) in enumerate(zip(entries, gains_s, gains_r, gains_c, share)):
 		region = (magnitude[index] > 0.6 * total) & (magnitude[index] > 6)
 		sign = 1.0 if columns[index].sum() >= 0 else -1.0
-		ror_light = (np.clip(sign * ror_px, 0, None) * region).sum()
+		r_object_light = (np.clip(sign * r_object_px, 0, None) * region).sum()
 		studio_light = (np.clip(sign * studio_px, 0, None) * region).sum()
 		alt_light = (np.clip(sign * alt_px, 0, None) * region).sum()
-		region_ratio = float(studio_light / ror_light) if ror_light > 30 else None
-		region_control = float(alt_light / ror_light) if ror_light > 30 else None
-		rows.append({"entry": entry, "studio": float(a), "ror": float(b), "control": float(c / max(b, 0.05)), "ratio": float(a / max(b, 0.05)), "share": float(s), "unexplained": unexplained, "region_ratio": region_ratio, "region_control": region_control, "region_pixels": int(region.sum()), "dark": sign < 0})
+		region_ratio = float(studio_light / r_object_light) if r_object_light > 30 else None
+		region_control = float(alt_light / r_object_light) if r_object_light > 30 else None
+		rows.append({"entry": entry, "studio": float(a), "r_object": float(b), "control": float(c / max(b, 0.05)), "ratio": float(a / max(b, 0.05)), "share": float(s), "unexplained": unexplained, "region_ratio": region_ratio, "region_control": region_control, "region_pixels": int(region.sum()), "dark": sign < 0})
 	return rows
 
 
@@ -173,8 +173,8 @@ def main():
 		for label in buckets(row["entry"]):
 			pooled.setdefault(label, []).append((values, row["share"]))
 	print(f"{len(records)} group-runs, {sum(1 for row in records if row['share'] >= min_share)} with a share of {min_share} or more")
-	print("fit: Studio's gain over ror's; region: Studio's light over ror's where the group draws most of ror's; each beside its")
-	print("control (ror's own effect from other random streams in Studio's place): geometric means weighted by share\n")
+	print("fit: Studio's gain over r-object's; region: Studio's light over r-object's where the group draws most of r-object's; each beside its")
+	print("control (r-object's own effect from other random streams in Studio's place): geometric means weighted by share\n")
 	columns = ("fit", "control", "region", "region control")
 	print(f"{'property value':42s} {'n':>4s} " + " ".join(f"{name:>14s}" for name in columns) + f" {'fit/control':>12s} {'region/control':>15s}")
 	table = []
@@ -194,7 +194,7 @@ def main():
 	for row in sorted(records, key=lambda row: -row["share"])[:40]:
 		entry = row["entry"]
 		region = f"{row['region_ratio']:.2f}/{row['region_control']:.2f}" if row["region_ratio"] is not None else "-"
-		print(f"  {row['experiment'][16:52]:36s} {row['run']:6s} {entry['name'][:24]:24s} share {row['share']:.2f} studio {row['studio']:.2f} ror {row['ror']:.2f} ratio {row['ratio']:.2f} control {row['control']:.2f} region {region}")
+		print(f"  {row['experiment'][16:52]:36s} {row['run']:6s} {entry['name'][:24]:24s} share {row['share']:.2f} studio {row['studio']:.2f} r-object {row['r_object']:.2f} ratio {row['ratio']:.2f} control {row['control']:.2f} region {region}")
 	if "--json" in args:
 		with open(args[args.index("--json") + 1], "w") as file:
 			json.dump([{key: value for key, value in row.items()} for row in records], file, indent=1)

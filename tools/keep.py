@@ -1,10 +1,10 @@
-"""Keeps each calibration run's ror.png (and background.png) under a tag, for before -> after
+"""Keeps each calibration run's r-object.png (and background.png) under a tag, for before -> after
 comparisons: `<tag>.png` (`<tag>-background.png`) beside it in each run of the experiments chosen.
 
 A kept render is another name of the same file (a hard link; a copy across volumes): it costs no
-space until ror draws that run again, which replaces ror.png by a rename and leaves the tag on the
+space until r-object draws that run again, which replaces r-object.png by a rename and leaves the tag on the
 old render. `cp` / `shutil.copyfile` onto an existing name write into its file, which may be shared
-with other names (`ror clean` links identical files): keep_file replaces the name instead.
+with other names (`r-object clean` links identical files): keep_file replaces the name instead.
 
     python tools/keep.py <tag> [experiment filter]...   # every experiment in out/calibrate without one
 """
@@ -40,7 +40,7 @@ def keep(tag, filters=()):
 		if not os.path.isdir(root) or (filters and not any(text in experiment for text in filters)):
 			continue
 		for run in sorted(os.listdir(root)):
-			for name, target in (("ror.png", f"{tag}.png"), ("background.png", f"{tag}-background.png")):
+			for name, target in (("r-object.png", f"{tag}.png"), ("background.png", f"{tag}-background.png")):
 				source = os.path.join(root, run, name)
 				if os.path.isfile(source):
 					keep_file(source, os.path.join(root, run, target))

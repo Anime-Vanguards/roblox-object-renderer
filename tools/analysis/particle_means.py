@@ -1,6 +1,6 @@
-"""Live particles: Studio's mean over a burst of frames (`frame<k>.png`) against ror's mean over seeded
-snapshots (`ror-mean.png`) for each run of a particle experiment. Writes `means.png` (Studio mean |
-ror mean | 4x difference) per run and prints, per run, the pixel metrics of the two means and the
+"""Live particles: Studio's mean over a burst of frames (`frame<k>.png`) against r-object's mean over seeded
+snapshots (`r-object-mean.png`) for each run of a particle experiment. Writes `means.png` (Studio mean |
+r-object mean | 4x difference) per run and prints, per run, the pixel metrics of the two means and the
 summed brightness of each region (columns of `--regions` equal slices, default the whole image).
 
     python tools/analysis/particle_means.py <experiment> [regions] [run filter]
@@ -20,13 +20,13 @@ root = os.path.join("out/calibrate", experiment)
 for run in sorted(os.listdir(root)):
 	directory = os.path.join(root, run)
 	frames = sorted(glob.glob(os.path.join(directory, "frame*.png")))
-	if not frames or needle not in run or not os.path.exists(os.path.join(directory, "ror-mean.png")):
+	if not frames or needle not in run or not os.path.exists(os.path.join(directory, "r-object-mean.png")):
 		continue
 	studio = np.mean([np.asarray(Image.open(frame).convert("RGB")).astype(np.float64) for frame in frames], axis=0)
-	ror = np.asarray(Image.open(os.path.join(directory, "ror-mean.png")).convert("RGB")).astype(np.float64)
-	difference = ror - studio
+	r_object = np.asarray(Image.open(os.path.join(directory, "r-object-mean.png")).convert("RGB")).astype(np.float64)
+	difference = r_object - studio
 	largest = np.abs(difference).max(axis=2)
-	strip = np.concatenate([studio, ror, np.minimum(np.abs(difference) * 4, 255)], axis=1).astype(np.uint8)
+	strip = np.concatenate([studio, r_object, np.minimum(np.abs(difference) * 4, 255)], axis=1).astype(np.uint8)
 	Image.fromarray(strip).save(os.path.join(directory, "means.png"))
 	print(f"{run:12s} frames {len(frames)}  within2 {(largest <= 2).mean() * 100:5.1f}%  within8 {(largest <= 8).mean() * 100:5.1f}%  mae {np.abs(difference).mean():.3f}")
 	if regions > 1:
@@ -37,6 +37,6 @@ for run in sorted(os.listdir(root)):
 			# above each image's background (the slice's median, which Studio's noise leaves ~1 of 255
 			# brighter) by more than that noise
 			s = (studio[:, x0:x1] - np.median(studio[:, x0:x1]) - 3).clip(0).sum() / 1e5
-			r = (ror[:, x0:x1] - np.median(ror[:, x0:x1]) - 3).clip(0).sum() / 1e5
+			r = (r_object[:, x0:x1] - np.median(r_object[:, x0:x1]) - 3).clip(0).sum() / 1e5
 			sums.append(f"{index}: {s:7.1f}/{r:7.1f} ({r / max(s, 1e-9):.2f})")
-		print("   region brightness studio/ror (ratio): " + "  ".join(sums))
+		print("   region brightness studio/r-object (ratio): " + "  ".join(sums))

@@ -1,4 +1,4 @@
-"""Parity survey: `ror compare` on many instances of one place (or files), default view each, then a
+"""Parity survey: `r-object compare` on many instances of one place (or files), default view each, then a
 table sorted by agreement. Studio captures are cached, so a re-run only renders.
 
     python tools/survey.py <place file> <dotted path> ... [--out out/survey]
@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 
-ROR = os.path.join("target", "release", "ror.exe")
+ROR = os.path.join("target", "release", "r-object.exe")
 
 
 def main():

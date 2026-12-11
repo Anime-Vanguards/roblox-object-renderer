@@ -1,4 +1,4 @@
-"""Re-runs the parity checks (`ror compare`; Studio captures are cached, so only ror renders again
+"""Re-runs the parity checks (`r-object compare`; Studio captures are cached, so only r-object renders again
 unless the model or camera changed): Studio's R15 and R6 rigs and a few classic catalog items (gear and SpecialMesh hats, by asset id, iso views), and prints each one's agreement
 next to the previous report's.
 
@@ -10,8 +10,8 @@ import os
 import subprocess
 import sys
 
-ROR = os.path.join("target", "release", "ror.exe")
-# Studio's rigs, from the content folder ror reads (ROR_ROBLOX_CONTENT: Studio's `content` folder)
+ROR = os.path.join("target", "release", "r-object.exe")
+# Studio's rigs, from the content folder r-object reads (ROR_ROBLOX_CONTENT: Studio's `content` folder)
 STUDIO_AVATAR = os.path.join(os.environ.get("ROR_ROBLOX_CONTENT", "content"), "avatar", "characterR15.rbxm")
 
 # name: (input, eye, look direction, fov); None: the default views (or the views named after "@")

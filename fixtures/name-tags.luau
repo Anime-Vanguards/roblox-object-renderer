@@ -9,7 +9,7 @@
 -- "b-d<N>": a rig at half health N studs ahead (the bar's sizes); "c-<P>": the bar at P % (AlwaysOn).
 -- "o-...": boards between the camera and the head or the name (which line hides it; transparent; CanQuery off).
 -- "v-...": the local character's view of the tags. Each case makes a rig named Viewer that a client job sets as
---   Players.LocalPlayer.Character (a client recording keeps it in `~Players`, which ror reads; rendered from this
+--   Players.LocalPlayer.Character (a client recording keeps it in `~Players`, which r-object reads; rendered from this
 --   file alone it is one more rig): "v-fade-<L>-d<N>" its Head N studs behind a rig 15 studs ahead, its
 --   NameDisplayDistance L (the fade by the viewer's distance); "v-size-c<C>-v<N>" a rig C studs ahead, the Viewer's
 --   Head N studs past it (text size by the camera's distance); "v-subject-d<N>" a Subject of NameDisplayDistance 50;
@@ -17,7 +17,7 @@
 --   30 (the bar's own fade, shown past the name's); "v-occ-<Mode>" a board on the camera's line to a rig 30 studs
 --   ahead, the Viewer's NameOcclusion Mode, the rig's own NoOcclusion; "v-own" the Viewer before the camera.
 --
--- ror render fixtures/name-tags.luau --context '{"Case":"w-d16"}' --size 1644x1116@1 --camera ...
+-- r-object render fixtures/name-tags.luau --context '{"Case":"w-d16"}' --size 1644x1116@1 --camera ...
 local ORIGIN = Vector3.new(0, 500, 0)
 local CAMERA = { eye = { 0, 500, 0 }, target = { 0, 500, -40 }, fov = 70 }
 

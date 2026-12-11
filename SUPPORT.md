@@ -6,7 +6,7 @@
 
 ## Out of scope
 
-This issue tracker is strictly for `ror`. Issues about the following will be closed:
+This issue tracker is strictly for `r-object`. Issues about the following will be closed:
 - Roblox account issues, bans, purchases, or specific Roblox games.
 - Requests to download assets, models, or places you do not own, or to bypass Roblox moderation or permissions.
 - Cheats, exploits, or injectors.

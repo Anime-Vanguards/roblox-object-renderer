@@ -1,4 +1,4 @@
-"""Each particle of a run (bright blobs), Studio's and ror's side by side by position: its centre,
+"""Each particle of a run (bright blobs), Studio's and r-object's side by side by position: its centre,
 area and the angle of its principal axis (degrees, image moments), to compare orientations.
 
     python tools/analysis/blob_orient.py <experiment> <run> [threshold]
@@ -31,11 +31,11 @@ def blobs(path, threshold):
 experiment, run = sys.argv[1], sys.argv[2]
 threshold = float(sys.argv[3]) if len(sys.argv) > 3 else 60
 root = f"out/calibrate/{experiment}/{run}"
-studio, ror = blobs(f"{root}/studio.png", threshold), blobs(f"{root}/ror.png", threshold)
-print(f"{len(studio)} Studio blobs, {len(ror)} ror blobs")
+studio, r_object = blobs(f"{root}/studio.png", threshold), blobs(f"{root}/r-object.png", threshold)
+print(f"{len(studio)} Studio blobs, {len(r_object)} r-object blobs")
 for s in studio:
-	nearest = min(ror, key=lambda r: (r[0] - s[0]) ** 2 + (r[1] - s[1]) ** 2) if ror else None
+	nearest = min(r_object, key=lambda r: (r[0] - s[0]) ** 2 + (r[1] - s[1]) ** 2) if r_object else None
 	line = f"studio ({s[0]:7.1f}, {s[1]:7.1f}) area {s[2]:5d} angle {s[3]:6.1f}"
 	if nearest:
-		line += f" | ror ({nearest[0]:7.1f}, {nearest[1]:7.1f}) area {nearest[2]:5d} angle {nearest[3]:6.1f}"
+		line += f" | r-object ({nearest[0]:7.1f}, {nearest[1]:7.1f}) area {nearest[2]:5d} angle {nearest[3]:6.1f}"
 	print(line)

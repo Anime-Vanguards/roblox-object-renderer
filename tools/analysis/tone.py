@@ -1,4 +1,4 @@
-"""Studio's tone curves as ror draws them (shaders/resolve.wgsl), for the analysis scripts: notes/render.md
+"""Studio's tone curves as r-object draws them (shaders/resolve.wgsl), for the analysis scripts: notes/render.md
 "Colour pipeline and tone curve" (the default curve) and "Post effects" (ColorGradingEffect's Retro).
 
 The shown value is √T(x) per channel, x = 2^ExposureCompensation · radiance (the bloom and SunRays

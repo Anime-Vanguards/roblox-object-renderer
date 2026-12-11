@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 // The public repository as owner/name. It is derived from the URL because the publishing gate allows the
 // repository's name only in a URL.
-export const REPOSITORY = new URL("https://github.com/Anime-Vanguards/roblox-object-renderer").pathname.slice(1);
+export const REPOSITORY = new URL("https://github.com/Anime-Vanguards/r-object").pathname.slice(1);
 
 /** Reads `--name value` pairs into an object: `--tag v0.1.0` becomes `{ tag: "v0.1.0" }`. */
 export function args(argv = process.argv.slice(2)) {
@@ -128,7 +128,7 @@ export function sourceText({ tag, commit, repository }) {
 		"This binary is distributed under GPL-3.0-or-later.",
 		`Source: ${repo}/tree/${commit}\nCommit: ${commit} (version ${tag})\nSource archive: ${repo}/archive/${commit}.tar.gz`,
 		"The source includes Cargo.lock and the release scripts. Obtain the Rust crates pinned in Cargo.lock from crates.io; the lockfile records their SHA-256 checksums. Any git dependencies are available from their public repository URLs at the commits pinned in Cargo.lock.",
-		"Build with Rust 1.90.0: cargo build --locked --profile dist --bin ror\nUse the public default features and the native target triple (--target <triple>). On Windows set RUSTFLAGS=\"-C target-feature=+crt-static\" to include the C runtime. No x264 library or other downloaded build archive is required.",
+		"Build with Rust 1.90.0: cargo build --locked --profile dist --bin r-object\nUse the public default features and the native target triple (--target <triple>). On Windows set RUSTFLAGS=\"-C target-feature=+crt-static\" to include the C runtime. No x264 library or other downloaded build archive is required.",
 		"See .github/workflows/release.yml at this commit for the target triples, runner setup, licence inventory and packaging commands.",
 	];
 	return paragraphs.join("\n\n") + "\n";

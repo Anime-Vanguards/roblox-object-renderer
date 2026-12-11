@@ -28,8 +28,8 @@
 -- "all" (the default) builds every phase.
 --
 -- Measured in a Roblox client (0.747, quality level 21, LightingStyle Realistic, Technology Future) with each view's
--- Lighting set from `Arms`, against ror's render of the same with that Lighting (--set Lighting.<name>=<value>):
--- ror render fixtures/texture-alpha.luau --context '{"Phase":"colour", ...}' --size 1644x1116 --no-service --camera ...
+-- Lighting set from `Arms`, against r-object's render of the same with that Lighting (--set Lighting.<name>=<value>):
+-- r-object render fixtures/texture-alpha.luau --context '{"Phase":"colour", ...}' --size 1644x1116 --no-service --camera ...
 -- (--time 0.5 for "sun" and "all": the data-model copy yields; ROR_REE: the engine emulator's checkout;
 -- ROR_ROBLOX_CONTENT: the content the client read). It returns { Views =
 -- { { Tag, Eye, Target, Fov, Arm } }, Arms = { [name] = Lighting values }, Cases = { { name, kind, x, y, z } } }: where

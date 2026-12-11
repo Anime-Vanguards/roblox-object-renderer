@@ -88,7 +88,7 @@ function declarationsOfEdge(pkg, edge, kind, packages) {
 }
 
 /** The packages compiled into the binary: `name`'s normal dependencies, not dev or build ones. */
-export function normalPackages(metadata, name = "ror") {
+export function normalPackages(metadata, name = "r-object") {
 	const packages = new Map(metadata.packages.map((pkg) => [pkg.id, pkg]));
 	const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node]));
 	const root = metadata.packages.find((pkg) => pkg.name === name && metadata.workspace_members.includes(pkg.id));
@@ -217,7 +217,7 @@ export function inventory(metadata) {
 		appendix.push(`## Standard text: ${id}\n\n${found.text}\n`);
 	}
 
-	const intro = "# Third-party licences\n\nNormal dependency graph of ror for this release target and feature selection. Package-root notices, LICENSES folders and vendored source notices are included.\n\n";
+	const intro = "# Third-party licences\n\nNormal dependency graph of r-object for this release target and feature selection. Package-root notices, LICENSES folders and vendored source notices are included.\n\n";
 	const appendixText = appendix.length ? "\n# Standard licence text appendix\n\n" + appendix.join("\n") : "";
 	return intro + sections.join("\n") + appendixText;
 }

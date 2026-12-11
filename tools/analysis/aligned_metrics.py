@@ -1,6 +1,6 @@
 """Pixel metrics after undoing Studio's random texture placement (pre-2022 materials start at a new
 random offset per part on every load): a 500 x 400 px region of Studio's capture, left of the view
-centre, is found in ror's render by normalised cross-correlation and the two regions are compared.
+centre, is found in r-object's render by normalised cross-correlation and the two regions are compared.
 Meaningful for regular tilings up to ~10 studs per tile (the search covers one tile) and for
 deterministic materials (shift 0); not for Wang, Organic or far-tiled materials (texture_stats.py).
 
@@ -23,15 +23,15 @@ for run in sorted(os.listdir(root)):
 	if not os.path.isdir(directory) or needle not in run or (names and run.rsplit("-", 1)[0] not in names):
 		continue
 	studio = np.asarray(Image.open(os.path.join(directory, "studio.png")).convert("RGB"), dtype=np.float32)
-	ror = np.asarray(Image.open(os.path.join(directory, "ror.png")).convert("RGB"), dtype=np.float32)
+	r_object = np.asarray(Image.open(os.path.join(directory, "r-object.png")).convert("RGB"), dtype=np.float32)
 	h, w, _ = studio.shape
 	y0, x0 = h // 2 - 200, w // 2 - 530
 	region = studio[y0 : y0 + 400, x0 : x0 + 500]
 	if region.mean(axis=2).std() < 0.5:
 		by, bx = y0, x0
 	else:
-		_, _, _, (bx, by) = cv2.minMaxLoc(cv2.matchTemplate(ror.mean(axis=2), region.mean(axis=2), cv2.TM_CCOEFF_NORMED))
-	diff = ror[by : by + 400, bx : bx + 500] - region
+		_, _, _, (bx, by) = cv2.minMaxLoc(cv2.matchTemplate(r_object.mean(axis=2), region.mean(axis=2), cv2.TM_CCOEFF_NORMED))
+	diff = r_object[by : by + 400, bx : bx + 500] - region
 	largest = np.abs(diff).max(axis=2)
 	rows.append((run, (largest <= 2).mean() * 100, (largest <= 8).mean() * 100, np.abs(diff).mean(), diff.reshape(-1, 3).mean(axis=0), (bx - x0, by - y0)))
 for run, exact, within8, mae, signed, shift in rows:

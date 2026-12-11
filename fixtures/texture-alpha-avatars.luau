@@ -25,8 +25,8 @@
 -- "sun" (x -600): the quad kinds' cards (mp, cq, ut, ac) under W0 and T255 facing up 3 studs over a floor under the
 -- sun at Transparency 0, 0.00001, 0.005 and 0.5, an opaque block and nothing for reference.
 --
--- Measured in a Roblox client (0.747, quality level 21, LightingStyle Realistic, Technology Future) against ror's
--- render of the same with each view's Lighting: ror render fixtures/texture-alpha-avatars.luau --context '{"W0":
+-- Measured in a Roblox client (0.747, quality level 21, LightingStyle Realistic, Technology Future) against r-object's
+-- render of the same with each view's Lighting: r-object render fixtures/texture-alpha-avatars.luau --context '{"W0":
 -- ...}' --size 1644x1116 --no-service --camera ... (ROR_REE: the engine emulator's checkout; ROR_ROBLOX_CONTENT: the
 -- content the client read). Returns { Views = { { Tag, Eye, Target, Fov, Arm } }, Arms = { [name] = Lighting values },
 -- Cases = { { name, kind, x, y, z } } }: where to read each case (a card's middle, points across E's edge, a shadow's

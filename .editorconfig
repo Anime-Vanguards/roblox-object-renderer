@@ -14,7 +14,7 @@ trim_trailing_whitespace = false
 [*.json]
 indent_style = tab
 
-# x264's style, as ror's entry points into it and their build script follow it
+# x264's style, as r-object's entry points into it and their build script follow it
 [vendor/x264/*.{c,py}]
 indent_style = space
 indent_size = 4

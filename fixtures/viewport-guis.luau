@@ -2,7 +2,7 @@
 -- a backdrop under the frame, a label over it, a UIGradient fading the picture from top to bottom, a bar
 -- longer than the frame (clipped to it), ImageColor3 and ImageTransparency, and an AlwaysOnTop billboard
 -- behind the slab.
--- ror render fixtures/viewport-guis.luau --camera '{"mode":"lookAt","eye":[0,5,-13],"target":[0,5,0],"fov":60}'
+-- r-object render fixtures/viewport-guis.luau --camera '{"mode":"lookAt","eye":[0,5,-13],"target":[0,5,0],"fov":60}'
 -- (notes/render.md "ViewportFrames"; ROR_REE: the engine emulator's checkout)
 local function Frame(Parent: Instance, Name: string, Color: Color3, Options)
 	local Backdrop = Instance.new("Frame")

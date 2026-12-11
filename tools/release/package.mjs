@@ -1,4 +1,4 @@
-// Writes the release zip, ror-<version>-<os>-<arch>.zip, and SOURCE.md beside it.
+// Writes the release zip, r-object-<version>-<os>-<arch>.zip, and SOURCE.md beside it.
 //
 // The zip is written here, with Node's zlib, so that its layout is exact and the same on every
 // platform. Rokit, aftman and foreman pick the binary by its position, name and mode, so:
@@ -150,7 +150,7 @@ export function packageRelease(options, root = ROOT) {
 		options.repository,
 	);
 
-	const exe = options.os === "windows" ? "ror.exe" : "ror";
+	const exe = options.os === "windows" ? "r-object.exe" : "r-object";
 	const source = sourceText(info);
 	const entries = [{ name: exe, bytes: fs.readFileSync(options.binary), mode: 0o755 }];
 	for (const [name, file] of SHIPPED_FILES) {
@@ -164,7 +164,7 @@ export function packageRelease(options, root = ROOT) {
 	checkExecutableLayout(inspect(bytes), exe);
 
 	write(path.join(options.out, "SOURCE.md"), source);
-	const output = path.join(options.out, `ror-${manifestVersion}-${options.os}-${options.arch}.zip`);
+	const output = path.join(options.out, `r-object-${manifestVersion}-${options.os}-${options.arch}.zip`);
 	write(output, bytes);
 	return output;
 }

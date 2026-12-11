@@ -7,7 +7,7 @@ repository root:
 node tools/release/version.mjs
 node tools/release/version.mjs --tag v0.1.0
 node tools/release/licenses.mjs --target x86_64-pc-windows-msvc --output release/THIRD_PARTY_LICENSES.txt
-node tools/release/package.mjs --binary target/dist/ror.exe --version 0.1.0 --os windows --arch x86_64 --licenses release/THIRD_PARTY_LICENSES.txt --out release
+node tools/release/package.mjs --binary target/dist/r-object.exe --version 0.1.0 --os windows --arch x86_64 --licenses release/THIRD_PARTY_LICENSES.txt --out release
 node tools/release/notes.mjs --tag v0.1.0 --output release-notes.md
 node tools/release/canary.mjs --run 123 --built 2026-11-16T01:11:00Z --output release-notes.md
 node tools/release/dry-run.mjs --repository <owner/name> --sha <commit> --artifacts <name,...> [--required]
@@ -31,7 +31,7 @@ node --test tools/release/*.test.mjs
 ## licenses.mjs
 
 It runs `cargo metadata --locked --format-version 1 --filter-platform <target>` with the public
-default features and walks the normal dependencies of `ror` that are active, so the list is the crates
+default features and walks the normal dependencies of `r-object` that are active, so the list is the crates
 compiled into the binary. An optional dependency counts only when a feature turns it on: a weak
 reference such as `name?/feature` does not. For each crate it keeps the licence and notice files of
 the package root, the files of a `LICENSES` folder and the notices in vendored sources. The crates of
@@ -99,14 +99,14 @@ The export moves the canary tag to the newest commit of main with a passing run,
 that run's zips as a prerelease named canary. Its notes give the commit, when the run built the zips, a
 link to the run, and the commits since the newest version tag that the commit contains, with a compare
 link; the canary tag itself never counts as a release. The workflow names the zips
-`ror-canary-<os>-<arch>.zip`, writes `SHA256SUMS` and replaces the assets under those names, so links
+`r-object-canary-<os>-<arch>.zip`, writes `SHA256SUMS` and replaces the assets under those names, so links
 to them never change, then deletes the assets the build no longer has. The prerelease is never marked
 latest, and nothing that reads release tags (`version.mjs --tag`, `notes.mjs`) takes it for one.
 
 ## smoke.mjs
 
 ```sh
-node tools/release/smoke.mjs --binary <extracted ror> --fixture <shapes.rbxmx> --version <version> [--workspace <folder>]
+node tools/release/smoke.mjs --binary <extracted r-object> --fixture <shapes.rbxmx> --version <version> [--workspace <folder>]
 ```
 
 It copies the executable and fixture into a temporary folder, then runs `--version`, a direct render
@@ -115,7 +115,7 @@ the service processes to exit and checks the PNG header and size.
 
 It also checks paths and file metadata for unexpected writes in three places: that temporary folder,
 the workspace and the folder the binary was extracted to. `--workspace` names the workspace; it
-defaults to `GITHUB_WORKSPACE`, else this checkout. In the redirected home, only ror's cache and the
+defaults to `GITHUB_WORKSPACE`, else this checkout. In the redirected home, only r-object's cache and the
 named Mesa, NVIDIA, AMD and Direct3D cache folders are allowed. Driver cache files are never opened
 for hashing, and the real user folders are never scanned.
 

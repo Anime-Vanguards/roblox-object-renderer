@@ -32,11 +32,11 @@ function step(name) {
 
 /** A git repository in a temporary folder with a workspace at version 0.1.0, removed after the test. */
 function repository(t) {
-	const root = fs.mkdtempSync(path.join(os.tmpdir(), "ror-canary-test-"));
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "r-object-canary-test-"));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-	fs.mkdirSync(path.join(root, "crates/ror"), { recursive: true });
-	fs.writeFileSync(path.join(root, "Cargo.toml"), '[workspace]\nmembers = ["crates/ror"]\n[workspace.package]\nversion = "0.1.0"\n');
-	fs.writeFileSync(path.join(root, "crates/ror/Cargo.toml"), '[package]\nname = "ror"\nversion.workspace = true\n');
+	fs.mkdirSync(path.join(root, "crates/r-object"), { recursive: true });
+	fs.writeFileSync(path.join(root, "Cargo.toml"), '[workspace]\nmembers = ["crates/r-object"]\n[workspace.package]\nversion = "0.1.0"\n');
+	fs.writeFileSync(path.join(root, "crates/r-object/Cargo.toml"), '[package]\nname = "r-object"\nversion.workspace = true\n');
 	const git = (...argv) => execFileSync("git", argv, { cwd: root, encoding: "utf8" }).trim();
 	git("init", "--quiet");
 	git("config", "user.name", "Release tests");
@@ -145,7 +145,7 @@ test("workflow publishes the canary as a prerelease under lasting names without 
 
 	const names = step("Give the canary's zips their lasting names");
 	assert.match(names, /if: \$\{\{ github.ref == 'refs\/tags\/canary' \}\}/);
-	assert.match(names, /mv -- "\$zip" "ror-canary-\$platform"/);
+	assert.match(names, /mv -- "\$zip" "r-object-canary-\$platform"/);
 	// the names come before the checksums and the attestation, which name the files
 	assert.ok(publish.indexOf("Give the canary's zips") < publish.indexOf("- name: Write SHA256SUMS"));
 	assert.ok(publish.indexOf("- name: Write SHA256SUMS") < publish.indexOf("- name: Attest build provenance"));

@@ -1,6 +1,6 @@
 """What lights Terrain Clouds: per `clouds-light` run, the sky's mean colour (the veil at Cover 0.9 covers
 nearly all of it) and the clouded pixels' (more than 24 of 255 off the same view's run without clouds),
-Studio's beside ror's.
+Studio's beside r-object's.
 
 python tools/analysis/clouds_light.py [out/calibrate/clouds-light]
 """
@@ -31,7 +31,7 @@ def main() -> None:
 		label, view = run.rsplit("-", 1)
 		clear_dir = root / f"{clear_of(label)}-{view}"
 		cells = []
-		for side in ("studio", "ror"):
+		for side in ("studio", "r-object"):
 			image = load(root / run / f"{side}.png")
 			mean = image.reshape(-1, 3).mean(axis=0)
 			clear_path = clear_dir / f"{side}.png"

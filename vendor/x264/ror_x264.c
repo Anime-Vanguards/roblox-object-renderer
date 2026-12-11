@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later. Built into ror_x264.lib with x264, which is under the same
  * license (THIRD_PARTY_NOTICES.md). */
 
-/* ror's entry points into x264 (crates/ror/src/x264.rs declares them): an encoder set up as ffmpeg 7.1's
+/* r-object's entry points into x264 (crates/r-object/src/x264.rs declares them): an encoder set up as ffmpeg 7.1's
  * libx264 wrapper sets one up for `ffmpeg -f rawvideo -pix_fmt nv12 ... -c:v libx264 -preset P -crf C
  * -threads T -f mp4` (libavcodec/libx264.c X264_init), NV12 frames in, each frame's NAL units out with
  * 4-byte lengths, as an MP4 stores them. Built into ror_x264.lib with x264 itself (vendor/x264/build.py). */

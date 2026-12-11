@@ -1,6 +1,6 @@
 """Terrain Clouds against the clear sky: per `clouds` run, the share of the sky clouded (a pixel more
 than 24 of 255 off the same view's run without clouds) in bands of rows, and the clouded pixels'
-mean colour, for Studio and for ror.
+mean colour, for Studio and for r-object.
 
 python tools/analysis/clouds.py [out/calibrate/clouds]
 """
@@ -35,7 +35,7 @@ def main() -> None:
 		if label == clear_label:
 			continue
 		clear_dir = root / f"{clear_label}-{view}"
-		for side in ("studio", "ror"):
+		for side in ("studio", "r-object"):
 			image_path = root / run / f"{side}.png"
 			clear_path = clear_dir / f"{side}.png"
 			if not image_path.exists() or not clear_path.exists():

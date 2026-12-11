@@ -3,7 +3,7 @@
 -- and which frame of a OneShot flipbook a short-lived particle shows. Each group 1,000 studs from the
 -- next along X, each over a black Neon backdrop; particles are white SquareParticle squares, unlit, unless
 -- a group says otherwise. A probe job (run in a Roblox client) moves, enables, emits and freezes them at
--- chosen frames and logs every frame's time; ror's side plays the same events at those frame times.
+-- chosen frames and logs every frame's time; r-object's side plays the same events at those frame times.
 --
 -- "emitmove" (x 0, seen from -Z): four 0.2-stud parts (Transparency 1), each with an Attachment `At` and
 --   an emitter of 1-stud squares that never move or die: `free` on an attachment, `locked-at` and

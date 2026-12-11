@@ -1,4 +1,4 @@
-"""Measure tagged video against lossless ror PNGs without retaining decoded frame dumps.
+"""Measure tagged video against lossless r-object PNGs without retaining decoded frame dumps.
 
 PSNR/SSIM compare decoded RGB directly with the rendered PNGs, without another YUV quantization.
 Channel errors are measured directly in RGB, optionally forcing a player's matrix assumption.

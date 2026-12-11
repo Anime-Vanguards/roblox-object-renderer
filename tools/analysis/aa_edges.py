@@ -1,7 +1,7 @@
 """Anti-aliasing (experiment `aa-edges`): black bars on a white wall. Edge pixels hold the bar's
-coverage, averaged in some space; this prints the distribution of edge values in Studio and ror and
+coverage, averaged in some space; this prints the distribution of edge values in Studio and r-object and
 how they cluster as coverage under three resolve spaces: display values, linear radiance, and √
-radiance (ror's scene target).
+radiance (r-object's scene target).
 
     python tools/analysis/aa_edges.py [out/calibrate/aa-edges/flat]
 """
@@ -16,7 +16,7 @@ from tone import radiance
 
 def main():
 	run = sys.argv[1] if len(sys.argv) > 1 else "out/calibrate/aa-edges/flat"
-	for name in ("studio", "ror"):
+	for name in ("studio", "r-object"):
 		image = np.asarray(Image.open(f"{run}/{name}.png").convert("L"), dtype=float)
 		h, w = image.shape
 		region = image[h // 6 : 5 * h // 6, w // 8 : 7 * w // 8]

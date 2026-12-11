@@ -1,4 +1,4 @@
-//! Cross-checks ror-archive against the draft rbx-dom archive reader/writer (rojo-rbx/rbx-dom#675).
+//! Cross-checks r-object-archive against the draft rbx-dom archive reader/writer (rojo-rbx/rbx-dom#675).
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
@@ -100,15 +100,15 @@ fn main() {
 	let want = dump(&rbx_binary::from_reader(place.as_slice()).unwrap());
 
 	// 1. our plain archive, read by the draft reader
-	let ours = ror_archive::Builder::place(place.clone()).build().unwrap();
+	let ours = r_object_archive::Builder::place(place.clone()).build().unwrap();
 	match rbx_archive::from_reader(Cursor::new(&ours)) {
 		Ok(read) => all &= check("ours plain -> draft reader", dump(&read) == want, format!("{} instances", want.len())),
 		Err(e) => all &= check("ours plain -> draft reader", false, e),
 	}
 
 	// 2. our archive with strings and shared strings moved out, read by the draft reader
-	let ours = ror_archive::Builder::place(place.clone()).externalize(64).build().unwrap();
-	let view = ror_archive::Archive::open(&ours).unwrap();
+	let ours = r_object_archive::Builder::place(place.clone()).externalize(64).build().unwrap();
+	let view = r_object_archive::Archive::open(&ours).unwrap();
 	let objects = view.objects().count();
 	match rbx_archive::from_reader(Cursor::new(&ours)) {
 		Ok(read) => all &= check("ours externalized -> draft reader", dump(&read) == want, format!("{objects} objects")),
@@ -123,7 +123,7 @@ fn main() {
 	);
 
 	// 3. ZIP64 form
-	let ours64 = ror_archive::Builder::place(place.clone()).externalize(64).zip64(true).build().unwrap();
+	let ours64 = r_object_archive::Builder::place(place.clone()).externalize(64).zip64(true).build().unwrap();
 	match rbx_archive::from_reader(Cursor::new(&ours64)) {
 		Ok(read) => all &= check("ours zip64 -> draft reader", dump(&read) == want, ""),
 		Err(e) => all &= check("ours zip64 -> draft reader", false, e),
@@ -133,7 +133,7 @@ fn main() {
 	let mut theirs = Cursor::new(Vec::new());
 	rbx_archive::to_writer(&mut theirs, &dom, dom.root().children()).unwrap();
 	let theirs = theirs.into_inner();
-	match ror_archive::unwrap(&theirs) {
+	match r_object_archive::unwrap(&theirs) {
 		Ok(scene) => {
 			let read = rbx_binary::from_reader(&*scene.bytes).unwrap();
 			all &= check(
@@ -150,7 +150,7 @@ fn main() {
 	let mut theirs = Cursor::new(Vec::new());
 	rbx_archive::to_writer(&mut theirs, &opaque, opaque.root().children()).unwrap();
 	let theirs = theirs.into_inner();
-	match ror_archive::unwrap(&theirs) {
+	match r_object_archive::unwrap(&theirs) {
 		Ok(scene) => {
 			let read = rbx_binary::from_reader(&*scene.bytes).unwrap();
 			let ok = dump(&read) == want
@@ -173,7 +173,7 @@ fn main() {
 	}
 
 	// 6. a model archive of ours is refused by the draft reader (it reads places only): a known difference
-	let model = ror_archive::Builder::model(place.clone()).build().unwrap();
+	let model = r_object_archive::Builder::model(place.clone()).build().unwrap();
 	all &= check(
 		"draft reader refuses model packages (expected)",
 		rbx_archive::from_reader(Cursor::new(&model)).is_err(),

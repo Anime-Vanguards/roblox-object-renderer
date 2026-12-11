@@ -16,7 +16,7 @@
 -- "black" (x 5000): the backdrop alone.
 --
 -- Measured in a Roblox client (0.747, quality level 21, LightingStyle Realistic, 1644 x 1116 and other
--- sizes, lossless frames; notes/render.md "Colour pipeline and tone curve" and "Bloom") against ror's render
+-- sizes, lossless frames; notes/render.md "Colour pipeline and tone curve" and "Bloom") against r-object's render
 -- of the same place: Lighting with Brightness, OutdoorAmbient and the environment scales 0, GlobalShadows
 -- off, and per view its Ambient, ExposureCompensation, FogEnd and a BloomEffect of Intensity 0 (no halo)
 -- or a ColorGradingEffect (Retro). It returns each group's camera target and the middle and size of every

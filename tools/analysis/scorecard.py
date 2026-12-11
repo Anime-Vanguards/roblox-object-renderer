@@ -1,5 +1,5 @@
-"""Scores every calibration run's ror.png against its studio.png, and compares two such scorecards:
-which runs got better or worse between two builds (re-render with `ROR_RERENDER=1 ror studio
+"""Scores every calibration run's r-object.png against its studio.png, and compares two such scorecards:
+which runs got better or worse between two builds (re-render with `ROR_RERENDER=1 r-object studio
 calibrate <experiment>`, which needs no Studio, between the two snapshots).
 
     python tools/analysis/scorecard.py snapshot <out.json> [experiment prefixes...]
@@ -28,18 +28,18 @@ def runs(prefixes):
 		if not os.path.isdir(top):
 			continue
 		for directory, _, files in os.walk(top):
-			if "studio.png" in files and "ror.png" in files:
+			if "studio.png" in files and "r-object.png" in files:
 				yield os.path.relpath(directory, ROOT).replace("\\", "/")
 
 
 def score(run):
 	directory = os.path.join(ROOT, run)
 	studio = np.asarray(Image.open(os.path.join(directory, "studio.png")).convert("RGB"), dtype=np.int16)
-	ror = np.asarray(Image.open(os.path.join(directory, "ror.png")).convert("RGB"), dtype=np.int16)
-	if studio.shape != ror.shape:
+	r_object = np.asarray(Image.open(os.path.join(directory, "r-object.png")).convert("RGB"), dtype=np.int16)
+	if studio.shape != r_object.shape:
 		return None
-	largest = np.abs(ror - studio).max(axis=2)
-	return {"within2": float((largest <= 2).mean() * 100), "within8": float((largest <= 8).mean() * 100), "mae": float(np.abs(ror - studio).mean())}
+	largest = np.abs(r_object - studio).max(axis=2)
+	return {"within2": float((largest <= 2).mean() * 100), "within8": float((largest <= 8).mean() * 100), "mae": float(np.abs(r_object - studio).mean())}
 
 
 def snapshot(out, prefixes):

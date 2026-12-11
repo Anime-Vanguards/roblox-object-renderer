@@ -4,7 +4,7 @@ local RS = game:GetService("RunService")
 local Stats = game:GetService("Stats")
 local out = {}
 local cam = workspace.CurrentCamera
-local root = workspace:FindFirstChild("RorCapture")
+local root = workspace:FindFirstChild("RObjectCapture")
 local function measure(label)
 	for _ = 1, 30 do RS.RenderStepped:Wait() end
 	local r = PROF.capture(150, {})

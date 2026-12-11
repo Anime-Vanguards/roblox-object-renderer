@@ -1,4 +1,4 @@
-"""ror's performance suite: startup, stills, videos, parallel use and the cost grid, timed with their
+"""r-object's performance suite: startup, stills, videos, parallel use and the cost grid, timed with their
 CPU, commit and GPU memory, against one or more builds at once.
 
     python tools/perf_suite.py run <results.jsonl> --bins base=<exe>,work=<exe> [--reps 3] [--suite nosvc,svc,par,verify] [--only a,b]
@@ -11,13 +11,13 @@ Needs `pip install psutil pywin32` (Windows). Each run samples its process tree 
 render service (found through <state>/services/<build>.json) every 100 ms: private bytes (commit),
 GPU dedicated memory (PDH), CPU (core-seconds and the busiest 100 ms / 500 ms). --no-service runs
 also parse ROR_MEMORY_REPORT's exact peak commit. Binaries alternate within each rep so machine drift
-hits them alike; copy each build's ror.exe somewhere first (a copy has its own service, so stopping
+hits them alike; copy each build's r-object.exe somewhere first (a copy has its own service, so stopping
 it between suites never touches the checkout's). Warm a new copy with one unrecorded pass: NVIDIA's
 driver keeps a pipeline cache per executable, and a fresh one's first runs start 30-50 ms slower.
 
 A run starts only with 12 GB of RAM free and while nvidia-smi shows less GPU memory used than
 --gpu-limit (MiB). The inputs are a character model, a map (as one model file, its place for lighting
-and materials, a folder of `ror cost` views of it and a recorded camera track), a recorded play session
+and materials, a folder of `r-object cost` views of it and a recorded camera track), a recorded play session
 with GUI and an effects bundle: ROR_PERF_<NAME> (SHAPES, UNIT, MAP, PLACE, VIEWS, TRACK, SESSION, VFX,
 and VFX_SELECT, the effect's dotted path) names each, by default under perf-inputs/ in the checkout;
 workloads whose inputs are missing are skipped. Output goes to ROR_PERF_OUT (default: OUT below).
@@ -55,7 +55,7 @@ SHAPES = _input("SHAPES", MAIN / "fixtures" / "shapes.rbxmx")
 # a character model, and a map as one model file
 UNIT = _input("UNIT", INPUT_DIR / "unit.rbxm")
 MAP_MODEL = _input("MAP", INPUT_DIR / "map.rbxm")
-# the map's place (lighting and materials), views of it (a `ror cost` output) and a recorded camera track
+# the map's place (lighting and materials), views of it (an `r-object cost` output) and a recorded camera track
 MAP_PLACE = _input("PLACE", INPUT_DIR / "map.rbxl")
 MAP_VIEWS = _input("VIEWS", INPUT_DIR / "map-views")
 MAP_TRACK = _input("TRACK", INPUT_DIR / "camera-track.json")
@@ -100,7 +100,7 @@ def missing(workload):
 
 
 def version():
-	match = re.search(r'^version\s*=\s*"([^"]+)"', (MAIN / "crates" / "ror" / "Cargo.toml").read_text(encoding="utf-8"), re.M)
+	match = re.search(r'^version\s*=\s*"([^"]+)"', (MAIN / "crates" / "r-object" / "Cargo.toml").read_text(encoding="utf-8"), re.M)
 	return match.group(1) if match else "0.1.0"
 
 
@@ -115,7 +115,7 @@ SUITES = {
 def base_env():
 	env = dict(os.environ)
 	env["ROR_STATE_DIR"] = str(STATE)
-	env["ROR_RUR"] = str(MAIN.parent / "roblox-ui-renderer")
+	env["ROR_RUR"] = str(MAIN.parent / "r-interface")
 	env.pop("ROR_MEMORY_REPORT", None)
 	return env
 
@@ -283,7 +283,7 @@ def hash_outputs(folder):
 
 def parse_memory(text):
 	for line in text.splitlines()[::-1]:
-		if line.startswith("ror memory: peak commit"):
+		if line.startswith("r-object memory: peak commit"):
 			parts = line.split()
 			return int(parts[4]), int(parts[9])
 	return None, None

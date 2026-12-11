@@ -27,7 +27,7 @@
 -- pixel-sized one a quarter, a half and three quarters of a pixel off the view's centre, and Path2Ds (lines 1, 2 and
 -- 4 pixels thick, an arc, a loop) on a SurfaceGui seen 1 to 12 device pixels a canvas pixel and on billboards.
 --
--- ror render fixtures/world-guis.luau --context '{"Phase":"light","Sun":[x,y,z]}' --camera ... (ROR_REE, ROR_RUR)
+-- r-object render fixtures/world-guis.luau --context '{"Phase":"light","Sun":[x,y,z]}' --camera ... (ROR_REE, ROR_RUR)
 return function(Context)
 	local Phase = Context and Context.Phase or "light"
 	local SunList = Context and Context.Sun or { 0.5, 0.7, -0.5 }

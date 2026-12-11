@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-ROR = os.path.join("target", "release", "ror.exe")
+ROR = os.path.join("target", "release", "r-object.exe")
 
 
 def files(paths):

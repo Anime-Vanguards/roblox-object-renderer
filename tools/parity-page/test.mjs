@@ -12,8 +12,8 @@ const SHA = '0123456789abcdef0123456789abcdef01234567';
 
 const sample = () => ({
 	schema: 1,
-	engine: 'ree',
-	repo: 'owner/roblox-engine-emulator',
+	engine: 'r-engine',
+	repo: 'owner/r-engine',
 	commit: SHA,
 	version: '1.2.3',
 	measured: '2026-12-03T10:00:00Z',
@@ -44,7 +44,7 @@ const rich = () => {
 
 const results = () => ({
 	schema: 1,
-	engine: 'ree',
+	engine: 'r-engine',
 	commit: SHA,
 	categories: {
 		'script-api': {
@@ -94,13 +94,13 @@ test('validate accepts the samples and rejects bad counts and case lists', () =>
 
 test('the engine\'s page lists its categories as linked rows, under the tabs and its breadcrumb', () => {
 	const html = pageAt(renderSite(sample()), '');
-	assert.match(html, /<nav class="tabs" aria-label="Engines"><a href=".\/" aria-current="page">ree<\/a><a href="..\/roblox-object-renderer\/">ror<\/a><a href="..\/roblox-ui-renderer\/">rur<\/a><\/nav>/);
+	assert.match(html, /<nav class="tabs" aria-label="Engines"><a href=".\/" aria-current="page">r-engine<\/a><a href="..\/r-object\/">r-object<\/a><a href="..\/r-interface\/">r-interface<\/a><\/nav>/);
 	assert.match(html, /<h1 class="site">Parity with Roblox<\/h1>/);
-	assert.match(html, /<nav class="crumbs" aria-label="Breadcrumb"><ol><li aria-current="page">ree<\/li><\/ol><\/nav>/);
+	assert.match(html, /<nav class="crumbs" aria-label="Breadcrumb"><ol><li aria-current="page">r-engine<\/li><\/ol><\/nav>/);
 	assert.match(html, /<a class="row" href="script-api\/"><span class="name">Script API &lt;b&gt;<\/span><span class="bar serious" aria-hidden="true"><span style="width:86\.67%"><\/span><\/span><span class="share">86\.6%<\/span><span class="count">13 \/ 15<\/span><\/a>/);
 	assert.doesNotMatch(html, /<b>Script/);
 	assert.match(html, /<link rel="stylesheet" href=".\/page.css">/);
-	assert.match(html, /<footer><a href="https:\/\/github.com\/owner\/roblox-engine-emulator">roblox-engine-emulator<\/a> v1\.2\.3 · <a href="[^"]+\/commit\/0123[^"]+">0123456<\/a> · 2026-12-03<\/footer>/);
+	assert.match(html, /<footer><a href="https:\/\/github.com\/owner\/r-engine">r-engine<\/a> v1\.2\.3 · <a href="[^"]+\/commit\/0123[^"]+">0123456<\/a> · 2026-12-03<\/footer>/);
 	// (one engine per site: no sections of the other two, no release history)
 	assert.doesNotMatch(html, /<section|At each release|class="trend"/);
 	assert.match(pageAt(renderSite({ ...sample(), categories: [] }), ''), /Nothing scored yet\./);
@@ -108,13 +108,13 @@ test('the engine\'s page lists its categories as linked rows, under the tabs and
 
 test('a category\'s page: breadcrumb, its own row, its match rule and its groups', () => {
 	const html = pageAt(renderSite(sample()), 'script-api/');
-	assert.match(html, /<ol><li><a href="..\/">ree<\/a><\/li><li aria-current="page">Script API &lt;b&gt;<\/li><\/ol>/);
+	assert.match(html, /<ol><li><a href="..\/">r-engine<\/a><\/li><li aria-current="page">Script API &lt;b&gt;<\/li><\/ol>/);
 	assert.match(html, /<div class="own" style="--count:7ch"><div class="row"><h1 class="name">Script API &lt;b&gt;<\/h1><span class="bar serious"/);
 	assert.match(html, /<p class="rule">Exact output\. Roblox Studio 0\.747\.<\/p>/);
 	// (a group that matches in full goes below the others, in green)
 	assert.match(html, /<ul class="rows" style="--count:7ch"><li><a class="row" href="tweens\/"><span class="name">Tweens<\/span><span class="bar serious".*?<\/li><li><a class="row" href="signals\/"><span class="name">Signals<\/span><span class="bar good"/);
 	assert.match(html, /<link rel="stylesheet" href="..\/page.css">/);
-	assert.match(html, /<a href="..\/..\/roblox-ui-renderer\/">rur<\/a>/);
+	assert.match(html, /<a href="..\/..\/r-interface\/">r-interface<\/a>/);
 });
 
 test('a category may say how it is measured, on a page of its own, and leave out its Roblox line', () => {
@@ -172,7 +172,7 @@ test('a category with a coverage matrix links its page: groups, cells with their
 	// (a cell's page: its level, then its scenes, each linking to its file at this commit)
 	const cell = pageAt(pages, 'script-api/coverage-2/ball-x/');
 	assert.match(cell, /<h1 class="name">Ball &lt;x&gt;<\/h1>/);
-	assert.match(cell, /<p class="rule"><span class="level thin">thin<\/span><\/p><ul class="names"><li><a href="https:\/\/github\.com\/owner\/roblox-engine-emulator\/blob\/0123456789abcdef0123456789abcdef01234567\/tools\/physics\/scenarios\/drop\/ball\.luau">drop\/<wbr>ball<\/a><\/li><li><a href="[^"]*fuzz\/seed%201\.luau">/);
+	assert.match(cell, /<p class="rule"><span class="level thin">thin<\/span><\/p><ul class="names"><li><a href="https:\/\/github\.com\/owner\/r-engine\/blob\/0123456789abcdef0123456789abcdef01234567\/tools\/physics\/scenarios\/drop\/ball\.luau">drop\/<wbr>ball<\/a><\/li><li><a href="[^"]*fuzz\/seed%201\.luau">/);
 	// (no page for a cell without scenes)
 	assert.ok(!pages.some((p) => p.dir === 'script-api/coverage-2/plane/'));
 });
@@ -195,9 +195,9 @@ test('a cell another board scores says elsewhere in place of its counts, and its
 test('a category without a coverage matrix renders the pinned pages', async () => {
 	const { createHash } = await import('node:crypto');
 	// (the pages this file's samples give without coverage, pinned since matching cases became green rows below the
-	// others: ror and rur, which never set coverage, keep them)
+	// others: r-object and r-interface, which never set coverage, keep them)
 	const pages = [renderSite(sample()), renderSite(rich(), results())];
-	assert.equal(createHash('sha256').update(JSON.stringify(pages)).digest('hex'), 'a7b7f4a804822438082ba75ab46150792b3a5d11ac5a786bf0498d1b262ab5d4');
+	assert.equal(createHash('sha256').update(JSON.stringify(pages)).digest('hex'), 'fc14a14f338e1591b4f4d52897dc2313c75dd74e4d523712c56db4a00f75415d');
 });
 
 test('validate rejects a coverage matrix whose cells or summary do not add up', () => {
@@ -230,7 +230,7 @@ test('a bar is green only when every case matches, then amber, orange and red by
 test('a group\'s page lists the cases that differ, worst first, then the matching ones with full green bars', () => {
 	const pages = renderSite(rich(), results());
 	const html = pageAt(pages, 'script-api/client-and-server/');
-	assert.match(html, /<ol><li><a href="..\/..\/">ree<\/a><\/li><li><a href="..\/">Script API &lt;b&gt;<\/a><\/li><li aria-current="page">Client and server<\/li><\/ol>/);
+	assert.match(html, /<ol><li><a href="..\/..\/">r-engine<\/a><\/li><li><a href="..\/">Script API &lt;b&gt;<\/a><\/li><li aria-current="page">Client and server<\/li><\/ol>/);
 	assert.match(html, /<h1 class="name">Client and server<\/h1>/);
 	// (the error has no share, so it reads as the worst; a case with results links to them)
 	const cases = /<ul class="cases" style="--count:5ch">(.*?)<\/ul>/.exec(html)[1];
@@ -315,20 +315,20 @@ test('cases a group does not score are listed apart with their reasons and count
 	}
 });
 
-test('a case\'s page: a square per result, then Roblox\'s line beside ree\'s for each that differs, and its source', () => {
+test('a case\'s page: a square per result, then Roblox\'s line beside r-engine\'s for each that differs, and its source', () => {
 	const pages = renderSite(rich(), results());
 	assert.deepEqual(pages.map((p) => p.dir).filter((dir) => dir.split('/').length > 3), ['script-api/client-and-server/clips_2/', 'script-api/client-and-server/lists/']);
 	const html = pageAt(pages, 'script-api/client-and-server/clips_2/');
-	assert.match(html, /<ol><li><a href="..\/..\/..\/">ree<\/a><\/li><li><a href="..\/..\/">Script API &lt;b&gt;<\/a><\/li><li><a href="..\/">Client and server<\/a><\/li><li aria-current="page">clips_<wbr>2<\/li><\/ol>/);
+	assert.match(html, /<ol><li><a href="..\/..\/..\/">r-engine<\/a><\/li><li><a href="..\/..\/">Script API &lt;b&gt;<\/a><\/li><li><a href="..\/">Client and server<\/a><\/li><li aria-current="page">clips_<wbr>2<\/li><\/ol>/);
 	assert.match(html, /<h1 class="name">clips_<wbr>2<\/h1><span class="bar serious" aria-hidden="true"><span style="width:50\.00%"><\/span><\/span><span class="share">50\.0%<\/span><span class="count">2 \/ 4<\/span>/);
 	assert.match(html, /<div class="results" aria-hidden="true"><i title="a 1"><\/i><a href="#r2" title="Length 1\.2333333" tabindex="-1"><\/a><i title="c"><\/i><a href="#r4" title="d &lt;x&gt;" tabindex="-1"><\/a><\/div>/);
-	assert.match(html, /<table class="pairs"><thead><tr><th>Roblox<\/th><th>ree<\/th><\/tr><\/thead><tbody>/);
-	assert.match(html, /<tr id="r2"><td data-side="Roblox">Length <mark>1\.2333333<\/mark><\/td><td data-side="ree">Length <mark>1\.2333334<\/mark><\/td><\/tr>/);
-	assert.match(html, /<tr id="r4"><td data-side="Roblox">d &lt;x&gt;<\/td><td data-side="ree"><\/td><\/tr><\/tbody><\/table>/);
-	assert.match(html, /<p class="source"><a href="https:\/\/github.com\/owner\/roblox-engine-emulator\/blob\/0123456789abcdef0123456789abcdef01234567\/p\/clips_2\.luau">p\/clips_2\.luau<\/a><\/p>/);
+	assert.match(html, /<table class="pairs"><thead><tr><th>Roblox<\/th><th>r-engine<\/th><\/tr><\/thead><tbody>/);
+	assert.match(html, /<tr id="r2"><td data-side="Roblox">Length <mark>1\.2333333<\/mark><\/td><td data-side="r-engine">Length <mark>1\.2333334<\/mark><\/td><\/tr>/);
+	assert.match(html, /<tr id="r4"><td data-side="Roblox">d &lt;x&gt;<\/td><td data-side="r-engine"><\/td><\/tr><\/tbody><\/table>/);
+	assert.match(html, /<p class="source"><a href="https:\/\/github.com\/owner\/r-engine\/blob\/0123456789abcdef0123456789abcdef01234567\/p\/clips_2\.luau">p\/clips_2\.luau<\/a><\/p>/);
 	assert.match(html, /<link rel="stylesheet" href="..\/..\/..\/page.css">/);
 	assert.match(html, /<script type="module" src="..\/..\/..\/page.js"><\/script>/);
-	assert.match(html, /<a href="..\/..\/..\/..\/roblox-object-renderer\/">ror<\/a>/);
+	assert.match(html, /<a href="..\/..\/..\/..\/r-object\/">r-object<\/a>/);
 	// (a case where every result matches: green squares and no rows)
 	const lists = pageAt(pages, 'script-api/client-and-server/lists/');
 	assert.match(lists, /<div class="results" aria-hidden="true"><i title="x"><\/i><i title="y"><\/i><\/div><p class="source">/);
@@ -339,15 +339,15 @@ test('a case\'s page: a square per result, then Roblox\'s line beside ree\'s for
 test('a result that differs links to its causes, on this site or a sibling\'s', () => {
 	const r = results();
 	const clips = r.categories['script-api']['Client and server'].clips_2;
-	clips.differ[0].push([{ site: 'ree', href: 'script-api/tweens/#tween-x', label: 'ree › Script API › Tweens › tween "x"' }]);
-	clips.differ[1].push([{ site: 'ror', href: 'rendering/', label: 'ror › Rendering' }, { site: 'rur', href: 'navigation/d-pad-presses/', label: 'rur › D-pad <b>' }]);
+	clips.differ[0].push([{ site: 'r-engine', href: 'script-api/tweens/#tween-x', label: 'r-engine › Script API › Tweens › tween "x"' }]);
+	clips.differ[1].push([{ site: 'r-object', href: 'rendering/', label: 'r-object › Rendering' }, { site: 'r-interface', href: 'navigation/d-pad-presses/', label: 'r-interface › D-pad <b>' }]);
 	assert.deepEqual(validateResults(rich(), r), []);
 	const html = pageAt(renderSite(rich(), r), 'script-api/client-and-server/clips_2/');
-	assert.match(html, /<tr id="r2"><td data-side="Roblox">Length <mark>1\.2333333<\/mark><\/td><td data-side="ree">Length <mark>1\.2333334<\/mark><\/td><\/tr><tr class="cause"><td colspan="2">Cause: <a href="..\/..\/..\/script-api\/tweens\/#tween-x">ree › Script API › Tweens › tween &quot;x&quot;<\/a><\/td><\/tr>/);
-	assert.match(html, /<tr class="cause"><td colspan="2">Causes: <a href="..\/..\/..\/..\/roblox-object-renderer\/rendering\/">ror › Rendering<\/a>, <a href="..\/..\/..\/..\/roblox-ui-renderer\/navigation\/d-pad-presses\/">rur › D-pad &lt;b&gt;<\/a><\/td><\/tr><\/tbody>/);
+	assert.match(html, /<tr id="r2"><td data-side="Roblox">Length <mark>1\.2333333<\/mark><\/td><td data-side="r-engine">Length <mark>1\.2333334<\/mark><\/td><\/tr><tr class="cause"><td colspan="2">Cause: <a href="..\/..\/..\/script-api\/tweens\/#tween-x">r-engine › Script API › Tweens › tween &quot;x&quot;<\/a><\/td><\/tr>/);
+	assert.match(html, /<tr class="cause"><td colspan="2">Causes: <a href="..\/..\/..\/..\/r-object\/rendering\/">r-object › Rendering<\/a>, <a href="..\/..\/..\/..\/r-interface\/navigation\/d-pad-presses\/">r-interface › D-pad &lt;b&gt;<\/a><\/td><\/tr><\/tbody>/);
 	// (the anchor a cause names is the case's row on its group's page)
 	assert.match(pageAt(renderSite(rich(), r), 'script-api/tweens/'), /<li id="tween-x">/);
-	for (const bad of [[], [{ site: 'xyz', href: 'a/', label: 'x' }], [{ site: 'ree', href: 'https://example.com/', label: 'x' }], [{ site: 'ree', href: '../a/', label: 'x' }], [{ site: 'ree', href: 'a/', label: '' }], 'a/']) {
+	for (const bad of [[], [{ site: 'xyz', href: 'a/', label: 'x' }], [{ site: 'r-engine', href: 'https://example.com/', label: 'x' }], [{ site: 'r-engine', href: '../a/', label: 'x' }], [{ site: 'r-engine', href: 'a/', label: '' }], 'a/']) {
 		const broken = results();
 		broken.categories['script-api']['Client and server'].clips_2.differ[0].push(bad);
 		assert.match(validateResults(rich(), broken).join('\n'), /clips_2: bad causes/, JSON.stringify(bad));
@@ -377,7 +377,7 @@ test('results must go with the data: its commit, its cases and their counts', ()
 	};
 	const cases = (r) => r.categories['script-api']['Client and server'];
 	check((r) => { r.commit = 'f'.repeat(40); }, /measured at f+, the data at 0123/);
-	check((r) => { r.engine = 'rur'; }, /engine is rur/);
+	check((r) => { r.engine = 'r-interface'; }, /engine is r-interface/);
 	check((r) => { cases(r).clips_2.differ.pop(); }, /3 \/ 4 results, but the case counts 2 \/ 4/);
 	check((r) => { cases(r).clips_2.differ = [[3, null], [1, 'x']]; }, /bad differing results/);
 	check((r) => { cases(r).clips_2.differ = [[1, 'x'], [4, null]]; }, /bad differing results/);
@@ -395,7 +395,7 @@ const framed = () => {
 	const cases = r.categories['script-api']['Client and server'];
 	cases.clips_2.frames = [
 		{ src: 'client-and-server/clips_2.client.webp', width: 320, height: 180, caption: 'Roblox client' },
-		{ src: 'client-and-server/clips_2.ree.webp', width: 320, height: 180, caption: 'ree <b>' },
+		{ src: 'client-and-server/clips_2.r-engine.webp', width: 320, height: 180, caption: 'r-engine <b>' },
 		{ src: 'client-and-server/clips_2.diff.webp', width: 320, height: 180, caption: 'Difference' },
 	];
 	cases.lists.frames = [{ src: 'client-and-server/lists.webp', width: 640, height: 360, caption: 'Roblox client' }];
@@ -406,7 +406,7 @@ test('a case\'s frames follow its lines, each at its own pixel size and named ab
 	const pages = renderSite(rich(), framed());
 	const html = pageAt(pages, 'script-api/client-and-server/clips_2/');
 	assert.match(html, /<\/table><div class="frames"><figure><figcaption aria-hidden="true">Roblox client<\/figcaption><img src="..\/..\/..\/frames\/client-and-server\/clips_2\.client\.webp" width="320" height="180" alt="Roblox client" loading="lazy" decoding="async"><\/figure>/);
-	assert.match(html, /<figcaption aria-hidden="true">ree &lt;b&gt;<\/figcaption><img [^>]*alt="ree &lt;b&gt;"/);
+	assert.match(html, /<figcaption aria-hidden="true">r-engine &lt;b&gt;<\/figcaption><img [^>]*alt="r-engine &lt;b&gt;"/);
 	assert.match(html, /<\/figure><\/div><p class="source">/);
 	assert.match(pageAt(pages, 'script-api/client-and-server/lists/'), /<\/div><div class="frames"><figure><figcaption aria-hidden="true">Roblox client<\/figcaption><img src="..\/..\/..\/frames\/client-and-server\/lists\.webp" width="640" height="360"/);
 	// (results without frames draw none)
@@ -423,7 +423,7 @@ test('a frame names a file inside the frames folder, its pixel size and a captio
 	for (const src of ['../x.webp', 'a/../x.webp', '/x.webp', 'a//x.webp', '.x.webp', 'C:/x.webp', 'x.svg', 'a b.webp', 'https://x/y.png']) {
 		check((frames) => { frames[0].src = src; }, /a frame has a bad src/);
 	}
-	check((frames) => { frames[1].width = 0; }, /clips_2\.ree\.webp has a bad size/);
+	check((frames) => { frames[1].width = 0; }, /clips_2\.r-engine\.webp has a bad size/);
 	check((frames) => { frames[1].height = 1.5; }, /has a bad size/);
 	check((frames) => { delete frames[2].caption; }, /clips_2\.diff\.webp has no caption/);
 	check((frames) => { frames.length = 0; }, /frames is not a list of frames/);
@@ -436,10 +436,10 @@ test('build copies the frames the results show, and refuses results whose frames
 		writeFileSync(join(dir, 'results.json'), JSON.stringify(framed()));
 		const frames = join(dir, 'frames');
 		mkdirSync(join(frames, 'client-and-server'), { recursive: true });
-		for (const name of ['clips_2.client', 'clips_2.ree', 'clips_2.diff', 'lists', 'unused']) writeFileSync(join(frames, 'client-and-server', `${name}.webp`), name);
+		for (const name of ['clips_2.client', 'clips_2.r-engine', 'clips_2.diff', 'lists', 'unused']) writeFileSync(join(frames, 'client-and-server', `${name}.webp`), name);
 		await assert.rejects(build({ data: join(dir, 'in.json'), out: join(dir, 'none'), results: join(dir, 'results.json') }), /show 4 frames: name their folder with --frames/);
 		await build({ data: join(dir, 'in.json'), out: join(dir, 'site'), results: join(dir, 'results.json'), frames });
-		assert.equal(readFileSync(join(dir, 'site', 'frames', 'client-and-server', 'clips_2.ree.webp'), 'utf8'), 'clips_2.ree');
+		assert.equal(readFileSync(join(dir, 'site', 'frames', 'client-and-server', 'clips_2.r-engine.webp'), 'utf8'), 'clips_2.r-engine');
 		assert.ok(!existsSync(join(dir, 'site', 'frames', 'client-and-server', 'unused.webp')));
 		rmSync(join(frames, 'client-and-server', 'lists.webp'));
 		await assert.rejects(build({ data: join(dir, 'in.json'), out: join(dir, 'site2'), results: join(dir, 'results.json'), frames }), /1 frames are not in .*client-and-server\/lists\.webp/);

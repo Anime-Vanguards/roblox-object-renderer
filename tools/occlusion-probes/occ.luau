@@ -9,11 +9,11 @@ cam.CameraType = Enum.CameraType.Scriptable
 cam.FieldOfView = 70
 
 function OCC.hideMap()
-	local map = workspace:FindFirstChild("RorCapture")
+	local map = workspace:FindFirstChild("RObjectCapture")
 	if map then map.Parent = SS end
 end
 function OCC.showMap()
-	local map = SS:FindFirstChild("RorCapture")
+	local map = SS:FindFirstChild("RObjectCapture")
 	if map then map.Parent = workspace end
 end
 

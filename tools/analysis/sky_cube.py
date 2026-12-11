@@ -27,7 +27,7 @@ def cube_basis(n):
 
 
 def gather(root, data, sky, views):
-	normals, studio, ror = [], [], []
+	normals, studio, r_object = [], [], []
 	for view in views:
 		label = f"{sky}-{view}" if view else sky
 		if label not in data:
@@ -35,8 +35,8 @@ def gather(root, data, sky, views):
 		_, n, s, r = ball_pixels(data[label], os.path.join(root, label))[0]
 		normals.append(n)
 		studio.append(s)
-		ror.append(r)
-	return np.concatenate(normals), np.concatenate(studio), np.concatenate(ror)
+		r_object.append(r)
+	return np.concatenate(normals), np.concatenate(studio), np.concatenate(r_object)
 
 
 def main():
@@ -45,17 +45,17 @@ def main():
 	data = {run["label"]: run for run in json.load(open(os.path.join(root, "samples.json")))}
 	skies = args[1:] or ["none", "white", "dark", "bk", "dn", "ft", "lf", "rt", "up"]
 	for sky in skies:
-		normals, studio, ror = gather(root, data, sky, ["a", "b", "c", "d"])
+		normals, studio, r_object = gather(root, data, sky, ["a", "b", "c", "d"])
 		cube = cube_basis(normals)
 		quadratic = basis(normals)
 		fit_cube, *_ = np.linalg.lstsq(cube, studio, rcond=None)
 		fit_quadratic, *_ = np.linalg.lstsq(quadratic, studio, rcond=None)
 		rms_cube = np.sqrt(np.mean((cube @ fit_cube - studio) ** 2, axis=0))
 		rms_quadratic = np.sqrt(np.mean((quadratic @ fit_quadratic - studio) ** 2, axis=0))
-		ror_cube, *_ = np.linalg.lstsq(cube, ror, rcond=None)
+		r_object_cube, *_ = np.linalg.lstsq(cube, r_object, rcond=None)
 		print(f"== {sky}: rms ambient cube {np.round(rms_cube, 4)}  quadratic {np.round(rms_quadratic, 4)}")
 		for index, axis in enumerate(AXES):
-			print(f"  {axis}: studio {np.round(fit_cube[index], 4)}  (ror's light there {np.round(ror_cube[index], 4)})")
+			print(f"  {axis}: studio {np.round(fit_cube[index], 4)}  (r-object's light there {np.round(r_object_cube[index], 4)})")
 
 
 if __name__ == "__main__":

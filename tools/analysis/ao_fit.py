@@ -9,14 +9,14 @@ occlusion").
 
 The profiles: the wall's radiance (green, through radiance()) beside each black bar over the wall's
 radiance halfway between bars, against the distance in pixels from the bar's dark edge, both sides
-averaged; Studio and ror.
+averaged; Studio and r-object.
 
-`lines`, `score` and `fit` compare AO factors: a run's radiance over ror's radiance without the
-occlusion (the same run rendered with ROR_NO_AO=1, kept in out/ao-fit/noao), Studio's against ror's.
-`score` and `fit` render the experiments through `ror studio calibrate` with ROR_TUNE_AO (the model's
+`lines`, `score` and `fit` compare AO factors: a run's radiance over r-object's radiance without the
+occlusion (the same run rendered with ROR_NO_AO=1, kept in out/ao-fit/noao), Studio's against r-object's.
+`score` and `fit` render the experiments through `r-object studio calibrate` with ROR_TUNE_AO (the model's
 parameters, render::ao `Tune`), so the model fitted is the shader itself: captures replay from the cache
 (set ROR_CAPTURE_OFFLINE and ROR_STATE_DIR as for any calibration). The score: per run, Studio's AO
-factor over its level where ror sees no occlusion, the squared differences from ror's over surface
+factor over its level where r-object sees no occlusion, the squared differences from r-object's over surface
 pixels away from silhouettes where either darkens by 2 % or more, divided by the number of pixels
 Studio darkens (below 0.995; at least 2000), weighted and averaged over runs, square-rooted. One
 experiment renders at a time (ROR_AO_FIT_WORKERS more, each writing its own
@@ -35,7 +35,7 @@ from scipy import ndimage, optimize
 
 from light_fit import Run, radiance
 
-ROR = os.path.join("target", "release", "ror.exe")
+ROR = os.path.join("target", "release", "r-object.exe")
 NOAO = os.path.join("out", "ao-fit", "noao")
 MODELS = ""
 NAMES = {}
@@ -62,7 +62,7 @@ def profiles(experiment, label, bar_xs, y_world=0.0, reach_px=120):
 	run = Run(experiment, label)
 	hits, _ = run.plane_hits(2, 0.0)
 	s = radiance(run.studio[..., 1])
-	r = radiance(run.ror[..., 1])
+	r = radiance(run.r_object[..., 1])
 	H, W = s.shape
 	row = int(np.argmin(np.abs(hits[:, W // 2, 1] - y_world)))
 	xs = hits[row, :, 0]
@@ -107,7 +107,7 @@ def bar_edges(run, row, xs, bar_x):
 
 
 def calibrate(experiment, tune=None, runs=None, no_ao=False):
-	"""Renders an experiment with `ror studio calibrate` (its Studio captures from the cache): its
+	"""Renders an experiment with `r-object studio calibrate` (its Studio captures from the cache): its
 	output directory."""
 	env = dict(os.environ)
 	env.pop("ROR_NO_AO", None)
@@ -138,17 +138,17 @@ def unoccluded(experiment):
 		return
 	source = calibrate(experiment, no_ao=True)
 	for name in os.listdir(source):
-		if os.path.isfile(os.path.join(source, name, "ror.png")):
+		if os.path.isfile(os.path.join(source, name, "r-object.png")):
 			os.makedirs(os.path.join(NOAO, experiment, name), exist_ok=True)
-			os.replace(os.path.join(source, name, "ror.png"), os.path.join(NOAO, experiment, name, "ror.png"))
+			os.replace(os.path.join(source, name, "r-object.png"), os.path.join(NOAO, experiment, name, "r-object.png"))
 
 
 def reference(experiment, run, rendered):
-	"""ror's unoccluded radiance of a run, the surface pixels away from silhouettes, Studio's AO factor
+	"""r-object's unoccluded radiance of a run, the surface pixels away from silhouettes, Studio's AO factor
 	and the count of pixels Studio darkens."""
 	key = (experiment, run)
 	if key not in _references:
-		n = load(os.path.join(NOAO, experiment, run, "ror.png"))
+		n = load(os.path.join(NOAO, experiment, run, "r-object.png"))
 		root = np.sqrt(n)
 		edge = ndimage.maximum_filter(np.abs(ndimage.sobel(root, 0)) + np.abs(ndimage.sobel(root, 1)), 5) > 0.08 * root.mean() + 0.02
 		ok = (n > 0.05) & ~edge
@@ -163,12 +163,12 @@ def score(tune, verbose=False):
 		experiment, (weight, runs) = item
 		unoccluded(experiment)
 		rendered = calibrate(experiment, tune, runs)
-		names = runs or sorted(d for d in os.listdir(rendered) if os.path.isfile(os.path.join(rendered, d, "ror.png")))
+		names = runs or sorted(d for d in os.listdir(rendered) if os.path.isfile(os.path.join(rendered, d, "r-object.png")))
 		rows = []
 		for run in names:
 			n, ok, a_s, count = reference(experiment, run, rendered)
-			a_r = np.clip(load(os.path.join(rendered, run, "ror.png")) / np.maximum(n, 1e-6), 0, 1.5)
-			# Studio's level where ror sees no occlusion (exposure and material differences are not
+			a_r = np.clip(load(os.path.join(rendered, run, "r-object.png")) / np.maximum(n, 1e-6), 0, 1.5)
+			# Studio's level where r-object sees no occlusion (exposure and material differences are not
 			# the occlusion's); then the pixels either darkens by 2 % or more (the rest is the sky's and
 			# the textures' noise), not brighter than open surfaces (edges misregistered)
 			open_ = ok & (a_r > 0.999)
@@ -187,7 +187,7 @@ def score(tune, verbose=False):
 			rows.extend(part)
 	if verbose:
 		for experiment, run, _, sse, mean in rows:
-			print(f"   {experiment:12s} {run:10s} rms {np.sqrt(sse):.4f}  Studio - ror {mean:+.4f}")
+			print(f"   {experiment:12s} {run:10s} rms {np.sqrt(sse):.4f}  Studio - r-object {mean:+.4f}")
 	return float(np.sqrt(sum(w * sse for _, _, w, sse, _ in rows) / sum(w for _, _, w, _, _ in rows)))
 
 
@@ -235,13 +235,13 @@ def lines(experiment, labels, tune=None):
 			scale = float(label[1:])
 			origin = np.array([SIZES.index(scale) * 200.0, 0.0, 0.0])
 		n, _, a_s, _ = reference(experiment, label, rendered)
-		a_r = load(os.path.join(rendered, label, "ror.png")) / np.maximum(n, 1e-6)
+		a_r = load(os.path.join(rendered, label, "r-object.png")) / np.maximum(n, 1e-6)
 		H, W = n.shape
 		c = metas[label]["camera"]
 		eye = np.array(c[:3])
 		R = np.array(c[3:]).reshape(3, 3)
 		t = np.tan(np.radians(metas[label]["fov"]) / 2)
-		print(f"== {label}: Studio / ror")
+		print(f"== {label}: Studio / r-object")
 		for name, (a, b) in LINES.items():
 			a, b = np.array(a), np.array(b)
 			d = origin + (a + (b - a) * fractions[:, None]) * scale - eye
@@ -265,7 +265,7 @@ if __name__ == "__main__":
 		picks = [1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 64, 80, 100]
 		for label in labels:
 			out, px_per_stud, ref = profiles(experiment, label, bar_xs)
-			print(f"== {label} ({px_per_stud:.1f} px a stud on the wall, open wall {ref:.3f}); Studio / ror")
+			print(f"== {label} ({px_per_stud:.1f} px a stud on the wall, open wall {ref:.3f}); Studio / r-object")
 			for bar_x, rows in out.items():
 				print(f"   bar {bar_x:+6.2f}: " + " ".join(f"{int(d)}:{v:.2f}/{vr:.2f}" for d, _, v, vr, _ in rows if int(d) in picks))
 	elif args[:1] == ["lines"]:

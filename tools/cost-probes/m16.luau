@@ -1,6 +1,6 @@
 -- m16: what a wall hides: transparent parts, decals on invisible, transparent and opaque parts
 local SS = game:GetService("ServerStorage")
-local map = workspace:FindFirstChild("RorCapture")
+local map = workspace:FindFirstChild("RObjectCapture")
 if map then map.Parent = SS end
 local RS = game:GetService("RunService")
 local Stats = game:GetService("Stats")

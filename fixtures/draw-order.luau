@@ -45,8 +45,8 @@
 --   view's edge: whether the client's occlusion culling tests an emitter by its particles' box, and what of a box
 --   off the view counts.
 --
--- Measured in a Roblox client (0.747, quality level 21, 1644 x 1116) against ror's render of the same place: the
--- job returns each view's camera; ror's side emits the same counts (`--emit <path>=<count>@0`), plays the same
+-- Measured in a Roblox client (0.747, quality level 21, 1644 x 1116) against r-object's render of the same place: the
+-- job returns each view's camera; r-object's side emits the same counts (`--emit <path>=<count>@0`), plays the same
 -- motion (`--playback`) and draws them at the client's moment (`--time`).
 return function(Context)
 	local Root = Instance.new("Model")

@@ -1,4 +1,4 @@
-// Tests of the CI tools (the runner that shares ror's library tests over the CI jobs) and of what the workflow must
+// Tests of the CI tools (the runner that shares r-object's library tests over the CI jobs) and of what the workflow must
 // keep: node --test tools/ci/test.mjs
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -11,7 +11,7 @@ import { refresh, testSeconds } from "./refresh-weights.mjs";
 import { RUN_MS, chunks, parseTestList, readWeights, run, shares, unmeasured } from "./test-shard.mjs";
 
 const WORKFLOW = fs.readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-const binary = path.resolve("target/release/deps/ror-0123abcd.exe");
+const binary = path.resolve("target/release/deps/r-object-0123abcd.exe");
 
 // A fake spawn: `--list` answers with `listing`, every other call with `code`; records the arguments
 function fakeSpawn(listing, code = 0) {
@@ -67,8 +67,8 @@ test("the weights' refresh reads each test's time from a job's log and takes the
 		"2026-11-27T05:31:21.1265409Z test a::needs_studio ... ignored, needs a Studio install",
 		"2026-11-27T05:31:21.2Z test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 9 filtered out; finished in 75.6s",
 		"2026-11-27T05:40:00.0Z some line between the runs",
-		"Test ror's library, part 1 of 6\tTest ror's library (this job's share)\t2026-11-27T05:41:00.0Z running 1 test",
-		"Test ror's library, part 1 of 6\tTest ror's library (this job's share)\t2026-11-27T05:41:02.5Z test b::other ... ok",
+		"Test r-object's library, part 1 of 6\tTest r-object's library (this job's share)\t2026-11-27T05:41:00.0Z running 1 test",
+		"Test r-object's library, part 1 of 6\tTest r-object's library (this job's share)\t2026-11-27T05:41:02.5Z test b::other ... ok",
 		// a test cancelled before it ended has no line of its own
 		"2026-11-27T05:42:00.0Z test b::unfinished ... ",
 	].join("\r\n");
@@ -85,7 +85,7 @@ test("the measured times are read as milliseconds, and a time that is not a numb
 	const weights = readWeights();
 	assert.ok(weights.size >= 10, "the slow tests have times");
 	for (const ms of weights.values()) assert.ok(Number.isInteger(ms) && ms >= 0);
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ror-ci-test-"));
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "r-object-ci-test-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const bad = path.join(dir, "weights.json");
 	fs.writeFileSync(bad, JSON.stringify({ seconds: { "a::b": "slow" } }));
@@ -131,7 +131,7 @@ test("a long share runs in several commands, all of them even after a failure, a
 });
 
 test("with ROR_TEST_LOG_DIR set, each command writes its results to a log of its own there", () => {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ror-test-logs-"));
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "r-object-test-logs-"));
 	try {
 		const { calls, spawn } = fakeSpawn("a: test\nb: test\n");
 		assert.equal(run(["0", "1", binary, "--test-threads=1"], { spawn, log: () => {}, weights: new Map(), env: { ROR_TEST_LOG_DIR: dir } }), 0);
@@ -164,18 +164,18 @@ test("the entry starts the test binary and exits with the runner's code, never 0
 
 test("the workflow runs six library jobs through the entry, each building only the library's test binary", () => {
 	assert.match(WORKFLOW, /part: \[1, 2, 3, 4, 5, 6\]/);
-	assert.match(WORKFLOW, /cargo test --release --locked --no-fail-fast -p ror --lib --config "target\.x86_64-pc-windows-msvc\.runner=\['node','\$entry','\$\{\{ strategy\.job-index \}\}','\$\{\{ strategy\.job-total \}\}'\]" -- --test-threads=1/);
+	assert.match(WORKFLOW, /cargo test --release --locked --no-fail-fast -p r-object --lib --config "target\.x86_64-pc-windows-msvc\.runner=\['node','\$entry','\$\{\{ strategy\.job-index \}\}','\$\{\{ strategy\.job-total \}\}'\]" -- --test-threads=1/);
 	assert.match(WORKFLOW, /\$entry = \(Resolve-Path tools\/ci\/test-entry\.mjs\)\.Path\.Replace\('\\', '\/'\)/);
-	// everything else of ror's runs in the targets job: the binary's and the integration tests, the doc tests, the examples
-	assert.match(WORKFLOW, /cargo test --release --locked --no-fail-fast -p ror --bins --test '\*' -- --test-threads=1/);
-	assert.match(WORKFLOW, /cargo test --release --locked -p ror --doc -- --test-threads=1/);
-	assert.match(WORKFLOW, /cargo build --release --locked -p ror --examples/);
+	// everything else of r-object's runs in the targets job: the binary's and the integration tests, the doc tests, the examples
+	assert.match(WORKFLOW, /cargo test --release --locked --no-fail-fast -p r-object --bins --test '\*' -- --test-threads=1/);
+	assert.match(WORKFLOW, /cargo test --release --locked -p r-object --doc -- --test-threads=1/);
+	assert.match(WORKFLOW, /cargo build --release --locked -p r-object --examples/);
 	// and the tools' own tests run
 	assert.match(WORKFLOW, /node --test tools\/ci\/test\.mjs/);
 });
 
-test("the resource budgets run once, at the end of the targets job, on a ror it builds, writing only under the runner's temp folder", () => {
-	const targets = WORKFLOW.split(/^  ror-targets:\n/m)[1].split(/^  ror:\n/m)[0];
+test("the resource budgets run once, at the end of the targets job, on an r-object it builds, writing only under the runner's temp folder", () => {
+	const targets = WORKFLOW.split(/^  r-object-targets:\n/m)[1].split(/^  r-object:\n/m)[0];
 	const steps = targets.split(/^      - /m);
 	const index = name => steps.findIndex(step => step.startsWith(`name: ${name}\n`));
 	const budgets = steps[index("Resource budgets")];
@@ -183,11 +183,11 @@ test("the resource budgets run once, at the end of the targets job, on a ror it 
 	assert.ok(budgets && figures, "the targets job has the resource budget steps");
 	assert.equal(WORKFLOW.split("tools/resources/measure.mjs").length, 2, "the budgets run once");
 	// the binary it measures comes from the job's first build, not only from a test that might not compile
-	const build = index("Build the examples and the ror binary");
-	assert.ok(build > 0 && /cargo build --release --locked -p ror --examples --bin ror\n/.test(steps[build]));
-	assert.match(budgets, /--ror target\/release\/ror\.exe /);
+	const build = index("Build the examples and the r-object binary");
+	assert.ok(build > 0 && /cargo build --release --locked -p r-object --examples --bin r-object\n/.test(steps[build]));
+	assert.match(budgets, /--r-object target\/release\/r-object\.exe /);
 	// after every test step, as the job's last two steps, run after a failed step too
-	const order = [build, index("Test ror's binary and integration tests"), index("Test ror documentation"), index("Resource budgets"), index("Keep the resource figures")];
+	const order = [build, index("Test r-object's binary and integration tests"), index("Test r-object documentation"), index("Resource budgets"), index("Keep the resource figures")];
 	assert.deepEqual(order, [...order].sort((a, b) => a - b));
 	assert.equal(index("Keep the resource figures"), steps.length - 1);
 	for (const step of [budgets, figures]) assert.match(step, /if: \$\{\{ !cancelled\(\) \}\}/);

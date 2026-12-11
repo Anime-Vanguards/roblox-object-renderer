@@ -45,8 +45,8 @@
 --   throughout; `fade` Transparency 0 -> 1 over its life), `fade20` the same over a Lifetime of 20, and `old` and
 --   `young` of Lifetime 30 a job emits 0.4 s apart: a client draws a life of 20 s at most.
 --
--- Measured in a Roblox client (0.747, quality level 21, 1644 x 1116) against ror's render of the same
--- place: the job returns the camera; ror's side emits the same counts (`--emit <path>=<count>@0`) and
+-- Measured in a Roblox client (0.747, quality level 21, 1644 x 1116) against r-object's render of the same
+-- place: the job returns the camera; r-object's side emits the same counts (`--emit <path>=<count>@0`) and
 -- draws them at the client's age (`--time`).
 return function(Context)
 	local Root = Instance.new("Model")

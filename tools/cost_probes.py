@@ -1,8 +1,8 @@
 """Runs the draw-call probes (tools/cost-probes/*.luau) in a capture Studio: each case after lib.luau,
 its lines printed. The measurements behind notes/cost.md; the case names are the notes'.
 
-    ROR_CAPTURE_PLACE=ror-capture-drawcalls ror studio open --technology future
-    python tools/cost_probes.py a1 b1           # Edit mode, through `ror studio luau`
+    ROR_CAPTURE_PLACE=r-object-capture-drawcalls r-object studio open --technology future
+    python tools/cost_probes.py a1 b1           # Edit mode, through `r-object studio luau`
     python tools/cost_probes.py l1 --lod        # with MeshPartDetailLevel DistanceBased for the run
     python tools/cost_probes.py spot --play     # in the play-mode client (start play first:
                                                 # the Studio MCP's start_stop_play)
@@ -23,7 +23,7 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 PROBES = HERE / "cost-probes"
-ROR = HERE.parent / "target" / "release" / ("ror.exe" if os.name == "nt" else "ror")
+ROR = HERE.parent / "target" / "release" / ("r-object.exe" if os.name == "nt" else "r-object")
 
 
 def script(case, lod):
@@ -44,7 +44,7 @@ def script(case, lod):
 
 
 def bridge_address():
-	"""The Studio bridge's address: ROR_STUDIO_MCP, host:port or a port on 127.0.0.1 (as ror reads it)."""
+	"""The Studio bridge's address: ROR_STUDIO_MCP, host:port or a port on 127.0.0.1 (as r-object reads it)."""
 	value = os.environ.get("ROR_STUDIO_MCP", "").strip()
 	if value:
 		host, _, port = value.rpartition(":")
@@ -54,7 +54,7 @@ def bridge_address():
 
 def mcp_client_run(code):
 	"""execute_luau in the capture Studio's play-mode client, through the Studio bridge."""
-	place = os.environ.get("ROR_CAPTURE_PLACE", "ror-capture") + ".rbxl"
+	place = os.environ.get("ROR_CAPTURE_PLACE", "r-object-capture") + ".rbxl"
 	connection = socket.create_connection(bridge_address())
 	stream = connection.makefile("rw", encoding="utf-8")
 	counter = [0]

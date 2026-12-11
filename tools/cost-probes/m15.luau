@@ -1,6 +1,6 @@
 -- m15: a beam's culling box: how far its width and CurveSize reach (beams behind the camera)
 local SS = game:GetService("ServerStorage")
-local map = workspace:FindFirstChild("RorCapture")
+local map = workspace:FindFirstChild("RObjectCapture")
 if map then map.Parent = SS end
 local RS = game:GetService("RunService")
 local Stats = game:GetService("Stats")

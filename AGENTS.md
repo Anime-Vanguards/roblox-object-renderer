@@ -4,28 +4,28 @@ Instructions for AI coding agents working in this repository; humans may find th
 
 ## What this is
 
-ror renders Roblox 3D objects (`.rbxm` / `.rbxmx` models, places, asset ids, instances exported from a running Studio, `.luau` scripts run in an engine emulator) offline with wgpu, aiming at what Roblox Studio shows at its highest graphics quality, and estimates what a scene costs Roblox to draw (`ror cost`). Its rules are measured against captures from a dedicated Studio instance; a warm render service lets many processes render at once. Rust workspace, Windows first (MSVC), macOS through Metal. Read the [README](README.md) and [docs/](docs/README.md) first.
+r-object renders Roblox 3D objects (`.rbxm` / `.rbxmx` models, places, asset ids, instances exported from a running Studio, `.luau` scripts run in an engine emulator) offline with wgpu, aiming at what Roblox Studio shows at its highest graphics quality, and estimates what a scene costs Roblox to draw (`r-object cost`). Its rules are measured against captures from a dedicated Studio instance; a warm render service lets many processes render at once. Rust workspace, Windows first (MSVC), macOS through Metal. Read the [README](README.md) and [docs/](docs/README.md) first.
 
 ## Commands
 
 ```sh
-cargo build --release                                   # target/release/ror
+cargo build --release                                   # target/release/r-object
 cargo test --release --workspace -- --test-threads=1    # all tests; GPU tests fall back to a software adapter
-cargo test --release -p ror --lib -- <filter>           # one area of ror's tests
-cargo test --profile iter -p ror --lib -- <filter>      # the same while iterating: ror's crates at opt-level 1, release semantics
+cargo test --release -p r-object --lib -- <filter>           # one area of r-object's tests
+cargo test --profile iter -p r-object --lib -- <filter>      # the same while iterating: r-object's crates at opt-level 1, release semantics
 cargo clippy --release --workspace --all-targets        # existing warnings are tolerated, add none
-cargo run -p ror --release --example tools              # list the scan and probe tools
-target/release/ror render fixtures/shapes.rbxmx --views iso --out out/check   # a quick render
+cargo run -p r-object --release --example tools              # list the scan and probe tools
+target/release/r-object render fixtures/shapes.rbxmx --views iso --out out/check   # a quick render
 ```
 
-Tests that need a Studio install, the Roblox client's cache or the network skip themselves without them. Parity work (`ror studio`, `ror compare`, `ror studio calibrate`) needs Roblox Studio and a Studio MCP bridge (`ROR_STUDIO_MCP`); without them, say what you could not run.
+Tests that need a Studio install, the Roblox client's cache or the network skip themselves without them. Parity work (`r-object studio`, `r-object compare`, `r-object studio calibrate`) needs Roblox Studio and a Studio MCP bridge (`ROR_STUDIO_MCP`); without them, say what you could not run.
 
 ## Layout
 
-- `crates/ror`: the `ror` binary and library. `scene/` reads files into a scene (extraction, playback, GUIs, collision), `render/` draws it with wgpu (shaders in `crates/ror/shaders`), `cost/` estimates Roblox's draw calls and occlusion, `service/` is the render service and its client, `studio/` the Studio parity harness and the calibration experiments (`studio/calibrate.rs`, `experiment()` lists them), `video.rs` and `mp4.rs` the video output.
-- `crates/ror/examples/tools`: one example binary holding the scan, dump and probe tools.
-- `crates/ror-mesh`, `crates/ror-image`, `crates/ror-assets`: mesh decoding, texture decoding, and content resolution with downloads, caches and the cookie.
-- `crates/ror-archive`: Roblox archives (`.rbx`) read into the standalone place or model they hold, and written ([docs/archives.md](docs/archives.md)).
+- `crates/r-object`: the `r-object` binary and library. `scene/` reads files into a scene (extraction, playback, GUIs, collision), `render/` draws it with wgpu (shaders in `crates/r-object/shaders`), `cost/` estimates Roblox's draw calls and occlusion, `service/` is the render service and its client, `studio/` the Studio parity harness and the calibration experiments (`studio/calibrate.rs`, `experiment()` lists them), `video.rs` and `mp4.rs` the video output.
+- `crates/r-object/examples/tools`: one example binary holding the scan, dump and probe tools.
+- `crates/r-object-mesh`, `crates/r-object-image`, `crates/r-object-assets`: mesh decoding, texture decoding, and content resolution with downloads, caches and the cookie.
+- `crates/r-object-archive`: Roblox archives (`.rbx`) read into the standalone place or model they hold, and written ([docs/archives.md](docs/archives.md)).
 - `tools/`: Python measurement and analysis scripts, Luau probes for the capture Studio, a Windows sampling profiler; `tools/resources/`: resource budgets (disk writes, disk space, memory and page faults of renders through the service).
 - `vendor/x264`: the optional in-process H.264 encoder's entry points and build script (GPL-2.0-or-later when linked).
 - `docs/`: the rules and formats behind the code; `fixtures/`: small hand-made test inputs.
@@ -55,7 +55,7 @@ Tests that need a Studio install, the Roblox client's cache or the network skip 
   node tools/resources/measure.mjs --suite full --compare ../before.json    # with the change
   ```
 
-  `--workload <id,...>` runs some of them (`--list` names them), `--repeat 3` checks medians, `--ror <exe>` measures another build. Each workload is held to 4 CPUs (`--cpus`), as on a runner. The baseline describes CI's software adapter: a run on a GPU differs in memory, so compare two runs on one machine with `--compare <run.json>`.
+  `--workload <id,...>` runs some of them (`--list` names them), `--repeat 3` checks medians, `--r-object <exe>` measures another build. Each workload is held to 4 CPUs (`--cpus`), as on a runner. The baseline describes CI's software adapter: a run on a GPU differs in memory, so compare two runs on one machine with `--compare <run.json>`.
 - Over budget: find what made the run do more work and fix it. Only an increase the change means to make goes into the baseline, rewritten in the same commit so a reviewer sees it, from the figures of the CI run (`resource-figures` artifact): `node tools/resources/measure.mjs --suite ci --write-baseline --from <run.json>`. Never widen a tolerance or skip the step to get a run through.
 - Under the baseline by more than its tolerance ("lower it too"): rewrite the baseline in the same commit, so the gain is kept.
 - `node tools/resources/history.mjs --github <owner>/<repo>` prints the figures CI kept for main as a table per workload; `node --test tools/resources/test.mjs` tests the tools.

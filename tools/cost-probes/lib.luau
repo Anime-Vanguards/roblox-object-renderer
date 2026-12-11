@@ -74,7 +74,7 @@ end
 _G.ProbeTemplates = _G.ProbeTemplates or {}
 P.templates = _G.ProbeTemplates
 -- the uploaded meshes the cases build with: { small = <id>, sa = <id>, lod = <id>, heavy = <id>, skinned = <id> }
--- (none are published with ror: fill in meshes of your own to run the cases that use them)
+-- (none are published with r-object: fill in meshes of your own to run the cases that use them)
 P.MESH = {}
 function P.preload()
 	for _, id in P.MESH do pcall(P.mesh, id) end

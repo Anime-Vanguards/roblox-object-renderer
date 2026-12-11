@@ -12,8 +12,8 @@
 -- Measured in a Roblox client (0.747, quality level 21, LightingStyle Realistic) under ClockTime 16.2,
 -- GeographicLatitude 38, ShadowSoftness 0.2, Brightness 2, Ambient 0.3 grey, OutdoorAmbient black and
 -- EnvironmentDiffuseScale and EnvironmentSpecularScale 0, from (0, 140, 60) looking at the origin with
--- a field of view of 40, against ror's render of the same:
--- ror render fixtures/leaf-shadows.luau --lighting-from <a place with that Lighting> --size 1600x900 --   --camera '{"mode":"lookAt","eye":[0,140,60],"target":[0,0,0],"fov":40}' --no-service --   --context '{"Phase":"sun","Mesh":"file:///<Studio>/content/avatar/compositing/CompositQuad.mesh"}'
+-- a field of view of 40, against r-object's render of the same:
+-- r-object render fixtures/leaf-shadows.luau --lighting-from <a place with that Lighting> --size 1600x900 --   --camera '{"mode":"lookAt","eye":[0,140,60],"target":[0,0,0],"fov":40}' --no-service --   --context '{"Phase":"sun","Mesh":"file:///<Studio>/content/avatar/compositing/CompositQuad.mesh"}'
 -- (docs/rendering.md "Shadows and Transparency"; ROR_REE: the engine emulator's checkout). It returns
 -- each case's name and where to read it on the floor: its shadow's middle and a lit point beside it,
 -- or the middles of a shadowed square and a hole, or the floor under a lamp.
@@ -71,7 +71,7 @@ return function(Context)
 
 	-- the install's quad mesh (1024 units square in XY from its origin, facing +Z, u along +X, v down +Y)
 	-- turned to face up, u along +X and v along +Z, its middle moved onto the card's position (a client and
-	-- ror keep a file mesh's origin as the part's). A client's MeshParts made from EditableMeshes cast no
+	-- r-object keep a file mesh's origin as the part's). A client's MeshParts made from EditableMeshes cast no
 	-- shadow at all, whatever their shape (a flat quad either way up or both, a closed 4 x 0.2 x 4 box),
 	-- so the cards are file meshes; the engine emulator loads them from file:// paths, not rbxasset://
 	-- (Context.Mesh).

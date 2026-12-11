@@ -12,7 +12,7 @@ import { NOT_SHIPPED, decide, globRegex, pushPaths, run, shipsFrom } from "./nig
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 // This repository's release workflow: the artifacts a release publishes, the jobs that build and test them, and the
 // paths whose push starts a dry run
-const ARTIFACTS = ["ror-windows-x86_64", "ror-linux-x86_64", "ror-macos-aarch64"];
+const ARTIFACTS = ["r-object-windows-x86_64", "r-object-linux-x86_64", "r-object-macos-aarch64"];
 const BUILD_JOBS = ["build", "smoke"];
 const PUSH_PATHS = [".github/workflows/release.yml", "tools/release/**", "**/Cargo.toml", "**/Cargo.lock", "**/build.rs", ".cargo/config.toml", "crates/*/src/**", "crates/*/shaders/**", "vendor/**", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "licenses/**"];
 

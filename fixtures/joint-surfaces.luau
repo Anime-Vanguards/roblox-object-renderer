@@ -10,7 +10,7 @@
 --
 -- Every block stands on one line through the world's diagonal, 60 studs apart, so a view sees only its own.
 --
--- ror render fixtures/joint-surfaces.luau --camera ... --set Lighting.* (ROR_REE: the engine emulator's checkout).
+-- r-object render fixtures/joint-surfaces.luau --camera ... --set Lighting.* (ROR_REE: the engine emulator's checkout).
 -- Returns { Views = { { Tag, Eye, Target, Up, Fov, Arm, Glint } }, Arms = { [name] = Lighting values }, Cases = {
 -- [name] = { Kind, Top } } }.
 local function Arm(Ambient: number, Brightness: number, ClockTime: number, Extra: { [string]: any }?)

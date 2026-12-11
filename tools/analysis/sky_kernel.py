@@ -3,7 +3,7 @@
 For each sky that is white in one image only, the white ball's light minus its light under the
 all-dark sky (pixel by pixel: same camera, same normal) is the response to that image. It is
 compared with the exact clamped-cosine integral of the image (the true irradiance / pi of a white
-face over dark) and with ror's response; printed per image: the least-squares scale of each
+face over dark) and with r-object's response; printed per image: the least-squares scale of each
 against Studio, the rms residual after that scale, and Studio / exact at a few normals.
 
     python tools/analysis/sky_kernel.py [out/calibrate/sky-kernel]
@@ -48,36 +48,36 @@ def clamped_cosine(normals, axis):
 
 
 def gather(root, data, sky):
-	normals, studio, ror = [], [], []
+	normals, studio, r_object = [], [], []
 	for view in VIEWS:
 		label = f"{sky}-{view}"
 		gray, n, s, r = ball_pixels(data[label], os.path.join(root, label))[0]
 		normals.append(n)
 		studio.append(s)
-		ror.append(r)
-	return np.concatenate(normals), np.concatenate(studio), np.concatenate(ror)
+		r_object.append(r)
+	return np.concatenate(normals), np.concatenate(studio), np.concatenate(r_object)
 
 
 def main():
 	root = sys.argv[1] if len(sys.argv) > 1 else "out/calibrate/sky-kernel"
 	data = {run["label"]: run for run in json.load(open(os.path.join(root, "samples.json")))}
-	normals, dark_studio, dark_ror = gather(root, data, "dark")
-	_, white_studio, white_ror = gather(root, data, "white")
-	print(f"white - dark: studio {np.round((white_studio - dark_studio).mean(0), 4)}  ror {np.round((white_ror - dark_ror).mean(0), 4)}")
+	normals, dark_studio, dark_r_object = gather(root, data, "dark")
+	_, white_studio, white_r_object = gather(root, data, "white")
+	print(f"white - dark: studio {np.round((white_studio - dark_studio).mean(0), 4)}  r-object {np.round((white_r_object - dark_r_object).mean(0), 4)}")
 	step = max(1, len(normals) // 40000)
 	pick = slice(None, None, step)
 	total_exact = np.zeros(len(normals[pick]))
 	total_studio = np.zeros(len(normals[pick]))
 	for face, axis in FACES.items():
-		face_normals, studio, ror = gather(root, data, face)
+		face_normals, studio, r_object = gather(root, data, face)
 		assert np.allclose(face_normals, normals)
 		delta_studio = (studio - dark_studio).mean(axis=1)[pick]
-		delta_ror = (ror - dark_ror).mean(axis=1)[pick]
+		delta_r_object = (r_object - dark_r_object).mean(axis=1)[pick]
 		exact = clamped_cosine(normals[pick], axis)
 		total_exact += exact
 		total_studio += delta_studio
 		lines = []
-		for name, model in [("exact", exact), ("ror", delta_ror)]:
+		for name, model in [("exact", exact), ("r-object", delta_r_object)]:
 			scale = (model * delta_studio).sum() / (model * model).sum()
 			rms = np.sqrt(np.mean((scale * model - delta_studio) ** 2))
 			lines.append(f"{name} x{scale:.3f} rms {rms:.4f}")
@@ -87,7 +87,7 @@ def main():
 			direction /= np.linalg.norm(direction)
 			near = (normals[pick] @ direction) > 0.97
 			if near.any():
-				probes.append(f"{label} studio {delta_studio[near].mean():.4f} exact {exact[near].mean():.4f} ror {delta_ror[near].mean():.4f}")
+				probes.append(f"{label} studio {delta_studio[near].mean():.4f} exact {exact[near].mean():.4f} r-object {delta_r_object[near].mean():.4f}")
 		print(f"{face}: {'; '.join(lines)}\n    {' | '.join(probes)}")
 	scale = (total_exact * total_studio).sum() / (total_exact * total_exact).sum()
 	print(f"all six faces: studio / exact x{scale:.3f}, rms {np.sqrt(np.mean((scale * total_exact - total_studio) ** 2)):.4f}")

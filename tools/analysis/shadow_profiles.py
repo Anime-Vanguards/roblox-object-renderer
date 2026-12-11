@@ -1,5 +1,5 @@
-"""Shadow edge profiles at full resolution, Studio vs ror, for the shadow experiments whose probes
-describe straight edges (crates/ror/src/studio/calibrate/shadows.rs: inputs edge, point, normal,
+"""Shadow edge profiles at full resolution, Studio vs r-object, for the shadow experiments whose probes
+describe straight edges (crates/r-object/src/studio/calibrate/shadows.rs: inputs edge, point, normal,
 mapScale, half), and for shadow-contact's block (built in here).
 
 Each edge is sampled across, bilinearly in the PNG, every 0.005 studs along the lit normal on the
@@ -128,7 +128,7 @@ def contact_edges():
 
 
 def measure(directory, labels=None, fit=False):
-	"""Every edge of every run: a list of dicts with the Studio and ror profiles and their stats."""
+	"""Every edge of every run: a list of dicts with the Studio and r-object profiles and their stats."""
 	runs = json.load(open(os.path.join(directory, "samples.json")))
 	contact = os.path.basename(os.path.normpath(directory)) == "shadow-contact"
 	results = []
@@ -136,12 +136,12 @@ def measure(directory, labels=None, fit=False):
 		if labels and run["label"] not in labels:
 			continue
 		studio = load_image(os.path.join(directory, run["label"], "studio.png"))
-		ror = load_image(os.path.join(directory, run["label"], "ror.png"))
+		r_object = load_image(os.path.join(directory, run["label"], "r-object.png"))
 		project = projector(run, studio.shape[1], studio.shape[0])
 		eye = np.array(run["camera"][0:3])
 		for label, point, normal, scale, half, inputs in contact_edges() if contact else edges_of(run):
 			entry = {"run": run["label"], "edge": label, "mapScale": scale, "cameraDistance": float(np.linalg.norm(point - eye)), "inputs": inputs}
-			for name, image in (("studio", studio), ("ror", ror)):
+			for name, image in (("studio", studio), ("r-object", r_object)):
 				offsets, values = edge_values(image, project, point, normal, half)
 				visibility, lit, dark = normalise(offsets, values, half)
 				width, centre, low, high = stats(offsets, visibility)
@@ -164,14 +164,14 @@ def main():
 	fit = "--fit" in sys.argv
 	results = measure(directory, args[1:] or None, fit)
 	for entry in results:
-		s, r = entry["studio"], entry["ror"]
+		s, r = entry["studio"], entry["r_object"]
 		line = (
 			f"{entry['run']:12} {entry['edge']:14} cam {entry['cameraDistance']:6.1f} px/stud {entry['pixelsPerStud']:5.0f}  "
-			f"map width studio {s['mapWidth']:.3f} ror {r['mapWidth']:.3f}  centre {s['centre']:+.3f} / {r['centre']:+.3f}  "
+			f"map width studio {s['mapWidth']:.3f} r-object {r['mapWidth']:.3f}  centre {s['centre']:+.3f} / {r['centre']:+.3f}  "
 			f"halves {s['low']:.3f}/{s['high']:.3f} vs {r['low']:.3f}/{r['high']:.3f}"
 		)
 		if fit:
-			for name in ("studio", "ror"):
+			for name in ("studio", "r-object"):
 				shape = entry[name]["shape"]
 				line += f"  {name} sigma {shape['sigma']:.3f} darken {shape['darken']:.2f} residual {shape['residual']:.4f} (Gaussian {shape['gaussianResidual']:.4f})"
 		print(line)

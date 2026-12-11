@@ -5,7 +5,7 @@
 -- EditableMesh whose every vertex has alpha 0) hides what lies behind it in the frame's world (the bar's
 -- back, a red ball beside the opening) and leaves the screen showing there. A green ball in front of the
 -- mask shows whole, a label of a ScreenGui above it draws over the picture.
--- ror render fixtures/viewport-screen.luau --camera '{"mode":"lookAt","eye":[0,5,-16],"target":[0,5,0],"fov":50}'
+-- r-object render fixtures/viewport-screen.luau --camera '{"mode":"lookAt","eye":[0,5,-16],"target":[0,5,0],"fov":50}'
 -- (notes/render.md "ViewportFrames"; ROR_REE: the engine emulator's checkout)
 local OPENING = Vector2.new(2, 1.5)
 local OUTER = 40

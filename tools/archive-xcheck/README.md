@@ -1,9 +1,9 @@
 # archive-xcheck
 
-Checks `crates/ror-archive` against the draft Roblox archive (`.rbx`) support for rbx-dom
+Checks `crates/r-object-archive` against the draft Roblox archive (`.rbx`) support for rbx-dom
 ([rojo-rbx/rbx-dom#675](https://github.com/rojo-rbx/rbx-dom/pull/675)), the only other reader and
 writer of the format that can be run. Roblox's page does not say how a scene marks the values it
-keeps in other objects; the draft does, and `ror-archive` follows it. Run this again whenever the
+keeps in other objects; the draft does, and `r-object-archive` follows it. Run this again whenever the
 draft moves or merges, and when Roblox Studio starts writing archives.
 
 The draft's crates are not published, so the harness builds them from a clone beside it:
