@@ -280,7 +280,7 @@ function board.world(Context)
 		-- (r-object's scripts cannot set Technology: on r-object's side the write is skipped, and board.py gives r-object the
 		-- case's Technology as a set instead (SET_ON_R_OBJECT), as it does LightingStyle)
 		local skipped = pair[1] == "LightingStyle" or pair[1] == "PrioritizeLightingQuality"
-			or (pair[1] == "Technology" and Context.side == "ror")
+			or (pair[1] == "Technology" and Context.side == "r-object")
 		if not ok and not skipped then
 			error("Lighting." .. pair[1] .. " could not be set")
 		end

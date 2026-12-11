@@ -1,7 +1,8 @@
 -- One board case in the rendered Roblox client (tools/board/README.md). board.py fills in the four
 -- placeholders: the case's Context and spec as Luau table literals, and the prelude's and the builder's source. The
 -- job builds the scene as r-object does, pins the camera, waits the case's settle frames and asks the client for
--- Spec.frames lossless frames Spec.gap frames apart (board.py keeps the last and checks it against the one before).
+-- Spec.frames lossless frames Spec.gap frames apart (board.py keeps the last and checks it against the one before),
+-- through a request folder under the folder in game the client's capture harness watches (Spec.capture).
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local Context = __CONTEXT__
@@ -29,10 +30,10 @@ for _ = 1, Spec.settle do
 	camera.Focus = CFrame.new(target)
 end
 
-local root = game:FindFirstChild("__RobloxSimCapture")
+local root = game:FindFirstChild(Spec.capture)
 if not root then
 	root = Instance.new("Folder")
-	root.Name = "__RobloxSimCapture"
+	root.Name = Spec.capture
 	root.Parent = game
 end
 local request = Instance.new("Folder")

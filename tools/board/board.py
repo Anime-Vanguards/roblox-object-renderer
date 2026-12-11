@@ -35,9 +35,11 @@ CACHE = Path(os.environ.get("BOARD_CACHE", "board-cache"))
 RUNS = Path(os.environ.get("BOARD_RUNS", "board-runs"))
 CLIENT = json.loads((HERE / "client.json").read_text())
 # The capture machine's tools: a session queue and the client's CLI (BOARD_CACHE/machine.json: sessionQueue, simCli),
-# and the folder holding the client's Studio builds.
+# the folder holding the client's Studio builds, and the folder in game its capture harness watches for requests
+# (captureFolder).
 MACHINE = json.loads((CACHE / "machine.json").read_text()) if (CACHE / "machine.json").exists() else {}
 STUDIOS = Path(MACHINE.get("studios", "studios"))
+CAPTURE = MACHINE.get("captureFolder", "__Capture")
 SCHEMA = 1
 
 
@@ -199,7 +201,7 @@ def r_object_side(c):
 	capability r-object's scripts don't run with, so r-object takes it the way it takes a saved place's MaterialService. The
 	client builds it from the same specs in its job (identity 8). Context.side tells the prelude which side it is on."""
 	ctx = json.loads(json.dumps(c["context"]))
-	ctx["side"] = "ror"
+	ctx["side"] = "r-object"
 	world = ctx.get("world") or []
 	variants = [s for s in world if s.get("parent") == "MaterialService"]
 	writes = [t for t in ctx.get("services") or [] if t[0] == "MaterialService"]
@@ -276,7 +278,7 @@ def r_object_script(c, ctx=None):
 
 def client_job(c, tag):
 	spec = {"eye": c["camera"]["eye"], "target": c["camera"]["target"], "fov": c["camera"]["fov"],
-		"settle": c["settle"], "frames": c["frames"], "gap": SETTLE_GAP, "tag": tag}
+		"settle": c["settle"], "frames": c["frames"], "gap": SETTLE_GAP, "tag": tag, "capture": CAPTURE}
 	text = (HERE / "client-job.luau").read_text(encoding="utf-8").replace("\r\n", "\n")
 	# (placeholders replaced last to first, so a source that happens to hold a placeholder's name is left alone)
 	prelude = (CLIENT_NO_CHROME if c.get("gui") else "") + source("_board")
