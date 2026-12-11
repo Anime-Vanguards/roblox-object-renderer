@@ -701,32 +701,9 @@ pub fn capture(session: &mut CaptureSession, camera: &Camera, timeline: &Timelin
 
 /// Points Studio's camera (as `CaptureSession::set_camera`).
 pub(super) fn session_camera(studio: &mut crate::studio::CaptureStudio, camera: &Camera) -> Result<()> {
-	let c = camera.cframe_components();
-	studio.luau(&format!(
-		"{}
-local camera = workspace.CurrentCamera
-camera.CameraType = Enum.CameraType.Scriptable
-camera.FieldOfView = {}
-camera.CFrame = CFrame.new({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
-return 0",
-		crate::studio::compare::HIDE_OVERLAYS,
-		camera.fov,
-		c[0],
-		c[1],
-		c[2],
-		c[3],
-		c[4],
-		c[5],
-		c[6],
-		c[7],
-		c[8],
-		c[9],
-		c[10],
-		c[11]
-	))?;
+	studio.luau(&crate::studio::compare::camera_script(camera))?;
 	Ok(())
 }
-
 /// The scene ror draws for a timeline run: the experiment's model at the captured frame's time,
 /// with Studio's frame times.
 pub fn scene(bytes: &[u8], timeline: &Timeline, captured: &Captured) -> Result<crate::scene::Scene> {
