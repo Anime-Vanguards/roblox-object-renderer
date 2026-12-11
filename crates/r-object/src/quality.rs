@@ -326,9 +326,10 @@ impl Quality {
 	}
 
 	/// Whether a part whose cluster has this box is within the view distance of the view's focus (Camera.Focus): a
-	/// client draws no part of a cluster farther, however near the camera (E16, roblox-sim 0.747 and 0.748: from the
-	/// focus's position, its rotation and Camera.CameraSubject aside, from the render step that wrote it; a cluster is
-	/// the parts whose middles share a 128 x 64 x 128-stud cell, render::culling::cluster_boxes).
+	/// client draws no part of a cluster farther, however near the camera (E16, measured in Roblox 0.747 and 0.748, a
+	/// playing client: from the focus's position, its rotation and Camera.CameraSubject aside, from the render step
+	/// that wrote it; a cluster is the parts whose middles share a 128 x 64 x 128-stud cell,
+	/// render::culling::cluster_boxes).
 	pub fn near_focus(&self, focus: glam::Vec3, (low, high): (glam::Vec3, glam::Vec3)) -> bool {
 		crate::lod::box_distance(focus, low, high) <= self.view_distance
 	}

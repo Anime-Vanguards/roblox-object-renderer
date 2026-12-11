@@ -304,11 +304,11 @@ mod tests {
 		assert!((most - least).max_element() < 0.5, "a span about as wide as the box");
 	}
 
-	/// The client's rows (E16, roblox-sim 0.747 and 0.748 alike, quality level 1 pinned, a view distance of 500): three
-	/// rows of twelve touching 20-stud cubes 150 studs ahead, at heights 50, 120 and -20 (three 64-stud bands), the
-	/// first cube's middle at z 115, 72 and 29, each next 20 farther; Camera.Focus at (150, 50, 525). The first 6, 4 and 2
-	/// drew: by their cell's box, not their own (the sixth of the first row is 500 from the focus, the fourth of the
-	/// second 507, the second of the third 510; the cubes in the next cells 520, 526 and 529).
+	/// The client's rows (E16, Roblox 0.747 and 0.748 alike, a playing client, quality level 1 pinned, a view distance
+	/// of 500): three rows of twelve touching 20-stud cubes 150 studs ahead, at heights 50, 120 and -20 (three 64-stud
+	/// bands), the first cube's middle at z 115, 72 and 29, each next 20 farther; Camera.Focus at (150, 50, 525). The
+	/// first 6, 4 and 2 drew: by their cell's box, not their own (the sixth of the first row is 500 from the focus, the
+	/// fourth of the second 507, the second of the third 510; the cubes in the next cells 520, 526 and 529).
 	#[test]
 	fn cubes_past_the_focus_reach_draw_while_their_cell_is_within_it() {
 		let focus = Vec3::new(150.0, 50.0, 525.0);

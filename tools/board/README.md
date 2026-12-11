@@ -36,7 +36,7 @@ says otherwise. The place is `empty.rbxl`: no baseplate, no characters (Characte
 run at identity 8.
 
 The client fetches assets over the network (`client.json` `assets: "network"`, the session's
-`--allow-native-network`). The sim blocks the engine's own sockets by default, and a client cut off that way draws
+`--allow-native-network`). The capture harness blocks the engine's own sockets by default, and a client cut off that way draws
 every material but SmoothPlastic, Neon and Glass as flat colour, and no MaterialVariant map or asset-id texture, sky or
 mesh: the first full run measured that, not r-object. Only `rbxasset://` files from the content folder load without it. The
 setting is part of every case's key, so a take from one setup never stands in for the other.
@@ -56,7 +56,7 @@ or `case(gui=True)` for a builder that makes GUI some other way) runs the way a 
 Roblox's core scripts (`--core-scripts StarterScript`, its sessions apart from the others'), so the client draws its own
 GUI with the real GUI insets, and the job turns that GUI off as a game would (`SetCoreGuiEnabled(All, false)`,
 `SetCore("TopbarEnabled", false)`), which leaves what a player's client leaves: Roblox's menu button and its Unibar
-without chat (the inset stays 58). The sim's client draws that top bar only with its free-trial tooltip off
+without chat (the inset stays 58). The harness's client draws that top bar only with its free-trial tooltip off
 (`board.CORE_FLAGS`): the tooltip lacks its translations there and throws, and the top bar's error boundary then draws
 no top bar at all. r-object draws it with r-interface (machine.json's
 `rInterface`, an r-interface checkout, and `rInterfaceBin`, its built engine) through an r-object service of its own, and its script turns the
@@ -159,7 +159,7 @@ each batch's two takes side by side, so every round of two sessions leaves a bat
 --extra-every 4` adds a third take for one case in four, after the rest: `score --client-take 3` then scores that take
 against the other two as if it were r-object, which measures how often the rule fails a frame from the client itself. A
 case's job has until its frames at 3 a second (at least 120 s: a busy PC slows the client to a few frames a second);
-past that the sim recycles the client, which ends the session. That case gets no frame this time, a fresh session
+past that the harness recycles the client, which ends the session. That case gets no frame this time, a fresh session
 takes the rest of its batch, and `capture` run again tries it again; a third death in one batch stops the capture,
 since then the client is failing rather than one case. References live outside the repo
 in `BOARD_CACHE`: `refs/<client build>/q<level>/<case key>/take-<n>.png`. A

@@ -4022,7 +4022,7 @@ mod tests {
 	/// A camera a script puts at a moving part every frame (a cutscene's camera rig:
 	/// `CurrentCamera.CFrame = Rig.Camera.CFrame` each RenderStep) is inside that part at every moment
 	/// a clip draws, between two recorded frames too, so none of the part shows: in Roblox (the engine
-	/// 0.747, roblox-sim's rendered client at 1920x1080) a camera at the centre of an opaque 1 x 1 x 1
+	/// 0.747, a rendered client at 1920x1080) a camera at the centre of an opaque 1 x 1 x 1
 	/// SmoothPlastic part with a Decal on its front draws the frame the scene draws without the part, to
 	/// the pixel, and 3.17 studs behind it the part's back face as a grey square. A clip whose frames
 	/// fell 0.33 ms before the recording's drew the held camera a frame behind the part, which moved on

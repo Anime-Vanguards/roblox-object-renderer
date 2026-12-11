@@ -120,7 +120,7 @@ def case_key(c):
 		"assets": CLIENT["assets"], "job": code((HERE / "client-job.luau").read_text(encoding="utf-8"))}
 	if "time" in c:
 		body["time"] = c["time"]
-	# (a GUI case's client runs Roblox's core scripts, with the flags they need in the sim: README.md "GUI cases")
+	# (a GUI case's client runs Roblox's core scripts, with the flags they need in the harness: README.md "GUI cases")
 	if c.get("gui"):
 		body["gui"] = {"coreScripts": CORE_SCRIPTS, "flags": CORE_FLAGS}
 	return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
@@ -328,7 +328,7 @@ def pin_flags():
 
 # The core script a GUI case's client starts: every one a player's client runs
 CORE_SCRIPTS = "StarterScript"
-# Flags a GUI case's client runs with besides the pinned ones. In the sim the top bar's free-trial tooltip throws (its
+# Flags a GUI case's client runs with besides the pinned ones. In the harness the top bar's free-trial tooltip throws (its
 # translation keys are missing), and the top bar's error boundary (CoreScriptsErrorBoundary surface=TopBar) then
 # draws no top bar at all: no menu button, no Unibar, TopbarInset from 0. With the tooltip off the top bar mounts as
 # in a player's client (menu button and Unibar, TopbarInset from 164, 120 with chat off). A player not offered a free
@@ -346,15 +346,12 @@ class Session:
 		sdir.mkdir(parents=True, exist_ok=True)
 		w, h = size
 		env = dict(os.environ)
-		env["ROBLOX_SIM_STUDIO_EXE"] = str(STUDIOS / CLIENT["studioDir"] / "RobloxStudioBeta.exe")
-		env["ROBLOX_SIM_FLAG_FILE"] = str(flag_file())
-		env["ROBLOX_SIM_FLAG_OVERRIDES"] = f"DFIntDebugFRMQualityLevelOverride={quality}" + (f";{CORE_FLAGS}" if core else "")
 		cmd = ["node", MACHINE["sessionQueue"], "run", "--kind", "sim", "--shared", "--who", f"r-object-board {label}", "--",
 			MACHINE["simCli"], "session", str(HERE / "empty.rbxl"), "--rendered", "--clients", "1",
 			"--resolution", f"{w}x{h}", "--render-quality-level", str(quality), "--identity", "8",
 			"--session-dir", str(sdir / "sim"), "--startup-timeout", "600"]
 		if CLIENT["assets"] == "network":
-			# (the sim blocks the engine's own sockets by default: no texture pack, MaterialVariant map, sky or mesh
+			# (the harness blocks the engine's own sockets by default: no texture pack, MaterialVariant map, sky or mesh
 			# asset id would load, and the client would draw them flat or not at all)
 			cmd.append("--allow-native-network")
 		if core:
@@ -400,7 +397,7 @@ class Session:
 		msg = self._wait(lambda m: m.get("type") in ("result", "job", "completed", "failed", "error", "timeout")
 			or "result" in m, timeout + 60)
 		if msg.get("type") == "timeout":
-			# (the sim recycles a client whose job passed its deadline, which ends a one-client session)
+			# (the harness recycles a client whose job passed its deadline, which ends a one-client session)
 			raise RuntimeError(f"session {self.dir.name}: {msg.get('error') or 'job past its deadline'}")
 		return msg
 
@@ -451,7 +448,7 @@ SESSION_DEATHS = 3
 
 def capture_batch(label, cases, take, size, quality, core=False, deaths=0):
 	"""One fresh session takes `take` of every case given, in the order given (GUI cases with core scripts on). A case
-	whose job ends its session (the sim recycles a client past the job's deadline) gets no frame this time, and a fresh
+	whose job ends its session (the harness recycles a client past the job's deadline) gets no frame this time, and a fresh
 	session takes the cases after it. A capture run again tries that case again."""
 	stamp = time.strftime("%Y%m%d-%H%M%S")
 	sdir = RUNS.parent / "sessions" / f"{stamp}-{label}"
