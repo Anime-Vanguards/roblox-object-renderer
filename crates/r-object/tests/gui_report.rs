@@ -1,4 +1,4 @@
-//! End-to-end check that `r-interface` is discovered through `RUR_HOME` and that `summary.json` records
+//! End-to-end check that `r-interface` is discovered through `R_INTERFACE_HOME` and that `summary.json` records
 //! every drawn and skipped GUI (with its skip reason) for both `r-object render` and `r-object video`.
 
 use std::path::{Path, PathBuf};
@@ -120,8 +120,8 @@ fn summary_records_drawn_and_skipped_guis_and_finds_r_interface_via_r_interface_
 
 	let base_cmd = |r_interface_home: Option<&Path>, no_guis: bool| {
 		let mut cmd = Command::new(&binary);
-		cmd.env("ROR_STATE_DIR", &state).env("ROR_STORE", "0").env("ROR_RUR_DIRECT", "0");
-		cmd.env_remove("ROR_RUR").env_remove("RUR_HOME").env_remove("ROR_NO_GUIS");
+		cmd.env("R_OBJECT_STATE_DIR", &state).env("R_OBJECT_STORE", "0").env("R_OBJECT_R_INTERFACE_DIRECT", "0");
+		cmd.env_remove("R_OBJECT_R_INTERFACE").env_remove("R_INTERFACE_HOME").env_remove("R_OBJECT_NO_GUIS");
 		if let Some(paths) = std::env::var_os("PATH") {
 			let filtered: Vec<PathBuf> = std::env::split_paths(&paths)
 				.filter(|dir| !["r-interface", "r-interface.mjs", "r-interface.cmd", "r-interface.bat", "r-interface.exe"].iter().any(|name| dir.join(name).is_file()))
@@ -131,10 +131,10 @@ fn summary_records_drawn_and_skipped_guis_and_finds_r_interface_via_r_interface_
 			}
 		}
 		if let Some(dir) = r_interface_home {
-			cmd.env("RUR_HOME", dir);
+			cmd.env("R_INTERFACE_HOME", dir);
 		}
 		if no_guis {
-			cmd.env("ROR_NO_GUIS", "1");
+			cmd.env("R_OBJECT_NO_GUIS", "1");
 		}
 		cmd
 	};
@@ -144,7 +144,7 @@ fn summary_records_drawn_and_skipped_guis_and_finds_r_interface_via_r_interface_
 		summary["guis"]["skipped"].as_array()?.iter().find(|entry| entry["path"].as_str().is_some_and(|p| p.ends_with(suffix)))?.get("reason")?.as_str().map(str::to_string)
 	};
 
-	// 1. Without ROR_RUR or RUR_HOME: Visible is recorded as skipped due to missing r-interface, along with
+	// 1. Without R_OBJECT_R_INTERFACE or R_INTERFACE_HOME: Visible is recorded as skipped due to missing r-interface, along with
 	//    every extraction and view-planning skip reason.
 	let out_missing = root.join("out-missing");
 	let output = base_cmd(None, false)
@@ -160,7 +160,7 @@ fn summary_records_drawn_and_skipped_guis_and_finds_r_interface_via_r_interface_
 	assert_eq!(reason_of(&summary, "Board.TooFar").as_deref(), Some("beyond MaxDistance"));
 	assert!(reason_of(&summary, "Board.Visible").as_deref().is_some_and(|r| r.contains("r-interface not found")), "{summary}");
 
-	// 2. With ROR_NO_GUIS=1: Visible is skipped with "ROR_NO_GUIS set".
+	// 2. With R_OBJECT_NO_GUIS=1: Visible is skipped with "R_OBJECT_NO_GUIS set".
 	let out_disabled = root.join("out-no-guis");
 	let output = base_cmd(Some(&mock_r_interface), true)
 		.args(["render", model.to_str().unwrap(), "--camera", camera, "--size", "64x64", "--msaa", "1", "--no-bloom", "--no-service", "--offline", "--out", out_disabled.to_str().unwrap()])
@@ -168,9 +168,9 @@ fn summary_records_drawn_and_skipped_guis_and_finds_r_interface_via_r_interface_
 		.unwrap();
 	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 	let summary: serde_json::Value = serde_json::from_slice(&std::fs::read(out_disabled.join("summary.json")).unwrap()).unwrap();
-	assert_eq!(reason_of(&summary, "Board.Visible").as_deref(), Some("ROR_NO_GUIS set"));
+	assert_eq!(reason_of(&summary, "Board.Visible").as_deref(), Some("R_OBJECT_NO_GUIS set"));
 
-	// 3. With RUR_HOME set (and ROR_RUR unset): r-object finds r-interface via RUR_HOME and draws Visible in
+	// 3. With R_INTERFACE_HOME set (and R_OBJECT_R_INTERFACE unset): r-object finds r-interface via R_INTERFACE_HOME and draws Visible in
 	//    both `r-object render` and `r-object video`, reporting it under `guis.drawn`.
 	let out_render = root.join("out-render");
 	let output = base_cmd(Some(&mock_r_interface), false)
@@ -196,23 +196,23 @@ fn summary_records_drawn_and_skipped_guis_and_finds_r_interface_via_r_interface_
 	assert_eq!(reason_of(&summary, "Stray").as_deref(), Some("ScreenGui outside PlayerGui"));
 	assert_eq!(reason_of(&summary, "Board.BackSide").as_deref(), Some("facing away from camera"));
 
-	// 4. With an invalid ROR_RUR path on a multi-frame video: Board.Visible is skipped with the
-	//    ROR_RUR reason and stderr emits the warning exactly once across all frames (no per-frame spam).
+	// 4. With an invalid R_OBJECT_R_INTERFACE path on a multi-frame video: Board.Visible is skipped with the
+	//    R_OBJECT_R_INTERFACE reason and stderr emits the warning exactly once across all frames (no per-frame spam).
 	let stale_r_interface = root.join("does-not-exist-r-interface");
 	let out_stale = root.join("out-stale-r-interface-video");
 	let output = base_cmd(None, false)
-		.env("ROR_RUR", &stale_r_interface)
+		.env("R_OBJECT_R_INTERFACE", &stale_r_interface)
 		.args(["video", model.to_str().unwrap(), "--camera", camera, "--duration", "0.5", "--fps", "10", "--format", "png", "--size", "64x64", "--msaa", "1", "--no-bloom", "--no-service", "--offline", "--out", out_stale.to_str().unwrap()])
 		.output()
 		.unwrap();
 	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 	let stderr = String::from_utf8_lossy(&output.stderr);
-	let warning_count = stderr.matches("ROR_RUR points at").count();
-	assert_eq!(warning_count, 1, "invalid ROR_RUR must warn once across a multi-frame clip, got {warning_count} in:\n{stderr}");
+	let warning_count = stderr.matches("R_OBJECT_R_INTERFACE points at").count();
+	assert_eq!(warning_count, 1, "invalid R_OBJECT_R_INTERFACE must warn once across a multi-frame clip, got {warning_count} in:\n{stderr}");
 	let summary: serde_json::Value = serde_json::from_slice(&std::fs::read(out_stale.join("summary.json")).unwrap()).unwrap();
 	assert_eq!(summary["frames"].as_u64(), Some(5));
 	assert_eq!(summary["guis"]["drawn"], serde_json::json!([]));
-	assert!(reason_of(&summary, "Board.Visible").as_deref().is_some_and(|r| r.contains("ROR_RUR points at")), "{summary}");
+	assert!(reason_of(&summary, "Board.Visible").as_deref().is_some_and(|r| r.contains("R_OBJECT_R_INTERFACE points at")), "{summary}");
 
 	let _ = std::fs::remove_dir_all(&root);
 }

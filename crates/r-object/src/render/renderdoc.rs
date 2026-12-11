@@ -1,7 +1,7 @@
-//! Optional RenderDoc captures of views (`ROR_RENDERDOC=<path to renderdoc.dll>`): its in-application API
+//! Optional RenderDoc captures of views (`R_OBJECT_RENDERDOC=<path to renderdoc.dll>`): its in-application API
 //! loaded before the GPU device, each view's one submission a capture. No window presents, so RenderDoc's
-//! own frame keys never fire; `ROR_RENDERDOC_VIEWS=<n>` or `<first>-<last>` picks views by their order in
-//! the process (from 1; default the first), `ROR_RENDERDOC_OUT` the file template. On Vulkan the layer is
+//! own frame keys never fire; `R_OBJECT_RENDERDOC_VIEWS=<n>` or `<first>-<last>` picks views by their order in
+//! the process (from 1; default the first), `R_OBJECT_RENDERDOC_OUT` the file template. On Vulkan the layer is
 //! named explicitly by its manifest beside the DLL, so it needs no registration.
 
 use std::ffi::c_void;
@@ -38,10 +38,10 @@ unsafe extern "system" {
 /// Loads RenderDoc when asked, before the instance and device are made.
 pub(crate) fn load() {
 	API.get_or_init(|| {
-		let path = std::env::var_os("ROR_RENDERDOC")?;
+		let path = std::env::var_os("R_OBJECT_RENDERDOC")?;
 		let api = open(std::path::Path::new(&path));
 		if api.is_none() {
-			eprintln!("r-object: ROR_RENDERDOC: could not load RenderDoc from {}", std::path::Path::new(&path).display());
+			eprintln!("r-object: R_OBJECT_RENDERDOC: could not load RenderDoc from {}", std::path::Path::new(&path).display());
 		}
 		api
 	});
@@ -75,12 +75,12 @@ fn open(path: &std::path::Path) -> Option<Api> {
 			return None;
 		}
 		let table = table as *const *const c_void;
-		if let Ok(template) = std::env::var("ROR_RENDERDOC_OUT") {
+		if let Ok(template) = std::env::var("R_OBJECT_RENDERDOC_OUT") {
 			let set: SetTemplate = std::mem::transmute(*table.add(SET_CAPTURE_FILE_PATH_TEMPLATE));
 			let template = std::ffi::CString::new(template).ok()?;
 			set(template.as_ptr());
 		}
-		let views = std::env::var("ROR_RENDERDOC_VIEWS").ok().and_then(|text| {
+		let views = std::env::var("R_OBJECT_RENDERDOC_VIEWS").ok().and_then(|text| {
 			let (first, last) = text.split_once('-').unwrap_or((&text, &text));
 			Some((first.trim().parse().ok()?, last.trim().parse().ok()?))
 		});

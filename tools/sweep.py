@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-ROR = os.path.join("target", "release", "r-object.exe")
+R_OBJECT = os.path.join("target", "release", "r-object.exe")
 
 
 def files(paths):
@@ -28,7 +28,7 @@ def files(paths):
 def render(path, size, index):
 	start = time.time()
 	out = os.path.join(".cache", "sweep", f"{index:03d}")
-	result = subprocess.run([ROR, "render", path, "--size", size, "--views", "iso", "--json", "--out", out], capture_output=True, text=True, timeout=600)
+	result = subprocess.run([R_OBJECT, "render", path, "--size", size, "--views", "iso", "--json", "--out", out], capture_output=True, text=True, timeout=600)
 	elapsed = time.time() - start
 	if result.returncode != 0:
 		return path, elapsed, None, (result.stderr or result.stdout).strip().splitlines()[-1:] if (result.stderr or result.stdout) else ["exit %d" % result.returncode]

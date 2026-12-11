@@ -80,9 +80,9 @@ fn cli_passes_playback_by_path_and_falls_back_in_process_on_service_refusal() {
 
 	let run = |args: &[&str]| {
 		let mut cmd = Command::new(binary);
-		cmd.args(args).env("ROR_STATE_DIR", &state).env("ROR_STORE", "0");
+		cmd.args(args).env("R_OBJECT_STATE_DIR", &state).env("R_OBJECT_STORE", "0");
 		for (name, _) in std::env::vars() {
-			if name.starts_with("ROR_") && name != "ROR_STATE_DIR" && name != "ROR_STORE" {
+			if name.starts_with("R_OBJECT_") && name != "R_OBJECT_STATE_DIR" && name != "R_OBJECT_STORE" {
 				cmd.env_remove(&name);
 			}
 		}

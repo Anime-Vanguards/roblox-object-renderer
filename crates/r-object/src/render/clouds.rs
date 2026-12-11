@@ -24,7 +24,7 @@ pub fn threshold(cover: f32) -> f32 {
 }
 
 /// The march and how the clouds are lit and laid over the sky (the sky pass's `clouds` and
-/// `over_clouds`). `ROR_TUNE_CLOUDS="key=value,..."` sets them for fits (the keys are the fields' names).
+/// `over_clouds`). `R_OBJECT_TUNE_CLOUDS="key=value,..."` sets them for fits (the keys are the fields' names).
 #[derive(Clone, Copy, Debug)]
 pub struct Tuning {
 	/// The march's steps through the layer
@@ -73,7 +73,7 @@ fn tuned() -> Tuning {
 	static TUNED: std::sync::OnceLock<Tuning> = std::sync::OnceLock::new();
 	*TUNED.get_or_init(|| {
 		let mut tuning = TUNING;
-		for pair in std::env::var("ROR_TUNE_CLOUDS").unwrap_or_default().split(',') {
+		for pair in std::env::var("R_OBJECT_TUNE_CLOUDS").unwrap_or_default().split(',') {
 			let Some((key, value)) = pair.split_once('=') else {
 				continue;
 			};
@@ -166,7 +166,7 @@ pub(crate) fn atmosphere_fade(atmosphere: Option<&Atmosphere>) -> [f32; 2] {
 /// How many of a view's pixels (each way, its output pixels whatever the supersampling) one texel of the
 /// clouds' buffer stands for: the march runs once a texel, blurred there by a 3 x 3 tent and read
 /// through a second one (sky.wgsl `fs_clouds`, `fs_cloud_blur`, `buffered_clouds`), so their edges are
-/// as soft in pixels at any view size. `ROR_TUNE_CLOUDS="buffer=N"` sets it for fits.
+/// as soft in pixels at any view size. `R_OBJECT_TUNE_CLOUDS="buffer=N"` sets it for fits.
 const BUFFER_SCALE: f32 = 4.0;
 /// The most of their exposed radiance the clouds lay over the sky ([`Extra::ceiling`]): far above
 /// what they reach (a client's sunlit clouds pass radiance 2, white, where a ceiling of 1 drew them gray)
@@ -191,7 +191,7 @@ fn flat_uniform(clouds: &Clouds, look: u8, density: f32, pixel: f32) -> [[f32; 4
 	[[0.0; 4]; 3]
 }
 
-/// Figures beyond [`Tuning`]'s, set the same way (`ROR_TUNE_CLOUDS`, by name).
+/// Figures beyond [`Tuning`]'s, set the same way (`R_OBJECT_TUNE_CLOUDS`, by name).
 #[derive(Clone, Copy, Debug)]
 struct Extra {
 	buffer: f32,
@@ -206,7 +206,7 @@ fn extra() -> Extra {
 			buffer: BUFFER_SCALE,
 			ceiling: CEILING,
 		};
-		for pair in std::env::var("ROR_TUNE_CLOUDS").unwrap_or_default().split(',') {
+		for pair in std::env::var("R_OBJECT_TUNE_CLOUDS").unwrap_or_default().split(',') {
 			let Some((key, value)) = pair.split_once('=') else {
 				continue;
 			};

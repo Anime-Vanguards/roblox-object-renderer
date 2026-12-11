@@ -76,7 +76,7 @@ A standalone executable keeps its files in these folders by default:
 | Linux | `$XDG_CACHE_HOME/r-object/state`, else `~/.cache/r-object/state` | the same cache's `r-object/store` |
 | macOS | `~/Library/Caches/r-object/state` | `~/Library/Caches/r-object/store` |
 
-Set `ROR_STATE_DIR` to move the state, and `ROR_STORE` to move the shared store (`ROR_STORE=0`
+Set `R_OBJECT_STATE_DIR` to move the state, and `R_OBJECT_STORE` to move the shared store (`R_OBJECT_STORE=0`
 turns it off). `serve --state-dir` sets the service's state folder. Default render and video output
 goes under `<state dir>/out/`; `--out` names another folder. The service of an r-object that cargo built
 runs a copy of it in `<state dir>/bin/` (the next build writes the executable again); any other r-object's
@@ -91,9 +91,9 @@ the same checkout, or lack of one, as the process that started it.
   Its content store is where a host's is (listed below), so a store that already exists stays in
   place. On macOS that is `~/.cache/r-object/store`, not the `~/Library/Caches` folder in the table above.
 - A standalone binary never loads a `.env` or looks for helper checkouts beside its executable or
-  in the current directory. Name them instead: `ROR_COOKIE_ENV` for a cookie file (or
-  `ROR_STUDIO_COOKIE=1` for Roblox Studio's signed-in account), `ROR_RUR` for a
-  r-interface checkout and `ROR_REE` for a built r-engine checkout.
+  in the current directory. Name them instead: `R_OBJECT_COOKIE_ENV` for a cookie file (or
+  `R_OBJECT_STUDIO_COOKIE=1` for Roblox Studio's signed-in account), `R_OBJECT_R_INTERFACE` for a
+  r-interface checkout and `R_OBJECT_R_ENGINE` for a built r-engine checkout.
 - Without r-interface, GUIs are skipped with a warning. Without r-engine, `.luau` input reports that a built r-engine
   checkout is needed. Installing their native binaries is not enough: r-object also uses r-interface's Node
   scripts and r-engine's build output.
@@ -106,7 +106,7 @@ does not, and keeps the library's original defaults:
 
 - Its checkout is the nearest folder above its executable that holds a `Cargo.lock` (any Cargo
   project), else `.`. `output::set_repo_dir()` sets it instead, before it is first read.
-- Its state dir is `ROR_STATE_DIR`, else `.cache` in that checkout. `output::set_state_dir()` sets
+- Its state dir is `R_OBJECT_STATE_DIR`, else `.cache` in that checkout. `output::set_state_dir()` sets
   it instead.
 - Its content store is in `%LOCALAPPDATA%\r-object\store` on Windows, else `$XDG_CACHE_HOME/r-object/store` or
   `~/.cache/r-object/store`, also on macOS.
@@ -119,22 +119,22 @@ does not, and keeps the library's original defaults:
 - A GPU with Vulkan, Direct3D 12 or Metal, or a software adapter for tests.
 - An installed Roblox, the Player or Studio: r-object reads the built-in textures, sky, avatar meshes and
   fonts from it at run time without running it, looking for Studio's newest install, then the Player's
-  (`ROR_ROBLOX_CONTENT` names a `content` folder anywhere else). Without one, renders lack those
+  (`R_OBJECT_ROBLOX_CONTENT` names a `content` folder anywhere else). Without one, renders lack those
   built-ins: no default sky or sun, studs or default particle texture.
 - Roblox Studio only to export instances from an open place (`--studio`) and for the parity work
   (`r-object compare`, `r-object studio`, `r-object cost --check`).
-- Optional: ffmpeg for WebM, GIF and MP4 without the `x264` feature (`ROR_FFMPEG`, else the PATH,
+- Optional: ffmpeg for WebM, GIF and MP4 without the `x264` feature (`R_OBJECT_FFMPEG`, else the PATH,
   else winget's `Gyan.FFmpeg`).
 - Optional, for SurfaceGuis, BillboardGuis and ScreenGuis: a checkout of
-  [r-interface](https://github.com/Anime-Vanguards/r-interface) (`ROR_RUR`, or `../r-interface`
+  [r-interface](https://github.com/Anime-Vanguards/r-interface) (`R_OBJECT_R_INTERFACE`, or `../r-interface`
   beside this checkout) and Node 18+; r-interface builds its native app on first use. Without it GUIs are
   skipped with a warning.
 - Optional, for `.luau` inputs: a checkout of
-  [r-engine](https://github.com/Anime-Vanguards/r-engine) (`ROR_REE`, or
+  [r-engine](https://github.com/Anime-Vanguards/r-engine) (`R_OBJECT_R_ENGINE`, or
   `../r-engine`) built with `cargo build --release` ([scripts.md](scripts.md)).
 - Optional: a Roblox account cookie for assets that need authentication, in a source checkout's `.env`
-  (`ROBLOX_ASSET_DELIVERY_COOKIE=...`, ignored by Git) or a file named by `ROR_COOKIE_ENV`, or, with
-  `ROR_STUDIO_COOKIE=1`, the account signed in to Roblox Studio on this machine
+  (`ROBLOX_ASSET_DELIVERY_COOKIE=...`, ignored by Git) or a file named by `R_OBJECT_COOKIE_ENV`, or, with
+  `R_OBJECT_STUDIO_COOKIE=1`, the account signed in to Roblox Studio on this machine
   ([assets.md](assets.md#roblox-studios-account)). It is only ever sent to assetdelivery.roblox.com
   ([SECURITY.md](../SECURITY.md)).
 - Optional, in place of the cookie: an account broker's credentials (`ROBLOX_BROKER_TOKEN` with
@@ -177,11 +177,11 @@ Cargo features of `r-object`:
   ([video.md](video.md)). It links `ror_x264.lib`, which you build with
   `python vendor/x264/build.py <x264 checkout> <nasm.exe> <folder>` (Windows, Visual Studio 2022's C
   tools, Git for Windows' bash and NASM 2.16.03; the commands are in its header), and finds it
-  through `ROR_X264_LIB_DIR`:
+  through `R_OBJECT_X264_LIB_DIR`:
 
   ```sh
   python vendor/x264/build.py ../x264 C:/tools/nasm-2.16.03/nasm.exe ../x264-lib
-  ROR_X264_LIB_DIR=../x264-lib cargo build --release --features x264
+  R_OBJECT_X264_LIB_DIR=../x264-lib cargo build --release --features x264
   ```
 
   x264 is GPL-2.0-or-later, like r-object: see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) before

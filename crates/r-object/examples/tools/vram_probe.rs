@@ -1,5 +1,5 @@
 //! What GPU allocations cost the process in committed system memory: `cargo run -p r-object --release
-//! --example tools -- vram_probe` (ROR_BACKEND=dx12 for DX12). After each step (textures and buffers made,
+//! --example tools -- vram_probe` (R_OBJECT_BACKEND=dx12 for DX12). After each step (textures and buffers made,
 //! written, dropped, made again) it prints the process's write-combined and read-write committed
 //! memory and wgpu's counts. On a 16 GB GPU (Windows, 2026-10-11) every device-local
 //! allocation committed as much write-combined system memory, given back when freed, short of a few

@@ -627,8 +627,8 @@ pub fn capture(session: &mut CaptureSession, camera: &Camera, timeline: &Timelin
 	// texture's particles 2.7 times less sharp on its first run, 1.65 times after
 	// ContentProvider:PreloadAsync, as sharp after a warm-up; particle-outer: an effect's thin crescents
 	// all but gone): the timeline plays once uncaptured, then again for the capture
-	// (`ROR_TIMELINE_COLD=1` skips the warm-up)
-	if std::env::var_os("ROR_TIMELINE_COLD").is_none() {
+	// (`R_OBJECT_TIMELINE_COLD=1` skips the warm-up)
+	if std::env::var_os("R_OBJECT_TIMELINE_COLD").is_none() {
 		let result = studio.luau(&script).context("starting the timeline (warm-up)")?;
 		if !result.contains("started") {
 			bail!("the timeline did not start: {result}");

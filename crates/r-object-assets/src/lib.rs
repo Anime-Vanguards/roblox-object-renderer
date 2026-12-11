@@ -23,7 +23,7 @@
 //! read in place (not copied to the disk cache) and memory-cached.
 //!
 //! The account cookie is read from the environment or env files (see [`AssetConfig`]), else, only
-//! when env `ROR_STUDIO_COOKIE` is `1`, from where Roblox Studio keeps its signed-in account's (the
+//! when env `R_OBJECT_STUDIO_COOKIE` is `1`, from where Roblox Studio keeps its signed-in account's (the
 //! `studiocookie` module). It is only ever sent in the `Cookie` header of requests to
 //! `https://assetdelivery.roblox.com`, never forwarded across redirects, and never printed, logged,
 //! cached or written anywhere.
@@ -77,7 +77,7 @@ pub struct AssetConfig {
 	/// Root of the state dir; downloads go to `<state_dir>/assets`.
 	pub state_dir: PathBuf,
 	/// The `content` directory (or its version directory) of the Roblox install whose built-in files r-object
-	/// reads; auto-detected when `None`: env `ROR_ROBLOX_CONTENT`, then the registry value
+	/// reads; auto-detected when `None`: env `R_OBJECT_ROBLOX_CONTENT`, then the registry value
 	/// `HKCU\Software\Roblox\RobloxStudio\ContentFolder`, then the newest Studio install
 	/// (`%LOCALAPPDATA%\Roblox\Versions\*\RobloxStudioBeta.exe`), else the newest Roblox Player install
 	/// (`RobloxPlayerBeta.exe`), which ships the same files (`studio.rs`).
@@ -90,11 +90,11 @@ pub struct AssetConfig {
 	/// Directory of the renderer checkout (its `.env` is a cookie source).
 	///
 	/// Cookie sources, first match wins: env `ROBLOX_ASSET_DELIVERY_COOKIE`, env `ROBLOSECURITY`,
-	/// then the env files named by `ROR_COOKIE_ENV` and `RUR_COOKIE_ENV`, then `<repo_dir>/.env` (lines
+	/// then the env files named by `R_OBJECT_COOKIE_ENV` and `R_INTERFACE_COOKIE_ENV`, then `<repo_dir>/.env` (lines
 	/// `ROBLOX_ASSET_DELIVERY_COOKIE=...` or `ROBLOSECURITY=...`). Read lazily, on the first request
 	/// that needs authentication.
 	///
-	/// Last, only when env `ROR_STUDIO_COOKIE` is `1` and none of those has a cookie: the account signed
+	/// Last, only when env `R_OBJECT_STUDIO_COOKIE` is `1` and none of those has a cookie: the account signed
 	/// in to Roblox Studio on this machine, its cookie read from where Studio keeps it (the Windows
 	/// Credential Manager, else the registry key of older builds; on macOS Studio's cookie file).
 	///
@@ -329,7 +329,7 @@ pub enum AssetError {
 	#[error("{0} not found")]
 	NotFound(String),
 	/// An `rbxasset://` file, with no Roblox Studio or Player install on this machine to read it from.
-	#[error("{0}: no Roblox Studio or Player install found to read it from (install one, or set ROR_ROBLOX_CONTENT to a Roblox content folder)")]
+	#[error("{0}: no Roblox Studio or Player install found to read it from (install one, or set R_OBJECT_ROBLOX_CONTENT to a Roblox content folder)")]
 	NoInstall(String),
 	#[error("{uri}: offline and not cached")]
 	Offline { uri: String },
@@ -359,7 +359,7 @@ struct Slot {
 /// Starts `command` without the Open Cloud API key in its environment (env
 /// `ROBLOX_ASSET_DELIVERY_API_KEY`), as every child process r-object starts but its own render service. The
 /// env files it may be in are named by their paths, which children keep, as they keep the cookie's.
-/// Children also keep `ROR_STUDIO_COOKIE`, which holds no credential: a child that downloads (the
+/// Children also keep `R_OBJECT_STUDIO_COOKIE`, which holds no credential: a child that downloads (the
 /// render service, r-interface) then reads Studio's account itself, and the cookie never leaves the process
 /// that read it.
 pub fn hide_api_key(command: &mut std::process::Command) -> &mut std::process::Command {
@@ -426,7 +426,7 @@ impl Account {
 }
 
 /// The account's cookie: the environment's or an env file's (`configured`), else Roblox Studio's account
-/// (`studio`, which [`studiocookie::load`] answers `Off` unless `ROR_STUDIO_COOKIE` is `1`), never read
+/// (`studio`, which [`studiocookie::load`] answers `Off` unless `R_OBJECT_STUDIO_COOKIE` is `1`), never read
 /// when there is one.
 fn account_cookie(configured: impl FnOnce() -> Option<(cookie::Secret, cookie::CookieSource)>, studio: impl FnOnce() -> studiocookie::Lookup) -> Option<(cookie::Secret, cookie::CookieSource)> {
 	configured().or_else(|| studio().into_found().map(|(secret, store)| (secret, cookie::CookieSource::Studio(store))))
@@ -602,7 +602,7 @@ impl Assets {
 	/// One line per credential source with its status (`not set`, `missing`, `no cookie line`,
 	/// `invalid value`, `ok`, ...), in the order they are tried: the Open Cloud API key's, then the
 	/// account broker's, then the cookie's, the last of them Roblox Studio's account
-	/// (`studio account: off (set ROR_STUDIO_COOKIE=1)`, `not found`, `found (<store>)`,
+	/// (`studio account: off (set R_OBJECT_STUDIO_COOKIE=1)`, `not found`, `found (<store>)`,
 	/// `unreadable: <why>`). Never contains a value.
 	pub fn cookie_diagnostics(&self) -> Vec<String> {
 		let repo_dir = self.inner.config.repo_dir.as_deref();

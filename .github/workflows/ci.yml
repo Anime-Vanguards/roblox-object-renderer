@@ -195,10 +195,10 @@ jobs:
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' && strategy.job-index == 0 }}
       # The entry is given by its absolute path, as cargo starts it in the package's folder.
-      # ROR_TEST_LOG_DIR: where the runner writes each test's result, which the parity-page job reads
+      # R_OBJECT_TEST_LOG_DIR: where the runner writes each test's result, which the parity-page job reads
       - name: Test r-object's library (this job's share)
         env:
-          ROR_TEST_LOG_DIR: ${{ runner.temp }}/test-logs
+          R_OBJECT_TEST_LOG_DIR: ${{ runner.temp }}/test-logs
         run: |
           $entry = (Resolve-Path tools/ci/test-entry.mjs).Path.Replace('\', '/')
           cargo test --release --locked --no-fail-fast -p r-object --lib --config "target.x86_64-pc-windows-msvc.runner=['node','$entry','${{ strategy.job-index }}','${{ strategy.job-total }}']" -- --test-threads=1

@@ -50,14 +50,14 @@ thread_local! {
 }
 
 /// Memory kept free for everything else: the floor a job waits for before it starts ([`crate::memory_floor`],
-/// `ROR_MEMORY_FLOOR_GB` as the job's caller sets it, [`crate::setting`]; 0 when that is off,
+/// `R_OBJECT_MEMORY_FLOOR_GB` as the job's caller sets it, [`crate::setting`]; 0 when that is off,
 /// [`crate::DEFAULT_MEMORY_FLOOR`] = 4 GB by default). One mode-independent rule so a large foreground
 /// application never raises the bar or forces extra give-ups.
 pub fn floor() -> u64 {
 	let Some(total) = crate::total_memory() else {
 		return 0;
 	};
-	let setting = crate::setting("ROR_MEMORY_FLOOR_GB");
+	let setting = crate::setting("R_OBJECT_MEMORY_FLOOR_GB");
 	crate::memory_floor(total, setting.as_deref()).unwrap_or(0)
 }
 
@@ -87,7 +87,7 @@ pub fn estimate(input_bytes: u64) -> u64 {
 }
 
 /// Waits until a load of `input_bytes` fits (or none other is in flight) and reserves it; on a thread already
-/// holding one, reserves nothing. `ROR_PROFILE` reports waits.
+/// holding one, reserves nothing. `R_OBJECT_PROFILE` reports waits.
 pub fn reserve(input_bytes: u64) -> LoadGuard {
 	if HOLDING.with(Cell::get) {
 		return LoadGuard { bytes: 0, _thread: std::marker::PhantomData };
@@ -110,7 +110,7 @@ pub fn reserve(input_bytes: u64) -> LoadGuard {
 	drop(state);
 	HOLDING.with(|holding| holding.set(true));
 	let waited = started.elapsed();
-	if waited > Duration::from_millis(50) && std::env::var_os("ROR_PROFILE").is_some() {
+	if waited > Duration::from_millis(50) && std::env::var_os("R_OBJECT_PROFILE").is_some() {
 		eprintln!("profile: a {} MB load waited {:.2} s for memory", input_bytes >> 20, waited.as_secs_f64());
 	}
 	LoadGuard { bytes: need, _thread: std::marker::PhantomData }
@@ -270,7 +270,7 @@ impl Drop for JobGuard {
 		{
 			let took = jobs.peak.most(Need::now()).less(jobs.baseline);
 			let learned = Need { resident: took.resident / 100 * LEARNED_MARGIN_PERCENT, commit: took.commit / 100 * LEARNED_MARGIN_PERCENT };
-			if std::env::var_os("ROR_PROFILE").is_some() {
+			if std::env::var_os("R_OBJECT_PROFILE").is_some() {
 				eprintln!("profile: {key} took {} MB resident and {} MB of commit (admitted for {} and {})", took.resident >> 20, took.commit >> 20, self.need.resident >> 20, self.need.commit >> 20);
 			}
 			LEARNED.lock().insert(key.clone(), learned.at_least(MIN_JOB));
@@ -314,9 +314,9 @@ fn watch() {
 }
 
 /// The highest this process may commit with a job's need added: 85 % of its cap ([`crate::memory_cap`],
-/// `ROR_MAX_MEMORY_GB`), so the jobs queue before an allocation meets the cap and fails.
+/// `R_OBJECT_MAX_MEMORY_GB`), so the jobs queue before an allocation meets the cap and fails.
 fn ceiling() -> Option<u64> {
-	let cap = crate::memory_cap(crate::total_memory()?, std::env::var("ROR_MAX_MEMORY_GB").ok().as_deref())?;
+	let cap = crate::memory_cap(crate::total_memory()?, std::env::var("R_OBJECT_MAX_MEMORY_GB").ok().as_deref())?;
 	Some(cap / 100 * 85)
 }
 
@@ -387,7 +387,7 @@ pub fn admit(what: &str, key: Option<String>, heuristic: Need, relieve: &dyn Fn(
 		let why = || {
 			let cap = match ceiling {
 				Some(ceiling) if short_process > short_machine => format!(
-					", and the process would pass {} (85 % of its cap, ROR_MAX_MEMORY_GB of the command that started it) with {} committed and {} more for this job",
+					", and the process would pass {} (85 % of its cap, R_OBJECT_MAX_MEMORY_GB of the command that started it) with {} committed and {} more for this job",
 					crate::gigabytes_text(ceiling),
 					crate::gigabytes_text(now.commit),
 					crate::gigabytes_text(need.commit)
@@ -808,7 +808,7 @@ mod tests {
 			self.gone
 		}
 		fn setting(&self, name: &str) -> Option<String> {
-			(name == "ROR_MEMORY_WAIT").then(|| self.wait.to_string())
+			(name == "R_OBJECT_MEMORY_WAIT").then(|| self.wait.to_string())
 		}
 	}
 
@@ -827,7 +827,7 @@ mod tests {
 		assert_eq!(heard.len(), 1, "said once: {heard:?}");
 		// what it needs, what is free, the floor and how to lower it, to the caller and in the failure
 		for line in [heard[0].as_str(), &format!("{error:#}")] {
-			for part in ["it needs", "GB free", "the floor of", "running job", "ROR_MEMORY_FLOOR_GB=", "ROR_MEMORY_WAIT="] {
+			for part in ["it needs", "GB free", "the floor of", "running job", "R_OBJECT_MEMORY_FLOOR_GB=", "R_OBJECT_MEMORY_WAIT="] {
 				assert!(line.contains(part), "{part:?} missing from {line:?}");
 			}
 		}
@@ -1035,11 +1035,11 @@ mod tests {
 				false
 			}
 			fn setting(&self, name: &str) -> Option<String> {
-				(name == "ROR_MEMORY_FLOOR_GB").then(|| self.0.map(str::to_string)).flatten()
+				(name == "R_OBJECT_MEMORY_FLOOR_GB").then(|| self.0.map(str::to_string)).flatten()
 			}
 		}
 		let expected_default = if crate::total_memory().is_some() { crate::DEFAULT_MEMORY_FLOOR } else { 0 };
-		if std::env::var_os("ROR_MEMORY_FLOOR_GB").is_none() {
+		if std::env::var_os("R_OBJECT_MEMORY_FLOOR_GB").is_none() {
 			assert_eq!(floor(), expected_default);
 		}
 		if crate::total_memory().is_some() {

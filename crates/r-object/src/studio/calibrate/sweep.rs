@@ -18,8 +18,8 @@
 //! `r-object-sky.png`), and per moment `t<moment>/` with studio.png, studio.json, r-object.png, r-object-s<k>.png
 //! (other random streams), parts.png (r-object without particles, trails and beams) and, with `bare`,
 //! studio-bare.png (Studio's play of the batch without its emitters, trails and beams); then
-//! `done.json`, so a later run skips it (`ROR_RERENDER=1` draws r-object's side again from the kept
-//! Studio frames, `ROR_SWEEP_ASSETS=1` checks their assets alone). `tools/vfx_sweep.py` measures and
+//! `done.json`, so a later run skips it (`R_OBJECT_RERENDER=1` draws r-object's side again from the kept
+//! Studio frames, `R_OBJECT_SWEEP_ASSETS=1` checks their assets alone). `tools/vfx_sweep.py` measures and
 //! prunes them.
 
 use std::collections::HashMap;
@@ -619,10 +619,10 @@ fn build(spec: &Spec, batch: &BatchSpec, measured: &[Measured]) -> Result<Batch>
 	Ok(Batch { model: model.to_rbxm()?, playback: Playback { actions, motion, ..Default::default() }, cells, camera, lighting: name, environment, moments })
 }
 
-/// A batch as it was played: its model, playback and camera from its directory (`ROR_RERENDER`: r-object's
+/// A batch as it was played: its model, playback and camera from its directory (`R_OBJECT_RERENDER`: r-object's
 /// side drawn again exactly where Studio's frames were captured, whatever later builds measure).
 fn played(spec: &Spec, directory: &Path) -> Result<Batch> {
-	let model = std::fs::read(directory.join("model.rbxm")).context("ROR_RERENDER: the batch's model.rbxm")?;
+	let model = std::fs::read(directory.join("model.rbxm")).context("R_OBJECT_RERENDER: the batch's model.rbxm")?;
 	let playback = timeline::stored_playback(&directory.join("playback.json"))?;
 	let record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(directory.join("camera.json"))?)?;
 	let camera: CameraSpec = serde_json::from_value(record["camera"].clone())?;
@@ -734,7 +734,7 @@ fn check_assets(studio: &mut CaptureStudio, directory: &Path) {
 	}
 }
 
-/// `ROR_SWEEP_ASSETS=1`: the asset check alone (`assets.json`) of every batch played so far, its model
+/// `R_OBJECT_SWEEP_ASSETS=1`: the asset check alone (`assets.json`) of every batch played so far, its model
 /// uploaded again without a play or a draw.
 fn assets_only(out: &Path, only: &[String]) -> Result<()> {
 	let mut directories: Vec<std::path::PathBuf> = std::fs::read_dir(out)?.filter_map(|entry| entry.ok()).map(|entry| entry.path()).filter(|path| path.join("done.json").exists()).collect();
@@ -930,7 +930,7 @@ return #moved"))?;
 		None => {
 			let mut frames = Vec::new();
 			for label in &labels {
-				let (_, _, rgba) = output::decode_png(&directory.join(label).join("studio.png")).with_context(|| format!("ROR_RERENDER: {}", directory.join(label).display()))?;
+				let (_, _, rgba) = output::decode_png(&directory.join(label).join("studio.png")).with_context(|| format!("R_OBJECT_RERENDER: {}", directory.join(label).display()))?;
 				let captured: Captured = serde_json::from_str(&std::fs::read_to_string(directory.join(label).join("studio.json"))?)?;
 				frames.push((rgba, captured));
 			}
@@ -978,17 +978,17 @@ return #moved"))?;
 	Ok(())
 }
 
-/// Runs a sweep: each batch not done yet (or every one again for `ROR_RERENDER=1`, r-object's side alone).
+/// Runs a sweep: each batch not done yet (or every one again for `R_OBJECT_RERENDER=1`, r-object's side alone).
 pub fn run(renderer: &Renderer, spec: &Spec, out: &Path) -> Result<()> {
 	std::fs::create_dir_all(out)?;
-	// `ROR_SWEEP_BATCHES=<name>,...`: only those batches
-	let only: Vec<String> = std::env::var("ROR_SWEEP_BATCHES").map(|list| list.split(',').map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect()).unwrap_or_default();
+	// `R_OBJECT_SWEEP_BATCHES=<name>,...`: only those batches
+	let only: Vec<String> = std::env::var("R_OBJECT_SWEEP_BATCHES").map(|list| list.split(',').map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect()).unwrap_or_default();
 	// a renderer of the sweep's own, replaced every few batches (`BATCHES_PER_RENDERER`)
 	let fresh = || Renderer::new(renderer.gpu.clone(), renderer.assets.clone());
-	if std::env::var_os("ROR_RERENDER").is_some() {
+	if std::env::var_os("R_OBJECT_RERENDER").is_some() {
 		return rerender(&fresh, spec, out, &only);
 	}
-	if std::env::var_os("ROR_SWEEP_ASSETS").is_some() {
+	if std::env::var_os("R_OBJECT_SWEEP_ASSETS").is_some() {
 		return assets_only(out, &only);
 	}
 	let batches = plan(spec, out)?;
@@ -1045,7 +1045,7 @@ pub fn run(renderer: &Renderer, spec: &Spec, out: &Path) -> Result<()> {
 	Ok(())
 }
 
-/// `ROR_RERENDER=1`: r-object's side of every batch played so far (each directory with a `done.json`),
+/// `R_OBJECT_RERENDER=1`: r-object's side of every batch played so far (each directory with a `done.json`),
 /// from the model, playback, camera and lighting it was played with.
 fn rerender(fresh: &dyn Fn() -> Result<Renderer>, spec: &Spec, out: &Path, only: &[String]) -> Result<()> {
 	let mut directories: Vec<std::path::PathBuf> = std::fs::read_dir(out)?.filter_map(|entry| entry.ok()).map(|entry| entry.path()).filter(|path| path.join("done.json").exists()).collect();

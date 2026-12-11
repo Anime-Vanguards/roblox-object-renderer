@@ -1055,12 +1055,12 @@ fn only_text_and_bytes_move_unless_everything_is_asked_for() {
 /// them beside the archives `tools/archive-xcheck` writes), so every reader is held to the same bytes:
 ///
 /// ```sh
-/// ROR_ARCHIVE_FIXTURES=<folder> cargo test --release -p r-object-archive -- --ignored for_other_readers
+/// R_OBJECT_ARCHIVE_FIXTURES=<folder> cargo test --release -p r-object-archive -- --ignored for_other_readers
 /// ```
 #[test]
-#[ignore = "writes files: set ROR_ARCHIVE_FIXTURES to the folder they go in"]
+#[ignore = "writes files: set R_OBJECT_ARCHIVE_FIXTURES to the folder they go in"]
 fn archives_for_other_readers_to_test_against() {
-	let folder = std::env::var_os("ROR_ARCHIVE_FIXTURES").expect("ROR_ARCHIVE_FIXTURES names the folder to write into");
+	let folder = std::env::var_os("R_OBJECT_ARCHIVE_FIXTURES").expect("R_OBJECT_ARCHIVE_FIXTURES names the folder to write into");
 	let folder = std::path::Path::new(&folder);
 	std::fs::create_dir_all(folder).unwrap();
 	let place = sample_place();

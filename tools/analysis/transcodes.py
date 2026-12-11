@@ -13,7 +13,7 @@ cache: crates/r-object/examples/tools/pack_layers.rs fetches a pack's maps and i
 
 Thumbnails and full decodes come from r-object's `transcode_thumbs` and `decode_image` tools
 (target/release/examples/tools, built by `cargo build --release --example tools`). Reads content only: the
-asset cache under ROR_STATE_DIR (or .cache) and Roblox's HTTP cache.
+asset cache under R_OBJECT_STATE_DIR (or .cache) and Roblox's HTTP cache.
 """
 
 import io
@@ -27,7 +27,7 @@ import sys
 import numpy as np
 from PIL import Image
 
-STATE = os.environ.get("ROR_STATE_DIR") or ".cache"
+STATE = os.environ.get("R_OBJECT_STATE_DIR") or ".cache"
 OUT = os.path.join("out", "transcodes")
 STORAGE = os.path.join(os.environ["LOCALAPPDATA"], "Roblox", "rbx-storage")
 EXAMPLES = os.path.join("target", "release", "examples")

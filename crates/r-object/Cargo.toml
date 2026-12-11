@@ -53,7 +53,7 @@ dhat = { version = "0.3", optional = true }
 [features]
 default = []
 # MP4s encoded by x264 in the process (src/x264.rs) instead of through ffmpeg: links ror_x264.lib, which
-# vendor/x264/build.py builds, from the folder ROR_X264_LIB_DIR names (build.rs). x264 is
+# vendor/x264/build.py builds, from the folder R_OBJECT_X264_LIB_DIR names (build.rs). x264 is
 # GPL-2.0-or-later, like r-object (THIRD_PARTY_NOTICES.md).
 x264 = []
 dhat-heap = ["dhat"]

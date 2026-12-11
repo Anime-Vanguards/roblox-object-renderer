@@ -113,9 +113,9 @@ pub(crate) fn release_thread_memory() {
 	}
 }
 
-/// `ROR_MEMORY_REPORT`: this process's commit and working set now, on stderr with `label` (where a
+/// `R_OBJECT_MEMORY_REPORT`: this process's commit and working set now, on stderr with `label` (where a
 /// command's memory goes, step by step).
-/// Milliseconds since the first [`memory_checkpoint`] (a command's "start"), for `ROR_MEMORY_REPORT`.
+/// Milliseconds since the first [`memory_checkpoint`] (a command's "start"), for `R_OBJECT_MEMORY_REPORT`.
 pub fn since_first_checkpoint_ms() -> f64 {
 	static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 	FIRST.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
@@ -267,7 +267,7 @@ pub fn total_memory() -> Option<u64> {
 
 const GB: f64 = (1u64 << 30) as f64;
 
-/// A setting in gigabytes (`ROR_MEMORY_FLOOR_GB`, `ROR_MAX_MEMORY_GB`): `None` when unset or not a
+/// A setting in gigabytes (`R_OBJECT_MEMORY_FLOOR_GB`, `R_OBJECT_MAX_MEMORY_GB`): `None` when unset or not a
 /// number, `Some(None)` for 0 (off), else the bytes.
 fn gigabytes(setting: Option<&str>) -> Option<Option<u64>> {
 	let value: f64 = setting?.trim().parse().ok()?;
@@ -278,13 +278,13 @@ fn gigabytes(setting: Option<&str>) -> Option<Option<u64>> {
 /// every mode, never stricter beside a large foreground application than the earlier relaxed floor.
 pub const DEFAULT_MEMORY_FLOOR: u64 = 4 << 30;
 
-/// How much memory must be free before a job starts: `ROR_MEMORY_FLOOR_GB` (0: no floor), else
+/// How much memory must be free before a job starts: `R_OBJECT_MEMORY_FLOOR_GB` (0: no floor), else
 /// [`DEFAULT_MEMORY_FLOOR`] (4 GB).
 pub fn memory_floor(_total: u64, setting: Option<&str>) -> Option<u64> {
 	gigabytes(setting).unwrap_or(Some(DEFAULT_MEMORY_FLOOR))
 }
 
-/// The most memory one r-object process may commit: `ROR_MAX_MEMORY_GB` (0: no cap), else 40 % of the
+/// The most memory one r-object process may commit: `R_OBJECT_MAX_MEMORY_GB` (0: no cap), else 40 % of the
 /// machine's memory and at least 6 GB.
 pub fn memory_cap(total: u64, setting: Option<&str>) -> Option<u64> {
 	gigabytes(setting).unwrap_or_else(|| Some(((total as f64 * 0.4) as u64).max(6 << 30)))
@@ -339,19 +339,19 @@ pub fn caller_gone() -> bool {
 }
 
 /// The settings a job's caller may give it ([`setting`]): a render service's client sends its own.
-pub const CALLER_SETTINGS: [&str; 2] = ["ROR_MEMORY_FLOOR_GB", "ROR_MEMORY_WAIT"];
+pub const CALLER_SETTINGS: [&str; 2] = ["R_OBJECT_MEMORY_FLOOR_GB", "R_OBJECT_MEMORY_WAIT"];
 
-/// How long a job waits for memory before it gives up: `ROR_MEMORY_WAIT` seconds ([`setting`]), 60 by
+/// How long a job waits for memory before it gives up: `R_OBJECT_MEMORY_WAIT` seconds ([`setting`]), 60 by
 /// default. Commands waited 5-29 minutes behind the floor (2026-10-23: two Studios held 10.5 GB
 /// of a 32 GB machine), most of it after their callers had given up: a minute shows the wait, and why,
 /// while the caller can still act on it.
 pub fn memory_wait() -> std::time::Duration {
-	let seconds = setting("ROR_MEMORY_WAIT").and_then(|value| value.trim().parse::<f64>().ok()).filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
+	let seconds = setting("R_OBJECT_MEMORY_WAIT").and_then(|value| value.trim().parse::<f64>().ok()).filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
 	std::time::Duration::from_secs_f64(seconds.unwrap_or(60.0))
 }
 
 /// How to have a job wait less, at the end of every line about a wait for memory.
-pub const MEMORY_ADVICE: &str = "ROR_MEMORY_FLOOR_GB=<GB> lowers the floor (0 turns it off) and ROR_MEMORY_WAIT=<seconds> sets the wait, in the environment of the command that asks for the job (a render service takes its caller's)";
+pub const MEMORY_ADVICE: &str = "R_OBJECT_MEMORY_FLOOR_GB=<GB> lowers the floor (0 turns it off) and R_OBJECT_MEMORY_WAIT=<seconds> sets the wait, in the environment of the command that asks for the job (a render service takes its caller's)";
 
 /// Gigabytes, as the lines about memory give them.
 pub fn gigabytes_text(bytes: u64) -> String {
@@ -422,7 +422,7 @@ mod crash_report_tests {
 	#[test]
 	fn a_crash_says_so_on_stderr() {
 		// the test binary run again with this test alone, crashing on purpose (no error box)
-		if std::env::var_os("ROR_TEST_CRASH").is_some() {
+		if std::env::var_os("R_OBJECT_TEST_CRASH").is_some() {
 			super::report_crashes();
 			// SAFETY: none; an access violation is the point
 			unsafe {
@@ -434,7 +434,7 @@ mod crash_report_tests {
 		}
 		let output = std::process::Command::new(std::env::current_exe().unwrap())
 			.args(["--exact", "crash_report_tests::a_crash_says_so_on_stderr", "--nocapture", "--test-threads", "1"])
-			.env("ROR_TEST_CRASH", "1")
+			.env("R_OBJECT_TEST_CRASH", "1")
 			.output()
 			.unwrap();
 		assert!(!output.status.success());
@@ -492,7 +492,7 @@ pub fn cap_memory() {
 		};
 		use windows_sys::Win32::System::Threading::GetCurrentProcess;
 		let Some(total) = total_memory() else { return };
-		let Some(cap) = memory_cap(total, std::env::var("ROR_MAX_MEMORY_GB").ok().as_deref()) else {
+		let Some(cap) = memory_cap(total, std::env::var("R_OBJECT_MAX_MEMORY_GB").ok().as_deref()) else {
 			return;
 		};
 		let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -516,7 +516,7 @@ mod cap_memory_tests {
 	#[test]
 	fn a_capped_process_can_start_a_child_outside_its_job() {
 		// the test binary run again with this test alone, capped, starting a child that breaks away
-		if std::env::var_os("ROR_TEST_BREAKAWAY").is_some() {
+		if std::env::var_os("R_OBJECT_TEST_BREAKAWAY").is_some() {
 			use std::os::windows::process::CommandExt;
 			super::cap_memory();
 			let mut in_job = 0;
@@ -532,8 +532,8 @@ mod cap_memory_tests {
 		}
 		let output = std::process::Command::new(std::env::current_exe().unwrap())
 			.args(["--exact", "cap_memory_tests::a_capped_process_can_start_a_child_outside_its_job", "--nocapture", "--test-threads", "1"])
-			.env("ROR_TEST_BREAKAWAY", "1")
-			.env("ROR_MAX_MEMORY_GB", "64")
+			.env("R_OBJECT_TEST_BREAKAWAY", "1")
+			.env("R_OBJECT_MAX_MEMORY_GB", "64")
 			.output()
 			.unwrap();
 		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
@@ -541,7 +541,7 @@ mod cap_memory_tests {
 }
 
 pub fn memory_checkpoint(label: &str) {
-	if std::env::var_os("ROR_MEMORY_REPORT").is_none() {
+	if std::env::var_os("R_OBJECT_MEMORY_REPORT").is_none() {
 		return;
 	}
 	#[cfg(windows)]

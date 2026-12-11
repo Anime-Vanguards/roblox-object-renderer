@@ -10,14 +10,14 @@ t + C + (sin 3i, sin 7i) and at the same for i + 1, cross-faded linearly by f. P
 		C, P and the noise's frequency of a top view (the material-swatches / organic-variant
 		camera; --far: organic-builtin's): C by patch matching, P and the frequency by registering
 		the per-pixel level (the best pair of neighbouring levels and their cross-fade) against
-		the noise; --json adds them to a ROR_ORGANIC_OFFSETS file.
+		the noise; --json adds them to a R_OBJECT_ORGANIC_OFFSETS file.
 	python tools/analysis/organic.py blend <run dir> <pack id> <studs per tile>
 		a MaterialVariant top view (P = C = 0): the cross-fade weight against fract(8 k).
 	python tools/analysis/organic.py slopes <organic-slopes dir>
 		each wedge's slope coordinate v = a s + b (s studs down the slope).
 
 Needs the packs' colour maps decoded into <state dir>/material-packs (the texture_pack example;
-ROR_STATE_DIR or .cache) and a Studio install (noise.dds).
+R_OBJECT_STATE_DIR or .cache) and a Studio install (noise.dds).
 """
 
 import glob
@@ -31,7 +31,7 @@ from PIL import Image
 
 from tone import radiance
 
-STATE = os.environ.get("ROR_STATE_DIR") or ".cache"
+STATE = os.environ.get("R_OBJECT_STATE_DIR") or ".cache"
 SWATCH_PPS = 558.0 / (59.0 * np.tan(np.radians(10.0)))  # px per stud, 59 studs away, 20 degree fov
 FAR_PPS = 558.0 / (236.0 * np.tan(np.radians(10.0)))  # organic-builtin: 236 studs away
 NOISE_SCALE, LEVELS = 0.03, 8.0

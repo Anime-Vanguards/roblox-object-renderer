@@ -98,8 +98,8 @@ r-object video Effect.rbxm \
 - **`play`:** `true` for a recording of play (`r-engine record`'s), which `r-object` draws as a running game draws it.
 - **`viewer`:** The camera the playback was watched through, as keys of `at`, `cframe` (12 components), `fov` (vertical, in degrees) and `aspect` (width over height), each holding from its moment until the next; `r-object video --camera-track` fills it. Studio updates only the emitters it could draw, so an emitter out of that camera's view neither emits nor ages. Empty (the default): every emitter runs all along.
 - **`trailEye`:** Where the picture is drawn from when there is no `viewer`, as `[x, y, z]`: trails space their points by their distance from it. A render job fills it from a view's fixed camera. Default: as from up close.
-- **`salt`:** A string that draws every emitter's random stream anew, as another cast of the same effect would show; `ROR_PARTICLE_SALT` sets it. Empty (the default): the same streams as every other render.
-- **`textureStreaming`:** Seconds a texture is drawn from its transcode's first pack (32 x 32) after its first particles leave, as a Roblox client draws it until it has fetched the larger packs; `ROR_TEXTURE_STREAMING` sets it. Default `0`: whole mip chains from the start.
+- **`salt`:** A string that draws every emitter's random stream anew, as another cast of the same effect would show; `R_OBJECT_PARTICLE_SALT` sets it. Empty (the default): the same streams as every other render.
+- **`textureStreaming`:** Seconds a texture is drawn from its transcode's first pack (32 x 32) after its first particles leave, as a Roblox client draws it until it has fetched the larger packs; `R_OBJECT_TEXTURE_STREAMING` sets it. Default `0`: whole mip chains from the start.
 
 ### JSON value encodings
 

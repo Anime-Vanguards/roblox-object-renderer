@@ -39,4 +39,4 @@ r-object video Build.luau --duration 2
 
 ## Locating `r-engine`
 
-`r-object` looks for a release build (`cargo build --release`) of `r-engine` in `ROR_REE`, else in `../r-engine` beside the `r-object` checkout. A standalone `r-object` binary has no checkout, so it finds `r-engine` only through `ROR_REE` ([building.md](building.md#what-needs-a-checkout)).
+`r-object` looks for a release build (`cargo build --release`) of `r-engine` in `R_OBJECT_R_ENGINE`, else in `../r-engine` beside the `r-object` checkout. A standalone `r-object` binary has no checkout, so it finds `r-engine` only through `R_OBJECT_R_ENGINE` ([building.md](building.md#what-needs-a-checkout)).

@@ -11,7 +11,7 @@
 -- (0, 22.5, 125) looking down -Z with a field of view of 20, against r-object's render of the same:
 -- r-object render fixtures/vertex-colour-maps.luau --lighting-from <a place with that Lighting> --size 2000x1250 \
 --   --camera '{"mode":"lookAt","eye":[0,22.5,125],"target":[0,22.5,0],"fov":20}' --no-bloom
--- (docs/materials.md "MeshPart colour"; ROR_REE: the engine emulator's checkout). It returns each
+-- (docs/materials.md "MeshPart colour"; R_OBJECT_R_ENGINE: the engine emulator's checkout). It returns each
 -- quad's name and centre. A client allows a few EditableMeshes at once, so the quads share three.
 return function(Context)
 	local AssetService = game:GetService("AssetService")

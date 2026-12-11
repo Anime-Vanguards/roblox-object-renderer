@@ -13,7 +13,7 @@ from PIL import Image
 
 from tone import display
 
-PACKS = os.path.join(os.environ.get("ROR_STATE_DIR") or ".cache", "material-packs")
+PACKS = os.path.join(os.environ.get("R_OBJECT_STATE_DIR") or ".cache", "material-packs")
 
 
 for arg in sys.argv[1:]:

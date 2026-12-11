@@ -75,7 +75,7 @@ tools!(
 );
 
 // Names the tool when this binary starts itself again to run it, so the tool's std::env::args() are only its own
-const TOOL: &str = "ROR_TOOLS_RUN";
+const TOOL: &str = "R_OBJECT_TOOLS_RUN";
 
 fn main() -> ExitCode {
 	if let Some(wanted) = std::env::var_os(TOOL) {

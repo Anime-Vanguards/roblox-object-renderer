@@ -86,10 +86,10 @@ type Tested = (f32, (i64, i64), (i64, i64));
 /// A screen triangle's corner: pixel x and y, and depth
 type Corner = (f32, f32, f32);
 
-/// Kill switch: `ROR_SIMD_OCCLUDE=0` restores the original scalar Rayon path in [`Culler::occlude_all`].
+/// Kill switch: `R_OBJECT_SIMD_OCCLUDE=0` restores the original scalar Rayon path in [`Culler::occlude_all`].
 pub fn simd_occlude_enabled() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| !std::env::var("ROR_SIMD_OCCLUDE").is_ok_and(|value| value == "0" || value.eq_ignore_ascii_case("off")))
+	*ON.get_or_init(|| !std::env::var("R_OBJECT_SIMD_OCCLUDE").is_ok_and(|value| value == "0" || value.eq_ignore_ascii_case("off")))
 }
 
 /// The rows of a band [`Culler::occlude_all`] fills on a thread of its own (legacy Rayon mode),

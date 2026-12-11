@@ -8,14 +8,14 @@ Code lives in `crates/r-object/src/studio/`: `mod.rs` (capture Studio management
 
 ## Requirements
 
-- **Live captures:** Roblox Studio on Windows (viewport capture reads pixels from the Studio window) plus a local Studio MCP bridge, a newline-delimited JSON-RPC TCP server that exposes `list_roblox_studios` and `execute_luau` (`studio_id`, `datamodel_type`, `code`). The bridge is not included in this repository; point `ROR_STUDIO_MCP` at `host:port` (or a port on `127.0.0.1`). Always keep the bridge bound to `localhost` ([SECURITY.md](../SECURITY.md)).
+- **Live captures:** Roblox Studio on Windows (viewport capture reads pixels from the Studio window) plus a local Studio MCP bridge, a newline-delimited JSON-RPC TCP server that exposes `list_roblox_studios` and `execute_luau` (`studio_id`, `datamodel_type`, `code`). The bridge is not included in this repository; point `R_OBJECT_STUDIO_MCP` at `host:port` (or a port on `127.0.0.1`). Always keep the bridge bound to `localhost` ([SECURITY.md](../SECURITY.md)).
 - **Offline reruns:** Replaying stored captures requires neither Studio nor a bridge.
 
 ## The capture Studio
 
 `r-object studio open` generates a local place (`r-object-capture.rbxl`) and launches it in Studio. Captures only ever modify this dedicated place; all other open Studios receive read-only queries (`SerializationService` exports and property reads).
 
-Each capture Studio is protected by a lock file in `<state dir>/studio/` so only one process drives it at a time. Run multiple capture Studios side by side by setting `ROR_CAPTURE_PLACE=<name>` (for example, keeping a separate `--pre2022` instance).
+Each capture Studio is protected by a lock file in `<state dir>/studio/` so only one process drives it at a time. Run multiple capture Studios side by side by setting `R_OBJECT_CAPTURE_PLACE=<name>` (for example, keeping a separate `--pre2022` instance).
 
 ```sh
 r-object studio open                                   # Open capture Studio (--pre2022 for legacy materials)
@@ -42,8 +42,8 @@ To keep comparisons deterministic, `r-object compare` freezes `Beam.TextureSpeed
 
 **Batch comparison and caching:**
 - Studio captures are cached in `<state dir>/captures` keyed by model, lighting, camera, resolution, Studio version, and material generation, so reruns only re-render `r-object`.
-- Set `ROR_RECAPTURE=1` to force fresh Studio captures.
-- Set `ROR_CAPTURE_OFFLINE="<version>|<materials>"` to replay cached captures without Studio open.
+- Set `R_OBJECT_RECAPTURE=1` to force fresh Studio captures.
+- Set `R_OBJECT_CAPTURE_OFFLINE="<version>|<materials>"` to replay cached captures without Studio open.
 - `tools/parity.py` runs a fixed benchmark (R15/R6 rigs and four classic catalog items by asset ID). `tools/survey.py` compares many instances from one place. Combine `r-object render --ids` with `tools/analysis/part_errors.py` to rank parts by pixel error.
 
 ## Measured parity
@@ -71,14 +71,14 @@ Fitting scripts live in `tools/analysis/` (using `numpy` and `scipy`); each scri
 
 **Offline regression checks:**
 1. Capture baseline `studio.png` runs once (`out/` and `.cache/` are git-ignored).
-2. Re-render `r-object` offline against stored captures: `ROR_RERENDER=1 r-object studio calibrate <experiment>`.
+2. Re-render `r-object` offline against stored captures: `R_OBJECT_RERENDER=1 r-object studio calibrate <experiment>`.
 3. Score regressions with `python tools/analysis/scorecard.py snapshot <before.json> <prefixes...>` and `compare <before.json> <after.json>`.
 
 **Fuzz testing:**
 ```sh
 cargo run -p r-object --release --example tools -- vfx_fuzz 500 1 out/vfx-fuzz extreme
 ```
-The command generates randomized scenes across particle, beam, trail, light, decal, Glass, and Highlight properties (normal and edge values) and checks for panics, slow renders, non-determinism, blank effects (`sane`), and NaN/Inf radiance (`ROR_NAN_CHECK=1` highlights non-finite pixels in magenta in any render).
+The command generates randomized scenes across particle, beam, trail, light, decal, Glass, and Highlight properties (normal and edge values) and checks for panics, slow renders, non-determinism, blank effects (`sane`), and NaN/Inf radiance (`R_OBJECT_NAN_CHECK=1` highlights non-finite pixels in magenta in any render).
 
 Maintainer experiments that depend on private/unpublished game assets are excluded from this repository, though the rules derived from them remain in code and documentation.
 

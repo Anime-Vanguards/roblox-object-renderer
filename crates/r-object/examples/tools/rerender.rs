@@ -1,5 +1,5 @@
 //! Re-renders a calibration experiment's runs offline (no Studio) at the capture size, writing
-//! `out/calibrate/<experiment>/<run>/<file>`: for comparing r-object variants (e.g. `ROR_TUNE_LOD`)
+//! `out/calibrate/<experiment>/<run>/<file>`: for comparing r-object variants (e.g. `R_OBJECT_TUNE_LOD`)
 //! against the cached Studio captures.
 //!
 //! ```text
@@ -7,7 +7,7 @@
 //! ```
 //!
 //! `transparent` draws over a transparent background: the alpha is the subject's coverage (a mask
-//! for statistics over the subject alone). `ROR_RERENDER_STRIP=<Class>,...` leaves out the instances
+//! for statistics over the subject alone). `R_OBJECT_RERENDER_STRIP=<Class>,...` leaves out the instances
 //! of those classes (e.g. what r-object drew before a feature, `Shirt,Pants`).
 
 #[cfg(windows)]
@@ -28,7 +28,7 @@ pub fn main() -> anyhow::Result<()> {
 	// the fixture, as `r-object studio calibrate` writes it
 	r_object::output::write_atomic(&out.join("model.rbxm"), &experiment.model.to_rbxm()?)?;
 	let mut document = experiment.model.into_document();
-	let strip: Vec<String> = std::env::var("ROR_RERENDER_STRIP").unwrap_or_default().split(',').map(|class| class.trim().to_string()).filter(|class| !class.is_empty()).collect();
+	let strip: Vec<String> = std::env::var("R_OBJECT_RERENDER_STRIP").unwrap_or_default().split(',').map(|class| class.trim().to_string()).filter(|class| !class.is_empty()).collect();
 	let mut doomed = Vec::new();
 	let mut stack = document.roots.clone();
 	while let Some(referent) = stack.pop() {

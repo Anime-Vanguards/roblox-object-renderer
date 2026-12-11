@@ -3,7 +3,7 @@
 -- longer than the frame (clipped to it), ImageColor3 and ImageTransparency, and an AlwaysOnTop billboard
 -- behind the slab.
 -- r-object render fixtures/viewport-guis.luau --camera '{"mode":"lookAt","eye":[0,5,-13],"target":[0,5,0],"fov":60}'
--- (notes/render.md "ViewportFrames"; ROR_REE: the engine emulator's checkout)
+-- (notes/render.md "ViewportFrames"; R_OBJECT_R_ENGINE: the engine emulator's checkout)
 local function Frame(Parent: Instance, Name: string, Color: Color3, Options)
 	local Backdrop = Instance.new("Frame")
 	Backdrop.Name = "Backdrop"

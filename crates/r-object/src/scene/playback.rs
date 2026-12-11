@@ -105,7 +105,7 @@ pub struct Playback {
 	#[serde(default, skip_serializing_if = "String::is_empty")]
 	pub salt: String,
 	/// Seconds a texture is drawn from its transcode's first pack (32 x 32) after its first particles
-	/// leave (`ROR_TEXTURE_STREAMING`; 0, the default: whole chains from the start). A Roblox client
+	/// leave (`R_OBJECT_TEXTURE_STREAMING`; 0, the default: whole chains from the start). A Roblox client
 	/// fetches a texture's larger packs only once it draws the texture, preloaded or not, and draws the
 	/// first pack until they come (notes/render.md "Texture streaming", a 0.748 client: sixteen still
 	/// particles of eight textures preloaded and emitted at once show their 32 x 32 packs in the first
@@ -2458,7 +2458,7 @@ enum Mover {
 	Attachment(Ref, usize),
 }
 
-/// Whether a live scene's history takes its fast forms ([`Resolved::for_live`]); `ROR_LIVE_HISTORY_FAST=0` puts back the
+/// Whether a live scene's history takes its fast forms ([`Resolved::for_live`]); `R_OBJECT_LIVE_HISTORY_FAST=0` puts back the
 /// forms before them exactly. A scene drawn once (`r-object render`, `r-object video`) never takes them. On, a live scene works out
 /// each emitter's history from the frame before where it is worked out the same way each frame
 /// ([`live_emitters::LiveEmitters`]), and each trail's and beam's from theirs; what it hands the draw is what the forms
@@ -2469,22 +2469,22 @@ enum Mover {
 /// draws none of, as before: they take room under the 4,096 a Rate's births fill.
 pub(crate) fn history_fast() -> bool {
 	static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*FAST.get_or_init(|| !std::env::var("ROR_LIVE_HISTORY_FAST").is_ok_and(|value| value.trim() == "0"))
+	*FAST.get_or_init(|| !std::env::var("R_OBJECT_LIVE_HISTORY_FAST").is_ok_and(|value| value.trim() == "0"))
 }
 
 /// Whether a beam scrolls at its TextureSpeed as the file has it until a playback first changes it, keeping the scroll
-/// built up when it drops to 0 (unless `ROR_BEAM_SCROLL_KEPT=0`: at the speed it has at the moment drawn all along, as
+/// built up when it drops to 0 (unless `R_OBJECT_BEAM_SCROLL_KEPT=0`: at the speed it has at the moment drawn all along, as
 /// before, so a beam held at 0 drew unscrolled). [`Resolved::beam_scroll`]
 fn beam_scroll_kept() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| !std::env::var("ROR_BEAM_SCROLL_KEPT").is_ok_and(|value| value.trim() == "0"))
+	*ON.get_or_init(|| !std::env::var("R_OBJECT_BEAM_SCROLL_KEPT").is_ok_and(|value| value.trim() == "0"))
 }
 
-/// Whether a recording of play's beams scroll from its first frame after moment 0 (unless `ROR_BEAM_SCROLL_FIRST_DRAWN=0`:
+/// Whether a recording of play's beams scroll from its first frame after moment 0 (unless `R_OBJECT_BEAM_SCROLL_FIRST_DRAWN=0`:
 /// from moment 0, as before). [`Resolved::drawn_frame`]
 fn beam_scroll_first_drawn() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| !std::env::var("ROR_BEAM_SCROLL_FIRST_DRAWN").is_ok_and(|value| value.trim() == "0"))
+	*ON.get_or_init(|| !std::env::var("R_OBJECT_BEAM_SCROLL_FIRST_DRAWN").is_ok_and(|value| value.trim() == "0"))
 }
 
 /// One birth recorded by [`RateScan`] so forward steps materialize still-living particles without
@@ -2769,7 +2769,7 @@ impl Playback {
 	}
 
 	/// Applies CLI overrides (`--emit`, `--enable`, `--disable`, `--set`, `--tween`, `--parent`,
-	/// `ROR_PARTICLE_SALT`, `--time`) on top of a playback loaded from a file.
+	/// `R_OBJECT_PARTICLE_SALT`, `--time`) on top of a playback loaded from a file.
 	pub fn merge_overlay(&mut self, overlay: Playback, override_time: Option<f32>) {
 		if let Some(time) = override_time {
 			self.time = time;
@@ -4588,7 +4588,7 @@ impl Resolved<'_> {
 	/// which a client never draws (it first draws the world a RenderStepped later), and a beam scrolls from the first
 	/// frame drawn (a Roblox client 0.747, the scene board's beams a case's script holds after k RenderSteppeds: the
 	/// texture moved by the speed times (k - 2) / 60 s at k = 10, 30 and 45, within 0.004 s, where r-object's moved by (k - 1)
-	/// / 60 s). `ROR_BEAM_SCROLL_FIRST_DRAWN=0`: from moment 0.
+	/// / 60 s). `R_OBJECT_BEAM_SCROLL_FIRST_DRAWN=0`: from moment 0.
 	fn drawn_frame(&self, frame: f32) -> bool {
 		!(self.playback.play && frame <= 0.0 && beam_scroll_first_drawn())
 	}

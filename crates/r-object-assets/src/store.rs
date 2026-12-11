@@ -1,6 +1,6 @@
 //! The content store: downloads, and the data made from them whose bytes depend only on their input
 //! and the code that makes them, kept once for every r-object build, checkout and state dir of the user on
-//! this machine (`%LOCALAPPDATA%\r-object\store`; `ROR_STORE` names another folder, `ROR_STORE=0` turns it
+//! this machine (`%LOCALAPPDATA%\r-object\store`; `R_OBJECT_STORE` names another folder, `R_OBJECT_STORE=0` turns it
 //! off). A fresh clone, worktree or an executable built outside any checkout starts with an empty
 //! state dir: without the store its first render downloaded and transcoded everything again (a 4K Sun
 //! Temple clip 89 s instead of 4.6).
@@ -40,7 +40,7 @@ const TOUCH_AFTER: Duration = Duration::from_secs(3600);
 /// Temporary files left by a process that ended mid-write go after this.
 const STALE_TEMP: Duration = Duration::from_secs(3600);
 
-/// The store's folder for a program that links the library (a host): `ROR_STORE` (`0`, `off` or
+/// The store's folder for a program that links the library (a host): `R_OBJECT_STORE` (`0`, `off` or
 /// empty: none), else `%LOCALAPPDATA%\r-object\store` on Windows, `$XDG_CACHE_HOME/r-object/store` or
 /// `~/.cache/r-object/store` elsewhere. r-object's own binary uses it too when it runs from a checkout, so a
 /// store that checkout builds already have stays where it is.
@@ -48,7 +48,7 @@ pub fn default_dir() -> Option<PathBuf> {
 	store_in(host_cache_dir)
 }
 
-/// The store's folder for r-object's binary outside a checkout: `ROR_STORE` as in [`default_dir`], else
+/// The store's folder for r-object's binary outside a checkout: `R_OBJECT_STORE` as in [`default_dir`], else
 /// `store/` in [`user_cache_dir`]. Hosts and binaries in a checkout use [`default_dir`] instead.
 pub fn standalone_dir() -> Option<PathBuf> {
 	store_in(user_cache_dir)
@@ -70,10 +70,10 @@ fn host_cache_dir_for(os: &str, env: impl Fn(&str) -> Option<PathBuf>) -> Option
 	base.filter(|base| base.is_absolute()).map(|base| base.join("r-object"))
 }
 
-/// `ROR_STORE` when it is set (no store if it says `0`, `off`, `none` or is empty), else `store/` in
+/// `R_OBJECT_STORE` when it is set (no store if it says `0`, `off`, `none` or is empty), else `store/` in
 /// the cache folder that `cache_dir` finds.
 fn store_in(cache_dir: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
-	let Some(value) = std::env::var_os("ROR_STORE") else {
+	let Some(value) = std::env::var_os("R_OBJECT_STORE") else {
 		return cache_dir().map(|cache| cache.join("store"));
 	};
 	let text = value.to_string_lossy();
@@ -103,9 +103,9 @@ fn cache_dir_for(os: &str, env: impl Fn(&str) -> Option<PathBuf>) -> Option<Path
 	base.map(|base| base.join("r-object"))
 }
 
-/// The byte budget (`ROR_STORE_MB`, default 4096).
+/// The byte budget (`R_OBJECT_STORE_MB`, default 4096).
 pub fn budget() -> u64 {
-	std::env::var("ROR_STORE_MB").ok().and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(4096) << 20
+	std::env::var("R_OBJECT_STORE_MB").ok().and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(4096) << 20
 }
 
 /// A path as the registry compares it: absolute, without Windows' verbatim prefix, one kind of

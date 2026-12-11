@@ -138,7 +138,7 @@ impl Camera {
 }
 
 /// A camera at `eye` looking at `target` as a Roblox client places `CFrame.lookAt(eye, target)` (`client_look_at`); with
-/// `ROR_NO_CLIENT_LOOKAT` as r-object did before, +Z up within 2.6 degrees of straight up or down.
+/// `R_OBJECT_NO_CLIENT_LOOKAT` as r-object did before, +Z up within 2.6 degrees of straight up or down.
 fn look_at(eye: Vec3, target: Vec3, fov: f32, near: f32) -> Camera {
 	if client_look_at_enabled() {
 		return client_look_at(eye, target, fov, near);
@@ -175,11 +175,11 @@ fn client_look_at(eye: Vec3, target: Vec3, fov: f32, near: f32) -> Camera {
 	Camera { eye, world, fov, near }
 }
 
-/// `ROR_NO_CLIENT_LOOKAT` places look-at and orbit cameras as r-object did before it followed the client's `CFrame.lookAt`
+/// `R_OBJECT_NO_CLIENT_LOOKAT` places look-at and orbit cameras as r-object did before it followed the client's `CFrame.lookAt`
 /// (`look_at`).
 fn client_look_at_enabled() -> bool {
 	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ENABLED.get_or_init(|| std::env::var_os("ROR_NO_CLIENT_LOOKAT").is_none())
+	*ENABLED.get_or_init(|| std::env::var_os("R_OBJECT_NO_CLIENT_LOOKAT").is_none())
 }
 
 /// A [`CameraSpec`] as a key: its numbers by their bits, so one spec is the same key and nothing else

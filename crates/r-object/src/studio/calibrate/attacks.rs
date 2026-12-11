@@ -1,7 +1,7 @@
 //! Effect runs (notes/render.md "Playback"): effects taken from a bundle (a model file of effects, kept
 //! out of Git) and played in the capture Studio and in r-object from one playback, at a few moments.
 //! `vfx-attack:<bundle file>|auto:<effect path>` plays any effect of a bundle by its emit attributes
-//! (`auto`); `ROR_BASELINE=playback` draws what r-object drew before playbacks (each emitter's steady
+//! (`auto`); `R_OBJECT_BASELINE=playback` draws what r-object drew before playbacks (each emitter's steady
 //! state, no trails).
 
 use anyhow::{Context, Result, bail};
@@ -353,7 +353,7 @@ pub(super) fn slug(text: &str) -> String {
 
 /// The camera of a run framed from r-object's own drawing (`frame`): the one chosen when the experiment
 /// first ran for the same spec, kept in its output's camera.json, so that a later build (or a
-/// baseline's, with ROR_RERENDER) draws from the camera Studio captured.
+/// baseline's, with R_OBJECT_RERENDER) draws from the camera Studio captured.
 fn pinned_camera(experiment: &str, spec: &str, frame: impl FnOnce() -> Result<CameraSpec>) -> Result<CameraSpec> {
 	let path = crate::output::repo_dir().join("out").join("calibrate").join(experiment).join("camera.json");
 	if let Ok(text) = std::fs::read_to_string(&path)

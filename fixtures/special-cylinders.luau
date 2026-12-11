@@ -7,7 +7,7 @@
 -- Every object stands on one line through the world's diagonal, 50 studs apart, so a view along an axis sees only its
 -- own.
 --
--- r-object render fixtures/special-cylinders.luau --camera ... (ROR_REE: the engine emulator's checkout). Returns
+-- r-object render fixtures/special-cylinders.luau --camera ... (R_OBJECT_R_ENGINE: the engine emulator's checkout). Returns
 -- { Views = { { Tag, Eye, Target, Up, Fov, Arm } }, Arms = { [name] = Lighting values }, Cases = { [Tag] = { Kind,
 -- Size, Scale, CFrame } } }.
 local ARMS = {

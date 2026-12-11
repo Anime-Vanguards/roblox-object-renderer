@@ -188,9 +188,9 @@ pub(crate) fn stats_of(mesh: &r_object_mesh::Mesh, file_bytes: u64) -> MeshStats
 	// Default: assign each MeshPart triangle to its single dominant box face (matching mesh.wgsl's
 	// `box_face` for uniformly scaled MeshPart decals), so the six faces partition the mesh (~1x total,
 	// ~1/6 per face on an isotropic mesh) and faces with no matching triangles stay at 0. Setting
-	// `ROR_COST_FACING_MIN` overrides this with the legacy cosine threshold (`normal.dot(axis) > min`).
+	// `R_OBJECT_COST_FACING_MIN` overrides this with the legacy cosine threshold (`normal.dot(axis) > min`).
 	// `facing_positive` keeps the positive-component rule for Unions and SpecialMesh FileMeshes.
-	let facing_min: Option<f32> = std::env::var("ROR_COST_FACING_MIN").ok().and_then(|value| value.parse().ok());
+	let facing_min: Option<f32> = std::env::var("R_OBJECT_COST_FACING_MIN").ok().and_then(|value| value.parse().ok());
 	let pos_min = facing_min.unwrap_or(0.0);
 	let positions = indices
 		.iter()
@@ -200,7 +200,7 @@ pub(crate) fn stats_of(mesh: &r_object_mesh::Mesh, file_bytes: u64) -> MeshStats
 		})
 		.collect::<std::collections::HashSet<_>>()
 		.len() as u32;
-	let limit: u32 = std::env::var("ROR_COST_OCCLUDER_POSITIONS").ok().and_then(|value| value.parse().ok()).unwrap_or(OCCLUDER_POSITIONS);
+	let limit: u32 = std::env::var("R_OBJECT_COST_OCCLUDER_POSITIONS").ok().and_then(|value| value.parse().ok()).unwrap_or(OCCLUDER_POSITIONS);
 	let full = positions <= limit;
 	let mut triangles = Vec::with_capacity(if full { indices.len() / 3 } else { 0 });
 	for triangle in indices.chunks_exact(3) {

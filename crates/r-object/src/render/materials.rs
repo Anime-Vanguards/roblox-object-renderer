@@ -480,11 +480,11 @@ pub fn detail_normal(material: u32, use_2022: bool) -> Option<DetailNormal> {
 	})
 }
 
-/// `ROR_TUNE_DETAIL_NORMAL=<plastic>,<concrete>,<slate>,<wood>`: the detail maps' strengths, for fits.
+/// `R_OBJECT_TUNE_DETAIL_NORMAL=<plastic>,<concrete>,<slate>,<wood>`: the detail maps' strengths, for fits.
 fn tune_detail_normal() -> Option<[f32; 4]> {
 	static TUNE: std::sync::OnceLock<Option<[f32; 4]>> = std::sync::OnceLock::new();
 	*TUNE.get_or_init(|| {
-		let numbers: Vec<f32> = std::env::var("ROR_TUNE_DETAIL_NORMAL").ok()?.split(',').map(|number| number.trim().parse().ok()).collect::<Option<_>>()?;
+		let numbers: Vec<f32> = std::env::var("R_OBJECT_TUNE_DETAIL_NORMAL").ok()?.split(',').map(|number| number.trim().parse().ok()).collect::<Option<_>>()?;
 		numbers.try_into().ok()
 	})
 }
@@ -527,11 +527,11 @@ pub fn built_in_textures(material: u32, use_2022: bool) -> Option<BuiltInTexture
 	}
 }
 
-/// `ROR_TUNE_FOIL_NORMAL=<strength>,<depth>,<power>`: Foil's normal strength law in either generation, for fits.
+/// `R_OBJECT_TUNE_FOIL_NORMAL=<strength>,<depth>,<power>`: Foil's normal strength law in either generation, for fits.
 fn tune_foil_normal() -> Option<(f32, (f32, f32))> {
 	static TUNE: std::sync::OnceLock<Option<(f32, (f32, f32))>> = std::sync::OnceLock::new();
 	*TUNE.get_or_init(|| {
-		let value = std::env::var("ROR_TUNE_FOIL_NORMAL").ok()?;
+		let value = std::env::var("R_OBJECT_TUNE_FOIL_NORMAL").ok()?;
 		let numbers: Vec<f32> = value.split(',').map(|number| number.trim().parse().ok()).collect::<Option<_>>()?;
 		match numbers[..] {
 			[strength, depth, power] => Some((strength, (depth, power))),
@@ -551,11 +551,11 @@ fn tune_foil_normal() -> Option<(f32, (f32, f32))> {
 /// 200 studs; this lobe would read 0.68 at 200).
 const FOIL_LOBE: (f32, f32) = (0.1817, 0.00078);
 
-/// [`FOIL_LOBE`], or `ROR_TUNE_FOIL_ROUGHNESS=<roughness at depth 0>,<growth of α per stud>` (2022 Foil) for fits.
+/// [`FOIL_LOBE`], or `R_OBJECT_TUNE_FOIL_ROUGHNESS=<roughness at depth 0>,<growth of α per stud>` (2022 Foil) for fits.
 fn foil_lobe() -> (f32, f32) {
 	static TUNE: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
 	*TUNE.get_or_init(|| {
-		let tuned = std::env::var("ROR_TUNE_FOIL_ROUGHNESS").ok().and_then(|text| {
+		let tuned = std::env::var("R_OBJECT_TUNE_FOIL_ROUGHNESS").ok().and_then(|text| {
 			let numbers: Vec<f32> = text.split(',').map(|number| number.trim().parse().ok()).collect::<Option<_>>()?;
 			match numbers[..] {
 				[roughness, growth] => Some((roughness, growth)),
@@ -568,7 +568,7 @@ fn foil_lobe() -> (f32, f32) {
 
 fn tune_plastic_normal() -> Option<f32> {
 	static TUNE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-	*TUNE.get_or_init(|| std::env::var("ROR_TUNE_PLASTIC_NORMAL").ok()?.trim().parse().ok())
+	*TUNE.get_or_init(|| std::env::var("R_OBJECT_TUNE_PLASTIC_NORMAL").ok()?.trim().parse().ok())
 }
 
 #[cfg(test)]

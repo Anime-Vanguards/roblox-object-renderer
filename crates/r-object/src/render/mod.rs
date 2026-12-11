@@ -51,7 +51,7 @@ pub struct ClipKept {
 	effects_fast: Mutex<Option<live_gpu::FastEffectBindings>>,
 	/// Cached `PreparedHighlights` so unchanged Highlights skip per-frame GPU buffer/bind-group creation
 	highlights_cache: Mutex<Option<live_gpu::CachedHighlights>>,
-	/// Persistent live-frame GPU scene state (`ROR_GPU_SCENE=0` disables)
+	/// Persistent live-frame GPU scene state (`R_OBJECT_GPU_SCENE=0` disables)
 	live_cache: Mutex<Option<live_gpu::LiveGpuCache>>,
 	/// Persistent per-clip live particle simulation cache (birth-time invariants + LUTs)
 	particle_sim: Mutex<particles::LiveParticleSimCache>,
@@ -74,7 +74,7 @@ pub struct ClipKept {
 	/// A frame of its the GPU has no room for draws what fits, the loads it refused left out and tried again on later
 	/// frames, rather than failing ([`ClipKept::live`], [`Renderer::read_maps`])
 	room_degrades: bool,
-	/// Its last view's camera, to say whether it moved (ROR_PROFILE's note)
+	/// Its last view's camera, to say whether it moved (R_OBJECT_PROFILE's note)
 	last_camera: Mutex<Option<[u32; 14]>>,
 	/// What a client's occlusion culling rasterizes of its parts, kept while they are (hidden_effects)
 	occluders: KeptOccluders,
@@ -121,23 +121,23 @@ impl ClipKept {
 	/// camera skips that wait, a player's moving one would not; the lobby of a game's maps read whole holds about
 	/// 1.5 times what it samples, the same picture), and its shadow maps kept where their casters held, the lights and
 	/// sun cascades a changed part reached drawn again (kept_shadows), a light's faces only where it reached
-	/// (kept_shadows::SplitLight). `ROR_LIVE_RESIDENCY=1` reads the maps' levels as a clip's frames do,
-	/// `ROR_LIVE_SHADOWS=0` draws every shadow map every frame, `ROR_STATIC_SHADOW_SPLIT=0` draws a light's faces whole
+	/// (kept_shadows::SplitLight). `R_OBJECT_LIVE_RESIDENCY=1` reads the maps' levels as a clip's frames do,
+	/// `R_OBJECT_LIVE_SHADOWS=0` draws every shadow map every frame, `R_OBJECT_STATIC_SHADOW_SPLIT=0` draws a light's faces whole
 	/// when a part it reaches changed.
 	///
-	/// A live frame the GPU has no room for (past `ROR_GPU_ROOM_PERCENT` of the process's budget, [`GPU_FULL`]) is drawn
+	/// A live frame the GPU has no room for (past `R_OBJECT_GPU_ROOM_PERCENT` of the process's budget, [`GPU_FULL`]) is drawn
 	/// with what fits, as a Roblox client goes on drawing when its GPU is full: a mesh or texture refused is left out (a
 	/// material map stays at the levels it holds), said among the frame's missing assets and counted
 	/// ([`RenderStats::room_refused`]), and loaded again on a later frame; what the renderer keeps unused is let go of
 	/// to make room ([`Renderer::trim`]). A frame of any other render still fails, which keeps a batch from taking the
-	/// machine's memory (`gpu_room`). `ROR_LIVE_GPU_ROOM=fail`: a live frame fails too, as before.
+	/// machine's memory (`gpu_room`). `R_OBJECT_LIVE_GPU_ROOM=fail`: a live frame fails too, as before.
 	pub fn live() -> Self {
 		let switch = |name: &str, value: &str| std::env::var(name).is_ok_and(|set| set == value);
 		Self {
-			whole_maps: !switch("ROR_LIVE_RESIDENCY", "1"),
-			kept_shadows: !switch("ROR_LIVE_SHADOWS", "0"),
-			room_degrades: !switch("ROR_LIVE_GPU_ROOM", "fail"),
-			shadows: kept_shadows::KeptShadows::new(!switch("ROR_STATIC_SHADOW_SPLIT", "0")),
+			whole_maps: !switch("R_OBJECT_LIVE_RESIDENCY", "1"),
+			kept_shadows: !switch("R_OBJECT_LIVE_SHADOWS", "0"),
+			room_degrades: !switch("R_OBJECT_LIVE_GPU_ROOM", "fail"),
+			shadows: kept_shadows::KeptShadows::new(!switch("R_OBJECT_STATIC_SHADOW_SPLIT", "0")),
 			live_gpu: true,
 			..Self::new()
 		}
@@ -305,7 +305,7 @@ pub struct ViewRequest {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub gui_scale: Option<f32>,
 	/// Calibration: the image is √(exposed radiance · this) without the tone curve, the bloom or
-	/// colour correction, what the bloom reads (`ROR_CALIBRATE_SOURCE`, tools/analysis/bloom_fit.py).
+	/// colour correction, what the bloom reads (`R_OBJECT_CALIBRATE_SOURCE`, tools/analysis/bloom_fit.py).
 	#[serde(skip)]
 	pub linear_scale: Option<f32>,
 	/// Keep the image on the GPU ([`ViewImage::texture`]) instead of reading it back: a window draws
@@ -698,7 +698,7 @@ struct ResolveUniform {
 	correction: [f32; 4],
 	tint: [f32; 4],
 	bloom: [f32; 4],
-	/// x 1 with SunRaysEffect's rays to add, y 1 to show non-finite light in magenta (`ROR_NAN_CHECK`)
+	/// x 1 with SunRaysEffect's rays to add, y 1 to show non-finite light in magenta (`R_OBJECT_NAN_CHECK`)
 	rays: [f32; 4],
 }
 
@@ -810,11 +810,11 @@ const SUN_LEAST_VARIANCE: f32 = 0.002;
 /// the edges 0.25 and 0.59 studs off on average where 0.22 placed them 0.36 under one blur, and 0.4 and 0.55 worse)
 const SUN_DARKEN: f32 = 0.22;
 
-/// (least variance, darkening) of the sun's shadow; `ROR_TUNE_SUN_SHADOWS="v,d"` replaces them, for fits.
+/// (least variance, darkening) of the sun's shadow; `R_OBJECT_TUNE_SUN_SHADOWS="v,d"` replaces them, for fits.
 fn sun_shadow_tune() -> (f32, f32) {
 	static TUNE: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
 	*TUNE.get_or_init(|| {
-		std::env::var("ROR_TUNE_SUN_SHADOWS")
+		std::env::var("R_OBJECT_TUNE_SUN_SHADOWS")
 			.ok()
 			.and_then(|text| {
 				let values: Vec<f32> = text.split(',').filter_map(|part| part.trim().parse().ok()).collect();
@@ -950,10 +950,10 @@ fn sun_caster_texels<'a>(cascade: &SunCascade, casters: impl Iterator<Item = &'a
 const SUN_TARGET_STEP: u32 = 128;
 
 /// Draws every cascade's whole square, for comparing with the squares' drawn texels alone
-/// (`ROR_SUN_ATLAS=whole`, and the tests).
+/// (`R_OBJECT_SUN_ATLAS=whole`, and the tests).
 fn sun_atlas_whole() -> bool {
 	static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	SUN_ATLAS_WHOLE.load(std::sync::atomic::Ordering::Relaxed) || *WHOLE.get_or_init(|| std::env::var("ROR_SUN_ATLAS").is_ok_and(|value| value == "whole"))
+	SUN_ATLAS_WHOLE.load(std::sync::atomic::Ordering::Relaxed) || *WHOLE.get_or_init(|| std::env::var("R_OBJECT_SUN_ATLAS").is_ok_and(|value| value == "whole"))
 }
 static SUN_ATLAS_WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1014,12 +1014,12 @@ pub(crate) fn view_quality(request: &ViewRequest, environment: &crate::scene::En
 /// lowest shading's sky light giving up what the sky specular reflects; 256 the lowest shading's sun glint lit by vertex;
 /// 512 the sun's and local lights' diffuse below the high-quality shading keeping what the sky specular it leaves out would
 /// reflect ([`LOW_DIFFUSE_KEEP`]); 1024 the per-pixel tier and the faces turned from the sun decided by a part's cluster's
-/// distance from the camera, not the view's focus ([`EYE_TIERS`]). `ROR_TUNE_SHADING_TERMS` replaces them, for fits.
+/// distance from the camera, not the view's focus ([`EYE_TIERS`]). `R_OBJECT_TUNE_SHADING_TERMS` replaces them, for fits.
 const SHADING_TERMS: u32 = 1 | 2 | 16 | 32 | 64 | 256 | LOW_DIFFUSE_KEEP | EYE_TIERS;
 
 /// The shading terms' bit for the lower shadings' full sun diffuse: a client's open Plastic floor drawn at levels 1-5
 /// reads 2 of 255 brighter than r-object's had it give up the 0.04 that the sky specular takes at 21, where that specular is
-/// not drawn (the board's quality group, notes/render.md "Shading"); `ROR_NO_LOW_DIFFUSE_KEEP` restores the loss.
+/// not drawn (the board's quality group, notes/render.md "Shading"); `R_OBJECT_NO_LOW_DIFFUSE_KEEP` restores the loss.
 const LOW_DIFFUSE_KEEP: u32 = 512;
 
 /// The shading terms' bit for the tiers measured from the camera: a Roblox client (0.747) lights a part per pixel, and
@@ -1027,18 +1027,18 @@ const LOW_DIFFUSE_KEEP: u32 = 512;
 /// board's quality group at 5, taken again with Focus held on the view's target every frame to the capture: pixel for pixel
 /// the stored frames, the floors past level 5's radius of the camera by vertex; notes/render.md "Shading"). P23b's
 /// sessions (2026-11-27) followed the focus, before the engine flags the sim reads changed on 2026-12-01.
-/// `ROR_NO_EYE_TIERS` measures from the focus again. The light grid's sun chunks keep the focus (shadow.wgsl).
+/// `R_OBJECT_NO_EYE_TIERS` measures from the focus again. The light grid's sun chunks keep the focus (shadow.wgsl).
 const EYE_TIERS: u32 = 1024;
 
 fn shading_terms() -> u32 {
 	static TERMS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 	*TERMS.get_or_init(|| {
-		let terms = std::env::var("ROR_TUNE_SHADING_TERMS").ok().and_then(|text| text.trim().parse().ok()).unwrap_or(SHADING_TERMS);
+		let terms = std::env::var("R_OBJECT_TUNE_SHADING_TERMS").ok().and_then(|text| text.trim().parse().ok()).unwrap_or(SHADING_TERMS);
 		let mut terms = terms;
-		if std::env::var_os("ROR_NO_LOW_DIFFUSE_KEEP").is_some() {
+		if std::env::var_os("R_OBJECT_NO_LOW_DIFFUSE_KEEP").is_some() {
 			terms &= !LOW_DIFFUSE_KEEP;
 		}
-		if std::env::var_os("ROR_NO_EYE_TIERS").is_some() {
+		if std::env::var_os("R_OBJECT_NO_EYE_TIERS").is_some() {
 			terms &= !EYE_TIERS;
 		}
 		terms
@@ -1164,10 +1164,10 @@ const ATMOSPHERE_LEVEL_POWER: f32 = 1.0;
 const ATMOSPHERE_TOP_LEVEL: f32 = 5.0;
 const ATMOSPHERE_OFFSET_POWER: f32 = 1.0;
 
-/// (level power, top level, offset power) of the Atmosphere's fog; `ROR_TUNE_ATMOSPHERE="p,top,q"`
+/// (level power, top level, offset power) of the Atmosphere's fog; `R_OBJECT_TUNE_ATMOSPHERE="p,top,q"`
 /// overrides them for fits.
 fn atmosphere_levels() -> (f32, f32, f32) {
-	std::env::var("ROR_TUNE_ATMOSPHERE")
+	std::env::var("R_OBJECT_TUNE_ATMOSPHERE")
 		.ok()
 		.and_then(|text| {
 			let values: Vec<f32> = text.split(',').filter_map(|part| part.trim().parse().ok()).collect();
@@ -2144,13 +2144,13 @@ pub struct RendererInner {
 	/// ([`ao::keeps`]; a test sets it to draw either way)
 	pub(crate) ao_keeps: std::sync::atomic::AtomicBool,
 	/// Whether a view draws its opaque parts' single-sampled depth in a pass of its own even where the
-	/// occlusion's multisampled prepass has drawn them, as it does unless `ROR_SCENE_DEPTH_COPY=1` (a test
+	/// occlusion's multisampled prepass has drawn them, as it does unless `R_OBJECT_SCENE_DEPTH_COPY=1` (a test
 	/// sets it to draw either way). Else that depth is the prepass's first samples ([`ao::AoTargets::encode`])
 	/// and the pass draws only the parts the prepass does not: the same places, but not always the same
 	/// bits (a 1080p lobby frame: one pixel a level apart), so not by default
 	pub(crate) scene_depth_pass: std::sync::atomic::AtomicBool,
 	/// Whether a view outside the thread pool finishes its shadows' command buffer and its own in a rayon::join
-	/// (`ROR_SHADOW_FINISH_JOIN=1`), which waits on its latch for both, rather than handing the shadows' alone to the
+	/// (`R_OBJECT_SHADOW_FINISH_JOIN=1`), which waits on its latch for both, rather than handing the shadows' alone to the
 	/// pool and finishing its own itself
 	shadow_finish_join: bool,
 	/// Whether the device draws 2 samples a pixel into the colour and depth targets (graphics quality level 17's
@@ -2189,7 +2189,7 @@ pub struct RendererInner {
 	cutout_bindless: Option<megabuffer::BindlessTable>,
 	/// Lazily compiled compute & render pipelines for GPU culling, effect occlusion, and particle/beam expansion
 	indirect_pipelines: Arc<indirect::IndirectPipelines>,
-	/// Optional CPU-only prewarmed resources consumed once on wake (`ROR_CPU_PREWARM=0` leaves empty)
+	/// Optional CPU-only prewarmed resources consumed once on wake (`R_OBJECT_CPU_PREWARM=0` leaves empty)
 	prewarm: prewarm::CpuPrewarm,
 	/// When a live frame the GPU had no room for last let go of what the renderer keeps ([`Renderer::make_room`])
 	room_made: Mutex<Option<Instant>>,
@@ -2220,42 +2220,42 @@ fn lod0_distinct_positions(cpu: &geometry::CpuMesh) -> u32 {
 	seen.len() as u32
 }
 
-/// The share of the GPU's memory budget a process's renders may fill (`ROR_GPU_ROOM_PERCENT`, default 90).
+/// The share of the GPU's memory budget a process's renders may fill (`R_OBJECT_GPU_ROOM_PERCENT`, default 90).
 fn gpu_room_percent() -> u64 {
 	static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-	*PERCENT.get_or_init(|| std::env::var("ROR_GPU_ROOM_PERCENT").ok().and_then(|value| value.trim().parse().ok()).unwrap_or(90).clamp(1, 100))
+	*PERCENT.get_or_init(|| std::env::var("R_OBJECT_GPU_ROOM_PERCENT").ok().and_then(|value| value.trim().parse().ok()).unwrap_or(90).clamp(1, 100))
 }
 
 /// The start of a load's error when the GPU has no room left for it ([`Renderer::gpu_room`]).
 pub const GPU_FULL: &str = "GPU memory nearly full: this scene needs more than this GPU holds; render fewer parts at a time";
 
 /// Whether a kept image (ViewRequest::texture, a window's) has its AlwaysOnTop GUIs laid over it, as a read-back image
-/// has: unless `ROR_KEPT_GUI_OVERLAY=0`.
+/// has: unless `R_OBJECT_KEPT_GUI_OVERLAY=0`.
 fn kept_gui_overlay() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| std::env::var("ROR_KEPT_GUI_OVERLAY").map_or(true, |value| value != "0"))
+	*ON.get_or_init(|| std::env::var("R_OBJECT_KEPT_GUI_OVERLAY").map_or(true, |value| value != "0"))
 }
 
 /// Whether a kept image (ViewRequest::texture, a window's) has its Highlights laid over it, as a read-back image has:
-/// unless `ROR_KEPT_HIGHLIGHTS=0`.
+/// unless `R_OBJECT_KEPT_HIGHLIGHTS=0`.
 fn kept_highlights() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| std::env::var("ROR_KEPT_HIGHLIGHTS").map_or(true, |value| value != "0"))
+	*ON.get_or_init(|| std::env::var("R_OBJECT_KEPT_HIGHLIGHTS").map_or(true, |value| value != "0"))
 }
 
-/// Whether a MaterialVariant shades as its own maps make it, not as its base material (unless `ROR_VARIANT_OWN_PARAMS=0`:
+/// Whether a MaterialVariant shades as its own maps make it, not as its base material (unless `R_OBJECT_VARIANT_OWN_PARAMS=0`:
 /// with the base material's roughness and metalness where it has no such map, as before). [`Renderer::part_material`]
 fn variant_own_params() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| std::env::var("ROR_VARIANT_OWN_PARAMS").map_or(true, |value| value != "0"))
+	*ON.get_or_init(|| std::env::var("R_OBJECT_VARIANT_OWN_PARAMS").map_or(true, |value| value != "0"))
 }
 
 /// Whether a MaterialVariant with a map a client does not load (a local `rbxasset://` file) draws as a client draws it,
-/// without its maps at half its colour (unless `ROR_VARIANT_LOCAL_MAPS=0`: with the file's maps, as before).
+/// without its maps at half its colour (unless `R_OBJECT_VARIANT_LOCAL_MAPS=0`: with the file's maps, as before).
 /// [`Renderer::part_material`]
 fn variant_local_maps() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| std::env::var("ROR_VARIANT_LOCAL_MAPS").map_or(true, |value| value != "0"))
+	*ON.get_or_init(|| std::env::var("R_OBJECT_VARIANT_LOCAL_MAPS").map_or(true, |value| value != "0"))
 }
 
 /// Whether a client cannot make `variant`'s pack: one of its maps is a file in the Roblox install's content folder
@@ -2304,9 +2304,9 @@ struct MaterialBinding {
 	group: Mutex<Option<([u32; 5], wgpu::BindGroup)>>,
 }
 
-/// A resource cache's byte budget: `ROR_<NAME>_CACHE_MB` megabytes when set, else `default_mb`.
+/// A resource cache's byte budget: `R_OBJECT_<NAME>_CACHE_MB` megabytes when set, else `default_mb`.
 fn cache_budget(name: &str, default_mb: u64) -> u64 {
-	std::env::var(format!("ROR_{name}_CACHE_MB")).ok().and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(default_mb) << 20
+	std::env::var(format!("R_OBJECT_{name}_CACHE_MB")).ok().and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(default_mb) << 20
 }
 
 /// A part's draw: which mesh and index range, its instance slot and material bind group.
@@ -2401,7 +2401,7 @@ impl DrawItem {
 	}
 
 	/// Whether `drawn_bounds` holds everything it draws. Posed bounds describe LOD0, whose vertices the
-	/// chain's lower levels draw a subset of (a view's levels of detail, render::levels; `ROR_TUNE_LOD`).
+	/// chain's lower levels draw a subset of (a view's levels of detail, render::levels; `R_OBJECT_TUNE_LOD`).
 	/// Anything else stays conservative.
 	fn bounded(&self) -> bool {
 		self.mesh.lods.contains(&self.indices)
@@ -2709,7 +2709,7 @@ impl Prepared {
 /// The thread a kept frame's GUIs are found on beside its preparation ([`Renderer::submit_views_guis_ahead`]) when an
 /// in-process r-interface draws them in memory ([`r_interface::drawn_in_memory`]): one thread kept for every frame (its parallel work
 /// stays on it: what such a frame's GUIs do in parallel is trivial). None otherwise, and when it cannot start: a thread
-/// started for each frame then, as under `ROR_WORLD_GUI_DISK=1`.
+/// started for each frame then, as under `R_OBJECT_WORLD_GUI_DISK=1`.
 fn guis_ahead_pool() -> Option<&'static rayon::ThreadPool> {
 	static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
 	if !r_interface::drawn_in_memory() {
@@ -2737,7 +2737,7 @@ pub fn inner_pool_started() -> bool {
 }
 
 /// Keeps the GPU-driven draws' cached records of the ids parts had before they were prepared again (`keep`), as before
-/// they were forgotten: a host's own kill switch for that (r-object's: `ROR_KEEP_REPLACED_DRAWS=1`). Kept, a kept view's caches
+/// they were forgotten: a host's own kill switch for that (r-object's: `R_OBJECT_KEEP_REPLACED_DRAWS=1`). Kept, a kept view's caches
 /// grow by every moving part's draws each frame.
 pub fn keep_replaced_draws(keep: bool) {
 	indirect::set_keep_replaced(keep);
@@ -2748,24 +2748,24 @@ fn linear(color: Vec3) -> Vec3 {
 	color * color
 }
 
-/// Studio's ambient occlusion (render::ao); `ROR_NO_AO` turns it off (decomposing renders).
+/// Studio's ambient occlusion (render::ao); `R_OBJECT_NO_AO` turns it off (decomposing renders).
 fn ambient_occlusion_enabled() -> bool {
 	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ENABLED.get_or_init(|| std::env::var("ROR_NO_AO").is_err())
+	*ENABLED.get_or_init(|| std::env::var("R_OBJECT_NO_AO").is_err())
 }
 
-/// `ROR_NAN_CHECK`: a pixel whose light is not a finite number shows magenta (resolve.wgsl), for
+/// `R_OBJECT_NAN_CHECK`: a pixel whose light is not a finite number shows magenta (resolve.wgsl), for
 /// finding what makes one (examples/vfx_fuzz.rs).
 fn nan_check() -> bool {
 	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ENABLED.get_or_init(|| std::env::var_os("ROR_NAN_CHECK").is_some())
+	*ENABLED.get_or_init(|| std::env::var_os("R_OBJECT_NAN_CHECK").is_some())
 }
 
-/// Studio's light grid (render::lightgrid); `ROR_NO_LIGHT_GRID` leaves it open everywhere
+/// Studio's light grid (render::lightgrid); `R_OBJECT_NO_LIGHT_GRID` leaves it open everywhere
 /// (decomposing renders).
 fn light_grid_enabled() -> bool {
 	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ENABLED.get_or_init(|| std::env::var("ROR_NO_LIGHT_GRID").is_err())
+	*ENABLED.get_or_init(|| std::env::var("R_OBJECT_NO_LIGHT_GRID").is_err())
 }
 
 /// The thinnest a SpecialMesh draws along an axis, in studs: a Scale of 0 on an axis draws this thin.
@@ -2777,7 +2777,7 @@ const THINNEST_MESH: f32 = 1e-6;
 /// part's colour, lit as a face turned along the flattened axis (the scene board's meshes/Brick-zero-scale,
 /// Sphere-zero-scale and the Wedge, Head and Torso ones, client 0.747: Scale (1, 0, 1) draws an orange plate lit as an
 /// upward face, 210/169/128 where r-object drew 255/255/255), which is the inverse transpose's limit as the scale goes to 0:
-/// a face's normal turns to the flattened axis. `ROR_NO_THIN_MESH_SCALE` draws a Scale of 0 as 0.
+/// a face's normal turns to the flattened axis. `R_OBJECT_NO_THIN_MESH_SCALE` draws a Scale of 0 as 0.
 fn thin_mesh_scale(scale: Vec3) -> Vec3 {
 	if !thin_mesh_scale_enabled() {
 		return scale;
@@ -2786,17 +2786,17 @@ fn thin_mesh_scale(scale: Vec3) -> Vec3 {
 	Vec3::new(thin(scale.x), thin(scale.y), thin(scale.z))
 }
 
-/// [`thin_mesh_scale`]'s kill switch: `ROR_NO_THIN_MESH_SCALE` draws a SpecialMesh's Scale of 0 as 0.
+/// [`thin_mesh_scale`]'s kill switch: `R_OBJECT_NO_THIN_MESH_SCALE` draws a SpecialMesh's Scale of 0 as 0.
 fn thin_mesh_scale_enabled() -> bool {
 	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ENABLED.get_or_init(|| std::env::var_os("ROR_NO_THIN_MESH_SCALE").is_none())
+	*ENABLED.get_or_init(|| std::env::var_os("R_OBJECT_NO_THIN_MESH_SCALE").is_none())
 }
 
 /// Whether a SurfaceLight lights its own face, as a Roblox client does (lights.wgsl `local_light_share`, frame.counts.w
-/// bit 5): `ROR_NO_SURFACE_LIGHT_OWN_FACE` leaves the face unlit by it.
+/// bit 5): `R_OBJECT_NO_SURFACE_LIGHT_OWN_FACE` leaves the face unlit by it.
 fn surface_light_own_face() -> bool {
 	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ENABLED.get_or_init(|| std::env::var_os("ROR_NO_SURFACE_LIGHT_OWN_FACE").is_none())
+	*ENABLED.get_or_init(|| std::env::var_os("R_OBJECT_NO_SURFACE_LIGHT_OWN_FACE").is_none())
 }
 
 /// The key a scene's preparation is kept under (`Preparations`), none for a live scene: live skinning
@@ -3235,7 +3235,7 @@ impl Renderer {
 	}
 
 	/// Creates a renderer on `gpu`, optionally consuming zero-VRAM CPU resources prepared ahead of
-	/// device creation by [`CpuPrewarm::build`]. Passing `None` (or setting `ROR_CPU_PREWARM=0`) is
+	/// device creation by [`CpuPrewarm::build`]. Passing `None` (or setting `R_OBJECT_CPU_PREWARM=0`) is
 	/// identical to [`Renderer::new`].
 	pub fn new_with_prewarm(gpu: Arc<Gpu>, assets: r_object_assets::Assets, prewarm: Option<CpuPrewarm>) -> Result<Self> {
 		let mut prewarm = if prewarm::enabled() { prewarm.unwrap_or_else(CpuPrewarm::empty) } else { CpuPrewarm::empty() };
@@ -3501,8 +3501,8 @@ impl Renderer {
 		}
 		let reuse = reuse::Reuse::for_adapter(gpu.adapter_info.device_type);
 		let ao_keeps = ao::keeps(gpu.adapter_info.device_type).into();
-		let scene_depth_pass = (!std::env::var("ROR_SCENE_DEPTH_COPY").is_ok_and(|value| value == "1")).into();
-		let shadow_finish_join = std::env::var("ROR_SHADOW_FINISH_JOIN").is_ok_and(|value| value == "1");
+		let scene_depth_pass = (!std::env::var("R_OBJECT_SCENE_DEPTH_COPY").is_ok_and(|value| value == "1")).into();
+		let shadow_finish_join = std::env::var("R_OBJECT_SHADOW_FINISH_JOIN").is_ok_and(|value| value == "1");
 		let two_samples = gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
 			&& [HDR_FORMAT, DEPTH_FORMAT].iter().all(|format| gpu.adapter.get_texture_format_features(*format).flags.sample_count_supported(2));
 		let textures_cache = Cache::new(cache_budget("TEXTURE", 384));
@@ -3580,9 +3580,9 @@ impl Renderer {
 
 	/// Pre-compiles the pipelines a live view draws with on up to eight worker threads in parallel,
 	/// eliminating serial first-frame shader translation and driver cache lookups on the main draw
-	/// thread. Kill switch: `ROR_PARALLEL_PREWARM=0`.
+	/// thread. Kill switch: `R_OBJECT_PARALLEL_PREWARM=0`.
 	pub fn prewarm_live_pipelines(&self, samples: u32) {
-		if std::env::var("ROR_PARALLEL_PREWARM").is_ok_and(|value| value == "0") {
+		if std::env::var("R_OBJECT_PARALLEL_PREWARM").is_ok_and(|value| value == "0") {
 			return;
 		}
 		let samples = if samples == 2 && !self.two_samples { 4 } else { samples };
@@ -3847,13 +3847,13 @@ impl Renderer {
 
 	/// [`crate::memory_checkpoint`] with the GPU memory this process uses beside it.
 	fn memory_checkpoint(&self, label: &str) {
-		if std::env::var_os("ROR_MEMORY_REPORT").is_some() {
+		if std::env::var_os("R_OBJECT_MEMORY_REPORT").is_some() {
 			let gpu = self.gpu.vram().map(|vram| format!(", GPU {} MB", vram.usage >> 20)).unwrap_or_default();
 			crate::memory_checkpoint(&format!("{label}{gpu}"));
 		}
 	}
 
-	/// What the renderer holds after a job, by kind, as each cache counts its bytes (`ROR_MEMORY_REPORT`).
+	/// What the renderer holds after a job, by kind, as each cache counts its bytes (`R_OBJECT_MEMORY_REPORT`).
 	pub fn memory_breakdown(&self) -> String {
 		let mb = |bytes: u64| bytes >> 20;
 		let (_, kept_textures, _, kept_buffers) = self.reuse.stats();
@@ -4094,7 +4094,7 @@ impl Renderer {
 	}
 
 	/// Whether a frame draws its views on the GPU-driven path, which fills a kept view's indirect draw caches: the device
-	/// supports it (a software adapter such as a CI runner's WARP does not), `ROR_GPU_DRIVEN` allows it, and the bindless
+	/// supports it (a software adapter such as a CI runner's WARP does not), `R_OBJECT_GPU_DRIVEN` allows it, and the bindless
 	/// tables and their layout were made.
 	pub(super) fn draws_gpu_driven(&self) -> bool {
 		self.gpu.supports_gpu_driven()
@@ -4199,7 +4199,7 @@ impl Renderer {
 	/// The end of [`Renderer::submit_views_guis_ahead`]: the frame prepared (`ahead`) finished with the GUIs found beside
 	/// it, `waited` for after its preparation.
 	fn finish_guis_ahead(&self, ahead: Result<FrameAhead<'_>>, scene: &Scene, views: &[ViewRequest], kept: &ClipKept, guis: Option<AheadGuis>, waited: std::time::Duration) -> Result<(Vec<PendingView<'_>>, RenderStats)> {
-		if let Some(guis) = guis.as_ref().filter(|_| std::env::var_os("ROR_PROFILE").is_some()) {
+		if let Some(guis) = guis.as_ref().filter(|_| std::env::var_os("R_OBJECT_PROFILE").is_some()) {
 			eprintln!("profile: GUIs ahead {:.2} ms on their thread, {:.2} ms waited for", guis.took.as_secs_f64() * 1000.0, waited.as_secs_f64() * 1000.0);
 		}
 		let (pending, mut stats) = self.finish_views_with(ahead?, scene, views, None, None, Some((kept, true)), &mut || {}, guis)?;
@@ -4570,7 +4570,7 @@ impl Renderer {
 		if made {
 			crate::release_thread_memory();
 		}
-		if std::env::var_os("ROR_PROFILE").is_some() {
+		if std::env::var_os("R_OBJECT_PROFILE").is_some() {
 			eprintln!("profile: frame prepare {:.3} ms (reused={}) grid {:.3} ms sun {:.3} ms local {:.3} ms encode {:.3} ms readback {:.3} ms guis {:.3} ms", stats.prepare_ms, stats.geometry_reused, stats.light_grid_ms, stats.sun_shadow_ms, stats.light_shadow_ms, stats.draw_ms, stats.readback_ms, stats.gui_ms);
 			eprintln!("profile: residency {:.3} ms (feedback {:.3} ms), {} maps read, {} MB", stats.residency_total_ms, stats.residency_ms, stats.residency_reads, stats.residency_read_bytes >> 20);
 		}
@@ -5702,7 +5702,7 @@ impl Renderer {
 			highlights::PreparedHighlights::new(lease.device(), self.id_pipelines(), &scene.highlights, &geometry.part_draws, geometry.instance_count).map(Arc::new)
 		};
 		static PROFILE_PREPARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-		if *PROFILE_PREPARE.get_or_init(|| std::env::var_os("ROR_PROFILE").is_some()) {
+		if *PROFILE_PREPARE.get_or_init(|| std::env::var_os("R_OBJECT_PROFILE").is_some()) {
 			let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
 			eprintln!(
 				"profile: prepare split key {:.2} (kept {}), geometry {:.2}, environment {:.2}, effects {:.2}, particles {:.2} ({} drawn), rest {:.2}",
@@ -5883,7 +5883,7 @@ impl Renderer {
 	fn prepare_geometry(&self, scene: &Scene, stats: &mut RenderStats, neon_share: f32, key: Option<&prepared::SceneKey>, lease: &reuse::Lease, views: &[ViewRequest], defer_maps: bool, last: Option<prepared::LastFrame>, clip: Option<&ClipKept>) -> Result<GeometryOutcome> {
 		let stand_ins = clip.map(|clip| &clip.stand_ins);
 		let assets_start = Instant::now();
-		let profile = std::env::var_os("ROR_PROFILE").is_some();
+		let profile = std::env::var_os("R_OBJECT_PROFILE").is_some();
 		let missing_before = stats.missing.len();
 		let offline_view = self.assets.is_offline_view();
 		let offline_errors_before = offline_view.then(|| self.offline_errors());
@@ -8222,7 +8222,7 @@ impl Renderer {
 	/// The triangles a decal on `face` of a part can draw on ([`resources::DecalFaces`]), where its
 	/// mesh says and the part's transform keeps that exact: `None` (every triangle) for a decal
 	/// projected from a posed skinned mesh's bind pose, wrapped by the mesh's uv, or drawn at another
-	/// level (`ROR_TUNE_LOD`); for one through the part's box only where the mesh's transform `local`
+	/// level (`R_OBJECT_TUNE_LOD`); for one through the part's box only where the mesh's transform `local`
 	/// is a positive scale (the part's space then turns each normal's components by a positive factor
 	/// each) and the box is no more than 30 times longer one way than another (in f32 the part's
 	/// inverse box, its error growing as the square of that, then leaves a face with no vertex normal
@@ -8823,7 +8823,7 @@ impl Renderer {
 		// the view's size as the view's own multisampling places them: each pixel's first sample, which the
 		// depth pass's moved picture draws at the pixel's middle (`first_sample`; ao::AoTargets::encode), the
 		// depth pass left to draw the parts the prepass does not (a lobby's 1080p frame: 1 draw instead of 2,100);
-		// with ROR_SCENE_DEPTH_COPY=1 only (`scene_depth_pass`)
+		// with R_OBJECT_SCENE_DEPTH_COPY=1 only (`scene_depth_pass`)
 		let scene_depth_first = scene_depth.as_ref().filter(|_| {
 			samples == pipelines::AO_SAMPLES && !self.scene_depth_pass.load(std::sync::atomic::Ordering::Relaxed) && ao_targets.as_ref().is_some_and(|targets| targets.samples_at((render_width, render_height)))
 		});
@@ -9074,8 +9074,8 @@ impl Renderer {
 		let depth = target("depth", DEPTH_FORMAT, samples, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
 		// the occlusion's prepass depth when it is this one (the view at the AO's size and samples): the
 		// main pass starts from it, its hidden fragments rejected before they shade (ao::AoTargets::depth;
-		// `ROR_MAIN_DEPTH=clear` clears it instead)
-		let depth_drawn = ao_targets.as_ref().and_then(|targets| targets.depth()).is_some_and(|drawn| *drawn == depth) && std::env::var("ROR_MAIN_DEPTH").map_or(true, |value| value != "clear");
+		// `R_OBJECT_MAIN_DEPTH=clear` clears it instead)
+		let depth_drawn = ao_targets.as_ref().and_then(|targets| targets.depth()).is_some_and(|drawn| *drawn == depth) && std::env::var("R_OBJECT_MAIN_DEPTH").map_or(true, |value| value != "clear");
 		let color_view = color.create_view(&Default::default());
 		let color_msaa_view = color_msaa.as_ref().map(|texture| texture.create_view(&Default::default()));
 		let depth_view = depth.create_view(&Default::default());
@@ -9267,11 +9267,11 @@ impl Renderer {
 		// a kept image's AlwaysOnTop GUIs (a window's: r-interface play draws the world so), their layer drawn now and laid over the
 		// image once it is finished, on the GPU as a read-back image's are: the image is then drawn into a scratch target
 		// and goes out in a texture of its own. Before, a kept image left them out: a board of AlwaysOnTop SurfaceGuis drew in a
-		// screenshot and never in r-interface play's window. `ROR_KEPT_GUI_OVERLAY=0`: left out.
+		// screenshot and never in r-interface play's window. `R_OBJECT_KEPT_GUI_OVERLAY=0`: left out.
 		let kept_overlay = (request.texture && kept_gui_overlay()).then(|| self.encode_gui_overlay_texture(&mut encoder, lease, prepared, view_guis, &camera, width, height, &profile)).flatten();
 		// a kept image's Highlights, laid over it on the GPU once it is finished, before its AlwaysOnTop GUIs (as a read-back
 		// image's are on the CPU): the image is then drawn into a scratch target too. Before, a kept image left them out: r-interface
-		// play's window drew no Highlight. `ROR_KEPT_HIGHLIGHTS=0`: left out.
+		// play's window drew no Highlight. `R_OBJECT_KEPT_HIGHLIGHTS=0`: left out.
 		let kept_highlighted = prepared.highlights.as_ref().filter(|_| request.texture && kept_highlights());
 		let output_desc = wgpu::TextureDescriptor {
 			label: Some("output"),
@@ -10405,10 +10405,10 @@ const TECHNOLOGY_COMPATIBILITY: u32 = 2;
 /// Future's picture that the Retro curve gives to within a level (green 28 / 60 / 100 / 132 / 164 / 212 / 228 under
 /// Future reads 52 / 74 / 103.5 / 128 / 159 / 234 / 255 under Compatibility, the Retro curve of the default one's
 /// input 49.5 / 75.0 / 103.0 / 128.2 / 159.5 / 230.8 / 255; the same by day, at dusk, at night, in fog and
-/// under LightingStyle Soft). `ROR_NO_COMPATIBILITY_RETRO` draws Compatibility through the default curve.
+/// under LightingStyle Soft). `R_OBJECT_NO_COMPATIBILITY_RETRO` draws Compatibility through the default curve.
 fn compatibility_retro(environment: &crate::scene::Environment) -> bool {
 	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	environment.technology == TECHNOLOGY_COMPATIBILITY && *ENABLED.get_or_init(|| std::env::var_os("ROR_NO_COMPATIBILITY_RETRO").is_none())
+	environment.technology == TECHNOLOGY_COMPATIBILITY && *ENABLED.get_or_init(|| std::env::var_os("R_OBJECT_NO_COMPATIBILITY_RETRO").is_none())
 }
 
 /// Every ColorCorrectionEffect as one: Brightness, Contrast and Saturation added, TintColor (as it is,
@@ -10798,23 +10798,23 @@ fn specular_params(params: &MaterialParams) -> [f32; 4] {
 }
 
 /// The sky specular's colour for the shader (`Frame.sky_specular_colour`):
-/// `ROR_TUNE_SKY_SPECULAR_COLOUR="r,g,b"` overrides [`materials::SKY_SPECULAR_COLOUR`] for fits.
+/// `R_OBJECT_TUNE_SKY_SPECULAR_COLOUR="r,g,b"` overrides [`materials::SKY_SPECULAR_COLOUR`] for fits.
 fn sky_specular_colour() -> [f32; 4] {
 	static TUNE: std::sync::OnceLock<[f32; 4]> = std::sync::OnceLock::new();
 	*TUNE.get_or_init(|| {
-		let tuned: Option<[f32; 3]> = std::env::var("ROR_TUNE_SKY_SPECULAR_COLOUR").ok().and_then(|text| text.split(',').filter_map(|part| part.trim().parse::<f32>().ok()).collect::<Vec<f32>>().try_into().ok());
+		let tuned: Option<[f32; 3]> = std::env::var("R_OBJECT_TUNE_SKY_SPECULAR_COLOUR").ok().and_then(|text| text.split(',').filter_map(|part| part.trim().parse::<f32>().ok()).collect::<Vec<f32>>().try_into().ok());
 		let [r, g, b] = tuned.unwrap_or(materials::SKY_SPECULAR_COLOUR);
 		[r, g, b, 0.0]
 	})
 }
 
 /// The sky specular and metalness fade for the shader (`Frame.specular_fade`):
-/// `ROR_TUNE_SPECULAR_FADE="level depth,metalness depth,level,metalness"` overrides
+/// `R_OBJECT_TUNE_SPECULAR_FADE="level depth,metalness depth,level,metalness"` overrides
 /// [`materials::SPECULAR_FADE`] for fits.
 fn specular_fade() -> [f32; 4] {
 	static TUNE: std::sync::OnceLock<[f32; 4]> = std::sync::OnceLock::new();
 	*TUNE.get_or_init(|| {
-		let tuned = std::env::var("ROR_TUNE_SPECULAR_FADE").ok().map(|text| text.split(',').filter_map(|part| part.trim().parse::<f32>().ok()).collect::<Vec<f32>>());
+		let tuned = std::env::var("R_OBJECT_TUNE_SPECULAR_FADE").ok().map(|text| text.split(',').filter_map(|part| part.trim().parse::<f32>().ok()).collect::<Vec<f32>>());
 		let [level_depth, metalness_depth, level, metalness] = match tuned {
 			Some(values) if values.len() == 4 => [values[0], values[1], values[2], values[3]],
 			_ => materials::SPECULAR_FADE,
@@ -10956,20 +10956,20 @@ pub(crate) fn content_key_checked(uri: &str) -> (String, bool) {
 	}
 }
 
-/// The index range a mesh draws: LOD0, or `ROR_TUNE_LOD=<level>` while measuring Studio's LODs.
+/// The index range a mesh draws: LOD0, or `R_OBJECT_TUNE_LOD=<level>` while measuring Studio's LODs.
 fn draw_lod(mesh: &GpuMesh) -> Range<u32> {
 	static TUNE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-	let level = TUNE.get_or_init(|| std::env::var("ROR_TUNE_LOD").ok().and_then(|value| value.parse::<usize>().ok())).unwrap_or(0);
+	let level = TUNE.get_or_init(|| std::env::var("R_OBJECT_TUNE_LOD").ok().and_then(|value| value.parse::<usize>().ok())).unwrap_or(0);
 	mesh.lods.get(level.min(mesh.lods.len().saturating_sub(1))).cloned().unwrap_or(0..0)
 }
 
 /// Built-in Organic parts' offsets measured from a Studio capture, for seeded comparisons:
-/// `ROR_ORGANIC_OFFSETS` names a JSON file of part name → [noise u, noise v, texture u, texture v]
+/// `R_OBJECT_ORGANIC_OFFSETS` names a JSON file of part name → [noise u, noise v, texture u, texture v]
 /// (`tools/analysis/organic.py offsets --json`). Studio draws them at random per part and load.
 fn measured_organic_offsets() -> &'static HashMap<String, [f32; 4]> {
 	static OFFSETS: std::sync::OnceLock<HashMap<String, [f32; 4]>> = std::sync::OnceLock::new();
 	OFFSETS.get_or_init(|| {
-		let Some(text) = std::env::var_os("ROR_ORGANIC_OFFSETS").and_then(|path| std::fs::read_to_string(path).ok()) else {
+		let Some(text) = std::env::var_os("R_OBJECT_ORGANIC_OFFSETS").and_then(|path| std::fs::read_to_string(path).ok()) else {
 			return HashMap::new();
 		};
 		let parsed: HashMap<String, Vec<f32>> = serde_json::from_str(&text).unwrap_or_default();
@@ -11019,13 +11019,13 @@ fn each_part<T: Send>(scene: &Scene, f: impl Fn(usize, &Part) -> T + Sync) -> Ve
 	}
 }
 
-/// Minimum fresh item count on a live scene before Frame-1 parallel decode engages (`ROR_FRAME1_PARALLEL=0`
+/// Minimum fresh item count on a live scene before Frame-1 parallel decode engages (`R_OBJECT_FRAME1_PARALLEL=0`
 /// forces serial). Steady-state frames (`< 16` changed items) stay single-threaded with zero Rayon overhead.
 const FRAME1_PARALLEL_MIN: usize = 16;
 
 fn frame1_parallel() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| std::env::var("ROR_FRAME1_PARALLEL").as_deref() != Ok("0"))
+	*ON.get_or_init(|| std::env::var("R_OBJECT_FRAME1_PARALLEL").as_deref() != Ok("0"))
 }
 
 fn live_serial(scene: &Scene, count: usize) -> bool {
@@ -12992,10 +12992,10 @@ mod camera_reuse_tests {
 		renderer
 	}
 
-	/// A live view's frame the GPU has no room for (past ROR_GPU_ROOM_PERCENT of its budget) draws what fits, as a
+	/// A live view's frame the GPU has no room for (past R_OBJECT_GPU_ROOM_PERCENT of its budget) draws what fits, as a
 	/// Roblox client goes on drawing: the mesh it could not load is left out, said among the frame's missing assets and
 	/// counted, and the frames after it draw too. A render of the same scene, a batch's, still fails (the guard against
-	/// a job taking the machine's memory), and so does a live frame under `ROR_LIVE_GPU_ROOM=fail`. Before, every live
+	/// a job taking the machine's memory), and so does a live frame under `R_OBJECT_LIVE_GPU_ROOM=fail`. Before, every live
 	/// frame meeting the limit failed whole, and r-interface play's window showed its last frame, world and GUI, until one
 	/// fitted.
 	#[test]
@@ -13031,7 +13031,7 @@ mod camera_reuse_tests {
 		let Err(error) = renderer.render(&scene(true), &views) else { panic!("a render the GPU has no room for fails") };
 		assert!(format!("{error:#}").contains(GPU_FULL), "{error:#}");
 		let failing = ClipKept::live().room_degrading(false);
-		let Err(error) = renderer.render_kept(&scene(true), &views, &failing) else { panic!("ROR_LIVE_GPU_ROOM=fail: a live frame fails as before") };
+		let Err(error) = renderer.render_kept(&scene(true), &views, &failing) else { panic!("R_OBJECT_LIVE_GPU_ROOM=fail: a live frame fails as before") };
 		assert!(format!("{error:#}").contains(GPU_FULL), "{error:#}");
 		renderer.refuse_room_for_tests(false);
 		let _ = std::fs::remove_dir_all(&state);
@@ -13307,7 +13307,7 @@ mod camera_reuse_tests {
 		assert_eq!((fallback_tex.width, fallback_tex.height), (4, 4));
 		assert_eq!(online.textures.len(), tex_count_before, "offline transcode fallback must not promote into shared online texture cache");
 		assert!(online.textures.get(&(super::content_key(&transcode_key), super::resources::TextureUse::Color)).is_none());
-		let store_tex_dir = store.join("textures").join(env!("ROR_TEXTURE_CODE"));
+		let store_tex_dir = store.join("textures").join(env!("R_OBJECT_TEXTURE_CODE"));
 		let store_tex_count = std::fs::read_dir(&store_tex_dir).map(|entries| entries.flatten().filter(|e| e.path().extension().is_some_and(|ext| ext == "tex")).count()).unwrap_or(0);
 		assert_eq!(store_tex_count, 0, "offline transcode fallback must not publish a .tex file to the shared store");
 		assert!(fallback_tex.stand_in.as_deref().is_some_and(|why| why.contains("not cached (offline)")), "{:?}", fallback_tex.stand_in);
@@ -13482,7 +13482,7 @@ mod camera_reuse_tests {
 		assert_eq!((texture.width, texture.height), (4, 4));
 		let why = texture.stand_in.as_deref().unwrap_or_default().to_string();
 		assert!(why.starts_with(raw_uri) && why.contains("still making") && why.contains("drew the uploaded image"), "{why}");
-		let tex_files = |dir: std::path::PathBuf| std::fs::read_dir(dir.join("textures").join(env!("ROR_TEXTURE_CODE"))).map(|entries| entries.flatten().filter(|e| e.path().extension().is_some_and(|ext| ext == "tex")).count()).unwrap_or(0);
+		let tex_files = |dir: std::path::PathBuf| std::fs::read_dir(dir.join("textures").join(env!("R_OBJECT_TEXTURE_CODE"))).map(|entries| entries.flatten().filter(|e| e.path().extension().is_some_and(|ext| ext == "tex")).count()).unwrap_or(0);
 		assert_eq!((tex_files(state.clone()), tex_files(store.clone())), (0, 0), "a stand-in is never kept in a texture file");
 		assert!(renderer.textures.failures().0.is_some(), "remembered as a failure is: retried after FAILURE_TTL");
 		// the material drawing it reports it, and is not kept: the next one reports it again
@@ -14199,7 +14199,7 @@ mod pipeline_tests {
 		let mut live_scene = crate::scene::extract::extract(&model.into_document());
 		live_scene.live = true;
 		assert!(live_serial(&live_scene, FRAME1_PARALLEL_MIN - 1), "steady-state < 16 stays serial");
-		assert_eq!(live_serial(&live_scene, FRAME1_PARALLEL_MIN), !frame1_parallel(), ">= 16 follows ROR_FRAME1_PARALLEL");
+		assert_eq!(live_serial(&live_scene, FRAME1_PARALLEL_MIN), !frame1_parallel(), ">= 16 follows R_OBJECT_FRAME1_PARALLEL");
 
 		let mut serial_scene = live_scene.clone();
 		serial_scene.live = false;

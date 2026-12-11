@@ -4,7 +4,7 @@ the tone curve's toe (notes/render.md "Colour pipeline and tone curve"). Replay 
 
     python tools/analysis/specular_fade.py panels    ibl-panels: Studio's radiance per strip and distance, relative to 6 studs, and Studio / r-object
     python tools/analysis/specular_fade.py spheres   ibl-fade: Studio / r-object per sphere and distance (green), sky specular alone
-    python tools/analysis/specular_fade.py score     log ratio rms over the bright cases (both), for fits with ROR_TUNE_SPECULAR_FADE
+    python tools/analysis/specular_fade.py score     log ratio rms over the bright cases (both), for fits with R_OBJECT_TUNE_SPECULAR_FADE
     python tools/analysis/specular_fade.py toe       tone-toe: the toe B and input scale k against Studio's gray tiles
 
 Displays are turned back into radiance through r-object's tone curve (shaders/resolve.wgsl).

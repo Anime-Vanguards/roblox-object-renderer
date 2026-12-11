@@ -381,7 +381,7 @@ struct TextureWanted {
 }
 
 fn transcodes_enabled() -> bool {
-	std::env::var("ROR_TRANSCODES").map_or(true, |value| value.trim() != "0")
+	std::env::var("R_OBJECT_TRANSCODES").map_or(true, |value| value.trim() != "0")
 }
 
 fn is_asset_id(uri: &str) -> bool {

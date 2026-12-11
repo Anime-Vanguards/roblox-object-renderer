@@ -1594,7 +1594,7 @@ fn hash_gui_dom_full(
 	}
 
 	// Domain tag so direct-DOM hashes never collide with `.rbxm` byte hashes.
-	let mut h = fnv1a_extend(0xcbf29ce484222325u64, b"ROR_GUI_DOM_V1\0");
+	let mut h = fnv1a_extend(0xcbf29ce484222325u64, b"R_OBJECT_GUI_DOM_V1\0");
 	let mut props_buf: Vec<(&str, &Variant)> = Vec::with_capacity(32);
 	let mut fmt_buf = String::new();
 	let mut local_files: Vec<PathBuf> = Vec::new();
@@ -1787,7 +1787,7 @@ const VIEWPORT_ONLY: [&str; 8] = ["Ambient", "LightColor", "LightDirection", "Im
 
 /// [`subtree`]'s model as rbx_binary writes it, its ViewportFrames as plain Frames without their
 /// worlds: what r-interface draws of them is their background (and what they hold of GUI), the same pixels as
-/// a ViewportFrame's, and render::guis draws their worlds. Given a ViewportFrame, r-interface can ask a ROR
+/// a ViewportFrame's, and render::guis draws their worlds. Given a ViewportFrame, r-interface can ask an r-object
 /// worker for a picture of each new state of it (its `r-interface-viewport://` images), which nothing here uses.
 fn encode(mut dom: WeakDom, clone: Ref) -> Result<(Vec<u8>, Vec<PathBuf>), rbx_binary::EncodeError> {
 	let mut worlds = Vec::new();

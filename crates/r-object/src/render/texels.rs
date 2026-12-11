@@ -5,7 +5,7 @@
 //!
 //! The code deciding a kept file's bytes is this file, render/transcode.rs, r-object-assets' transcode.rs
 //! (which representations are asked for) and r-object-image, with the locked versions of r-object-image's
-//! dependencies: build.rs hashes exactly those into `ROR_TEXTURE_CODE` (tests/texture_code.rs fails
+//! dependencies: build.rs hashes exactly those into `R_OBJECT_TEXTURE_CODE` (tests/texture_code.rs fails
 //! when they use code it leaves out), the folder the files are kept under, so a build whose texels could differ
 //! never reads another's files, and a rebuild that changed none of them keeps every one (the hash took
 //! all of resources.rs, texture_files.rs and Cargo.lock before: each change to the GPU caches, the

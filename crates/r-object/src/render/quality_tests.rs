@@ -235,7 +235,7 @@ fn faces_turned_from_the_sun_take_its_back_light_past_the_level_radius() {
 
 /// The tiers follow the camera, not Camera.Focus (render::EYE_TIERS): at level 7 the face turned from the sun stays dark
 /// with a block 13 studs from the camera in its cell, the view's focus (its target) 10, 50 or 350 studs out along the
-/// view; measured from the focus (`ROR_NO_EYE_TIERS`) the cell is 300 studs from the last and the face would be lit.
+/// view; measured from the focus (`R_OBJECT_NO_EYE_TIERS`) the cell is 300 studs from the last and the face would be lit.
 #[test]
 fn the_shading_tiers_follow_the_camera_not_the_focus() {
 	assert_ne!(shading_terms() & EYE_TIERS, 0, "on by default");

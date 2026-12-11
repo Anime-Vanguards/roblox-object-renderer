@@ -7,7 +7,7 @@ underestimate it (the far tiles barely vary across the frame).
 
     python tools/analysis/far_weight.py <material> <pack id> <near studs> <far studs>
 
-Env: ROR_STATE_DIR, ROOT (default out/calibrate/material-far).
+Env: R_OBJECT_STATE_DIR, ROOT (default out/calibrate/material-far).
 """
 
 import os
@@ -21,7 +21,7 @@ from PIL import Image
 from tone import GRID as _xs, TONED as _ys
 
 ROOT = os.environ.get("ROOT", "out/calibrate/material-far")
-PACKS = os.path.join(os.environ.get("ROR_STATE_DIR") or ".cache", "material-packs")
+PACKS = os.path.join(os.environ.get("R_OBJECT_STATE_DIR") or ".cache", "material-packs")
 
 
 def albedo_map(pack):

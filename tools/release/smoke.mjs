@@ -47,7 +47,7 @@ const DRIVER_CACHE_FOLDERS = [
 
 /** Whether an environment variable is an r-object, r-interface, r-engine or Roblox setting, which the run must not inherit. */
 function isToolSetting(name) {
-	return /^(ROR_|RUR_|REE_|ROBLOX_|ROBLOSECURITY)/.test(name) || name === ".ROBLOSECURITY";
+	return /^(R_OBJECT_|R_INTERFACE_|R_ENGINE_|ROBLOX_|ROBLOSECURITY)/.test(name) || name === ".ROBLOSECURITY";
 }
 
 /** The run's environment: the real one without r-object or Roblox settings, with every user folder redirected. */
@@ -65,8 +65,8 @@ function smokeEnvironment({ root, home, tmp }) {
 		TMP: tmp,
 		TEMP: tmp,
 		TMPDIR: tmp,
-		ROR_SERVICE_IDLE: "2", // the service stops 2 s after its last job
-		ROR_ROBLOX_CONTENT: path.join(root, "no-content"),
+		R_OBJECT_SERVICE_IDLE: "2", // the service stops 2 s after its last job
+		R_OBJECT_ROBLOX_CONTENT: path.join(root, "no-content"),
 	});
 }
 
@@ -222,7 +222,7 @@ async function smoke(options) {
 
 	// A `.env` in the working folder and beside the binary: a checkout would load one, a standalone binary must not.
 	for (const folder of [folders.working, path.dirname(folders.binary)]) {
-		fs.writeFileSync(path.join(folder, ".env"), "ROR_STATE_DIR=unexpected\n");
+		fs.writeFileSync(path.join(folder, ".env"), "R_OBJECT_STATE_DIR=unexpected\n");
 	}
 
 	// This run's own folders, except the ones the binary may write to.

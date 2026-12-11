@@ -10,7 +10,7 @@ CPU, commit and GPU memory, against one or more builds at once.
 Needs `pip install psutil pywin32` (Windows). Each run samples its process tree and its build's own
 render service (found through <state>/services/<build>.json) every 100 ms: private bytes (commit),
 GPU dedicated memory (PDH), CPU (core-seconds and the busiest 100 ms / 500 ms). --no-service runs
-also parse ROR_MEMORY_REPORT's exact peak commit. Binaries alternate within each rep so machine drift
+also parse R_OBJECT_MEMORY_REPORT's exact peak commit. Binaries alternate within each rep so machine drift
 hits them alike; copy each build's r-object.exe somewhere first (a copy has its own service, so stopping
 it between suites never touches the checkout's). Warm a new copy with one unrecorded pass: NVIDIA's
 driver keeps a pipeline cache per executable, and a fresh one's first runs start 30-50 ms slower.
@@ -18,9 +18,9 @@ driver keeps a pipeline cache per executable, and a fresh one's first runs start
 A run starts only with 12 GB of RAM free and while nvidia-smi shows less GPU memory used than
 --gpu-limit (MiB). The inputs are a character model, a map (as one model file, its place for lighting
 and materials, a folder of `r-object cost` views of it and a recorded camera track), a recorded play session
-with GUI and an effects bundle: ROR_PERF_<NAME> (SHAPES, UNIT, MAP, PLACE, VIEWS, TRACK, SESSION, VFX,
+with GUI and an effects bundle: R_OBJECT_PERF_<NAME> (SHAPES, UNIT, MAP, PLACE, VIEWS, TRACK, SESSION, VFX,
 and VFX_SELECT, the effect's dotted path) names each, by default under perf-inputs/ in the checkout;
-workloads whose inputs are missing are skipped. Output goes to ROR_PERF_OUT (default: OUT below).
+workloads whose inputs are missing are skipped. Output goes to R_OBJECT_PERF_OUT (default: OUT below).
 `profile` attaches tools/perf-sampler (`cargo build --release --manifest-path
 tools/perf-sampler/Cargo.toml`), a user-mode sampling profiler, to one --no-service run.
 """
@@ -42,13 +42,13 @@ import win32pdh
 from service_token import headers
 
 MAIN = Path(__file__).resolve().parents[1]
-STATE = Path(os.environ.get("ROR_STATE_DIR") or MAIN / ".cache")
-OUT = Path(os.environ.get("ROR_PERF_OUT") or MAIN / "out" / "perf")
+STATE = Path(os.environ.get("R_OBJECT_STATE_DIR") or MAIN / ".cache")
+OUT = Path(os.environ.get("R_OBJECT_PERF_OUT") or MAIN / "out" / "perf")
 INPUT_DIR = MAIN / "perf-inputs"
 
 
 def _input(name, default):
-	return Path(os.environ.get(f"ROR_PERF_{name}") or default)
+	return Path(os.environ.get(f"R_OBJECT_PERF_{name}") or default)
 
 
 SHAPES = _input("SHAPES", MAIN / "fixtures" / "shapes.rbxmx")
@@ -63,7 +63,7 @@ MAP_TRACK = _input("TRACK", INPUT_DIR / "camera-track.json")
 SESSION = _input("SESSION", INPUT_DIR / "session")
 # an effects bundle and the dotted path of the effect it plays
 VFX = _input("VFX", INPUT_DIR / "effects.rbxm")
-VFX_SELECT = os.environ.get("ROR_PERF_VFX_SELECT") or "Effect"
+VFX_SELECT = os.environ.get("R_OBJECT_PERF_VFX_SELECT") or "Effect"
 INPUTS = {str(path) for path in (SHAPES, UNIT, MAP_MODEL, MAP_PLACE, MAP_VIEWS, MAP_TRACK, SESSION / "scene.rbxm", SESSION / "playback.json", SESSION / "camera.json", VFX)}
 TELE_CAMERA = json.dumps({"mode": "lookAt", "eye": [36.05887, 37.05836, -35.05887], "target": [30.28537, 31.28486, -29.28537], "fov": 70})
 
@@ -114,9 +114,9 @@ SUITES = {
 
 def base_env():
 	env = dict(os.environ)
-	env["ROR_STATE_DIR"] = str(STATE)
-	env["ROR_RUR"] = str(MAIN.parent / "r-interface")
-	env.pop("ROR_MEMORY_REPORT", None)
+	env["R_OBJECT_STATE_DIR"] = str(STATE)
+	env["R_OBJECT_R_INTERFACE"] = str(MAIN.parent / "r-interface")
+	env.pop("R_OBJECT_MEMORY_REPORT", None)
 	return env
 
 
@@ -312,7 +312,7 @@ def run_one(exe, label, workload, service, rep, extra_env=None):
 		env.update(extra_env)
 	if not service:
 		cmd.append("--no-service")
-		env["ROR_MEMORY_REPORT"] = "1"
+		env["R_OBJECT_MEMORY_REPORT"] = "1"
 	info = service_info(exe) if service else None
 	start = time.perf_counter()
 	proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True, encoding="utf-8", errors="replace")
@@ -357,7 +357,7 @@ def run_parallel(exe, label, kind, rep):
 		env = base_env()
 		if not svc:
 			cmd.append("--no-service")
-			env["ROR_MEMORY_REPORT"] = "1"
+			env["R_OBJECT_MEMORY_REPORT"] = "1"
 		procs.append((workload, out, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True, encoding="utf-8", errors="replace")))
 	# one sampler over every client and the service
 	sampler = Sampler(None, [p.pid for _, _, p in procs] + ([info["pid"]] if info else [])).start()

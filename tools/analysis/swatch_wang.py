@@ -11,7 +11,7 @@
 
     python tools/analysis/swatch_wang.py <material>-flat <pack id> <studs per tile>
 
-Env: ROR_STATE_DIR, SWATCH_ROOT; WANG_INDEX, a PNG of PlatformContent/pc/textures/wangIndex.dds
+Env: R_OBJECT_STATE_DIR, SWATCH_ROOT; WANG_INDEX, a PNG of PlatformContent/pc/textures/wangIndex.dds
 (default out/wangIndex.png; `cargo run -p r-object --release --example tools -- decode_image out <that file>`).
 """
 
@@ -25,7 +25,7 @@ from PIL import Image
 from tone import GRID as _xs, TONED as _ys
 
 ROOT = os.environ.get("SWATCH_ROOT", "out/calibrate/material-swatches")
-PACKS = os.path.join(os.environ.get("ROR_STATE_DIR") or ".cache", "material-packs")
+PACKS = os.path.join(os.environ.get("R_OBJECT_STATE_DIR") or ".cache", "material-packs")
 WANG_INDEX = os.environ.get("WANG_INDEX", "out/wangIndex.png")
 PX = 558.0 / (59.0 * np.tan(np.radians(10.0)))
 P = 24.0

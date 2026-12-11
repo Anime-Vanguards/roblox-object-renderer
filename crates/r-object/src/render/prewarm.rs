@@ -6,7 +6,7 @@
 //! OS page-cache pages, computes the CPU [`lightgrid::GridState`], builds the CPU environment
 //! cubemaps + specular prefilter chain + skybox mips, and prepares the BRDF LUT / Wang index.
 //!
-//! Kill switch: `ROR_CPU_PREWARM=0` disables pre-warming and restores the cold path byte-for-byte.
+//! Kill switch: `R_OBJECT_CPU_PREWARM=0` disables pre-warming and restores the cold path byte-for-byte.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -32,9 +32,9 @@ use super::{HEAD_MESH, SKY_CUBE_TEXELS, SKY_LIGHT_TEXELS, ViewRequest, WANG_INDE
 /// Cap on pre-opened `.tex` file handles retained in a standby [`CpuPrewarm`].
 const MAX_PREWARMED_TEXTURES: usize = 1024;
 
-/// Whether zero-VRAM CPU pre-warming is enabled (`ROR_CPU_PREWARM=0` disables).
+/// Whether zero-VRAM CPU pre-warming is enabled (`R_OBJECT_CPU_PREWARM=0` disables).
 pub fn enabled() -> bool {
-	std::env::var("ROR_CPU_PREWARM").as_deref() != Ok("0")
+	std::env::var("R_OBJECT_CPU_PREWARM").as_deref() != Ok("0")
 }
 
 /// Summary of what [`CpuPrewarm::build`] prepared without creating a GPU device.

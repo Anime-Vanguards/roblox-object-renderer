@@ -7,7 +7,7 @@
 //! its history was worked out from ([`Worked`]); where nothing of that changed but the frames, it goes on from there:
 //! the Rate births its scan let go of leave, the new frames' births come, the ages move on. Anything else (its timeline, its place,
 //! its properties, a Clear, a scan that filled) works its history out again ([`Resolved::emitter_history`]). Either way
-//! what it draws is what working its history out at the moment gives, bit for bit (`ROR_LIVE_CHECK`;
+//! what it draws is what working its history out at the moment gives, bit for bit (`R_OBJECT_LIVE_CHECK`;
 //! `live_history_matches_anew_across_moving_emitters_bursts_and_long_sessions`).
 //!
 //! It goes on only where its history is worked out the same way each frame: a frame that stands still

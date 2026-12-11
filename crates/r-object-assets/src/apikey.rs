@@ -3,7 +3,7 @@
 //!
 //! Sources, first match wins: env `ROBLOX_ASSET_DELIVERY_API_KEY`, then a line
 //! `[export ]ROBLOX_ASSET_DELIVERY_API_KEY=<key>` in the env files the cookie is read from (the files
-//! named by `ROR_COOKIE_ENV` and `RUR_COOKIE_ENV`, then `<repo>/.env`: the `cookie` module), in the
+//! named by `R_OBJECT_COOKIE_ENV` and `R_INTERFACE_COOKIE_ENV`, then `<repo>/.env`: the `cookie` module), in the
 //! same line format. A value that is not a usable header value is skipped, as a cookie's is, and
 //! diagnosed as `invalid value`, never shown.
 //!

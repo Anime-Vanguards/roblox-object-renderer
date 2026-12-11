@@ -330,11 +330,11 @@ fn fnv(bytes: &[u8], seed: u64) -> u64 {
 /// How long a newly loaded model gets for its textures to reach the image before the first capture.
 const MODEL_SETTLE_MS: u64 = 3000;
 
-/// `ROR_CAPTURE_OFFLINE=<Studio version>|<materials>` (e.g. `0.741.19.7411056|2022`): compare and
+/// `R_OBJECT_CAPTURE_OFFLINE=<Studio version>|<materials>` (e.g. `0.741.19.7411056|2022`): compare and
 /// calibrate replay the cached captures of that Studio and material generation without a Studio
 /// (a capture that is not cached is an error).
 pub fn offline_studio() -> Option<String> {
-	std::env::var("ROR_CAPTURE_OFFLINE").ok().filter(|identity| identity.contains('|'))
+	std::env::var("R_OBJECT_CAPTURE_OFFLINE").ok().filter(|identity| identity.contains('|'))
 }
 
 #[cfg(windows)]
@@ -398,7 +398,7 @@ return provider.RequestQueueSize",
 		let materials = studio.luau(&format!("return tostring(workspace:GetAttribute(\"{}\"))", super::place::MATERIALS_ATTRIBUTE)).unwrap_or_default();
 		let model_key = fnv(model, fnv(format!("{version}|{materials}").as_bytes(), 0));
 		let materials_2022 = materials.trim() != "pre2022";
-		Self { studio: Some(studio), width, height, model_key, lighting_key: 0, reuse: std::env::var("ROR_RECAPTURE").is_err(), reused: 0, materials_2022 }
+		Self { studio: Some(studio), width, height, model_key, lighting_key: 0, reuse: std::env::var("R_OBJECT_RECAPTURE").is_err(), reused: 0, materials_2022 }
 	}
 
 	/// Puts the capture Studio's window back to the capture viewport; the viewport's size in physical
@@ -586,11 +586,11 @@ pub fn write_comparison(directory: &Path, width: u32, height: u32, studio: &[u8]
 	Ok(())
 }
 
-/// Whether calibration runs write diff.png and side-by-side.png too (`ROR_DIFF_IMAGES=1`; `r-object
+/// Whether calibration runs write diff.png and side-by-side.png too (`R_OBJECT_DIFF_IMAGES=1`; `r-object
 /// compare` always does). Until 2026-10-06 every run did: those two were 47 % of out/ (10.7 of
 /// 22.7 GB), and their PNG encoding two thirds of a run's.
 pub fn derived_images() -> bool {
-	std::env::var_os("ROR_DIFF_IMAGES").is_some_and(|value| value != "0")
+	std::env::var_os("R_OBJECT_DIFF_IMAGES").is_some_and(|value| value != "0")
 }
 
 #[cfg(windows)]
@@ -686,9 +686,9 @@ fn compare_views(renderer: &Renderer, options: &CompareOptions, scene: &scene::S
 			}
 			None => None,
 		};
-		// `ROR_CALIBRATE_SOURCE=1`: what the bloom reads, as calibrate writes it (`linear16.png`,
+		// `R_OBJECT_CALIBRATE_SOURCE=1`: what the bloom reads, as calibrate writes it (`linear16.png`,
 		// `linear2.png`; tools/analysis/bloom_fit.py)
-		if std::env::var_os("ROR_CALIBRATE_SOURCE").is_some() {
+		if std::env::var_os("R_OBJECT_CALIBRATE_SOURCE").is_some() {
 			for scale in [16u32, 2] {
 				let linear = ViewRequest { camera: camera.spec(), linear_scale: Some(1.0 / scale as f32), ..request.clone() };
 				let (images, _) = renderer.render(scene, std::slice::from_ref(&linear))?;

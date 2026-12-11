@@ -12,14 +12,14 @@ radiance halfway between bars, against the distance in pixels from the bar's dar
 averaged; Studio and r-object.
 
 `lines`, `score` and `fit` compare AO factors: a run's radiance over r-object's radiance without the
-occlusion (the same run rendered with ROR_NO_AO=1, kept in out/ao-fit/noao), Studio's against r-object's.
-`score` and `fit` render the experiments through `r-object studio calibrate` with ROR_TUNE_AO (the model's
+occlusion (the same run rendered with R_OBJECT_NO_AO=1, kept in out/ao-fit/noao), Studio's against r-object's.
+`score` and `fit` render the experiments through `r-object studio calibrate` with R_OBJECT_TUNE_AO (the model's
 parameters, render::ao `Tune`), so the model fitted is the shader itself: captures replay from the cache
-(set ROR_CAPTURE_OFFLINE and ROR_STATE_DIR as for any calibration). The score: per run, Studio's AO
+(set R_OBJECT_CAPTURE_OFFLINE and R_OBJECT_STATE_DIR as for any calibration). The score: per run, Studio's AO
 factor over its level where r-object sees no occlusion, the squared differences from r-object's over surface
 pixels away from silhouettes where either darkens by 2 % or more, divided by the number of pixels
 Studio darkens (below 0.995; at least 2000), weighted and averaged over runs, square-rooted. One
-experiment renders at a time (ROR_AO_FIT_WORKERS more, each writing its own
+experiment renders at a time (R_OBJECT_AO_FIT_WORKERS more, each writing its own
 out/calibrate directory): run nothing else that calibrates meanwhile.
 """
 
@@ -35,7 +35,7 @@ from scipy import ndimage, optimize
 
 from light_fit import Run, radiance
 
-ROR = os.path.join("target", "release", "r-object.exe")
+R_OBJECT = os.path.join("target", "release", "r-object.exe")
 NOAO = os.path.join("out", "ao-fit", "noao")
 MODELS = ""
 NAMES = {}
@@ -110,15 +110,15 @@ def calibrate(experiment, tune=None, runs=None, no_ao=False):
 	"""Renders an experiment with `r-object studio calibrate` (its Studio captures from the cache): its
 	output directory."""
 	env = dict(os.environ)
-	env.pop("ROR_NO_AO", None)
+	env.pop("R_OBJECT_NO_AO", None)
 	if tune is not None:
-		env["ROR_TUNE_AO"] = tune
+		env["R_OBJECT_TUNE_AO"] = tune
 	if no_ao:
-		env["ROR_NO_AO"] = "1"
+		env["R_OBJECT_NO_AO"] = "1"
 	if runs:
-		env["ROR_CALIBRATE_FILTER"] = ",".join(runs)
+		env["R_OBJECT_CALIBRATE_FILTER"] = ",".join(runs)
 	name = NAMES.get(experiment, "{}").format(MODELS) if experiment in NAMES else experiment
-	result = subprocess.run([ROR, "studio", "calibrate", name], env=env, capture_output=True, text=True)
+	result = subprocess.run([R_OBJECT, "studio", "calibrate", name], env=env, capture_output=True, text=True)
 	if result.returncode != 0:
 		raise RuntimeError(f"{experiment}: {result.stderr.strip()[-400:]}")
 	return os.path.dirname(result.stdout.strip().splitlines()[-1].replace("\\\\?\\", ""))
@@ -180,9 +180,9 @@ def score(tune, verbose=False):
 		return rows
 
 	rows = []
-	# distinct experiments write distinct out/calibrate directories: ROR_AO_FIT_WORKERS at a time (one
+	# distinct experiments write distinct out/calibrate directories: R_OBJECT_AO_FIT_WORKERS at a time (one
 	# by default: each render holds a GPU device of its own)
-	with concurrent.futures.ThreadPoolExecutor(max_workers=int(os.environ.get("ROR_AO_FIT_WORKERS", "1"))) as pool:
+	with concurrent.futures.ThreadPoolExecutor(max_workers=int(os.environ.get("R_OBJECT_AO_FIT_WORKERS", "1"))) as pool:
 		for part in pool.map(job, sorted(SETS.items(), key=lambda item: -len(item[1][1] or [0] * 5))):
 			rows.extend(part)
 	if verbose:

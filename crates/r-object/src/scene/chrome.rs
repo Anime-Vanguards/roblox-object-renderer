@@ -304,7 +304,7 @@ impl Chrome {
 	/// its mount (frame 0: drawn as settled), then turns the switches in the frames a client did and is hit where the flash
 	/// counts from, so that the frame r-interface draws at `--time 1` is the moment. The device heads it as a comment, so that the
 	/// content says all r-interface is given. The DisplayName is written by the fixture: r-interface's engine environment
-	/// (`RUR_PLAYER_DISPLAY`) is its service's for life, and a run with another is drawn by a process of its own, half a
+	/// (`R_INTERFACE_PLAYER_DISPLAY`) is its service's for life, and a run with another is drawn by a process of its own, half a
 	/// second each.
 	pub fn drawn_by(&self, timing: Timing) -> String {
 		Script::of(self, timing).luau(false)
@@ -1364,7 +1364,7 @@ pub(crate) mod tests {
 	}
 
 	/// The r-interfaces there are: v0.15.0, d828959 (chat late), 301350c (calls and hits late) and 9817fc4 (all as a client).
-	const RURS: [Timing; 4] = [
+	const R_INTERFACES: [Timing; 4] = [
 		Timing { chat: false, calls: false, hits: false, bursts: false, adds: false },
 		Timing { chat: true, calls: false, hits: false, bursts: false, adds: false },
 		Timing { chat: true, calls: true, hits: true, bursts: false, adds: false },
@@ -1752,7 +1752,7 @@ pub(crate) mod tests {
 		// shades coming up with it, its fullest, with the stat's new value its fullest, 29 shades of its fade; settled. The
 		// second's none yet, five coming up, its fullest, its fade's 29; settled as it began
 		assert_eq!(stretches.len(), 1 + 1 + 3 + 1 + 1 + 29 + 1 + 1 + 5 + 1 + 29);
-		for timing in RURS {
+		for timing in R_INTERFACES {
 			let runs = super::runs(&stretches, 120, timing);
 			assert_eq!(runs.iter().map(|run| (run.drawn.len(), run.frames)).collect::<Vec<_>>(), [(37, 39), (36, 38)], "{timing:?}");
 			// full health in the frame before the hit, and every state in a frame after the one before it
@@ -1781,11 +1781,11 @@ pub(crate) mod tests {
 			}
 		};
 		let call = |frame: u32, call: &str| format!("[{frame}] = function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.{call}) end,");
-		let early = chrome.drawn_by(RURS[0]);
+		let early = chrome.drawn_by(R_INTERFACES[0]);
 		has(&early, &[&call(41, "Chat, false"), &call(45, "PlayerList, false"), &call(51, "PlayerList, true"), "\tStarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Health, false)\n"]);
 		assert!(!early.contains("Health, true"), "not shown yet: {early}");
-		has(&chrome.drawn_by(RURS[1]), &[&call(40, "Chat, false"), &call(51, "PlayerList, true")]);
-		for late in [RURS[2], CLIENT] {
+		has(&chrome.drawn_by(R_INTERFACES[1]), &[&call(40, "Chat, false"), &call(51, "PlayerList, true")]);
+		for late in [R_INTERFACES[2], CLIENT] {
 			has(&chrome.drawn_by(late), &[&call(40, "Chat, false"), &call(45, "PlayerList, false"), &call(50, "PlayerList, true"), &call(60, "Health, true")]);
 		}
 		// a flash: a run's first hit counts from the frame before its Heartbeat's, with each of them
@@ -1793,23 +1793,23 @@ pub(crate) mod tests {
 		let flash = |before: i64, from: f64| Some(Humanoid { health: 60.0, max: 100.0, flashes: vec![Flash { before, from }] });
 		let hit = |frame: u32| format!("[{frame}] = function() Flash() end,");
 		chrome.humanoid = flash(10, 1.0);
-		RURS.iter().for_each(|r_interface| has(&chrome.drawn_by(*r_interface), &[&hit(51)]));
+		R_INTERFACES.iter().for_each(|r_interface| has(&chrome.drawn_by(*r_interface), &[&hit(51)]));
 		// one started again in a fade: the flash that fades and it, the second a frame sooner with an r-interface whose hits are late, which
 		// looks at the fade a frame sooner too
 		chrome.humanoid = flash(3, faded(10));
-		RURS[..2].iter().for_each(|r_interface| has(&chrome.drawn_by(*r_interface), &[&hit(40), &hit(58)]));
-		RURS[2..].iter().for_each(|r_interface| has(&chrome.drawn_by(*r_interface), &[&hit(39), &hit(57)]));
+		R_INTERFACES[..2].iter().for_each(|r_interface| has(&chrome.drawn_by(*r_interface), &[&hit(40), &hit(58)]));
+		R_INTERFACES[2..].iter().for_each(|r_interface| has(&chrome.drawn_by(*r_interface), &[&hit(39), &hit(57)]));
 		// in the frame it counts from it shows where the fade was: no hit yet, with an r-interface whose hits are not late
 		chrome.humanoid = flash(0, faded(10));
-		RURS[..2].iter().for_each(|r_interface| has(&chrome.drawn_by(*r_interface), &[&hit(43)]));
-		RURS[2..].iter().for_each(|r_interface| has(&chrome.drawn_by(*r_interface), &[&hit(42), &hit(60)]));
+		R_INTERFACES[..2].iter().for_each(|r_interface| has(&chrome.drawn_by(*r_interface), &[&hit(43)]));
+		R_INTERFACES[2..].iter().for_each(|r_interface| has(&chrome.drawn_by(*r_interface), &[&hit(42), &hit(60)]));
 		// one held: with an r-interface that holds none, that of a hit whose fade starts when its does
 		chrome.humanoid = flash(3, 0.0);
-		RURS[..3].iter().for_each(|r_interface| has(&chrome.drawn_by(*r_interface), &[&hit(51)]));
+		R_INTERFACES[..3].iter().for_each(|r_interface| has(&chrome.drawn_by(*r_interface), &[&hit(51)]));
 		has(&chrome.drawn_by(CLIENT), &[&hit(51), &hit(57)]);
 		// while Health is off there is none, and the character has its health, and is followed, before Health goes off
 		chrome.switches[2] = false;
-		for r_interface in RURS {
+		for r_interface in R_INTERFACES {
 			let fixture = chrome.drawn_by(r_interface);
 			assert!(!fixture.contains("Flash") && fixture.find("Player.Character = Character").unwrap() < fixture.find("Health, false)").unwrap(), "{fixture}");
 		}
@@ -1825,10 +1825,10 @@ pub(crate) mod tests {
 		assert_eq!(chrome.unibar(0).shown(), UnibarShown::At(160, true));
 		let calls = |timing: Timing| chrome.drawn_by(timing).lines().filter(|line| line.contains("] = function() StarterGui")).map(|line| line.trim().to_string()).collect::<Vec<_>>();
 		let call = |frame: u32, on: bool| format!("[{frame}] = function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, {on}) end,");
-		assert_eq!(calls(RURS[0]), [call(56, true)]);
-		assert_eq!(calls(RURS[1]), [call(55, true)]);
-		assert_eq!(calls(RURS[2]), [call(55, true)]);
-		assert!(chrome.drawn_by(RURS[2]).contains("\tStarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, false)\n"));
+		assert_eq!(calls(R_INTERFACES[0]), [call(56, true)]);
+		assert_eq!(calls(R_INTERFACES[1]), [call(55, true)]);
+		assert_eq!(calls(R_INTERFACES[2]), [call(55, true)]);
+		assert!(chrome.drawn_by(R_INTERFACES[2]).contains("\tStarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, false)\n"));
 		assert_eq!(calls(CLIENT), [call(58, false), call(59, true)]);
 	}
 
@@ -1874,7 +1874,7 @@ pub(crate) mod tests {
 			let (mut document, playback) = recording(100.0, serde_json::json!(actions));
 			let frames = frames(&mut document, &playback, 240);
 			let stretches = stretches(&frames);
-			for timing in RURS {
+			for timing in R_INTERFACES {
 				// each state's own fixture has the flash, the health and the list as a client, and with an r-interface that does all as one
 				// the Unibar too
 				for chrome in &frames {

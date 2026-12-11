@@ -6,7 +6,7 @@
 //
 //     cargo run --release -p r-object --example tools -- pack_layers <out dir> [--levels] [--offline] <pack id>...
 //
-// Shares the asset cache (`ROR_STATE_DIR`, else this checkout's `.cache`).
+// Shares the asset cache (`R_OBJECT_STATE_DIR`, else this checkout's `.cache`).
 use std::path::Path;
 
 use anyhow::{Result, anyhow};

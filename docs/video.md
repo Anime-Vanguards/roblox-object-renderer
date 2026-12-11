@@ -74,34 +74,34 @@ A clip of a recording plays the recording's sounds. `r-object video take/scene.r
 
 ## Encoders
 
-Select the MP4 encoder with `ROR_VIDEO_ENCODER=auto|x264|libx264|h264_nvenc`:
+Select the MP4 encoder with `R_OBJECT_VIDEO_ENCODER=auto|x264|libx264|h264_nvenc`:
 
-- **`x264` (in-process, Windows `x86_64` MSVC only):** Enabled via `--features x264` (off by default). Links `ror_x264.lib` built by `vendor/x264/build.py` (x264 commit `c24e06c`, core 164 r3192, 8-bit + assembly + `vendor/x264/ror_x264.c`) from `ROR_X264_LIB_DIR`. Produces a byte-identical H.264 stream to `ffmpeg`'s `libx264`, reading frames directly from mapped GPU buffers on below-normal priority threads. Licensed GPL-2.0-or-later ([THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)).
+- **`x264` (in-process, Windows `x86_64` MSVC only):** Enabled via `--features x264` (off by default). Links `ror_x264.lib` built by `vendor/x264/build.py` (x264 commit `c24e06c`, core 164 r3192, 8-bit + assembly + `vendor/x264/ror_x264.c`) from `R_OBJECT_X264_LIB_DIR`. Produces a byte-identical H.264 stream to `ffmpeg`'s `libx264`, reading frames directly from mapped GPU buffers on below-normal priority threads. Licensed GPL-2.0-or-later ([THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)).
 - **`libx264`:** Pipes NV12 frames to `ffmpeg`'s `libx264` (the default for `auto` without `--features x264`).
 - **`h264_nvenc`:** Uses NVIDIA hardware encoding through `ffmpeg` (`p1`, VBR CQ 19, spatial AQ), automatically falling back to `libx264` if NVENC rejects the resolution or driver.
 
-**Direct in-process NVENC (`--nvenc <quality>[:<kbps>]`):** Overrides `ROR_VIDEO_ENCODER` (job JSON: `"nvenc"`) to encode directly through NVIDIA's driver (`nvEncodeAPI64.dll` / `nvcuda.dll`, driver 522.25+). Uses constant quality (`1–51`, lower is better) with an optional max bitrate cap in kbps. The settings match `ffmpeg` `-preset p3 -tune hq -rc vbr -cq <q> -maxrate <kbps>k -bf 3 -rc-lookahead 8 -spatial-aq 1`, and the MP4 carries B-frame composition offsets and an edit list. Fails explicitly if no compatible NVIDIA GPU/driver is present.
+**Direct in-process NVENC (`--nvenc <quality>[:<kbps>]`):** Overrides `R_OBJECT_VIDEO_ENCODER` (job JSON: `"nvenc"`) to encode directly through NVIDIA's driver (`nvEncodeAPI64.dll` / `nvcuda.dll`, driver 522.25+). Uses constant quality (`1–51`, lower is better) with an optional max bitrate cap in kbps. The settings match `ffmpeg` `-preset p3 -tune hq -rc vbr -cq <q> -maxrate <kbps>k -bf 3 -rc-lookahead 8 -spatial-aq 1`, and the MP4 carries B-frame composition offsets and an edit list. Fails explicitly if no compatible NVIDIA GPU/driver is present.
 
-**Default x264 settings:** `ultrafast` preset at CRF 19 with 6 frame threads below 4K (8 at 4K+) for deterministic output across machines. Compared to the older `veryfast` CRF 17 profile, encoding is 1.6–2x faster at equal PSNR (SSIM >= 0.98) with 2–3x larger files (`ROR_VIDEO_X264=veryfast` restores the old `ffmpeg` settings).
+**Default x264 settings:** `ultrafast` preset at CRF 19 with 6 frame threads below 4K (8 at 4K+) for deterministic output across machines. Compared to the older `veryfast` CRF 17 profile, encoding is 1.6–2x faster at equal PSNR (SSIM >= 0.98) with 2–3x larger files (`R_OBJECT_VIDEO_X264=veryfast` restores the old `ffmpeg` settings).
 
-`ffmpeg` is located via `ROR_FFMPEG`, then `PATH`, then winget's `Gyan.FFmpeg` install path. If `ffmpeg` is absent and required by the format, `r-object` falls back to `apng` and notes it in `summary.json`.
+`ffmpeg` is located via `R_OBJECT_FFMPEG`, then `PATH`, then winget's `Gyan.FFmpeg` install path. If `ffmpeg` is absent and required by the format, `r-object` falls back to `apng` and notes it in `summary.json`.
 
 ## Frame pipelining and reuse
 
 - **Minimal re-extraction:** Models parse once. Emit-only playbacks extract the scene once and step only particles/trails per frame; Lighting-only playbacks re-read only `Lighting`; general playbacks apply and revert frame deltas incrementally while reusing unmodified subtrees.
 - **Lookahead:** Scene extraction and GUI image fetching (16 frames ahead) run asynchronously ahead of GPU submission.
-- **Deduplication:** Identical consecutive frames under a fixed camera reuse the previous rendered frame (`ROR_FRAME_REUSE=off` disables). Static cameras reuse SSAO history across frames, recomputing only around moving parts (`ROR_AO_HISTORY=off` disables). A software adapter (WARP, llvmpipe) keeps no SSAO history, because there compiling the passes that compare frames took each process longer than those passes save. Its clips compute each frame's occlusion in full, and the bytes come out the same.
+- **Deduplication:** Identical consecutive frames under a fixed camera reuse the previous rendered frame (`R_OBJECT_FRAME_REUSE=off` disables). Static cameras reuse SSAO history across frames, recomputing only around moving parts (`R_OBJECT_AO_HISTORY=off` disables). A software adapter (WARP, llvmpipe) keeps no SSAO history, because there compiling the passes that compare frames took each process longer than those passes save. Its clips compute each frame's occlusion in full, and the bytes come out the same.
 - **Interleaving:** Frames claim service GPU slots individually, so multiple clips and still renders interleave smoothly.
 
 ## What the summary measures
 
-`summary.json` records frame counts, timings, framed bounds, peak/per-sheet particle counts, active part/emitter/beam/trail counts, `guis` (`drawn` and `skipped` with reasons), missing assets, warnings, the first-frame camera, and for a recording with sounds `audio` ([Sound](#sound)). Set `ROR_VIDEO_PROFILE=1` to include detailed stage timings under `outputProfile`.
+`summary.json` records frame counts, timings, framed bounds, peak/per-sheet particle counts, active part/emitter/beam/trail counts, `guis` (`drawn` and `skipped` with reasons), missing assets, warnings, the first-frame camera, and for a recording with sounds `audio` ([Sound](#sound)). Set `R_OBJECT_VIDEO_PROFILE=1` to include detailed stage timings under `outputProfile`.
 
 Built-in VFX review lints (`crates/r-object/src/lint.rs`, summarized to stderr and listed in `lines`):
 
 | Field | What it reports |
 |---|---|
-| `frameStats` | Per-frame `{time, frame, nearWhite, bright, luma}` brightness metrics (deterministic across runs). Set `ROR_PROFILE=1` to also include per-frame `{playbackMs, particleMs, particleSubsteps, prepareMs, drawMs, readbackMs}` (and `repeated: true` when reused). |
+| `frameStats` | Per-frame `{time, frame, nearWhite, bright, luma}` brightness metrics (deterministic across runs). Set `R_OBJECT_PROFILE=1` to also include per-frame `{playbackMs, particleMs, particleSubsteps, prepareMs, drawMs, readbackMs}` (and `repeated: true` when reused). |
 | `weightless` | Active emitters flying faster than 8 studs/s with neither `Drag` nor `Acceleration`. |
 | `lint.fades` | Purely linear opacity fades (`sequence` keypoints on a line or linear `tween` keys). |
 | `lint.restraint` | Sibling emitters under one parent sharing duplicate textures (`duplicateTextures`) or mixing incompatible `LightEmission` ranges (`mixedBlends`, spread > 1 or mixed signs). |

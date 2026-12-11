@@ -12,7 +12,7 @@
 -- Neon with a channel at 0, and the light's glint on plates and balls.
 --
 -- r-object render fixtures/screen-guis.luau --context '{"Case":"inset-None"}' --size 1644x1116@1 --camera ...
--- (ROR_REE, ROR_RUR; Lighting from a place with black light)
+-- (R_OBJECT_R_ENGINE, R_OBJECT_R_INTERFACE; Lighting from a place with black light)
 local Players = game:GetService("Players")
 local Lighting = game:GetService("Lighting")
 

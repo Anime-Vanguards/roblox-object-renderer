@@ -1039,7 +1039,7 @@ impl Filler {
 	}
 }
 
-/// The grid's fitted constants: `ROR_TUNE_GRID="sheet=0.6,sunpower=1.4,sunsheet=0.9,chunk=64,chunkwidth=128"` overrides
+/// The grid's fitted constants: `R_OBJECT_TUNE_GRID="sheet=0.6,sunpower=1.4,sunsheet=0.9,chunk=64,chunkwidth=128"` overrides
 /// them (the fits' renders).
 struct Tune {
 	sheet: f32,
@@ -1058,7 +1058,7 @@ fn tune() -> &'static Tune {
 	static TUNE: std::sync::OnceLock<Tune> = std::sync::OnceLock::new();
 	TUNE.get_or_init(|| {
 		let mut tune = Tune { sheet: SHEET, sun_power: SUN_SHARE_POWER, sun_sheet: SUN_SHEET, chunk: CHUNK_HEIGHT, chunk_width: CHUNK_WIDTH };
-		for pair in std::env::var("ROR_TUNE_GRID").unwrap_or_default().split(',') {
+		for pair in std::env::var("R_OBJECT_TUNE_GRID").unwrap_or_default().split(',') {
 			let Some((key, value)) = pair.split_once('=') else {
 				continue;
 			};
@@ -2912,7 +2912,7 @@ const CHUNK_WIDTH: f32 = 128.0;
 /// 1.2-6.2 of 255 in red just below the floor, about half that further down; by day and at dusk brighter, 1-3 of 255),
 /// a 4-stud-thick wall alike; nothing at y = 32; a 40-stud roof on the floor leaves the floor under it as its twin's; and
 /// the scene board's `edges` walls, 120 x 70 studs across y = 0 but 30 studs from z = 0, show no band.
-/// `ROR_NO_GRID_CHUNKS` leaves every layer as the others.
+/// `R_OBJECT_NO_GRID_CHUNKS` leaves every layer as the others.
 #[derive(Clone, PartialEq, Debug)]
 struct ChunkFloors {
 	/// Per layer: whether it stands on a chunk floor (the light leaving it crosses the floor)
@@ -2949,7 +2949,7 @@ fn chunk_floors(min: Vec3, [nx, ny, nz]: [usize; 3]) -> ChunkFloors {
 
 fn grid_chunks_enabled() -> bool {
 	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ENABLED.get_or_init(|| std::env::var_os("ROR_NO_GRID_CHUNKS").is_none())
+	*ENABLED.get_or_init(|| std::env::var_os("R_OBJECT_NO_GRID_CHUNKS").is_none())
 }
 
 /// The light entering voxel column (x, z) of the layer just under a chunk floor from the layer over it (`above`: its

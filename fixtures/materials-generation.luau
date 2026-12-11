@@ -25,7 +25,7 @@
 -- by the job; against r-object's render of the same, from that place file:
 -- r-object render fixtures/materials-generation.luau --lighting-from <the place> --materials-from <the place>
 --   --size 1600x900 --no-service --camera '{"mode":"lookAt","eye":[<x - 30>,5,<z>],"target":[<x>,0,<z>],"fov":70}'
--- (notes/materials.md "Which generation a file gets"; ROR_REE: the engine emulator's checkout). It returns each case's
+-- (notes/materials.md "Which generation a file gets"; R_OBJECT_R_ENGINE: the engine emulator's checkout). It returns each case's
 -- name and where it is: a floor's middle and its light's height (light), a slab's middle (sun, organic, far), a row's
 -- middle (shapes).
 return function(Context)

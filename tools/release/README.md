@@ -39,7 +39,7 @@ this repo also get the repository's licence and notices. A crate that ships no l
 declared licence, and the standard text of that licence comes from another local package, in an
 appendix. If no package has the text the script fails. It never downloads anything.
 
-To check it against this repo, save that same metadata as JSON, set `ROR_RELEASE_METADATA` to the
+To check it against this repo, save that same metadata as JSON, set `R_OBJECT_RELEASE_METADATA` to the
 file and run the tests. `--metadata <json>` makes the script read such a file instead of running
 Cargo, to regenerate an inventory from the exact metadata of a release. The metadata must describe
 that release's target and features. The workflow calls the script without it, so it always uses the

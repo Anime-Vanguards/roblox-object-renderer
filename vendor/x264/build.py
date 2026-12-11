@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Builds ror_x264.lib, the H.264 encoder r-object links with the `x264` feature (docs/building.md):
 x264 at the commit below with its assembly, 8-bit only, and ror_x264.c (r-object's entry points into it),
-into the folder given last (vendor/x264/x86_64-pc-windows-msvc by default); point ROR_X264_LIB_DIR at
+into the folder given last (vendor/x264/x86_64-pc-windows-msvc by default); point R_OBJECT_X264_LIB_DIR at
 that folder when you build r-object. x264 is GPL-2.0-or-later, like r-object (THIRD_PARTY_NOTICES.md).
 
     git clone https://code.videolan.org/videolan/x264.git x264

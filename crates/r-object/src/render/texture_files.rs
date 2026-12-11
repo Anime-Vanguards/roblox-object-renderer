@@ -36,11 +36,11 @@ use super::texels::TextureUse;
 use super::texels::{FLAG_ALPHA, FLAG_DXT5NM, FLAG_NORMAL_RG, HEADER, header, layout};
 
 /// The code that makes a texture's texels (build.rs).
-const CODE: &str = env!("ROR_TEXTURE_CODE");
+const CODE: &str = env!("R_OBJECT_TEXTURE_CODE");
 
-/// The disk the textures may take (`ROR_TEXTURE_FILES_MB`); the least recently used go past it.
+/// The disk the textures may take (`R_OBJECT_TEXTURE_FILES_MB`); the least recently used go past it.
 fn budget() -> u64 {
-	std::env::var("ROR_TEXTURE_FILES_MB").ok().and_then(|value| value.parse::<u64>().ok()).unwrap_or(4096) << 20
+	std::env::var("R_OBJECT_TEXTURE_FILES_MB").ok().and_then(|value| value.parse::<u64>().ok()).unwrap_or(4096) << 20
 }
 /// The folder is pruned at most this often.
 const PRUNE_EVERY: Duration = Duration::from_secs(60);

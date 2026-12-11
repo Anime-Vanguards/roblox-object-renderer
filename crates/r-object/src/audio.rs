@@ -4858,7 +4858,7 @@ fn settle_early(request: &mut Request) -> Option<Prepared> {
 		return Some(silent(voices_by_rows(), warnings));
 	}
 	if request.ffmpeg.is_none() {
-		warnings.push("no ffmpeg (ROR_FFMPEG, PATH or winget's Gyan.FFmpeg) to decode and encode sound: no sound".into());
+		warnings.push("no ffmpeg (R_OBJECT_FFMPEG, PATH or winget's Gyan.FFmpeg) to decode and encode sound: no sound".into());
 		return Some(silent(voices_by_rows(), warnings));
 	}
 	if !log.has_spans(clip) {
@@ -4894,7 +4894,7 @@ fn prepare(request: Request, cancel: &AtomicBool) -> Prepared {
 		return silent(voices_by_rows(&spans), warnings);
 	}
 	let Some(ffmpeg) = request.ffmpeg.as_deref() else {
-		warnings.push("no ffmpeg (ROR_FFMPEG, PATH or winget's Gyan.FFmpeg) to decode and encode sound: no sound".into());
+		warnings.push("no ffmpeg (R_OBJECT_FFMPEG, PATH or winget's Gyan.FFmpeg) to decode and encode sound: no sound".into());
 		return silent(voices_by_rows(&spans), warnings);
 	};
 	if spans.is_empty() {

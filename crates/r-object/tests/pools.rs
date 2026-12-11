@@ -12,7 +12,7 @@ fn releasing_free_memory_starts_no_thread_pool() {
 	assert!(rayon::ThreadPoolBuilder::new().num_threads(1).build_global().is_ok(), "rayon's global pool was started");
 }
 
-/// A `/batch` request runs its jobs within the service's job limit (`ROR_SERVICE_JOBS`): the request
+/// A `/batch` request runs its jobs within the service's job limit (`R_OBJECT_SERVICE_JOBS`): the request
 /// holds one job thread, and its jobs run on that thread and on helpers lent from the same limit,
 /// beside the other requests' jobs. With a limit of three, two batches of ten jobs and four single
 /// jobs never run more than three jobs at once, every job runs once, and a batch never waits for a

@@ -1,5 +1,5 @@
 //! Checks, without a GPU, that a clip's scenes made with the roots its playback never changes extracted
-//! once (video.rs, `ROR_SCENE_REUSE`) are the scenes extracted whole: every recording (a folder holding
+//! once (video.rs, `R_OBJECT_SCENE_REUSE`) are the scenes extracted whole: every recording (a folder holding
 //! `scene.rbxm` and `playback.json`, as `r-engine record` and other recording tools write them) under the
 //! folders given, at `--fps` frames a second over its playback, compared value for value.
 //!

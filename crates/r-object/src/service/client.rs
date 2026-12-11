@@ -18,7 +18,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(90);
 const LOOK_EVERY: Duration = if cfg!(windows) { Duration::from_millis(200) } else { Duration::from_millis(10) };
 
 /// The variable a starting service finds the name of its start's event in ([`ready`]).
-const READY_EVENT: &str = "ROR_READY_EVENT";
+const READY_EVENT: &str = "R_OBJECT_READY_EVENT";
 
 /// What the names of those events begin with.
 #[cfg(windows)]
@@ -26,7 +26,7 @@ const READY_PREFIX: &str = r"Local\r-object-ready-";
 
 /// A starting service telling the process that started it, and those waiting for that start, the
 /// moment it is up: a named event (manual reset: set once, seen by every waiter from then on) that the
-/// starter makes and names to the service (`ROR_READY_EVENT`) and to the others (in the lock file it
+/// starter makes and names to the service (`R_OBJECT_READY_EVENT`) and to the others (in the lock file it
 /// holds). Looking instead, every 10 ms at the record and then at `/health`, was 30-100 looks of a
 /// start on a GPU and thousands on a software adapter, by every waiting client.
 #[cfg(windows)]
@@ -411,7 +411,7 @@ fn cargo_built(exe: &Path) -> bool {
 	profile(folder) || (folder.file_name().is_some_and(|name| name == "deps" || name == "examples") && folder.parent().is_some_and(profile))
 }
 
-/// How the service of `exe` gets its executable: `setting` (`ROR_SERVICE_BINARY`: `copy` or `direct`),
+/// How the service of `exe` gets its executable: `setting` (`R_OBJECT_SERVICE_BINARY`: `copy` or `direct`),
 /// else a copy for a cargo build and the executable itself for any other. A build is written again in
 /// place, by the next `cargo build` or by a copy over it, and a running executable cannot be written
 /// (Windows refuses the linker's output and the copy; Linux a copy over it), so its service runs a
@@ -431,7 +431,7 @@ fn staging_of(exe: &Path, setting: Option<&str>) -> Staging {
 /// `<state dir>/bin`, made once a build. The copies of other builds are removed once they no longer
 /// run (every copy, when `exe` runs as it is).
 fn service_binary_of(exe: &Path, state_dir: &Path, build: &str) -> Result<PathBuf> {
-	service_binary_staged(exe, state_dir, build, staging_of(exe, std::env::var("ROR_SERVICE_BINARY").ok().as_deref()))
+	service_binary_staged(exe, state_dir, build, staging_of(exe, std::env::var("R_OBJECT_SERVICE_BINARY").ok().as_deref()))
 }
 
 fn service_binary_staged(exe: &Path, state_dir: &Path, build: &str, staging: Staging) -> Result<PathBuf> {
@@ -585,7 +585,7 @@ fn start_from(state_dir: &Path, offline: bool, build: &str, exe: PathBuf, source
 		command.arg("--offline");
 	}
 	// the settings a command gives its own job reach the service with each job (job_header), never as
-	// the service's own: a service started by a command at ROR_MEMORY_FLOOR_GB=200 held every later
+	// the service's own: a service started by a command at R_OBJECT_MEMORY_FLOOR_GB=200 held every later
 	// command's job to that floor
 	for name in crate::CALLER_SETTINGS {
 		command.env_remove(name);
@@ -593,17 +593,17 @@ fn start_from(state_dir: &Path, offline: bool, build: &str, exe: PathBuf, source
 	// how long it waits for the next job before exiting (`r-object serve --idle`)
 	if let Some(idle) = dormant_idle {
 		command.arg("--dormant").arg("--idle").arg(idle.as_secs().max(1).to_string());
-	} else if let Some(idle) = std::env::var("ROR_SERVICE_IDLE").ok().filter(|value| value.trim().parse::<u64>().is_ok()) {
+	} else if let Some(idle) = std::env::var("R_OBJECT_SERVICE_IDLE").ok().filter(|value| value.trim().parse::<u64>().is_ok()) {
 		command.arg("--idle").arg(idle.trim());
 	}
 	// the Vulkan driver of the GPU the last service started on, alone (super::RememberedGpu), unless
 	// the caller chose drivers or a backend itself
 	let gpu = super::remembered_gpu(state_dir);
-	let filtered = if ["VK_LOADER_DRIVERS_SELECT", "ROR_BACKEND"].iter().all(|name| std::env::var_os(name).is_none())
-		&& std::env::var("ROR_VULKAN_FILTER").map_or(true, |value| value != "0")
+	let filtered = if ["VK_LOADER_DRIVERS_SELECT", "R_OBJECT_BACKEND"].iter().all(|name| std::env::var_os(name).is_none())
+		&& std::env::var("R_OBJECT_VULKAN_FILTER").map_or(true, |value| value != "0")
 		&& let Some(gpu) = gpu.as_ref().filter(|gpu| !gpu.drivers.is_empty())
 	{
-		command.env("VK_LOADER_DRIVERS_SELECT", &gpu.drivers).env("ROR_VULKAN_ADAPTER", &gpu.adapter);
+		command.env("VK_LOADER_DRIVERS_SELECT", &gpu.drivers).env("R_OBJECT_VULKAN_ADAPTER", &gpu.adapter);
 		true
 	} else {
 		false
@@ -813,11 +813,11 @@ pub fn video(state_dir: &Path, job: &crate::video::VideoJob, offline: bool) -> R
 fn job_header(offline: bool) -> String {
 	let mut header = "X-R-Object-Notes: 1".to_string();
 	if offline {
-		header.push_str("\r\nX-ROR-Offline: 1");
+		header.push_str("\r\nX-R-Object-Offline: 1");
 	}
 	for name in crate::CALLER_SETTINGS {
 		if let Ok(value) = std::env::var(name) {
-			header.push_str(&format!("\r\nX-ROR-Setting: {name}={}", value.trim()));
+			header.push_str(&format!("\r\nX-R-Object-Setting: {name}={}", value.trim()));
 		}
 	}
 	header
@@ -980,7 +980,7 @@ mod tests {
 
 	/// A cargo build's service runs a copy of it, made once a build under `<state dir>/bin` (the next
 	/// build writes the executable again); any other executable runs as it is and keeps nothing there.
-	/// `ROR_SERVICE_BINARY` chooses either way.
+	/// `R_OBJECT_SERVICE_BINARY` chooses either way.
 	#[test]
 	fn a_build_is_copied_for_its_service_and_an_installed_executable_runs_as_it_is() {
 		let root = std::env::temp_dir().join(format!("r-object-service-binary-{}", std::process::id()));

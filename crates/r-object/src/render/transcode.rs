@@ -23,42 +23,42 @@ use crate::scene::{Geometry, Scene};
 const LAYER_PREFIX: &str = "r-object-transcode:";
 const PHONE: &str = "@phone";
 
-/// `ROR_TRANSCODE_VERSION`: the version of the transcodes drawn (`8` or `7rdo`; unset, r-object-assets'
+/// `R_OBJECT_TRANSCODE_VERSION`: the version of the transcodes drawn (`8` or `7rdo`; unset, r-object-assets'
 /// default, [`TranscodeVersion`]), as r-object's asset fetching asks for them (`output::asset_config`).
 pub fn transcode_version() -> TranscodeVersion {
 	static VERSION: std::sync::OnceLock<TranscodeVersion> = std::sync::OnceLock::new();
-	*VERSION.get_or_init(|| match std::env::var("ROR_TRANSCODE_VERSION").map(|value| value.trim().to_ascii_lowercase()) {
+	*VERSION.get_or_init(|| match std::env::var("R_OBJECT_TRANSCODE_VERSION").map(|value| value.trim().to_ascii_lowercase()) {
 		Ok(value) if value == "8" => TranscodeVersion::V8,
 		Ok(value) if value == "7rdo" => TranscodeVersion::V7rdo,
 		_ => TranscodeVersion::default(),
 	})
 }
 
-/// `ROR_MESH_LODS=0`: meshes drawn from their uploads, not from the level-of-detail representation
+/// `R_OBJECT_MESH_LODS=0`: meshes drawn from their uploads, not from the level-of-detail representation
 /// Roblox clients draw (its chain of levels: notes/assets.md "Mesh levels of detail"), as r-object's asset
 /// fetching asks for them (`output::asset_config`).
 pub fn mesh_lods() -> bool {
 	static LODS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*LODS.get_or_init(|| std::env::var("ROR_MESH_LODS").map_or(true, |value| value.trim() != "0"))
+	*LODS.get_or_init(|| std::env::var("R_OBJECT_MESH_LODS").map_or(true, |value| value.trim() != "0"))
 }
 
-/// `ROR_TRANSCODES`: unset, the transcodes a desktop draws; `0` the uploaded images instead (the path
+/// `R_OBJECT_TRANSCODES`: unset, the transcodes a desktop draws; `0` the uploaded images instead (the path
 /// before transcodes, for comparisons); `phone` the transcodes a phone draws (ETC2, decoded on the CPU).
 fn setting() -> Option<TranscodeTarget> {
 	static SETTING: std::sync::OnceLock<Option<TranscodeTarget>> = std::sync::OnceLock::new();
-	*SETTING.get_or_init(|| match std::env::var("ROR_TRANSCODES").map(|value| value.trim().to_ascii_lowercase()) {
+	*SETTING.get_or_init(|| match std::env::var("R_OBJECT_TRANSCODES").map(|value| value.trim().to_ascii_lowercase()) {
 		Ok(value) if value == "0" => None,
 		Ok(value) if value == "phone" => Some(TranscodeTarget::Phone),
 		_ => Some(TranscodeTarget::Desktop),
 	})
 }
 
-/// Whether transcodes are drawn at all (`ROR_TRANSCODES=0`: no).
+/// Whether transcodes are drawn at all (`R_OBJECT_TRANSCODES=0`: no).
 pub(super) fn enabled() -> bool {
 	setting().is_some()
 }
 
-/// The GPU formats the transcodes drawn are made for (`ROR_TRANSCODES=phone`: a phone's ETC2), as
+/// The GPU formats the transcodes drawn are made for (`R_OBJECT_TRANSCODES=phone`: a phone's ETC2), as
 /// r-object's asset fetching asks for them (`output::asset_config`).
 pub fn transcode_target() -> TranscodeTarget {
 	setting().unwrap_or_default()
@@ -509,7 +509,7 @@ mod tests {
 
 	#[test]
 	fn layer_keys_round_trip() {
-		// a phone's layers' keys (ROR_TRANSCODES=phone) read the same
+		// a phone's layers' keys (R_OBJECT_TRANSCODES=phone) read the same
 		assert_eq!(parse_layer_key("r-object-transcode:normal@phone:rbxassetid://1"), Some((Transcode::PackNormal, "rbxassetid://1")));
 		for layer in [Transcode::Image, Transcode::PackColor, Transcode::PackNormal, Transcode::PackMetalnessRoughness] {
 			let key = layer_key(layer, "rbxassetid://123456789");

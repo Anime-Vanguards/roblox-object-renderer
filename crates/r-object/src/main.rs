@@ -44,7 +44,7 @@ enum Command {
 	/// Render a model in the capture Studio and in r-object with the same camera, and compare
 	Compare(CompareArgs),
 	/// Disk use: identical files linked into one (nothing lost); with --older-than, old derived images removed
-	#[command(long_about = "Disk use. Identical files become one file under all their names (hard links: every name reads the same bytes, nothing is lost), each kind among its own: out/'s PNG files, the state dir's downloads (assets/, with those of ROR_SHARED_STATE_DIRS), its Studio captures (captures/) and decoded material packs (material-packs/). Captures never link to out/. Names written in the last 10 minutes are left alone.\n\nr-object never writes into an existing file, only replaces it by a rename, which leaves a link's other names as they were. Copy over such a file only by replacing it (`cp --remove-destination`, delete first): writing into it changes every name.")]
+	#[command(long_about = "Disk use. Identical files become one file under all their names (hard links: every name reads the same bytes, nothing is lost), each kind among its own: out/'s PNG files, the state dir's downloads (assets/, with those of R_OBJECT_SHARED_STATE_DIRS), its Studio captures (captures/) and decoded material packs (material-packs/). Captures never link to out/. Names written in the last 10 minutes are left alone.\n\nr-object never writes into an existing file, only replaces it by a rename, which leaves a link's other names as they were. Copy over such a file only by replacing it (`cp --remove-destination`, delete first): writing into it changes every name.")]
 	Clean(CleanArgs),
 	/// What a render shows, as text: each view's parts by the share of the image they cover, or the
 	/// part at a pixel and where its surface is in the world (an output folder of `r-object render --ids`)
@@ -417,11 +417,11 @@ enum StudioCommand {
 
 #[derive(clap::Args)]
 struct ServeArgs {
-	/// State dir (default ROR_STATE_DIR or <checkout>/.cache)
+	/// State dir (default R_OBJECT_STATE_DIR or <checkout>/.cache)
 	#[arg(long)]
 	state_dir: Option<PathBuf>,
 	/// Exit after this many seconds without jobs (a client starting one passes
-	/// `ROR_SERVICE_IDLE`). 10 s after its last job it hands over to a dormant copy of itself, which
+	/// `R_OBJECT_SERVICE_IDLE`). 10 s after its last job it hands over to a dormant copy of itself, which
 	/// holds tens of MB (the GPU's adapter, no device) and wakes for a job in ~0.15 s; a job after it
 	/// exits starts a new service, ~0.5-0.9 s
 	#[arg(long, default_value_t = 600)]
@@ -910,10 +910,10 @@ fn playback_args(args: &TimelineArgs) -> Result<PlaybackInput> {
 	use r_object::scene::playback::{Action, Emit, spec};
 	let changed = args.changes.is_some_and(|changes| !changes.set.is_empty() || !changes.tween.is_empty() || !changes.parent.is_empty());
 	// the command's own setting goes in its job: a running service's environment is not the caller's
-	let salt = std::env::var("ROR_PARTICLE_SALT").unwrap_or_default();
+	let salt = std::env::var("R_OBJECT_PARTICLE_SALT").unwrap_or_default();
 	// seconds a texture is drawn from its first pack after its first particles (Playback::texture_streaming)
-	let streaming = match std::env::var("ROR_TEXTURE_STREAMING") {
-		Ok(value) if !value.trim().is_empty() => value.trim().parse::<f32>().ok().filter(|seconds| seconds.is_finite() && *seconds >= 0.0).context("ROR_TEXTURE_STREAMING: seconds, 0 or more")?,
+	let streaming = match std::env::var("R_OBJECT_TEXTURE_STREAMING") {
+		Ok(value) if !value.trim().is_empty() => value.trim().parse::<f32>().ok().filter(|seconds| seconds.is_finite() && *seconds >= 0.0).context("R_OBJECT_TEXTURE_STREAMING: seconds, 0 or more")?,
 		_ => 0.0,
 	};
 	let has_cli_overrides = !args.emit.is_empty() || !args.enable.is_empty() || !args.disable.is_empty() || changed || !salt.is_empty() || streaming > 0.0;
@@ -1380,7 +1380,7 @@ fn video(mut args: VideoArgs) -> Result<()> {
 		map: map_setting(args.map.as_deref(), args.map_origin.as_deref())?,
 		frame,
 		focus: args.focus,
-		// this command's ffmpeg (its ROR_FFMPEG and PATH), looked for only by a clip that takes one
+		// this command's ffmpeg (its R_OBJECT_FFMPEG and PATH), looked for only by a clip that takes one
 		ffmpeg: (format.needs_ffmpeg() || !args.copy.is_empty()).then(r_object::video::find_ffmpeg).flatten(),
 		camera_track: args.camera_track.as_deref().map(read_camera_track).transpose()?,
 		keep_default_camera: args.keep_default_camera,
@@ -2485,7 +2485,7 @@ fn main() {
 		r_object::work_here();
 	}
 	let result = run(cli.command);
-	if std::env::var_os("ROR_MEMORY_REPORT").is_some() {
+	if std::env::var_os("R_OBJECT_MEMORY_REPORT").is_some() {
 		memory_report();
 	}
 	if let Err(error) = result {
@@ -2498,9 +2498,9 @@ fn main() {
 /// of a file, and the service's own commands. It then goes without a working process's memory cap and
 /// thread pool ([`r_object::work_here`]: a job object and 8 threads, for a request and its answer), and sets
 /// them up itself if it comes to do the work here after all (the service refused it). `here`: every
-/// command works in its own process (`ROR_NO_SERVICE`).
+/// command works in its own process (`R_OBJECT_NO_SERVICE`).
 fn run_in_process_env() -> bool {
-	std::env::var_os("ROR_NO_SERVICE").is_some() || std::env::var_os("ROR_SHADER_DIR").is_some_and(|value| !value.is_empty())
+	std::env::var_os("R_OBJECT_NO_SERVICE").is_some() || std::env::var_os("R_OBJECT_SHADER_DIR").is_some_and(|value| !value.is_empty())
 }
 
 fn sends_its_work(command: &Command, here: bool) -> bool {
@@ -2571,14 +2571,14 @@ fn run(command: Command) -> Result<()> {
 	}
 }
 
-/// `ROR_MEMORY_REPORT`: what the renderer still holds after a job run in this process.
+/// `R_OBJECT_MEMORY_REPORT`: what the renderer still holds after a job run in this process.
 fn report_held(renderer: &Renderer) {
-	if std::env::var_os("ROR_MEMORY_REPORT").is_some() {
+	if std::env::var_os("R_OBJECT_MEMORY_REPORT").is_some() {
 		eprintln!("r-object memory held: {}", renderer.memory_breakdown());
 	}
 }
 
-/// `ROR_MEMORY_REPORT`: the process's peak commit and working set, on stderr at exit. On Windows the
+/// `R_OBJECT_MEMORY_REPORT`: the process's peak commit and working set, on stderr at exit. On Windows the
 /// GPU's allocations are charged to the commit too (a render whose textures overflowed the GPU took
 /// 47.6 GB of it), so the peak commit is the whole of what a command cost the machine.
 fn memory_report() {
@@ -2716,7 +2716,7 @@ mod tests {
 
 	/// A still or a clip of a file is the render service's work, and the service's commands are
 	/// requests to it: none of them sets up a working process's memory cap and threads. A command
-	/// that works here does: one told to (`--no-service`, `ROR_NO_SERVICE`), a Studio export, a
+	/// that works here does: one told to (`--no-service`, `R_OBJECT_NO_SERVICE`), a Studio export, a
 	/// script's recording, and every other command.
 	#[test]
 	fn a_command_the_service_works_for_sets_up_no_work_of_its_own() {
@@ -2727,7 +2727,7 @@ mod tests {
 		for working in [&["render", "model.rbxm", "--no-service"][..], &["video", "model.rbxm", "--no-service"], &["render", "effect.luau"], &["video", "Effect.LUA"], &["render", "Workspace.Model", "--studio", "Place"], &["cost", "map.rbxl"], &["inspect", "out"], &["clean"]] {
 			assert!(!sends(working, false), "{working:?}");
 		}
-		assert!(!sends(&["render", "model.rbxm"], true) && !sends(&["video", "model.rbxm"], true), "ROR_NO_SERVICE: the work is done here");
+		assert!(!sends(&["render", "model.rbxm"], true) && !sends(&["video", "model.rbxm"], true), "R_OBJECT_NO_SERVICE: the work is done here");
 		assert!(sends(&["service", "status"], true));
 	}
 }

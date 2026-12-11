@@ -3,7 +3,7 @@
 //! upload, and an incremental 128x64x128 cluster-box spatial index matching `culling::cluster_boxes`
 //! bit-for-bit.
 //!
-//! Kill switch: `ROR_GPU_SCENE=0` disables persistent `GpuScene` patching and restores per-frame
+//! Kill switch: `R_OBJECT_GPU_SCENE=0` disables persistent `GpuScene` patching and restores per-frame
 //! `PreparedGeometry` layout and full-buffer upload.
 
 use std::collections::HashMap;
@@ -17,10 +17,10 @@ use super::culling::CLUSTER_CELL;
 use super::gpu::Gpu;
 use super::{DrawItem, InstanceData};
 
-/// `ROR_GPU_SCENE=0` restores per-frame `PreparedGeometry` upload.
+/// `R_OBJECT_GPU_SCENE=0` restores per-frame `PreparedGeometry` upload.
 pub fn enabled() -> bool {
 	static ENABLED: OnceLock<bool> = OnceLock::new();
-	*ENABLED.get_or_init(|| std::env::var("ROR_GPU_SCENE").ok().as_deref().map(str::trim) != Some("0"))
+	*ENABLED.get_or_init(|| std::env::var("R_OBJECT_GPU_SCENE").ok().as_deref().map(str::trim) != Some("0"))
 }
 
 // `InstanceSlot::material_mesh_flags[2]` bitflags for GPU culling and indirect draws.

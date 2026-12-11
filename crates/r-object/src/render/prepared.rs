@@ -833,7 +833,7 @@ impl FramePieces {
 	}
 }
 
-/// `ROR_CLIP_GEOMETRY`: `off` prepares every clip frame as a scene of its own, `check` also lays each
+/// `R_OBJECT_CLIP_GEOMETRY`: `off` prepares every clip frame as a scene of its own, `check` also lays each
 /// patched frame out anew and panics where they differ.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ClipGeometryMode {
@@ -844,7 +844,7 @@ pub(super) enum ClipGeometryMode {
 
 pub(super) fn clip_geometry() -> ClipGeometryMode {
 	static MODE: std::sync::OnceLock<ClipGeometryMode> = std::sync::OnceLock::new();
-	*MODE.get_or_init(|| match std::env::var("ROR_CLIP_GEOMETRY").ok().as_deref().map(str::trim) {
+	*MODE.get_or_init(|| match std::env::var("R_OBJECT_CLIP_GEOMETRY").ok().as_deref().map(str::trim) {
 		Some("off" | "0") => ClipGeometryMode::Off,
 		Some("check") => ClipGeometryMode::Check,
 		_ => ClipGeometryMode::On,
@@ -884,7 +884,7 @@ impl Layout {
 		Self { instances, draws, part_draws, draw_parts, drawn, offsets }
 	}
 
-	/// Where `self` and `other` differ, if they do (`ROR_CLIP_GEOMETRY=check`).
+	/// Where `self` and `other` differ, if they do (`R_OBJECT_CLIP_GEOMETRY=check`).
 	pub fn difference(&self, other: &Layout) -> Option<String> {
 		if bytemuck::cast_slice::<InstanceData, u8>(&self.instances) != bytemuck::cast_slice::<InstanceData, u8>(&other.instances) {
 			return Some("instances".into());

@@ -2,7 +2,7 @@
 //! patching, incremental bit-exact framing bounds, zero-alloc effect signature check, and
 //! conservative frustum pre-filtering for particle simulation.
 //!
-//! Gated by `gpu_scene::enabled()` (`ROR_GPU_SCENE=0` restores full per-frame `prepare_geometry`).
+//! Gated by `gpu_scene::enabled()` (`R_OBJECT_GPU_SCENE=0` restores full per-frame `prepare_geometry`).
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -1280,7 +1280,7 @@ impl Renderer {
 	/// Handles transform-only updates, tiled-`Texture` offset updates, full per-part re-preparation,
 	/// and incremental part-count changes (spawn/despawn) without falling back to whole-scene
 	/// preparation. Returns `Ok(None)` only on first frame, offline-mode flip, context change,
-	/// new surface-map introduction, or `ROR_GPU_SCENE=0`.
+	/// new surface-map introduction, or `R_OBJECT_GPU_SCENE=0`.
 	#[allow(clippy::too_many_arguments)]
 	pub(super) fn prepare_live_fast(
 		&self,
@@ -1299,7 +1299,7 @@ impl Renderer {
 			return Ok(None);
 		};
 		static PROFILE_GEOM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-		let profile = *PROFILE_GEOM.get_or_init(|| std::env::var_os("ROR_PROFILE_GEOMETRY").is_some());
+		let profile = *PROFILE_GEOM.get_or_init(|| std::env::var_os("R_OBJECT_PROFILE_GEOMETRY").is_some());
 		let started = Instant::now();
 		let offline_view = self.assets.is_offline_view();
 		if cache.offline_view != offline_view {
@@ -2942,7 +2942,7 @@ mod tests {
 	}
 
 	/// A kept view whose parts move every frame keeps its GPU-driven draws' caches at what the scene draws: a part prepared
-	/// again (a new id each frame it moves) forgets its old id's draw records and occluder. Kept (`ROR_KEEP_REPLACED_DRAWS=1`),
+	/// again (a new id each frame it moves) forgets its old id's draw records and occluder. Kept (`R_OBJECT_KEEP_REPLACED_DRAWS=1`),
 	/// they grow by every moving part's draws a frame, as they did without bound in a live session.
 	#[test]
 	fn moving_parts_leave_the_draw_caches_at_the_scenes_size() {
@@ -2952,7 +2952,7 @@ mod tests {
 		let gpu = crate::render::test_gpu();
 		let assets = r_object_assets::Assets::new(r_object_assets::AssetConfig { offline: true, ..r_object_assets::AssetConfig::new(&state) });
 		let renderer = Renderer::new(gpu, assets).expect("a renderer");
-		// (the caches are the GPU-driven path's: a software adapter such as a CI runner's WARP, or ROR_GPU_DRIVEN=0, draws
+		// (the caches are the GPU-driven path's: a software adapter such as a CI runner's WARP, or R_OBJECT_GPU_DRIVEN=0, draws
 		// on the legacy path, which keeps none)
 		if !renderer.draws_gpu_driven() {
 			eprintln!("skipped: this device draws on the legacy path ({}), which keeps no indirect draw caches", renderer.gpu.adapter_info.name);

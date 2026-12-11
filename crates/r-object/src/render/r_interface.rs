@@ -5,9 +5,9 @@
 //! device pixels of the atlas, with the GUI's children in it. r-interface draws the atlas with a transparent
 //! background, and it is cut back into one image per GUI.
 //!
-//! r-interface is found through `ROR_RUR`, then `RUR_HOME` (each a checkout directory or its `cli/r-interface.mjs`),
+//! r-interface is found through `R_OBJECT_R_INTERFACE`, then `R_INTERFACE_HOME` (each a checkout directory or its `cli/r-interface.mjs`),
 //! then beside this checkout (`../r-interface`), then `r-interface` / `r-interface.mjs` on `PATH`; Node through
-//! `ROR_NODE`, else `node` on the PATH. An atlas goes straight
+//! `R_OBJECT_NODE`, else `node` on the PATH. An atlas goes straight
 //! to r-interface's render service (`r-interface serve`, the same engine arguments `r-interface render --model` sends
 //! it) once an `r-interface render` through Node has started that service and it answers as this checkout's,
 //! running the current engine build: Node's start-up and r-interface.mjs's checks cost 170-870 ms a call,
@@ -109,7 +109,7 @@ fn locate_with_diagnosed(
 	if let Some(value) = r_object_r_interface.filter(|value| !value.is_empty()) {
 		return match checkout_root(Path::new(&value)) {
 			Some(root) => Ok(Some(root)),
-			None => Err(format!("ROR_RUR points at {}, which is not an r-interface checkout (expected cli/r-interface.mjs)", Path::new(&value).display())),
+			None => Err(format!("R_OBJECT_R_INTERFACE points at {}, which is not an r-interface checkout (expected cli/r-interface.mjs)", Path::new(&value).display())),
 		};
 	}
 	if let Some(value) = r_interface_home.filter(|value| !value.is_empty())
@@ -144,18 +144,18 @@ fn locate_with_diagnosed(
 	Ok(None)
 }
 
-/// The r-interface checkout to use, if there is one: `ROR_RUR`, then `RUR_HOME`, then a sibling
+/// The r-interface checkout to use, if there is one: `R_OBJECT_R_INTERFACE`, then `R_INTERFACE_HOME`, then a sibling
 /// `../r-interface` beside an `r-object` checkout, then `r-interface` / `r-interface.mjs` on `PATH`.
-/// Returns `Err` when `ROR_RUR` is explicitly set to a path that is not an r-interface checkout instead of
+/// Returns `Err` when `R_OBJECT_R_INTERFACE` is explicitly set to a path that is not an r-interface checkout instead of
 /// silently falling through to another installation.
 pub fn locate_diagnosed() -> std::result::Result<Option<PathBuf>, String> {
 	if let Some(drawer) = IN_PROCESS.get() {
 		return Ok(Some(PathBuf::from(drawer.name())));
 	}
-	locate_with_diagnosed(std::env::var_os("ROR_RUR"), std::env::var_os("RUR_HOME"), crate::output::checkout_dir(), std::env::var_os("PATH"), None)
+	locate_with_diagnosed(std::env::var_os("R_OBJECT_R_INTERFACE"), std::env::var_os("R_INTERFACE_HOME"), crate::output::checkout_dir(), std::env::var_os("PATH"), None)
 }
 
-/// The r-interface checkout to use, if there is one (`None` when absent or when `ROR_RUR` is invalid).
+/// The r-interface checkout to use, if there is one (`None` when absent or when `R_OBJECT_R_INTERFACE` is invalid).
 pub fn locate() -> Option<PathBuf> {
 	locate_diagnosed().ok().flatten()
 }
@@ -239,32 +239,32 @@ pub trait InProcess: Send + Sync {
 }
 
 /// Whether an in-process r-interface receives world-GUI atlases directly as a [`WeakDom`] and borrows its frame target
-/// ([`InProcess::render_dom_into`] / [`InProcess::render_dom_texture`]): unless `ROR_WORLD_GUI_DIRECT=0`, which falls
+/// ([`InProcess::render_dom_into`] / [`InProcess::render_dom_texture`]): unless `R_OBJECT_WORLD_GUI_DIRECT=0`, which falls
 /// back to encoding `.rbxm` bytes and calling [`InProcess::render_model_texture`].
 pub(crate) fn world_gui_direct() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| std::env::var("ROR_WORLD_GUI_DIRECT").map_or(true, |value| value != "0"))
+	*ON.get_or_init(|| std::env::var("R_OBJECT_WORLD_GUI_DIRECT").map_or(true, |value| value != "0"))
 }
 
-/// Whether an in-process r-interface is given its atlases through files (`ROR_WORLD_GUI_DISK=1`: the model written into a work
+/// Whether an in-process r-interface is given its atlases through files (`R_OBJECT_WORLD_GUI_DISK=1`: the model written into a work
 /// directory and named on its command line, as before [`InProcess::render_model_texture`]) rather than in memory.
 pub(crate) fn world_guis_through_disk() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| std::env::var("ROR_WORLD_GUI_DISK").is_ok_and(|value| value == "1"))
+	*ON.get_or_init(|| std::env::var("R_OBJECT_WORLD_GUI_DISK").is_ok_and(|value| value == "1"))
 }
 
 /// Whether an in-process r-interface draws this process's GUIs in memory and leaves them on the GPU
 /// ([`InProcess::render_model_texture`]): none of them is then read from or kept in the disk cache. Not under
-/// `ROR_WORLD_GUI_DISK=1` or `ROR_LIVE_GUI_GPU=0`.
+/// `R_OBJECT_WORLD_GUI_DISK=1` or `R_OBJECT_LIVE_GUI_GPU=0`.
 pub(crate) fn drawn_in_memory() -> bool {
 	IN_PROCESS.get().is_some() && gui_textures_on_gpu() && !world_guis_through_disk()
 }
 
-/// Whether an in-process r-interface's GUIs stay on the GPU ([`InProcess::render_texture`]): unless `ROR_LIVE_GUI_GPU=0`, which
+/// Whether an in-process r-interface's GUIs stay on the GPU ([`InProcess::render_texture`]): unless `R_OBJECT_LIVE_GUI_GPU=0`, which
 /// has their pixels read back as r-interface's render service answers them.
 fn gui_textures_on_gpu() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| std::env::var("ROR_LIVE_GUI_GPU").map_or(true, |value| value != "0"))
+	*ON.get_or_init(|| std::env::var("R_OBJECT_LIVE_GUI_GPU").map_or(true, |value| value != "0"))
 }
 
 static IN_PROCESS: std::sync::OnceLock<Arc<dyn InProcess>> = std::sync::OnceLock::new();
@@ -274,17 +274,17 @@ pub fn draw_in_process(drawer: Arc<dyn InProcess>) -> bool {
 	IN_PROCESS.set(drawer).is_ok()
 }
 
-/// r-interface's state dir as its CLI resolves it (cli/paths.mjs): RUR_STATE_DIR, RUR_CACHE_DIR, else the
+/// r-interface's state dir as its CLI resolves it (cli/paths.mjs): R_INTERFACE_STATE_DIR, R_INTERFACE_CACHE_DIR, else the
 /// checkout's `.cache`.
 fn state_dir(r_interface: &Path) -> PathBuf {
-	let given = ["RUR_STATE_DIR", "RUR_CACHE_DIR"].into_iter().find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty())).map(PathBuf::from);
+	let given = ["R_INTERFACE_STATE_DIR", "R_INTERFACE_CACHE_DIR"].into_iter().find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty())).map(PathBuf::from);
 	plain(&given.unwrap_or_else(|| r_interface.join(".cache")))
 }
 
-/// The native app's manifest (`native-app/manifest.json` in r-interface's state dir, RUR_STATE_DIR or its
+/// The native app's manifest (`native-app/manifest.json` in r-interface's state dir, R_INTERFACE_STATE_DIR or its
 /// checkout's `.cache`), when there is one.
 fn native_manifest(r_interface: &Path) -> Option<serde_json::Value> {
-	let state_dir = ["RUR_STATE_DIR", "RUR_CACHE_DIR"].into_iter().find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty())).map(PathBuf::from);
+	let state_dir = ["R_INTERFACE_STATE_DIR", "R_INTERFACE_CACHE_DIR"].into_iter().find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty())).map(PathBuf::from);
 	state_dir.into_iter().chain([r_interface.join(".cache")]).find_map(|directory| {
 		let manifest = std::fs::read_to_string(directory.join("native-app").join("manifest.json")).ok()?;
 		serde_json::from_str(&manifest).ok()
@@ -292,7 +292,7 @@ fn native_manifest(r_interface: &Path) -> Option<serde_json::Value> {
 }
 
 /// Which r-interface draws: its native app's build fingerprint (`native-app/manifest.json` in r-interface's state dir,
-/// RUR_STATE_DIR or its checkout's `.cache`), so images cached on disk follow r-interface's updates; "unbuilt"
+/// R_INTERFACE_STATE_DIR or its checkout's `.cache`), so images cached on disk follow r-interface's updates; "unbuilt"
 /// before its first build.
 pub fn revision(r_interface: &Path) -> String {
 	if let Some(drawer) = IN_PROCESS.get() {
@@ -305,7 +305,7 @@ pub fn revision(r_interface: &Path) -> String {
 }
 
 fn node() -> PathBuf {
-	match std::env::var_os("ROR_NODE") {
+	match std::env::var_os("R_OBJECT_NODE") {
 		Some(path) if !path.is_empty() => PathBuf::from(path),
 		_ => PathBuf::from("node"),
 	}
@@ -331,12 +331,12 @@ pub struct Request {
 
 /// The attribute of an atlas ScreenGui naming the world GUI whose content it holds: r-interface (R11b on) draws a Path2D there
 /// as a solid strip at 4 samples a pixel and a BillboardGui's TextScaled text by its own size rule, as a client does
-/// (r-interface docs/render.md "World GUIs"); an older r-interface ignores it ([`OLD_RUR_WORLD`]).
+/// (r-interface docs/render.md "World GUIs"); an older r-interface ignores it ([`OLD_R_INTERFACE_WORLD`]).
 pub const WORLD_ATTRIBUTE: &str = "RInterfaceWorldGui";
 
 /// What a render's report says when the r-interface it found ignores [`WORLD_ATTRIBUTE`]: world GUIs' Path2Ds and billboards'
 /// TextScaled text are drawn as a ScreenGui's, as before.
-pub const OLD_RUR_WORLD: &str = "draws world GUIs as ScreenGuis (r-interface without R11b's RInterfaceWorldGui): Path2Ds in SurfaceGuis and BillboardGuis are drawn with a ScreenGui's soft edge, and BillboardGui TextScaled text at a ScreenGui's whole size, where a Roblox client draws them otherwise (update r-interface)";
+pub const OLD_R_INTERFACE_WORLD: &str = "draws world GUIs as ScreenGuis (r-interface without R11b's RInterfaceWorldGui): Path2Ds in SurfaceGuis and BillboardGuis are drawn with a ScreenGui's soft edge, and BillboardGui TextScaled text at a ScreenGui's whole size, where a Roblox client draws them otherwise (update r-interface)";
 
 /// Whether r-interface drew world GUIs' content as such: an r-interface that reads [`WORLD_ATTRIBUTE`] reports its world layers
 /// (`worldGuis` in the service's summary, `world` on the scene's layers); an older one neither.
@@ -495,7 +495,7 @@ type DirectConsumer<'a, T> = &'a mut dyn FnMut(Option<&mut wgpu::CommandEncoder>
 /// fit one atlas, in several one after another); one image per request. With a `glyph_scale`, r-interface lays
 /// the GUIs out and rasterises their text at that scale and draws the text magnified to `scale`, frames
 /// sharp at it (`--glyph-scale`), as a Roblox client draws a SurfaceGui; an r-interface without the option draws
-/// as without it, and the report says so ([`OLD_RUR_GLYPHS`]). `base` holds the work directories
+/// as without it, and the report says so ([`OLD_R_INTERFACE_GLYPHS`]). `base` holds the work directories
 /// (`<base>/work`).
 pub fn render(r_interface: &Path, requests: &[Request], scale: f32, glyph_scale: Option<f32>, base: &Path, offline: bool) -> Result<(Vec<Image>, Report)> {
 	let mut none: Option<DirectConsumer<'_, ()>> = None;
@@ -557,7 +557,7 @@ fn render_with_offset<T>(
 
 /// What a render's report says when the r-interface it found has no `--glyph-scale` (r-interface v0.14.0 and older):
 /// SurfaceGuis' text is then laid out and rasterised at the image's scale, as before.
-pub const OLD_RUR_GLYPHS: &str = "has no --glyph-scale (r-interface v0.14.0 or older): SurfaceGui text is laid out and rasterised at the image's scale rather than at the canvas's, as a Roblox client draws it (update r-interface)";
+pub const OLD_R_INTERFACE_GLYPHS: &str = "has no --glyph-scale (r-interface v0.14.0 or older): SurfaceGui text is laid out and rasterised at the image's scale rather than at the canvas's, as a Roblox client draws it (update r-interface)";
 
 /// Whether the scene r-interface wrote for a call (its `scene.json`) was laid out at a glyph scale: an r-interface with
 /// `--glyph-scale` writes `viewport.glyphScale` beside `scale`; an older one skips the unknown option
@@ -895,7 +895,7 @@ enum InMemory<T> {
 
 /// [`render_atlas_with`]'s atlas handed to an in-process r-interface in memory: prefers [`InProcess::render_dom_into`] (zero
 /// `.rbxm` encode/decode and zero atlas texture copy), then [`InProcess::render_dom_texture`], then
-/// [`InProcess::render_model_texture`] (and falls straight to `render_model_texture` when `ROR_WORLD_GUI_DIRECT=0`).
+/// [`InProcess::render_model_texture`] (and falls straight to `render_model_texture` when `R_OBJECT_WORLD_GUI_DIRECT=0`).
 /// None when there is no such r-interface, when a request reads local files (they are staged into the work directory) or when
 /// the r-interface cannot (the file path then).
 #[allow(clippy::too_many_arguments)]
@@ -1051,7 +1051,7 @@ fn render_atlas_with<T>(
 	consume: &mut Option<DirectConsumer<'_, T>>,
 ) -> Result<(Vec<Rendered<T>>, Report)> {
 	let started = Instant::now();
-	let profile = std::env::var_os("ROR_PROFILE").is_some();
+	let profile = std::env::var_os("R_OBJECT_PROFILE").is_some();
 	// (an in-process r-interface takes the atlas in memory: nothing is written)
 	if let Some(drawn) = render_atlas_in_memory_with(requests, offset, sizes, cells, (width, height), (scale, glyph_scale), offline, consume) {
 		let drawn = drawn?;
@@ -1067,10 +1067,10 @@ fn render_atlas_with<T>(
 		}
 		let mut report = Report::default();
 		if glyph_scale.is_some() && summary.get("glyphScale").is_none_or(|v| v.as_f64().is_none()) {
-			report.warnings.push(format!("r-interface at {} {OLD_RUR_GLYPHS}", r_interface.display()));
+			report.warnings.push(format!("r-interface at {} {OLD_R_INTERFACE_GLYPHS}", r_interface.display()));
 		}
 		if requests.iter().any(|request| request.world.is_some()) && !drew_world_guis(summary, || None) {
-			report.warnings.push(format!("r-interface at {} {OLD_RUR_WORLD}", r_interface.display()));
+			report.warnings.push(format!("r-interface at {} {OLD_R_INTERFACE_WORLD}", r_interface.display()));
 		}
 		report_problems(summary, &mut report, "");
 		return match drawn {
@@ -1127,11 +1127,11 @@ fn render_atlas_with<T>(
 	let mut report = Report::default();
 	// an r-interface without --glyph-scale skips it (its service and its CLI alike) and draws as without it
 	if atlas.glyph_scale.is_some() && !(summary.get("glyphScale").is_some_and(|v| v.as_f64().is_some()) || std::fs::read(out.join("scene.json")).is_ok_and(|scene| laid_out_at_glyph_scale(&scene))) {
-		report.warnings.push(format!("r-interface at {} {OLD_RUR_GLYPHS}", r_interface.display()));
+		report.warnings.push(format!("r-interface at {} {OLD_R_INTERFACE_GLYPHS}", r_interface.display()));
 	}
 	// (only a render that sent world GUIs reads the scene for it)
 	if requests.iter().any(|request| request.world.is_some()) && !drew_world_guis(&summary, || std::fs::read(out.join("scene.json")).ok()) {
-		report.warnings.push(format!("r-interface at {} {OLD_RUR_WORLD}", r_interface.display()));
+		report.warnings.push(format!("r-interface at {} {OLD_R_INTERFACE_WORLD}", r_interface.display()));
 	}
 	report_problems(&summary, &mut report, "");
 	if let Some(texture) = texture {
@@ -1183,11 +1183,11 @@ pub struct Chrome<'a> {
 
 /// What a render's report says when the r-interface it found draws no Roblox GUI in play mode (r-interface v0.14.0 and older): the
 /// recording's picture is drawn without it, as before.
-pub const OLD_RUR_CHROME: &str = "draws no Roblox GUI in play mode (r-interface v0.14.0 or older): the top bar, player list and health bar a Roblox client shows over a game are left out of recordings of play (update r-interface)";
+pub const OLD_R_INTERFACE_CHROME: &str = "draws no Roblox GUI in play mode (r-interface v0.14.0 or older): the top bar, player list and health bar a Roblox client shows over a game are left out of recordings of play (update r-interface)";
 
-/// [`OLD_RUR_CHROME`] of an r-interface.
+/// [`OLD_R_INTERFACE_CHROME`] of an r-interface.
 pub(crate) fn old_r_interface_chrome(r_interface: &Path) -> String {
-	format!("r-interface at {} {OLD_RUR_CHROME}", r_interface.display())
+	format!("r-interface at {} {OLD_R_INTERFACE_CHROME}", r_interface.display())
 }
 
 /// What [`chrome_timing`] found of the r-interface builds asked in this process, by their [`revision`].
@@ -1253,7 +1253,7 @@ fn timing_of(repeats: &[u32]) -> Option<Timing> {
 }
 
 /// What `r-interface` does with a run's calls and hits, `None` when it draws no Roblox GUI in play mode (v0.14.0 and older:
-/// [`OLD_RUR_CHROME`]). r-interface's builds differ in it and its version and scene.json do not say so: one short run does, once a
+/// [`OLD_R_INTERFACE_CHROME`]). r-interface's builds differ in it and its version and scene.json do not say so: one short run does, once a
 /// build (kept in `base` and by this process).
 pub(crate) fn chrome_timing(r_interface: &Path, base: &Path, offline: bool) -> Result<Option<Timing>> {
 	let mut known = TIMINGS.lock();
@@ -1291,7 +1291,7 @@ pub(crate) fn chrome_timing(r_interface: &Path, base: &Path, offline: bool) -> R
 	let _ = std::fs::remove_dir_all(&out);
 	let repeats: Vec<u32> = summary["repeats"].as_array().context("r-interface's sequence said nothing of its frames")?.iter().filter_map(|index| Some(index.as_u64()? as u32)).collect();
 	let timing = timing_of(&repeats);
-	if std::env::var_os("ROR_PROFILE").is_some() {
+	if std::env::var_os("R_OBJECT_PROFILE").is_some() {
 		eprintln!("profile: r-interface chrome timing {timing:?} {:.1} ms ({how})", call.elapsed().as_secs_f64() * 1000.0);
 	}
 	// (r-interface may have rebuilt itself for it)
@@ -1346,7 +1346,7 @@ pub fn render_chrome(r_interface: &Path, chrome: &Chrome, base: &Path, offline: 
 	};
 	let call = Instant::now();
 	let (summary, pixels, how) = direct::render_or_node(r_interface, &run)?;
-	if std::env::var_os("ROR_PROFILE").is_some() {
+	if std::env::var_os("R_OBJECT_PROFILE").is_some() {
 		eprintln!("profile: r-interface chrome {width}x{height} {:.1} ms ({how}) seconds {}", call.elapsed().as_secs_f64() * 1000.0, summary["seconds"]);
 	}
 	report_problems(&summary, &mut report, " in Roblox's own GUI");
@@ -1414,7 +1414,7 @@ pub(crate) fn render_chrome_run(r_interface: &Path, chrome: &ChromeRun, base: &P
 			(summary, "node")
 		}
 	};
-	let profile = std::env::var_os("ROR_PROFILE").is_some();
+	let profile = std::env::var_os("R_OBJECT_PROFILE").is_some();
 	if profile {
 		eprintln!("profile: r-interface chrome run of {} frames, {} wanted, {width}x{height} {:.1} ms ({how}) seconds {}", chrome.frames, chrome.wanted.len(), call.elapsed().as_secs_f64() * 1000.0, summary["seconds"]);
 	}
@@ -1562,18 +1562,18 @@ fn through_node(r_interface: &Path, atlas: &Atlas) -> Result<serde_json::Value> 
 	}
 	// the Vulkan drivers a render service was started with are its own (service::RememberedGpu): r-interface
 	// chooses its GPU among all of them, as always
-	if std::env::var_os("ROR_VULKAN_ADAPTER").is_some() {
-		command.env_remove("VK_LOADER_DRIVERS_SELECT").env_remove("ROR_VULKAN_ADAPTER");
+	if std::env::var_os("R_OBJECT_VULKAN_ADAPTER").is_some() {
+		command.env_remove("VK_LOADER_DRIVERS_SELECT").env_remove("R_OBJECT_VULKAN_ADAPTER");
 	}
 	// and the layers r-object turned off for its own device (render::gpu) are r-interface's to choose
 	for name in super::gpu::own_loader_settings() {
 		command.env_remove(name);
 	}
 	// r-interface reads the account cookie itself; only the path of r-object's cookie file is passed on
-	if std::env::var_os("RUR_COOKIE_ENV").is_none()
-		&& let Some(path) = std::env::var_os("ROR_COOKIE_ENV")
+	if std::env::var_os("R_INTERFACE_COOKIE_ENV").is_none()
+		&& let Some(path) = std::env::var_os("R_OBJECT_COOKIE_ENV")
 	{
-		command.env("RUR_COOKIE_ENV", path);
+		command.env("R_INTERFACE_COOKIE_ENV", path);
 	}
 	// the render service has no console: without this every Node gets a new one (400-500 ms a call)
 	#[cfg(windows)]
@@ -1637,26 +1637,26 @@ mod direct {
 	/// Environment variables r-interface's engine reads (cli/client.mjs ENGINE_ENV): sent as they are in this
 	/// process, as Node sends its own.
 	const ENGINE_ENV: [&str; 20] = [
-		"RUR_CAMERA",
-		"RUR_CLOCK",
-		"RUR_ENGINE_DUMP",
-		"RUR_ENGINE_TIMINGS",
-		"RUR_EPOCH",
-		"RUR_FONT_ROOT",
-		"RUR_HINTED_MAX_SIZE",
-		"RUR_LAYOUT_STATS",
-		"RUR_LUAU_PROFILE",
+		"R_INTERFACE_CAMERA",
+		"R_INTERFACE_CLOCK",
+		"R_INTERFACE_ENGINE_DUMP",
+		"R_INTERFACE_ENGINE_TIMINGS",
+		"R_INTERFACE_EPOCH",
+		"R_INTERFACE_FONT_ROOT",
+		"R_INTERFACE_HINTED_MAX_SIZE",
+		"R_INTERFACE_LAYOUT_STATS",
+		"R_INTERFACE_LUAU_PROFILE",
 		"R_INTERFACE_ASSET_MB",
-		"RUR_ORDER",
-		"RUR_PLACE_ID",
-		"RUR_PLAYER",
-		"RUR_PLAYER_DISPLAY",
-		"RUR_PLAYER_ID",
-		"RUR_PROFILE_CALLBACKS",
-		"RUR_REAL_CLOCK",
-		"RUR_ROBLOX_CONTENT",
-		"RUR_ROTATION_CLIPPING",
-		"RUR_VERBOSE",
+		"R_INTERFACE_ORDER",
+		"R_INTERFACE_PLACE_ID",
+		"R_INTERFACE_PLAYER",
+		"R_INTERFACE_PLAYER_DISPLAY",
+		"R_INTERFACE_PLAYER_ID",
+		"R_INTERFACE_PROFILE_CALLBACKS",
+		"R_INTERFACE_REAL_CLOCK",
+		"R_INTERFACE_ROBLOX_CONTENT",
+		"R_INTERFACE_ROTATION_CLIPPING",
+		"R_INTERFACE_VERBOSE",
 	];
 
 	/// The service found for a checkout: its port, the native app build it runs, and its nonce (what a
@@ -1749,7 +1749,7 @@ mod direct {
 	}
 
 	fn disabled() -> bool {
-		std::env::var("ROR_RUR_DIRECT").is_ok_and(|value| value == "0") || ["RUR_ISOLATED", "RUR_NO_SERVICE"].iter().any(|name| std::env::var(name).is_ok_and(|value| !value.is_empty() && value != "0"))
+		std::env::var("R_OBJECT_R_INTERFACE_DIRECT").is_ok_and(|value| value == "0") || ["R_INTERFACE_ISOLATED", "R_INTERFACE_NO_SERVICE"].iter().any(|name| std::env::var(name).is_ok_and(|value| !value.is_empty() && value != "0"))
 	}
 
 	/// Node's `path.resolve` of a directory compared on Windows: case-insensitively.
@@ -1761,7 +1761,7 @@ mod direct {
 	/// The ports r-interface's client tries for a checkout and state dir (cli/client.mjs servicePorts): the
 	/// first 8 hex digits of sha256("<root>\0<state dir>"), 4180 + (hash + i · 97) mod 400.
 	pub(super) fn ports(r_interface: &Path) -> Vec<u16> {
-		if let Some(port) = std::env::var("RUR_SERVE_PORT").ok().and_then(|value| value.trim().parse::<u16>().ok()).filter(|port| *port > 0) {
+		if let Some(port) = std::env::var("R_INTERFACE_SERVE_PORT").ok().and_then(|value| value.trim().parse::<u16>().ok()).filter(|port| *port > 0) {
 			return vec![port];
 		}
 		let digest = crate::service::token::sha256(format!("{}\0{}", normalized(r_interface), normalized(&state_dir(r_interface))).as_bytes());
@@ -2252,7 +2252,7 @@ mod tests {
 		let r_interface = std::env::temp_dir().join(format!("r-object-r-interface-token-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&r_interface);
 		if state_dir(&r_interface) != plain(&r_interface.join(".cache")) {
-			eprintln!("RUR_STATE_DIR or RUR_CACHE_DIR is set: skipped");
+			eprintln!("R_INTERFACE_STATE_DIR or R_INTERFACE_CACHE_DIR is set: skipped");
 			return;
 		}
 		let secret = crate::service::token::ensure(&r_interface.join(".cache").join("services")).unwrap();
@@ -2283,7 +2283,7 @@ mod tests {
 		let (seen, secret) = server.join().unwrap();
 		assert_eq!(seen, [(false, false), (true, true), (true, true), (true, false), (true, true)]);
 		let header = direct::r_interface_header(&r_interface, port, Some("second"));
-		assert!(header.starts_with("X-R-Interface: 1\r\nX-RUR-Token: ") && !header.contains(&secret), "{header}");
+		assert!(header.starts_with("X-R-Interface: 1\r\nX-R-Interface-Token: ") && !header.contains(&secret), "{header}");
 		let _ = std::fs::remove_dir_all(&r_interface);
 	}
 
@@ -2326,7 +2326,7 @@ mod tests {
 		let beside = locate_with_diagnosed(None, None, Some(checkout.clone()), None, None).unwrap().unwrap();
 		assert!(direct(&beside), "{}", beside.display());
 		assert_eq!(beside, name);
-		// ROR_RUR and RUR_HOME given through `..` and `.`, as a directory or as cli/r-interface.mjs
+		// R_OBJECT_R_INTERFACE and R_INTERFACE_HOME given through `..` and `.`, as a directory or as cli/r-interface.mjs
 		let through = checkout.join("..").join(".").join("r-interface");
 		assert_eq!(locate_with_diagnosed(Some(through.clone().into_os_string()), None, None, None, None), Ok(Some(name.clone())));
 		assert_eq!(locate_with_diagnosed(None, Some(through.join("cli").join("r-interface.mjs").into_os_string()), None, None, None), Ok(Some(name.clone())));
@@ -2362,15 +2362,15 @@ mod tests {
 		let on_path = make("from-path");
 		let path_env = std::env::join_paths([on_path.join("cli")]).unwrap();
 
-		// ROR_RUR wins over RUR_HOME, sibling, and PATH
+		// R_OBJECT_R_INTERFACE wins over R_INTERFACE_HOME, sibling, and PATH
 		assert_eq!(locate_with_diagnosed(Some(env_r_object.as_os_str().to_os_string()), Some(env_home.as_os_str().to_os_string()), Some(checkout.clone()), Some(path_env.clone()), None), Ok(Some(env_r_object.clone())));
-		// RUR_HOME works when ROR_RUR is unset (directory or direct cli/r-interface.mjs path)
+		// R_INTERFACE_HOME works when R_OBJECT_R_INTERFACE is unset (directory or direct cli/r-interface.mjs path)
 		assert_eq!(locate_with_diagnosed(None, Some(env_home.as_os_str().to_os_string()), Some(checkout.clone()), Some(path_env.clone()), None), Ok(Some(env_home.clone())));
 		assert_eq!(locate_with_diagnosed(None, Some(env_home.join("cli").join("r-interface.mjs").into_os_string()), None, None, None), Ok(Some(env_home.clone())));
-		// Explicit stale/invalid ROR_RUR must error loudly and NOT silently fall through to RUR_HOME, sibling, or PATH
+		// Explicit stale/invalid R_OBJECT_R_INTERFACE must error loudly and NOT silently fall through to R_INTERFACE_HOME, sibling, or PATH
 		let missing = root.join("missing");
-		let err = locate_with_diagnosed(Some(missing.clone().into_os_string()), Some(env_home.as_os_str().to_os_string()), Some(checkout.clone()), Some(path_env.clone()), None).expect_err("stale ROR_RUR must error");
-		assert!(err.contains("ROR_RUR") && err.contains("not an r-interface checkout"), "unexpected stale ROR_RUR error: {err}");
+		let err = locate_with_diagnosed(Some(missing.clone().into_os_string()), Some(env_home.as_os_str().to_os_string()), Some(checkout.clone()), Some(path_env.clone()), None).expect_err("stale R_OBJECT_R_INTERFACE must error");
+		assert!(err.contains("R_OBJECT_R_INTERFACE") && err.contains("not an r-interface checkout"), "unexpected stale R_OBJECT_R_INTERFACE error: {err}");
 		// Sibling beside checkout wins over PATH when env vars are unset
 		let found_sibling = locate_with_diagnosed(None, None, Some(checkout), Some(path_env.clone()), None).unwrap().unwrap();
 		assert_eq!(found_sibling.canonicalize().unwrap(), sibling.canonicalize().unwrap());

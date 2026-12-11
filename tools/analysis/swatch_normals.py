@@ -17,7 +17,7 @@ from PIL import Image
 
 from tone import GRID as _xs, TONED as _ys
 
-PACKS = os.path.join(os.environ.get("ROR_STATE_DIR") or ".cache", "material-packs")
+PACKS = os.path.join(os.environ.get("R_OBJECT_STATE_DIR") or ".cache", "material-packs")
 PX_PER_STUD = 558.0 / (59.0 * np.tan(np.radians(10.0)))
 
 H = (8.0 - 12.0) / 24.0 * 2 * math.pi

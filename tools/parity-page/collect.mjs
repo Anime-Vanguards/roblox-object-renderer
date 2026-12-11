@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // r-object's parity data for the parity page (README.md here), from the libtest logs CI's library test jobs wrote with
-// ROR_TEST_LOG_DIR set (tools/ci/test-shard.mjs: one `ok <test>` / `failed <test>` / `ignored <test>` line per test).
+// R_OBJECT_TEST_LOG_DIR set (tools/ci/test-shard.mjs: one `ok <test>` / `failed <test>` / `ignored <test>` line per test).
 //
 //   node tools/parity-page/collect.mjs --logs <dir> --out <parity.json> [--board <board.json> --results <results.json>]
 //     [--repo <owner/name>] [--commit <sha>]

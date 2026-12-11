@@ -149,8 +149,8 @@ test("licence inventory walks normal edges only, keeps notices and fills absent 
 });
 
 // Needs `cargo metadata --locked --format-version 1 --filter-platform <triple>` saved to a file.
-test("licence inventory covers this repo from locked target metadata", { skip: !process.env.ROR_RELEASE_METADATA }, () => {
-	const metadata = JSON.parse(fs.readFileSync(process.env.ROR_RELEASE_METADATA, "utf8"));
+test("licence inventory covers this repo from locked target metadata", { skip: !process.env.R_OBJECT_RELEASE_METADATA }, () => {
+	const metadata = JSON.parse(fs.readFileSync(process.env.R_OBJECT_RELEASE_METADATA, "utf8"));
 	const text = inventory(metadata);
 	assert.ok(text.includes(`## r-object ${version()}\n`));
 	assert.match(text, /## wgpu /);

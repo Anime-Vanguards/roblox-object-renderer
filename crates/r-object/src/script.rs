@@ -3,7 +3,7 @@
 //! that recording, its `scene.rbxm` with its `playback.json`. The script is an r-engine harness: a
 //! ModuleScript returning `function(Context)` that parents what it builds to the Workspace.
 //!
-//! r-engine is found through `ROR_REE` (its checkout), else beside this checkout
+//! r-engine is found through `R_OBJECT_R_ENGINE` (its checkout), else beside this checkout
 //! (`../r-engine`); its release build is run as it is (`cargo build --release` there).
 
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ pub fn is_script(input: &str) -> bool {
 
 /// r-engine's release binary, if there is one.
 pub fn locate() -> Option<PathBuf> {
-	let checkout = match std::env::var_os("ROR_REE") {
+	let checkout = match std::env::var_os("R_OBJECT_R_ENGINE") {
 		Some(path) if !path.is_empty() => PathBuf::from(path),
 		_ => crate::output::checkout_dir()?.join("..").join("r-engine"),
 	};
@@ -56,7 +56,7 @@ pub fn record(script: &Path, seconds: f32, options: &Options, out: &Path) -> Res
 		bail!("{}: no such script", script.display());
 	}
 	let r_engine = locate().context(
-		"a .luau input runs in the engine emulator, which was not found: set ROR_REE to an r-engine checkout built with `cargo build --release`, or put one beside this checkout",
+		"a .luau input runs in the engine emulator, which was not found: set R_OBJECT_R_ENGINE to an r-engine checkout built with `cargo build --release`, or put one beside this checkout",
 	)?;
 	let mut command = Command::new(&r_engine);
 	// r-engine finds its credentials itself, through the env files' paths it inherits: never the API key's value

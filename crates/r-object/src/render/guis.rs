@@ -109,26 +109,26 @@ const MAX_SCREEN_TEXTURE: f32 = 4088.0;
 const BATCH_PIXELS: u64 = 2048 * 2048;
 /// r-interface calls one resolution of GUIs makes at once (r-interface's service draws one atlas at a time; the
 /// others run their Luau, are written and read meanwhile).
-const RUR_WORKERS: usize = 3;
+const R_INTERFACE_WORKERS: usize = 3;
 /// r-interface's revision while its native app has no build ([`r_interface::revision`]): nothing is cached on disk.
 const UNBUILT: &str = "unbuilt";
 /// How long a GUI whose content could not be drawn is not tried again.
 const FAILURE_TTL: Duration = Duration::from_secs(60);
 
-pub(crate) const RUR_NOT_FOUND_PREFIX: &str = "r-interface not found";
-pub(crate) const ROR_RUR_INVALID_PREFIX: &str = "ROR_RUR points at ";
+pub(crate) const R_INTERFACE_NOT_FOUND_PREFIX: &str = "r-interface not found";
+pub(crate) const R_OBJECT_R_INTERFACE_INVALID_PREFIX: &str = "R_OBJECT_R_INTERFACE points at ";
 
 /// Whether a GUI skip reason is a permanent configuration/environment cause (missing `r-interface` or an
-/// explicitly invalid `ROR_RUR`) that cannot recover on a draw-time retry within the same run.
+/// explicitly invalid `R_OBJECT_R_INTERFACE`) that cannot recover on a draw-time retry within the same run.
 pub(crate) fn is_unrecoverable_gui_skip(reason: &str) -> bool {
-	reason.starts_with(RUR_NOT_FOUND_PREFIX) || reason.starts_with(ROR_RUR_INVALID_PREFIX)
+	reason.starts_with(R_INTERFACE_NOT_FOUND_PREFIX) || reason.starts_with(R_OBJECT_R_INTERFACE_INVALID_PREFIX)
 }
 
-/// Emits a `crate::say` warning at most once per run per distinct invalid-`ROR_RUR` cause found in
+/// Emits a `crate::say` warning at most once per run per distinct invalid-`R_OBJECT_R_INTERFACE` cause found in
 /// `report.skipped` (avoiding per-frame warning spam in multi-frame clips).
 pub(crate) fn warn_invalid_r_interface_once(warned: &mut std::collections::HashSet<String>, report: &crate::scene::guis::GuiReport) {
 	for skip in &report.skipped {
-		if skip.reason.starts_with(ROR_RUR_INVALID_PREFIX) && warned.insert(skip.reason.clone()) {
+		if skip.reason.starts_with(R_OBJECT_R_INTERFACE_INVALID_PREFIX) && warned.insert(skip.reason.clone()) {
 			crate::say(&format!("warning: {}", skip.reason));
 		}
 	}
@@ -310,10 +310,10 @@ impl Drop for GuiTexture {
 /// staging buffer and 13 textures with their bind groups every frame, 1.1 ms of each frame's upload
 /// for the buffer alone.
 /// Whether GPU premultiply pools its `RENDER_ATTACHMENT` GUI textures and caches the single-cell bind group:
-/// unless `ROR_WORLD_GUI_POOL=0` or `ROR_WORLD_GUI_DIRECT=0`.
+/// unless `R_OBJECT_WORLD_GUI_POOL=0` or `R_OBJECT_WORLD_GUI_DIRECT=0`.
 fn world_gui_pool() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| r_interface::world_gui_direct() && std::env::var("ROR_WORLD_GUI_POOL").map_or(true, |value| value != "0"))
+	*ON.get_or_init(|| r_interface::world_gui_direct() && std::env::var("R_OBJECT_WORLD_GUI_POOL").map_or(true, |value| value != "0"))
 }
 
 #[derive(Default)]
@@ -828,15 +828,15 @@ fn laid_out(key: &GuiKey, content: &Arc<Vec<u8>>) -> Arc<Vec<u8>> {
 	}
 }
 
-/// Whether `scene` has GUIs to draw (ROR_NO_GUIS: the image without them, for before / after
-/// comparisons; `ROR_NO_GUIS=screen`: without the ScreenGuis and Roblox's own GUI alone, the world's as a program that
+/// Whether `scene` has GUIs to draw (R_OBJECT_NO_GUIS: the image without them, for before / after
+/// comparisons; `R_OBJECT_NO_GUIS=screen`: without the ScreenGuis and Roblox's own GUI alone, the world's as a program that
 /// draws the screen's itself over the world has them, r-interface's `play`).
 fn drawn(scene: &Scene) -> bool {
 	let leaving = LeftOut::now();
 	scene.guis.iter().any(|gui| !leaving.leaves(gui))
 }
 
-/// What ROR_NO_GUIS leaves out ([`drawn`]), read once for a scene's GUIs.
+/// What R_OBJECT_NO_GUIS leaves out ([`drawn`]), read once for a scene's GUIs.
 #[derive(Clone, Copy, PartialEq)]
 enum LeftOut {
 	None,
@@ -846,7 +846,7 @@ enum LeftOut {
 
 impl LeftOut {
 	fn now() -> Self {
-		match std::env::var_os("ROR_NO_GUIS") {
+		match std::env::var_os("R_OBJECT_NO_GUIS") {
 			None => LeftOut::None,
 			Some(value) if value == "screen" => LeftOut::Screen,
 			Some(_) => LeftOut::All,
@@ -872,7 +872,7 @@ pub(super) fn plan_with_skips(scene: &Scene, camera: &Camera, request: &ViewRequ
 	let leaving = LeftOut::now();
 	if leaving != LeftOut::None {
 		for gui in scene.guis.iter().filter(|gui| leaving.leaves(gui)) {
-			skipped.push(crate::scene::guis::SkippedGui { path: gui.path.clone(), reason: "ROR_NO_GUIS set".into() });
+			skipped.push(crate::scene::guis::SkippedGui { path: gui.path.clone(), reason: "R_OBJECT_NO_GUIS set".into() });
 		}
 		if leaving == LeftOut::All {
 			return (Vec::new(), skipped);
@@ -1342,9 +1342,9 @@ fn mark_used(file: &std::path::Path) {
 }
 
 /// The folder of `revision`'s GUI images under `guis/`: r-interface's build and the code that makes the files
-/// (render::gui_files, `ROR_GUI_CODE`), so no build reads images another build's code made otherwise.
+/// (render::gui_files, `R_OBJECT_GUI_CODE`), so no build reads images another build's code made otherwise.
 fn images_folder(revision: &str) -> String {
-	format!("{revision}-{}", &env!("ROR_GUI_CODE")[..8])
+	format!("{revision}-{}", &env!("R_OBJECT_GUI_CODE")[..8])
 }
 
 /// A GUI image kept as `name` in `folder` elsewhere: the content store's, else another state dir's that
@@ -1740,7 +1740,7 @@ impl Renderer {
 	/// are made frame by frame as each frame alone would have made them (one scale each, at most
 	/// BATCH_PIXELS; a GUI with the first frame that needs it), so an image comes out of the same atlas
 	/// as when every frame asked for its own: r-interface draws a GUI a little differently by what shares its
-	/// atlas (render::r_interface). The batches of all the frames are drawn RUR_WORKERS at a time, each written
+	/// atlas (render::r_interface). The batches of all the frames are drawn R_INTERFACE_WORKERS at a time, each written
 	/// to disk and mip-mapped as it arrives. Roblox's own GUI is drawn in runs of its states, a `clip`'s frames to come with
 	/// those missed. Problems go into `warnings`.
 	fn resolve_guis(&self, frames: &[Members], mut clip: Option<&mut ClipGuis>, warnings: &mut Vec<String>, skipped: &mut HashMap<GuiKey, String>) -> (GuiTextures, HashMap<GuiKey, (Arc<GuiImage>, bool)>) {
@@ -1782,9 +1782,9 @@ impl Renderer {
 		let r_interface = match r_interface::locate_diagnosed() {
 			Ok(Some(r_interface)) => r_interface,
 			Ok(None) => {
-				warnings.push(format!("{} GUIs not drawn: r-interface not found (set ROR_RUR or RUR_HOME to an r-interface checkout, put one beside this one, or put r-interface on PATH)", missing.len()));
+				warnings.push(format!("{} GUIs not drawn: r-interface not found (set R_OBJECT_R_INTERFACE or R_INTERFACE_HOME to an r-interface checkout, put one beside this one, or put r-interface on PATH)", missing.len()));
 				for (_, key, ..) in &missing {
-					skipped.insert(*key, "r-interface not found (set ROR_RUR or RUR_HOME)".into());
+					skipped.insert(*key, "r-interface not found (set R_OBJECT_R_INTERFACE or R_INTERFACE_HOME)".into());
 				}
 				return (textures, images);
 			}
@@ -1796,7 +1796,7 @@ impl Renderer {
 				return (textures, images);
 			}
 		};
-		let profile = std::env::var_os("ROR_PROFILE").is_some();
+		let profile = std::env::var_os("R_OBJECT_PROFILE").is_some();
 		let started = Instant::now();
 		// drawn before, by this or another process, with this r-interface: on disk (marked used, the cache
 		// drops the least recently used); not while r-interface is between builds (no fingerprint to file
@@ -2051,12 +2051,12 @@ impl Renderer {
 			}
 		} else {
 			std::thread::scope(|scope| {
-				let mut workers = RUR_WORKERS;
+				let mut workers = R_INTERFACE_WORKERS;
 				if !missing.is_empty() {
 					workers -= 1;
 					scope.spawn(|| {
 						let jobs = planned.get_or_init(plan).0.len();
-						for _ in 1..RUR_WORKERS.min(jobs) {
+						for _ in 1..R_INTERFACE_WORKERS.min(jobs) {
 							scope.spawn(draw_chromes);
 						}
 						draw_chromes();
@@ -2514,8 +2514,8 @@ impl Renderer {
 				lod: None,
 				quality: None,
 			};
-			// ROR_WINDOWS_DEBUG=<dir>: each window's world as an image too
-			if let Some(directory) = std::env::var_os("ROR_WINDOWS_DEBUG") {
+			// R_OBJECT_WINDOWS_DEBUG=<dir>: each window's world as an image too
+			if let Some(directory) = std::env::var_os("R_OBJECT_WINDOWS_DEBUG") {
 				let readback = ViewRequest { texture: false, ..window.clone() };
 				if let Ok((images, _)) = self.render(&viewport.scene, std::slice::from_ref(&readback))
 					&& let Some(image) = images.first()
@@ -4036,11 +4036,11 @@ mod tests {
 		assert_eq!(stats.gui_report.drawn.len(), 1, "recovered GUI must appear in gui_report.drawn: {:?}", stats.gui_report);
 		assert!(stats.gui_report.skipped.is_empty(), "recovered GUI must not remain in gui_report.skipped: {:?}", stats.gui_report);
 
-		// Permanent/unrecoverable causes (missing r-interface or stale ROR_RUR) must NOT be retried at
+		// Permanent/unrecoverable causes (missing r-interface or stale R_OBJECT_R_INTERFACE) must NOT be retried at
 		// draw time even if the key is missing from `ready`.
 		for cause in [
-			"r-interface not found (set ROR_RUR or RUR_HOME)",
-			"ROR_RUR points at /no/such/r-interface, which is not an r-interface checkout (expected cli/r-interface.mjs)",
+			"r-interface not found (set R_OBJECT_R_INTERFACE or R_INTERFACE_HOME)",
+			"R_OBJECT_R_INTERFACE points at /no/such/r-interface, which is not an r-interface checkout (expected cli/r-interface.mjs)",
 		] {
 			assert!(is_unrecoverable_gui_skip(cause));
 			let unrecoverable = (GuiTextures::new(), HashMap::from([(key, cause.to_string())]));
@@ -4051,7 +4051,7 @@ mod tests {
 			assert_eq!(stats.gui_report.skipped[0].reason, cause);
 		}
 
-		// `warn_invalid_r_interface_once` emits one warning per distinct invalid-ROR_RUR cause across many frames.
+		// `warn_invalid_r_interface_once` emits one warning per distinct invalid-R_OBJECT_R_INTERFACE cause across many frames.
 		struct NoteSink(parking_lot::Mutex<Vec<String>>);
 		impl crate::Caller for NoteSink {
 			fn hear(&self, text: &str) {
@@ -4066,14 +4066,14 @@ mod tests {
 		}
 		let sink = std::rc::Rc::new(NoteSink(parking_lot::Mutex::new(Vec::new())));
 		let mut report = crate::scene::guis::GuiReport::default();
-		report.record_skipped("Board.Sign", "ROR_RUR points at /stale/r-interface, which is not an r-interface checkout (expected cli/r-interface.mjs)");
+		report.record_skipped("Board.Sign", "R_OBJECT_R_INTERFACE points at /stale/r-interface, which is not an r-interface checkout (expected cli/r-interface.mjs)");
 		let mut warned = std::collections::HashSet::new();
 		crate::for_caller(sink.clone(), || {
 			for _ in 0..10 {
 				warn_invalid_r_interface_once(&mut warned, &report);
 			}
 		});
-		assert_eq!(sink.0.lock().len(), 1, "invalid ROR_RUR must warn once per run per cause, got: {:?}", *sink.0.lock());
+		assert_eq!(sink.0.lock().len(), 1, "invalid R_OBJECT_R_INTERFACE must warn once per run per cause, got: {:?}", *sink.0.lock());
 
 		let _ = std::fs::remove_dir_all(&dir);
 	}

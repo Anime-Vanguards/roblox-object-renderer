@@ -1,6 +1,6 @@
 //! The local Roblox install whose built-in content r-object reads: detection and `rbxasset://` lookup.
 //!
-//! Detection order: [`crate::AssetConfig::studio_content`], env `ROR_ROBLOX_CONTENT` (the `content`
+//! Detection order: [`crate::AssetConfig::studio_content`], env `R_OBJECT_ROBLOX_CONTENT` (the `content`
 //! folder or the version folder containing it), the registry value
 //! `HKCU\Software\Roblox\RobloxStudio\ContentFolder`, then the newest Studio install
 //! (`%LOCALAPPDATA%\Roblox\Versions\*\RobloxStudioBeta.exe`; on macOS, `RobloxStudio.app` in
@@ -67,7 +67,7 @@ pub(crate) fn detect(explicit: Option<&Path>) -> Option<StudioInstall> {
 	if let Some(dir) = explicit {
 		return StudioInstall::from_dir(dir);
 	}
-	if let Some(dir) = std::env::var_os("ROR_ROBLOX_CONTENT").filter(|v| !v.is_empty()) {
+	if let Some(dir) = std::env::var_os("R_OBJECT_ROBLOX_CONTENT").filter(|v| !v.is_empty()) {
 		return StudioInstall::from_dir(Path::new(&dir));
 	}
 	if let Some(found) = registry_content_folder().as_deref().and_then(StudioInstall::from_dir) {

@@ -31,14 +31,14 @@ Security fixes apply only to the latest commit on `main`. There are no long-term
 
 `r-object` can use a `.ROBLOSECURITY` cookie to download authenticated assets. It reads the cookie at runtime only from:
 1. `ROBLOX_ASSET_DELIVERY_COOKIE` or `ROBLOSECURITY` environment variables
-2. The file path in `ROR_COOKIE_ENV`
+2. The file path in `R_OBJECT_COOKIE_ENV`
 3. A local `.env` file in the checkout (git-ignored)
-4. Only when `ROR_STUDIO_COOKIE=1` is set and none of the above has a cookie: the account signed in to Roblox Studio on this machine, read from where Studio keeps it (Windows Credential Manager, or the registry key of older Studio builds; Studio's cookie file on macOS). Off by default ([docs/assets.md](docs/assets.md#roblox-studios-account)).
+4. Only when `R_OBJECT_STUDIO_COOKIE=1` is set and none of the above has a cookie: the account signed in to Roblox Studio on this machine, read from where Studio keeps it (Windows Credential Manager, or the registry key of older Studio builds; Studio's cookie file on macOS). Off by default ([docs/assets.md](docs/assets.md#roblox-studios-account)).
 
 Handling rules:
 - Sent **only** to `https://assetdelivery.roblox.com`, never to CDNs, the thumbnails API, or across redirects.
 - Held in a memory type that cannot be printed/logged and is zeroed on drop.
-- Studio's cookie never leaves the process that read it: child processes get only the `ROR_STUDIO_COOKIE` switch, and read the account themselves.
+- Studio's cookie never leaves the process that read it: child processes get only the `R_OBJECT_STUDIO_COOKIE` switch, and read the account themselves.
 - Because a cookie grants full account access, use a dedicated throwaway account if possible. Studio's account is your own: turn it on only on a machine you alone use.
 
 ### Open Cloud API key
@@ -61,7 +61,7 @@ Instead of storing a cookie locally, `r-object` supports an account broker that 
 
 - **Render service:** Binds to `127.0.0.1` only. Every request needs an `X-R-Object: 1` header and a local `Host`, which block browser cross-site requests. It also needs an `X-R-Object-Token` proof made from this account's service token (`<state dir>/services/service.token`, readable by this account alone), which keeps out other programs and accounts that can reach the port but cannot read the file. A request without them is refused before any of its body is read. The proof is an HMAC of the service's port and nonce, so it is good for that one service and the token itself is never sent ([docs/service.md](docs/service.md#http-api)). Jobs can reference arbitrary local file paths, so a program running as your own account, which can read the token, can still read your files through the service, as it can directly.
 - **r-interface's render service:** `r-object` sends r-interface's service the same kind of proof, made from r-interface's token in r-interface's state dir.
-- **Studio MCP bridge:** Configured via `ROR_STUDIO_MCP`. Because the bridge can execute arbitrary Luau inside your open Roblox Studio, bind it to `localhost` only.
+- **Studio MCP bridge:** Configured via `R_OBJECT_STUDIO_MCP`. Because the bridge can execute arbitrary Luau inside your open Roblox Studio, bind it to `localhost` only.
 
 ### Accidental leaks
 

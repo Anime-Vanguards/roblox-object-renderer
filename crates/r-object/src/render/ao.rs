@@ -41,7 +41,7 @@ const HISTORY_TILE: u32 = 16;
 /// Where the disk's and the blur's list of tiles starts in a kept occlusion's lists (ao.wgsl `DISK_LIST`, words)
 const DISK_LIST: u64 = 64;
 
-/// The model's parameters: `ROR_TUNE_AO="step=2.62,strength=1.22,..."` (keys step, strength, sine, range,
+/// The model's parameters: `R_OBJECT_TUNE_AO="step=2.62,strength=1.22,..."` (keys step, strength, sine, range,
 /// bias, reach, mismatch, samples) overrides them; tools/analysis/ao_fit.py fits through it.
 #[derive(Clone, Copy)]
 struct Tune {
@@ -60,7 +60,7 @@ fn tune() -> Tune {
 	static TUNE: std::sync::OnceLock<Tune> = std::sync::OnceLock::new();
 	*TUNE.get_or_init(|| {
 		let mut tune = Tune { step: STEP, strength: STRENGTH, sine: SINE, range: RANGE, bias: BIAS, reach: REACH, mismatch: MISMATCH, samples: AO_SAMPLES as f32 };
-		for pair in std::env::var("ROR_TUNE_AO").unwrap_or_default().split(',') {
+		for pair in std::env::var("R_OBJECT_TUNE_AO").unwrap_or_default().split(',') {
 			let Some((key, value)) = pair.split_once('=') else {
 				continue;
 			};
@@ -114,7 +114,7 @@ struct AoUniform {
 ///
 /// Held in memory while a clip runs: the kept depths (R32Float), normals (Rgba16Float) and occlusion
 /// (R8), 13 bytes an AO pixel (48 MB at 2560 x 1440), the inputs only once a frame keeps them (the next
-/// frame's camera is this one's). `ROR_AO_HISTORY=off` makes every frame whole.
+/// frame's camera is this one's). `R_OBJECT_AO_HISTORY=off` makes every frame whole.
 #[derive(Default)]
 pub struct AoHistory {
 	kept: Mutex<Option<Kept>>,
@@ -145,10 +145,10 @@ impl AoHistory {
 		Self::default()
 	}
 
-	/// Whether clips keep their occlusion between frames (`ROR_AO_HISTORY=off`: not).
+	/// Whether clips keep their occlusion between frames (`R_OBJECT_AO_HISTORY=off`: not).
 	pub fn enabled() -> bool {
 		static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-		*ENABLED.get_or_init(|| std::env::var("ROR_AO_HISTORY").map_or(true, |value| value != "off"))
+		*ENABLED.get_or_init(|| std::env::var("R_OBJECT_AO_HISTORY").map_or(true, |value| value != "off"))
 	}
 }
 
@@ -265,7 +265,7 @@ impl<'a> AoTargets<'a> {
 	/// The prepass's size and samples for a view of `render_width` x `render_height`: a whole fraction
 	/// of it, about [`WORKING_HEIGHT`] tall (or its own size when smaller).
 	pub fn size(render_width: u32, render_height: u32) -> ((u32, u32), u32) {
-		let working = std::env::var("ROR_AO_HEIGHT").ok().and_then(|value| value.parse::<f32>().ok()).unwrap_or(WORKING_HEIGHT);
+		let working = std::env::var("R_OBJECT_AO_HEIGHT").ok().and_then(|value| value.parse::<f32>().ok()).unwrap_or(WORKING_HEIGHT);
 		let factor = (render_height as f32 / working).round().max(1.0);
 		let width = (render_width as f32 / factor).ceil() as u32;
 		let height = (render_height as f32 / factor).ceil() as u32;
@@ -274,7 +274,7 @@ impl<'a> AoTargets<'a> {
 
 	/// `keeps`: whether the renderer's adapter keeps a clip's occlusion ([`keeps`]).
 	pub fn new(lease: &Lease, render_width: u32, render_height: u32, history: Option<HistoryUse<'a>>, keeps: bool) -> Self {
-		let working = std::env::var("ROR_AO_HEIGHT").ok().and_then(|value| value.parse::<f32>().ok()).unwrap_or(WORKING_HEIGHT);
+		let working = std::env::var("R_OBJECT_AO_HEIGHT").ok().and_then(|value| value.parse::<f32>().ok()).unwrap_or(WORKING_HEIGHT);
 		let factor = (render_height as f32 / working).round().max(1.0);
 		let ((width, height), _) = Self::size(render_width, render_height);
 		let tune = tune();
@@ -361,7 +361,7 @@ impl<'a> AoTargets<'a> {
 	/// pass of the same draws makes, its picture moved so that a pixel's middle lies where its first
 	/// sample does (`render::first_sample`), the same vertex shader rasterized at the same places, though
 	/// the moved picture's rounding can set a rare pixel's depth a bit apart. That pass then draws only the
-	/// parts this one does not (render::Renderer::render_view, "scene depth"; with ROR_SCENE_DEPTH_COPY=1).
+	/// parts this one does not (render::Renderer::render_view, "scene depth"; with R_OBJECT_SCENE_DEPTH_COPY=1).
 	#[allow(clippy::too_many_arguments)]
 	pub fn encode<'d>(
 		&self,
@@ -977,7 +977,7 @@ mod tests {
 	}
 
 	/// The opaque parts' single-sampled depth the effects read (render::Renderer::render_view's "scene depth") taken from the
-	/// occlusion's 4-sample prepass, each pixel's first sample (ROR_SCENE_DEPTH_COPY=1), gives the picture its own pass
+	/// occlusion's 4-sample prepass, each pixel's first sample (R_OBJECT_SCENE_DEPTH_COPY=1), gives the picture its own pass
 	/// does: views at 4 samples a pixel with the occlusion on, of parts at slants and curves (a turned slab, a ball, a
 	/// cylinder) with ForceField (its contact glow reads that depth), Glass (bent through it) and a half-transparent part
 	/// among them, each drawn both ways. (Not every view everywhere: a 1080p lobby frame has a pixel a level apart.)

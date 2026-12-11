@@ -1,6 +1,6 @@
 //! A minimal MCP client for a Studio bridge: an MCP server reached over TCP (JSON-RPC, one message a
 //! line) that lists the open Studios (`list_roblox_studios`) and runs Luau in one of them by id
-//! (`execute_luau`). Its address is `ROR_STUDIO_MCP` (`host:port`, or a port on 127.0.0.1); the bridge
+//! (`execute_luau`). Its address is `R_OBJECT_STUDIO_MCP` (`host:port`, or a port on 127.0.0.1); the bridge
 //! itself is not part of this repository (docs/parity.md).
 
 use std::io::{BufRead, BufReader, Write};
@@ -24,12 +24,12 @@ pub struct Mcp {
 	next_id: u64,
 }
 
-/// The Studio bridge's address: `ROR_STUDIO_MCP`, `host:port` or a port on 127.0.0.1.
+/// The Studio bridge's address: `R_OBJECT_STUDIO_MCP`, `host:port` or a port on 127.0.0.1.
 fn bridge_address() -> Result<String> {
-	if let Some(value) = std::env::var("ROR_STUDIO_MCP").ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty()) {
+	if let Some(value) = std::env::var("R_OBJECT_STUDIO_MCP").ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty()) {
 		return Ok(if value.parse::<u16>().is_ok() { format!("127.0.0.1:{value}") } else { value });
 	}
-	bail!("no Studio bridge: set ROR_STUDIO_MCP to the address of a Studio MCP bridge (host:port, or a port on 127.0.0.1; docs/parity.md)")
+	bail!("no Studio bridge: set R_OBJECT_STUDIO_MCP to the address of a Studio MCP bridge (host:port, or a port on 127.0.0.1; docs/parity.md)")
 }
 
 impl Mcp {
@@ -120,22 +120,22 @@ impl Mcp {
 
 	/// Runs a chunk whose result is a (possibly large or binary) string: the result is base64
 	/// encoded in Studio and paged out of `_G`. Where the Luau tool has no `_G` (a Studio's
-	/// Assistant tool: "attempt to index nil with '__ROR_RESULT'"), [`Mcp::run_luau_pages`] instead.
+	/// Assistant tool: "attempt to index nil with '__R_OBJECT_RESULT'"), [`Mcp::run_luau_pages`] instead.
 	pub fn run_luau_bytes(&mut self, studio: &str, code: &str) -> Result<Vec<u8>> {
-		let wrapped = format!("local __r_object_result = (function()\n{code}\nend)()\nif type(__r_object_result) ~= \"string\" then __r_object_result = tostring(__r_object_result) end\n{BASE64_ENCODE}\n_G.__ROR_RESULT = __r_object_base64(__r_object_result)\nreturn #_G.__ROR_RESULT");
+		let wrapped = format!("local __r_object_result = (function()\n{code}\nend)()\nif type(__r_object_result) ~= \"string\" then __r_object_result = tostring(__r_object_result) end\n{BASE64_ENCODE}\n_G.__R_OBJECT_RESULT = __r_object_base64(__r_object_result)\nreturn #_G.__R_OBJECT_RESULT");
 		let length: usize = match self.run_luau(studio, &wrapped) {
 			Ok(text) => text.trim().parse().context("paged result length")?,
-			Err(error) if format!("{error:#}").contains("attempt to index nil with '__ROR_RESULT'") => return self.run_luau_pages(studio, code),
+			Err(error) if format!("{error:#}").contains("attempt to index nil with '__R_OBJECT_RESULT'") => return self.run_luau_pages(studio, code),
 			Err(error) => return Err(error),
 		};
 		let mut encoded = String::with_capacity(length);
 		let chunk = 90_000;
 		let mut start = 1;
 		while start <= length {
-			encoded.push_str(self.run_luau(studio, &format!("return string.sub(_G.__ROR_RESULT, {start}, {})", start + chunk - 1))?.trim());
+			encoded.push_str(self.run_luau(studio, &format!("return string.sub(_G.__R_OBJECT_RESULT, {start}, {})", start + chunk - 1))?.trim());
 			start += chunk;
 		}
-		self.run_luau(studio, "_G.__ROR_RESULT = nil return 0")?;
+		self.run_luau(studio, "_G.__R_OBJECT_RESULT = nil return 0")?;
 		if encoded.len() != length {
 			bail!("paged {} of {length} base64 characters", encoded.len());
 		}

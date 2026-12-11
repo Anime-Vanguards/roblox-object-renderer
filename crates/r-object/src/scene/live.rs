@@ -8,9 +8,9 @@
 //! each take's entries, and a copy of the document is kept at the latest frame's state, each take setting what it changed
 //! ([`super::playback::LiveState`]): a frame's work grows with what its take holds, not with the recording. What a take
 //! cannot extend it by (an entry out of time order, an action whose effect reaches back) is resolved anew, as a clip
-//! resolves its moments. `ROR_LIVE=anew` resolves every frame anew ([`super::playback::Playback::resolve_at`], the state
+//! resolves its moments. `R_OBJECT_LIVE=anew` resolves every frame anew ([`super::playback::Playback::resolve_at`], the state
 //! applied, extracted and undone, the history's scans taken up from the frame before: [`super::playback::Scans`]);
-//! `ROR_LIVE_CHECK=1` does both and says where they differ.
+//! `R_OBJECT_LIVE_CHECK=1` does both and says where they differ.
 //!
 //! A host that draws only the latest frames forgets the history before a moment behind them ([`Live::forget_before`]): each
 //! motion keeps its last key before that moment, each property its value then, each action that holds the latest of
@@ -66,9 +66,9 @@ struct Entries {
 enum Mode {
 	/// The resolution kept and extended take by take
 	Kept,
-	/// Resolved anew each frame (`ROR_LIVE=anew`)
+	/// Resolved anew each frame (`R_OBJECT_LIVE=anew`)
 	Anew,
-	/// Both, compared (`ROR_LIVE_CHECK=1`)
+	/// Both, compared (`R_OBJECT_LIVE_CHECK=1`)
 	Check,
 }
 
@@ -109,10 +109,10 @@ pub struct Live {
 	/// The document changed otherwise since (given a Lighting): the kept resolution is made anew
 	anew: bool,
 	mode: Mode,
-	/// The frames drawn, and of those the ones `ROR_LIVE_CHECK` found different
+	/// The frames drawn, and of those the ones `R_OBJECT_LIVE_CHECK` found different
 	drawn: u64,
 	differed: u64,
-	/// The frames `ROR_LIVE_CHECK` found the kept document different in
+	/// The frames `R_OBJECT_LIVE_CHECK` found the kept document different in
 	documents_differed: u64,
 	/// The frames whose kept resolution was made anew after the first (a take it could not be extended by)
 	remade: u64,
@@ -182,9 +182,9 @@ impl Live {
 		let mut document = Document::new(rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel")));
 		document.play = true;
 		let playback = Playback { play: true, frames: Some(Vec::new()), ..Default::default() };
-		let mode = if std::env::var_os("ROR_LIVE_CHECK").is_some_and(|value| !value.is_empty() && value != "0") {
+		let mode = if std::env::var_os("R_OBJECT_LIVE_CHECK").is_some_and(|value| !value.is_empty() && value != "0") {
 			Mode::Check
-		} else if std::env::var("ROR_LIVE").is_ok_and(|value| value == "anew") {
+		} else if std::env::var("R_OBJECT_LIVE").is_ok_and(|value| value == "anew") {
 			Mode::Anew
 		} else {
 			Mode::Kept
@@ -232,7 +232,7 @@ impl Live {
 		self
 	}
 
-	/// Takes the history's fast forms or not, whatever `ROR_LIVE_HISTORY_FAST` says (tests).
+	/// Takes the history's fast forms or not, whatever `R_OBJECT_LIVE_HISTORY_FAST` says (tests).
 	#[cfg(test)]
 	fn with_history_fast(mut self, fast: bool) -> Self {
 		self.history_fast = fast;
@@ -241,7 +241,7 @@ impl Live {
 
 	/// Leaves the recording's ScreenGuis out (the instances and the changes in its `PlayerGui`): a host that draws the
 	/// screen's GUI over the world itself (r-interface's `play`) spends nothing on them. The world is drawn as before (a clip drawn
-	/// with `ROR_NO_GUIS=screen`).
+	/// with `R_OBJECT_NO_GUIS=screen`).
 	pub fn without_screen(mut self) -> Self {
 		self.screen = false;
 		self.kept = None;
@@ -546,18 +546,18 @@ impl Live {
 	}
 
 	/// The ms the last frame's kept scene took to grow by its take, to apply it, to step the walk and to work out its
-	/// history (as `ROR_PROFILE` prints them).
+	/// history (as `R_OBJECT_PROFILE` prints them).
 	pub fn frame_times(&self) -> [f64; 4] {
 		self.times
 	}
 
-	/// The frames `ROR_LIVE_CHECK` found the kept scene different in (tests).
+	/// The frames `R_OBJECT_LIVE_CHECK` found the kept scene different in (tests).
 	#[cfg(test)]
 	fn differed(&self) -> u64 {
 		self.differed
 	}
 
-	/// The frames `ROR_LIVE_CHECK` found the kept document different in (tests).
+	/// The frames `R_OBJECT_LIVE_CHECK` found the kept document different in (tests).
 	#[cfg(test)]
 	fn documents_differed(&self) -> u64 {
 		self.documents_differed
@@ -575,7 +575,7 @@ impl Live {
 	fn scene_kept(&mut self, compare: Option<&mut Option<Document>>) -> Result<()> {
 		let time = self.time();
 		static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-		let profile = *PROFILE.get_or_init(|| std::env::var_os("ROR_PROFILE").is_some());
+		let profile = *PROFILE.get_or_init(|| std::env::var_os("R_OBJECT_PROFILE").is_some());
 		let started = std::time::Instant::now();
 		let grafted = std::mem::take(&mut self.grafted);
 		let file_refs = std::mem::take(&mut self.file_refs);
@@ -665,7 +665,7 @@ impl Live {
 	fn scene_anew(&mut self, compare: Option<&Document>) -> Result<Scene> {
 		let time = self.time();
 		static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-		let profile = *PROFILE.get_or_init(|| std::env::var_os("ROR_PROFILE").is_some());
+		let profile = *PROFILE.get_or_init(|| std::env::var_os("R_OBJECT_PROFILE").is_some());
 		let started = std::time::Instant::now();
 		let Self { document, playback, scans, reuse, grafts, documents_differed, history_fast, .. } = self;
 		let mut resolved = playback.resolve_at(document, time)?;
@@ -721,7 +721,7 @@ impl Live {
 	/// stay as they were. Each call does a slice of the work ([`FORGET_SWEEP`] calls sweep the motion and the properties, and
 	/// forget actions once), so a host calls it every frame with `cut` a window behind its latest frame; a list is cut when
 	/// what it would forget is at least half what it keeps. Nothing the kept resolution has not taken in is forgotten, and
-	/// nothing under `ROR_LIVE=anew` or `ROR_LIVE_CHECK`, or while a playback it cannot extend (tweens, forced switches)
+	/// nothing under `R_OBJECT_LIVE=anew` or `R_OBJECT_LIVE_CHECK`, or while a playback it cannot extend (tweens, forced switches)
 	/// resolves each frame anew from the whole recording.
 	pub fn forget_before(&mut self, cut: f32) -> Forgot {
 		let mut forgot = Forgot::default();
@@ -1403,7 +1403,7 @@ mod tests {
 	#[test]
 	fn fast_live_history_draws_what_the_forms_before_draw_across_moving_emitters_bursts_and_long_sessions() {
 		for seed in [3u64, 11] {
-			// a live scene with the fast forms against one with the forms before (`ROR_LIVE_HISTORY_FAST=0`, what a live scene
+			// a live scene with the fast forms against one with the forms before (`R_OBJECT_LIVE_HISTORY_FAST=0`, what a live scene
 			// drew before them), each frame: the whole scene (`compared`) and its history bit for bit
 			let mut fast = Live::new().with_mode(super::Mode::Kept).with_history_fast(true);
 			let mut before = Live::new().with_mode(super::Mode::Kept).with_history_fast(false);
@@ -1604,21 +1604,21 @@ mod tests {
 	}
 
 	/// A written recording of play (`r-interface play --session`'s `record`: scene.rbxm, playback.json and camera.json in the folder
-	/// `ROR_LIVE_REPLAY`) handed to a live scene without the screen, as r-interface's play window hands a run over: a frame's
-	/// entries a take (the written file's instances all in the first). One line a frame into `ROR_LIVE_REPLAY_OUT`: the
+	/// `R_OBJECT_LIVE_REPLAY`) handed to a live scene without the screen, as r-interface's play window hands a run over: a frame's
+	/// entries a take (the written file's instances all in the first). One line a frame into `R_OBJECT_LIVE_REPLAY_OUT`: the
 	/// frame, its moment, the ms of grow, apply, extract and history, the births drawn, [`history_hash`], the emitters kept
 	/// and drawn, and the history's ms before the particles, of them and after.
-	/// `ROR_LIVE_REPLAY_FRAMES` stops after that many frames; `ROR_LIVE_REPLAY_CHECK=1` resolves each frame anew as well and
+	/// `R_OBJECT_LIVE_REPLAY_FRAMES` stops after that many frames; `R_OBJECT_LIVE_REPLAY_CHECK=1` resolves each frame anew as well and
 	/// counts the frames whose scenes differ.
 	#[test]
-	#[ignore = "needs a recording: ROR_LIVE_REPLAY=<folder>"]
+	#[ignore = "needs a recording: R_OBJECT_LIVE_REPLAY=<folder>"]
 	fn replay_a_written_recording() {
 		use std::io::Write;
-		let Some(folder) = std::env::var_os("ROR_LIVE_REPLAY").map(std::path::PathBuf::from) else {
+		let Some(folder) = std::env::var_os("R_OBJECT_LIVE_REPLAY").map(std::path::PathBuf::from) else {
 			return;
 		};
-		let limit = std::env::var("ROR_LIVE_REPLAY_FRAMES").ok().and_then(|value| value.parse::<usize>().ok()).unwrap_or(usize::MAX);
-		let check = std::env::var("ROR_LIVE_REPLAY_CHECK").is_ok_and(|value| value == "1");
+		let limit = std::env::var("R_OBJECT_LIVE_REPLAY_FRAMES").ok().and_then(|value| value.parse::<usize>().ok()).unwrap_or(usize::MAX);
+		let check = std::env::var("R_OBJECT_LIVE_REPLAY_CHECK").is_ok_and(|value| value == "1");
 		let scene = std::fs::read(folder.join("scene.rbxm")).unwrap();
 		let playback: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join("playback.json")).unwrap()).unwrap();
 		let camera: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join("camera.json")).unwrap()).unwrap();
@@ -1666,7 +1666,7 @@ mod tests {
 			live = live.with_mode(super::Mode::Check);
 		}
 		live.set_aspect(16.0 / 9.0);
-		let mut out = std::env::var_os("ROR_LIVE_REPLAY_OUT").map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
+		let mut out = std::env::var_os("R_OBJECT_LIVE_REPLAY_OUT").map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
 		let started = std::time::Instant::now();
 		for (index, &frame) in frames.iter().enumerate() {
 			let entries = serde_json::json!({"actions": actions[index], "motion": motion[index], "frames": [frame]});

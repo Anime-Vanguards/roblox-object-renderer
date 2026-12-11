@@ -26,7 +26,7 @@ pub struct Gpu {
 	pub adapter_info: wgpu::AdapterInfo,
 	pub features: wgpu::Features,
 	/// The driver's compiled pipelines, kept on disk between processes ([`Gpu::save_pipeline_cache`]);
-	/// `None` where the backend has none (DX12) or `ROR_PIPELINE_CACHE=0`.
+	/// `None` where the backend has none (DX12) or `R_OBJECT_PIPELINE_CACHE=0`.
 	pub pipeline_cache: Option<wgpu::PipelineCache>,
 	cache_file: Option<PathBuf>,
 	/// Counts the pipelines made on the device, each the first time something draws with it
@@ -35,7 +35,7 @@ pub struct Gpu {
 	cache_saves: CacheSaves,
 	/// Bytes written through the queue since its last submission ([`Gpu::uploaded`])
 	pending_uploads: std::sync::atomic::AtomicU64,
-	/// Non-blocking upload batches in flight ([`Gpu::uploaded`], `ROR_ASYNC_UPLOAD=1`)
+	/// Non-blocking upload batches in flight ([`Gpu::uploaded`], `R_OBJECT_ASYNC_UPLOAD=1`)
 	upload_ring: Mutex<UploadRing>,
 	/// The submissions made through [`Gpu::submit`] and which the GPU has done, and the one thread that
 	/// polls the device for them ([`Tracker`])
@@ -200,7 +200,7 @@ impl Timeline {
 
 	#[cfg(not(target_vendor = "apple"))]
 	fn new(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Option<Self> {
-		if std::env::var("ROR_GPU_TIMELINE").is_ok_and(|value| value == "0") {
+		if std::env::var("R_OBJECT_GPU_TIMELINE").is_ok_and(|value| value == "0") {
 			return None;
 		}
 		// SAFETY: the adapter's and device's own Vulkan objects, read and used without changing wgpu's
@@ -331,7 +331,7 @@ const LONG_NAP: Duration = Duration::from_micros(250);
 const UPLOAD_FLUSH_BYTES: u64 = 64 << 20;
 
 /// Maximum queued upload bytes allowed in flight across non-blocking submissions before waiting on
-/// the oldest batch (`ROR_ASYNC_UPLOAD=1`).
+/// the oldest batch (`R_OBJECT_ASYNC_UPLOAD=1`).
 const MAX_IN_FLIGHT_UPLOAD_BYTES: u64 = 256 << 20;
 
 #[derive(Default)]
@@ -340,15 +340,15 @@ struct UploadRing {
 	in_flight_bytes: u64,
 }
 
-/// Pipelined bulk upload submissions (`ROR_ASYNC_UPLOAD=0` restores synchronous 64 MiB waits).
+/// Pipelined bulk upload submissions (`R_OBJECT_ASYNC_UPLOAD=0` restores synchronous 64 MiB waits).
 pub(super) fn async_upload_enabled() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| std::env::var("ROR_ASYNC_UPLOAD").as_deref() != Ok("0"))
+	*ON.get_or_init(|| std::env::var("R_OBJECT_ASYNC_UPLOAD").as_deref() != Ok("0"))
 }
 
 fn boot_timings_enabled() -> bool {
 	static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ON.get_or_init(|| std::env::var("RUR_BOOT_TIMINGS").as_deref() == Ok("1"))
+	*ON.get_or_init(|| std::env::var("R_INTERFACE_BOOT_TIMINGS").as_deref() == Ok("1"))
 }
 
 /// Device-local GPU memory in bytes ([`Gpu::vram`]).
@@ -394,10 +394,10 @@ fn instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
 /// capture tools (game overlays, shader-cache and screen-capture tools, GPU profilers). They hook a
 /// window's presentation and a headless device has none, but the loader loads them all into every
 /// process: ~140 MB of commit and ~0.15 s of the device's start (a viewport worker's, measured).
-/// Off unless the caller chose layers (`VK_LOADER_LAYERS_DISABLE`) or keeps them (`ROR_VULKAN_LAYERS=1`,
-/// for an Nsight capture; `ROR_RENDERDOC` names RenderDoc's layer itself, render::renderdoc).
+/// Off unless the caller chose layers (`VK_LOADER_LAYERS_DISABLE`) or keeps them (`R_OBJECT_VULKAN_LAYERS=1`,
+/// for an Nsight capture; `R_OBJECT_RENDERDOC` names RenderDoc's layer itself, render::renderdoc).
 fn headless_layers() {
-	if std::env::var_os("VK_LOADER_LAYERS_DISABLE").is_none() && std::env::var("ROR_VULKAN_LAYERS").map_or(true, |value| value != "1") {
+	if std::env::var_os("VK_LOADER_LAYERS_DISABLE").is_none() && std::env::var("R_OBJECT_VULKAN_LAYERS").map_or(true, |value| value != "1") {
 		// SAFETY: Windows' environment block is guarded by the system; read by the loader below
 		unsafe { std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~implicit~") };
 		LAYERS_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -413,10 +413,10 @@ pub(crate) fn own_loader_settings() -> &'static [&'static str] {
 /// A process the render service does not start (`--no-service`, examples, calibration) loads only the
 /// Vulkan driver of the GPU a service last started on, as the client starts the service
 /// (service::RememberedGpu: the loader otherwise starts every GPU's driver, an integrated GPU's for 0.5-2 s
-/// beside a discrete one), unless the caller chose drivers or a backend or `ROR_VULKAN_FILTER=0`.
+/// beside a discrete one), unless the caller chose drivers or a backend or `R_OBJECT_VULKAN_FILTER=0`.
 /// Returns the adapter that driver should give; [`Gpu::create`] loads every driver when it does not.
 fn remembered_driver() -> Option<String> {
-	if ["VK_LOADER_DRIVERS_SELECT", "ROR_BACKEND"].iter().any(|name| std::env::var_os(name).is_some()) || std::env::var("ROR_VULKAN_FILTER").is_ok_and(|value| value == "0") {
+	if ["VK_LOADER_DRIVERS_SELECT", "R_OBJECT_BACKEND"].iter().any(|name| std::env::var_os(name).is_some()) || std::env::var("R_OBJECT_VULKAN_FILTER").is_ok_and(|value| value == "0") {
 		return None;
 	}
 	let gpu = crate::service::remembered_gpu(&crate::output::state_dir())?;
@@ -427,7 +427,7 @@ fn remembered_driver() -> Option<String> {
 	// start takes off again (render::r_interface)
 	unsafe {
 		std::env::set_var("VK_LOADER_DRIVERS_SELECT", &gpu.drivers);
-		std::env::set_var("ROR_VULKAN_ADAPTER", &gpu.adapter);
+		std::env::set_var("R_OBJECT_VULKAN_ADAPTER", &gpu.adapter);
 	}
 	Some(gpu.adapter)
 }
@@ -454,9 +454,9 @@ impl GpuAdapter {
 	}
 }
 
-/// The allocator's block sizes devices are made with (`ROR_MEMORY_HINTS`).
+/// The allocator's block sizes devices are made with (`R_OBJECT_MEMORY_HINTS`).
 fn memory_hints() -> wgpu::MemoryHints {
-	match std::env::var("ROR_MEMORY_HINTS").ok().as_deref() {
+	match std::env::var("R_OBJECT_MEMORY_HINTS").ok().as_deref() {
 		Some("usage") => wgpu::MemoryHints::MemoryUsage,
 		// `manual:<first MB>-<last MB>`: the allocator's blocks from the first size doubling up to the last
 		Some(manual) if manual.starts_with("manual:") => {
@@ -484,7 +484,7 @@ async fn find_adapter() -> Result<(wgpu::Instance, wgpu::Adapter)> {
 		compatible_surface: None,
 		force_fallback_adapter: false,
 	};
-	let given = match std::env::var("ROR_BACKEND").ok().as_deref() {
+	let given = match std::env::var("R_OBJECT_BACKEND").ok().as_deref() {
 		Some("vulkan") => Some(wgpu::Backends::VULKAN),
 		Some("dx12") => Some(wgpu::Backends::DX12),
 		Some("all") => Some(wgpu::Backends::PRIMARY),
@@ -492,19 +492,19 @@ async fn find_adapter() -> Result<(wgpu::Instance, wgpu::Adapter)> {
 	};
 	super::renderdoc::load();
 	headless_layers();
-	// `ROR_BACKEND=software`: the system's software adapter, what a machine without a GPU draws on (a CI
+	// `R_OBJECT_BACKEND=software`: the system's software adapter, what a machine without a GPU draws on (a CI
 	// runner: Windows' WARP through DX12, elsewhere the CPU device a backend offers), whatever GPUs
 	// this one has
-	if std::env::var("ROR_BACKEND").is_ok_and(|value| value == "software") {
+	if std::env::var("R_OBJECT_BACKEND").is_ok_and(|value| value == "software") {
 		let instance = wgpu::Instance::new(&instance_descriptor(if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::PRIMARY }));
-		let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: true, ..options }).await.context("ROR_BACKEND=software: no software GPU adapter is available")?;
+		let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: true, ..options }).await.context("R_OBJECT_BACKEND=software: no software GPU adapter is available")?;
 		return Ok((instance, adapter));
 	}
 	// Vulkan first: a discrete GPU there is what every backend together would choose (wgpu prefers
 	// Vulkan, and a discrete GPU for HighPerformance)
 	let t_find = Instant::now();
-	let external_filter_choice = ["VK_LOADER_DRIVERS_SELECT", "ROR_BACKEND"].iter().any(|name| std::env::var_os(name).is_some())
-		|| std::env::var("ROR_VULKAN_FILTER").is_ok_and(|value| value == "0");
+	let external_filter_choice = ["VK_LOADER_DRIVERS_SELECT", "R_OBJECT_BACKEND"].iter().any(|name| std::env::var_os(name).is_some())
+		|| std::env::var("R_OBJECT_VULKAN_FILTER").is_ok_and(|value| value == "0");
 	if given.is_none() {
 		let remembered = remembered_driver();
 		let remembered_hit = remembered.is_some();
@@ -536,7 +536,7 @@ async fn find_adapter() -> Result<(wgpu::Instance, wgpu::Adapter)> {
 			// SAFETY: Windows' environment block is guarded by the system; nothing here reads it concurrently
 			unsafe {
 				std::env::remove_var("VK_LOADER_DRIVERS_SELECT");
-				std::env::remove_var("ROR_VULKAN_ADAPTER");
+				std::env::remove_var("R_OBJECT_VULKAN_ADAPTER");
 			}
 			let instance = wgpu::Instance::new(&instance_descriptor(wgpu::Backends::VULKAN));
 			if let Ok(adapter) = instance.request_adapter(&options).await
@@ -562,10 +562,10 @@ async fn find_adapter() -> Result<(wgpu::Instance, wgpu::Adapter)> {
 }
 
 /// Whether the device's queue asks for a low priority among every program's GPU work
-/// (VK_KHR_global_priority): `ROR_GPU_PRIORITY=low`; medium, the driver's default, otherwise. The
+/// (VK_KHR_global_priority): `R_OBJECT_GPU_PRIORITY=low`; medium, the driver's default, otherwise. The
 /// priority is fixed for a device's life: a service makes its device again on its next wake.
 pub fn wants_low_priority() -> bool {
-	matches!(std::env::var("ROR_GPU_PRIORITY").ok().as_deref().map(str::trim), Some("low"))
+	matches!(std::env::var("R_OBJECT_GPU_PRIORITY").ok().as_deref().map(str::trim), Some("low"))
 }
 
 /// A device whose queue has the low global priority ([`wants_low_priority`]), where Vulkan's driver
@@ -615,7 +615,7 @@ impl Gpu {
 	/// device (zero VRAM allocations). Returns `None` when the cache is disabled, unsupported,
 	/// missing, or oversized (`> MAX_PIPELINE_CACHE`).
 	pub fn read_pipeline_cache(found: &GpuAdapter) -> Option<Vec<u8>> {
-		if std::env::var("ROR_PIPELINE_CACHE").is_ok_and(|value| value == "0") || std::env::var_os("ROR_SHADER_DIR").is_some_and(|value| !value.is_empty()) {
+		if std::env::var("R_OBJECT_PIPELINE_CACHE").is_ok_and(|value| value == "0") || std::env::var_os("R_OBJECT_SHADER_DIR").is_some_and(|value| !value.is_empty()) {
 			return None;
 		}
 		if !found.adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
@@ -659,10 +659,10 @@ impl Gpu {
 			| wgpu::Features::TEXTURE_BINDING_ARRAY
 			| wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
 			| wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY;
-		if std::env::var("ROR_GPU_PROFILE").is_ok_and(|value| value == "1") {
+		if std::env::var("R_OBJECT_GPU_PROFILE").is_ok_and(|value| value == "1") {
 			wanted |= wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
 		}
-		if std::env::var("ROR_PIPELINE_CACHE").is_ok_and(|value| value == "0") || std::env::var_os("ROR_SHADER_DIR").is_some_and(|value| !value.is_empty()) {
+		if std::env::var("R_OBJECT_PIPELINE_CACHE").is_ok_and(|value| value == "0") || std::env::var_os("R_OBJECT_SHADER_DIR").is_some_and(|value| !value.is_empty()) {
 			wanted.remove(wgpu::Features::PIPELINE_CACHE);
 		}
 		let features = adapter.features() & wanted;
@@ -778,9 +778,9 @@ impl Gpu {
 
 	/// Counts `bytes` written through the queue (`write_texture`, `write_buffer`); past
 	/// UPLOAD_FLUSH_BYTES since the last submission, submits so wgpu carries staging copies to the
-	/// GPU. With `ROR_ASYNC_UPLOAD=1` (default), submissions are pipelined non-blockingly up to
+	/// GPU. With `R_OBJECT_ASYNC_UPLOAD=1` (default), submissions are pipelined non-blockingly up to
 	/// `MAX_IN_FLIGHT_UPLOAD_BYTES`, waiting only on the oldest in-flight batch when the cap is hit;
-	/// `ROR_ASYNC_UPLOAD=0` restores synchronous blocking waits on every 64 MiB flush.
+	/// `R_OBJECT_ASYNC_UPLOAD=0` restores synchronous blocking waits on every 64 MiB flush.
 	pub fn uploaded(&self, bytes: u64) {
 		use std::sync::atomic::Ordering;
 		if self.pending_uploads.fetch_add(bytes, Ordering::Relaxed) + bytes < UPLOAD_FLUSH_BYTES {

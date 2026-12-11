@@ -393,7 +393,7 @@ pub struct Moment {
 }
 
 /// How bright one encoded frame is (a summary's `frameStats`, one per frame), plus per-frame
-/// timing breakdowns when `ROR_PROFILE` is set so default `summary.json` stays deterministic across
+/// timing breakdowns when `R_OBJECT_PROFILE` is set so default `summary.json` stays deterministic across
 /// runs. Measured on the pixels the encoder takes, after the tone curve and every post effect: an
 /// MP4's BT.709 NV12 as the video decodes it (luma from each pixel's Y, in steps of 1/219; red,
 /// green and blue with its 2 x 2 block's chroma), any other format's RGBA, both over black where
@@ -410,25 +410,25 @@ pub struct FrameStats {
 	pub bright: u64,
 	/// The mean Rec.709 luma, 0-1, to four places.
 	pub luma: f64,
-	/// CPU time advancing playback state, extracting the scene, and stepping trails/beams (ms; `ROR_PROFILE`).
+	/// CPU time advancing playback state, extracting the scene, and stepping trails/beams (ms; `R_OBJECT_PROFILE`).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub playback_ms: Option<f64>,
-	/// CPU time stepping particle birth history and simulating live particles (ms; `ROR_PROFILE`).
+	/// CPU time stepping particle birth history and simulating live particles (ms; `R_OBJECT_PROFILE`).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub particle_ms: Option<f64>,
-	/// Number of 60 Hz Rate emission substeps evaluated across emitters for this frame (`ROR_PROFILE`).
+	/// Number of 60 Hz Rate emission substeps evaluated across emitters for this frame (`R_OBJECT_PROFILE`).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub particle_substeps: Option<u64>,
-	/// Environment/key preparation plus `Renderer::prepare` time for this frame (ms; `ROR_PROFILE`).
+	/// Environment/key preparation plus `Renderer::prepare` time for this frame (ms; `R_OBJECT_PROFILE`).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub prepare_ms: Option<f64>,
-	/// GPU command encoding and submission time for this frame (ms; `ROR_PROFILE`).
+	/// GPU command encoding and submission time for this frame (ms; `R_OBJECT_PROFILE`).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub draw_ms: Option<f64>,
-	/// GPU readback wait time for this frame (ms; `ROR_PROFILE`).
+	/// GPU readback wait time for this frame (ms; `R_OBJECT_PROFILE`).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub readback_ms: Option<f64>,
-	/// True when frame reuse copied the previous frame's pixels without redrawing (`ROR_PROFILE`).
+	/// True when frame reuse copied the previous frame's pixels without redrawing (`R_OBJECT_PROFILE`).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub repeated: bool,
 }
@@ -766,7 +766,7 @@ pub struct OutputProfile {
 	/// Making the sound beside the frames: the log read, its assets fetched and decoded, the mix encoded.
 	pub audio_made_ms: f64,
 	/// Frames that were the frame before's image again ([`same_scene`]): not drawn (drawn and compared
-	/// with `ROR_FRAME_REUSE=check`).
+	/// with `R_OBJECT_FRAME_REUSE=check`).
 	pub repeated: usize,
 }
 
@@ -779,7 +779,7 @@ pub struct VideoResult {
 	/// and `moments` are the sheet's moments'.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub pending: Option<PathBuf>,
-	/// Stage totals when `ROR_VIDEO_PROFILE` is set on the renderer process.
+	/// Stage totals when `R_OBJECT_VIDEO_PROFILE` is set on the renderer process.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub output_profile: Option<OutputProfile>,
 	/// What was drawn: the model or place file (absolute), else the asset as given; and the playback
@@ -834,9 +834,9 @@ pub struct VideoResult {
 	pub audio: Option<crate::audio::AudioReport>,
 }
 
-/// ffmpeg's executable: `ROR_FFMPEG`, else the first on PATH, else winget's (Gyan.FFmpeg) install.
+/// ffmpeg's executable: `R_OBJECT_FFMPEG`, else the first on PATH, else winget's (Gyan.FFmpeg) install.
 pub fn find_ffmpeg() -> Option<PathBuf> {
-	if let Some(path) = std::env::var_os("ROR_FFMPEG").map(PathBuf::from).filter(|path| path.is_file()) {
+	if let Some(path) = std::env::var_os("R_OBJECT_FFMPEG").map(PathBuf::from).filter(|path| path.is_file()) {
 		return Some(path);
 	}
 	let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
@@ -975,7 +975,7 @@ fn nvenc_available(ffmpeg: &Path, width: u32, height: u32) -> bool {
 }
 
 /// libx264's arguments: `ultrafast` at CRF 19 on a thread count set by the frame size (the same
-/// bytes on any machine), unless `ROR_VIDEO_X264=veryfast` asks for the arguments before 2026-10-15
+/// bytes on any machine), unless `R_OBJECT_VIDEO_X264=veryfast` asks for the arguments before 2026-10-15
 /// (`veryfast`, CRF 17, as many threads as x264 takes for the machine's cores).
 ///
 /// Measured on the suite's clips (1080p, 60-78 frames; notes/video-encode.md "Fast preset"): one clip
@@ -1000,9 +1000,9 @@ const X264_PRESET: &str = "ultrafast";
 #[cfg(ror_x264)]
 const X264_CRF: f32 = 19.0;
 
-/// `ROR_VIDEO_X264=veryfast`: the arguments before 2026-10-15 (through ffmpeg only).
+/// `R_OBJECT_VIDEO_X264=veryfast`: the arguments before 2026-10-15 (through ffmpeg only).
 fn x264_veryfast() -> bool {
-	std::env::var("ROR_VIDEO_X264").is_ok_and(|value| value == "veryfast")
+	std::env::var("R_OBJECT_VIDEO_X264").is_ok_and(|value| value == "veryfast")
 }
 
 /// libx264's frame threads: the fewest that encode as fast as sixteen (each holds a frame set: 26 MB at 1440p, 57 at 4K).
@@ -1011,17 +1011,17 @@ fn x264_threads(width: u32, height: u32) -> u32 {
 }
 
 /// Whether an MP4 is encoded in the process ([`crate::x264`], built into this r-object): unless
-/// `ROR_VIDEO_ENCODER` names one of ffmpeg's (`libx264`, `h264_nvenc`) or `ROR_VIDEO_X264=veryfast`
-/// asks for the old arguments. `ROR_VIDEO_ENCODER=x264` insists on it.
+/// `R_OBJECT_VIDEO_ENCODER` names one of ffmpeg's (`libx264`, `h264_nvenc`) or `R_OBJECT_VIDEO_X264=veryfast`
+/// asks for the old arguments. `R_OBJECT_VIDEO_ENCODER=x264` insists on it.
 fn x264_in_process(format: VideoFormat) -> Result<bool> {
 	if format != VideoFormat::Mp4 {
 		return Ok(false);
 	}
-	let choice = std::env::var("ROR_VIDEO_ENCODER").unwrap_or_else(|_| "auto".into());
+	let choice = std::env::var("R_OBJECT_VIDEO_ENCODER").unwrap_or_else(|_| "auto".into());
 	match choice.as_str() {
 		"auto" => Ok(cfg!(ror_x264) && !x264_veryfast()),
-		"x264" if !cfg!(ror_x264) => bail!("ROR_VIDEO_ENCODER=x264: this r-object is built without x264 (the x264 feature, vendor/x264)"),
-		"x264" if x264_veryfast() => bail!("ROR_VIDEO_ENCODER=x264 takes r-object's preset: ROR_VIDEO_X264=veryfast goes through ffmpeg"),
+		"x264" if !cfg!(ror_x264) => bail!("R_OBJECT_VIDEO_ENCODER=x264: this r-object is built without x264 (the x264 feature, vendor/x264)"),
+		"x264" if x264_veryfast() => bail!("R_OBJECT_VIDEO_ENCODER=x264 takes r-object's preset: R_OBJECT_VIDEO_X264=veryfast goes through ffmpeg"),
 		"x264" => Ok(true),
 		_ => Ok(false),
 	}
@@ -1039,7 +1039,7 @@ fn video_encoder(format: VideoFormat, ffmpeg: &Path, listed: &str, width: u32, h
 		"auto" | "x264" => false,
 		"libx264" => return listed.lines().any(|line| line.split_whitespace().nth(1) == Some("libx264")).then_some("libx264").context("ffmpeg has no libx264 encoder"),
 		"h264_nvenc" => true,
-		_ => bail!("ROR_VIDEO_ENCODER: auto, x264, libx264 or h264_nvenc (got {choice:?})"),
+		_ => bail!("R_OBJECT_VIDEO_ENCODER: auto, x264, libx264 or h264_nvenc (got {choice:?})"),
 	};
 	if hardware && listed.lines().any(|line| line.split_whitespace().nth(1) == Some("h264_nvenc")) && nvenc_available(ffmpeg, width, height) {
 		return Ok("h264_nvenc");
@@ -1311,11 +1311,11 @@ impl<'a> Builder<'a> {
 				if reuse == SceneReuse::Check {
 					let whole = scene::extract::extract(&document);
 					if scene != whole {
-						if let Some(dir) = std::env::var_os("ROR_SCENE_REUSE_DUMP") {
+						if let Some(dir) = std::env::var_os("R_OBJECT_SCENE_REUSE_DUMP") {
 							let _ = std::fs::write(Path::new(&dir).join("reused.txt"), format!("{scene:#?}"));
 							let _ = std::fs::write(Path::new(&dir).join("whole.txt"), format!("{whole:#?}"));
 						}
-						bail!("ROR_SCENE_REUSE=check: the scene at {time} s with {} of {} roots extracted once differs from the whole extraction", roots.count(), document.roots.len());
+						bail!("R_OBJECT_SCENE_REUSE=check: the scene at {time} s with {} of {} roots extracted once differs from the whole extraction", roots.count(), document.roots.len());
 					}
 				}
 				scene
@@ -1381,7 +1381,7 @@ impl<'a> Builder<'a> {
 					let ms = second.min(started.elapsed().as_secs_f64() * 1000.0);
 					let (free, others) = (crate::available_memory(), PRODUCING.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(1));
 					let roomy = early_helpers_roomy(free, others);
-					if std::env::var_os("ROR_PROFILE").is_some() {
+					if std::env::var_os("R_OBJECT_PROFILE").is_some() {
 						let free = free.map_or("free memory not known".to_string(), |free| format!("{} GB free", free >> 30));
 						eprintln!("profile: the producer's second and third frames {ms:.1} ms or more; {free}, {others} other clips making scenes: {}", if roomy { "helpers now" } else { "helpers only as the draws wait" });
 					}
@@ -1526,7 +1526,7 @@ fn take_kept<'s>(kept: &Mutex<Vec<Kept<'s>>>, time: f32) -> Option<Kept<'s>> {
 }
 
 /// Whether a clip's frames reuse the extraction of the roots its playback never changes
-/// (`ROR_SCENE_REUSE`: `off`, or `check`: compare every frame's scene with its whole extraction).
+/// (`R_OBJECT_SCENE_REUSE`: `off`, or `check`: compare every frame's scene with its whole extraction).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SceneReuse {
 	On,
@@ -1536,7 +1536,7 @@ pub enum SceneReuse {
 
 fn scene_reuse() -> SceneReuse {
 	static REUSE: OnceLock<SceneReuse> = OnceLock::new();
-	*REUSE.get_or_init(|| match std::env::var("ROR_SCENE_REUSE").as_deref() {
+	*REUSE.get_or_init(|| match std::env::var("R_OBJECT_SCENE_REUSE").as_deref() {
 		Ok("off") => SceneReuse::Off,
 		Ok("check") => SceneReuse::Check,
 		_ => SceneReuse::On,
@@ -1544,7 +1544,7 @@ fn scene_reuse() -> SceneReuse {
 }
 
 /// Whether a frame whose scene and camera are the frame before's ([`same_scene`]) is that frame's image
-/// again, not drawn (`ROR_FRAME_REUSE`: `off`, or `check`: drawn all the same and its pixels compared
+/// again, not drawn (`R_OBJECT_FRAME_REUSE`: `off`, or `check`: drawn all the same and its pixels compared
 /// with the frame before's, an error where they differ).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FrameReuse {
@@ -1555,7 +1555,7 @@ enum FrameReuse {
 
 fn frame_reuse() -> FrameReuse {
 	static REUSE: OnceLock<FrameReuse> = OnceLock::new();
-	*REUSE.get_or_init(|| match std::env::var("ROR_FRAME_REUSE").as_deref() {
+	*REUSE.get_or_init(|| match std::env::var("R_OBJECT_FRAME_REUSE").as_deref() {
 		Ok("off") => FrameReuse::Off,
 		Ok("check") => FrameReuse::Check,
 		_ => FrameReuse::On,
@@ -1563,7 +1563,7 @@ fn frame_reuse() -> FrameReuse {
 }
 
 /// Every moment of `times` of `job` made with its untouched roots extracted once and compared with
-/// the whole extraction (`ROR_SCENE_REUSE=check`, without a GPU): the frames compared, the roots
+/// the whole extraction (`R_OBJECT_SCENE_REUSE=check`, without a GPU): the frames compared, the roots
 /// extracted once, and both ways' milliseconds (examples/scene_reuse.rs over recordings on disk).
 #[doc(hidden)]
 pub fn check_scene_reuse(job: &VideoJob, scenes: &SceneCache, times: &[f32]) -> Result<(usize, usize, usize, f64, f64)> {
@@ -2057,7 +2057,7 @@ impl CopyRuns {
 	fn start(copies: &[VideoCopy], ffmpeg: Option<&Path>, (width, height): (u32, u32), fps: f32) -> Result<CopyRuns> {
 		let mut runs = Vec::new();
 		for copy in copies {
-			let ffmpeg = ffmpeg.context("a copy needs ffmpeg (ROR_FFMPEG, PATH or winget's Gyan.FFmpeg)")?;
+			let ffmpeg = ffmpeg.context("a copy needs ffmpeg (R_OBJECT_FFMPEG, PATH or winget's Gyan.FFmpeg)")?;
 			let muxer = match copy.file.extension().and_then(|extension| extension.to_str()).map(str::to_ascii_lowercase).as_deref() {
 				Some("mp4" | "m4v") => "mp4",
 				Some("mov") => "mov",
@@ -2168,7 +2168,7 @@ impl Drop for CopyRuns {
 
 enum OutputFrame<'a> {
 	/// A frame drawn: its pixels once the GPU has them, its contact-sheet index, whether the encoder keeps
-	/// its pixels for a frame repeating it, and (`ROR_FRAME_REUSE=check`) whether they must be the kept
+	/// its pixels for a frame repeating it, and (`R_OBJECT_FRAME_REUSE=check`) whether they must be the kept
 	/// ones.
 	Drawn { view: Box<PendingView<'a>>, sheet: Option<usize>, keep: bool, compare: bool },
 	/// The frame before's image again: its scene and camera the same ([`same_scene`]).
@@ -2259,7 +2259,7 @@ impl Encoder {
 			_ => {
 				let ffmpeg = ffmpeg.context("no ffmpeg")?;
 				let listed = ffmpeg_encoders(ffmpeg)?;
-				let choice = std::env::var("ROR_VIDEO_ENCODER").unwrap_or_else(|_| "auto".into());
+				let choice = std::env::var("R_OBJECT_VIDEO_ENCODER").unwrap_or_else(|_| "auto".into());
 				let name = video_encoder(format, ffmpeg, &listed, width, height, frames, &choice)?;
 				let target = out.join(format.file_name());
 				let temporary = crate::output::temporary_of(&target);
@@ -2337,7 +2337,7 @@ impl Encoder {
 					&& let Some(earlier) = &earlier
 					&& !earlier.with(|kept| kept == pixels)?
 				{
-					bail!("ROR_FRAME_REUSE=check: frame {} (its scene and camera the frame before's) drew other pixels", brightness.len());
+					bail!("R_OBJECT_FRAME_REUSE=check: frame {} (its scene and camera the frame before's) drew other pixels", brightness.len());
 				}
 				let sheet = match sheet_index {
 					Some(_) => Some(rgba.context("sheet RGBA readback")?),
@@ -2669,7 +2669,7 @@ pub fn run_with(renderer: &Renderer, scenes: &SceneCache, job: &VideoJob, gpu: O
 		_ => 0,
 	};
 	let mut admitted = crate::job::admit(renderer, scenes, &format!("video of {}", job.input), key, crate::budget::clip_need_with_audio(pixels, input_bytes, audio_bytes))?;
-	let result = run_admitted(renderer, scenes, job, gpu, early, std::env::var_os("ROR_PROFILE").is_some(), sound_sidecar);
+	let result = run_admitted(renderer, scenes, job, gpu, early, std::env::var_os("R_OBJECT_PROFILE").is_some(), sound_sidecar);
 	if result.is_ok() {
 		admitted.finished();
 	}
@@ -2721,7 +2721,7 @@ fn run_admitted(
 	let ffmpeg = if job.format.needs_ffmpeg() || !job.copies.is_empty() { job.ffmpeg.clone().filter(|path| path.is_file()).or_else(find_ffmpeg) } else { None };
 	let mut format = job.format;
 	if format.needs_ffmpeg() && ffmpeg.is_none() && !x264_in_process(format)? {
-		warnings.push(format!("no ffmpeg (ROR_FFMPEG, PATH or winget's Gyan.FFmpeg): an animated PNG instead of {format:?}").to_lowercase());
+		warnings.push(format!("no ffmpeg (R_OBJECT_FFMPEG, PATH or winget's Gyan.FFmpeg): an animated PNG instead of {format:?}").to_lowercase());
 		format = VideoFormat::Apng;
 	}
 	let transparent = job.view.background == Background::Transparent;
@@ -3220,7 +3220,7 @@ fn run_admitted(
 	}
 	let result = VideoResult {
 		pending: None,
-		output_profile: std::env::var_os("ROR_VIDEO_PROFILE").map(|_| profile),
+		output_profile: std::env::var_os("R_OBJECT_VIDEO_PROFILE").map(|_| profile),
 		input: if Path::new(&job.input).is_file() { std::path::absolute(&job.input).map_or_else(|_| job.input.clone(), |path| path.display().to_string()) } else { job.input.clone() },
 		playback: job.playback_file.as_deref().map(|file| std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf())),
 		video: out.join(format.file_name()),
@@ -4462,7 +4462,7 @@ mod tests {
 			}
 		}
 
-		// With profiling enabled (ROR_PROFILE), summary.json records the full per-frame timing breakdown.
+		// With profiling enabled (R_OBJECT_PROFILE), summary.json records the full per-frame timing breakdown.
 		let summary_prof: serde_json::Value = serde_json::from_slice(&std::fs::read(state.join("profiled/summary.json")).unwrap()).unwrap();
 		let prof_stats = summary_prof["frameStats"].as_array().unwrap();
 		assert_eq!(prof_stats.len(), 3);

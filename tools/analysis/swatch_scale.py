@@ -5,7 +5,7 @@ texture at a random offset or in Wang cells (no global phase needed).
 
     python tools/analysis/swatch_scale.py <material> <pack id> [lo,hi studs]
 
-Env: ROR_STATE_DIR (packs in <state dir>/material-packs), SWATCH_ROOT (default
+Env: R_OBJECT_STATE_DIR (packs in <state dir>/material-packs), SWATCH_ROOT (default
 out/calibrate/material-swatches), LIGHT (flat / sun), KIND (color / normal / roughness), ORIENT (r0,
 r90, ..., fr270), WINDOW (studs, default 1.5).
 """
@@ -20,7 +20,7 @@ from PIL import Image
 from tone import GRID as _xs, TONED as _ys
 
 ROOT = os.environ.get("SWATCH_ROOT", "out/calibrate/material-swatches")
-PACKS = os.path.join(os.environ.get("ROR_STATE_DIR") or ".cache", "material-packs")
+PACKS = os.path.join(os.environ.get("R_OBJECT_STATE_DIR") or ".cache", "material-packs")
 PX = 558.0 / (59.0 * np.tan(np.radians(10.0)))
 P = 20.0
 LIGHT = os.environ.get("LIGHT", "flat")

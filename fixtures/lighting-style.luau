@@ -18,7 +18,7 @@
 -- written only with capability PluginOrOpenCloud, so the job that switches it runs at identity 4. Against
 -- r-object's render of the same, from a place file with the style:
 -- r-object render fixtures/lighting-style.luau --lighting-from <the place> --size 1600x900 --no-service --   --camera '{"mode":"lookAt","eye":[<x>,40,-0.05],"target":[<x>,0,0],"fov":40}'   --context '{"Phase":"lights","Mesh":"file:///<Studio>/content/avatar/compositing/CompositQuad.mesh"}'
--- (docs/rendering.md "Lighting style"; ROR_REE: the engine emulator's checkout). It returns each case's
+-- (docs/rendering.md "Lighting style"; R_OBJECT_R_ENGINE: the engine emulator's checkout). It returns each case's
 -- name, its floor's middle and its light's position.
 return function(Context)
 	local AssetService = game:GetService("AssetService")

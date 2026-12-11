@@ -10,7 +10,7 @@
 //! The maps live here between frames, not in the render targets' pool. What a frame drew into them is what they
 //! hold once it is submitted ([`Frame::commit`]); a frame that never got there leaves nothing kept.
 //!
-//! With the static casters kept apart ([`SplitLight`], on unless `ROR_STATIC_SHADOW_SPLIT=0`) a light's face is not
+//! With the static casters kept apart ([`SplitLight`], on unless `R_OBJECT_STATIC_SHADOW_SPLIT=0`) a light's face is not
 //! drawn again whole when a part it shadows moves: only the texels that part covered and covers, from the face's
 //! static casters' depth and its moving ones.
 
@@ -127,7 +127,7 @@ struct Lights {
 	split: Vec<SplitLight>,
 	/// What drew them, with the static casters kept apart: the lights drawn whole, the faces drawn again in part, the
 	/// draws, the texels those faces drew again of all theirs ([`Frame::split_done`]; what the tests read of a frame's
-	/// ROR_PROFILE note)
+	/// R_OBJECT_PROFILE note)
 	#[cfg(test)]
 	counts: [usize; 5],
 }
@@ -182,7 +182,7 @@ pub(super) struct Frame<'a> {
 	lights: Mutex<Option<Lights>>,
 	sun: Mutex<Option<Sun>>,
 	/// The lights drawn again of those shadowed, the cascades drawn again of the sun's, and with the casters kept apart
-	/// the faces drawn again and their draws (ROR_PROFILE's note)
+	/// the faces drawn again and their draws (R_OBJECT_PROFILE's note)
 	drawn: Mutex<[usize; 8]>,
 }
 
@@ -485,7 +485,7 @@ impl Frame<'_> {
 
 	/// The maps as this frame leaves them with the static casters kept apart, `lights` what each light's faces hold (kept
 	/// once it is submitted: [`Frame::commit`]); `counts`: the lights drawn whole, the faces drawn again in part, the
-	/// draws, and the texels those faces drew again of all theirs (ROR_PROFILE's note).
+	/// draws, and the texels those faces drew again of all theirs (R_OBJECT_PROFILE's note).
 	pub fn split_done(&self, using: SplitUse, lights: Vec<SplitLight>, counts: [usize; 5]) {
 		let SplitUse { depth, statics, moments, points, shape, kinds, .. } = using;
 		{
@@ -592,7 +592,7 @@ impl Frame<'_> {
 		*self.sun.lock() = Some(Sun { size, places, atlas, kept });
 	}
 
-	/// How much of the maps this frame drew again (ROR_PROFILE's note).
+	/// How much of the maps this frame drew again (R_OBJECT_PROFILE's note).
 	pub fn summary(&self) -> String {
 		let [lights, of_lights, cascades, of_cascades, faces, draws, texels, of_texels] = *self.drawn.lock();
 		let share = 100.0 * texels as f64 / of_texels.max(1) as f64;
@@ -798,7 +798,7 @@ impl Face {
 }
 
 /// What a light's faces hold in a live view whose kept light shadows keep each face's static casters' depth apart
-/// (`ROR_STATIC_SHADOW_SPLIT`, on unless 0): its static casters' depth in one layer, and the face's own (static and
+/// (`R_OBJECT_STATIC_SHADOW_SPLIT`, on unless 0): its static casters' depth in one layer, and the face's own (static and
 /// dynamic casters') in the maps the shaders read. A frame whose parts changed draws again only the faces they
 /// reached then or reach now, and of each only the texels they can cover there: the face's depth put back from the
 /// static depth there, the dynamic casters drawn over it there, and its moments made again where those texels reach
@@ -1680,7 +1680,7 @@ mod tests {
 			[ViewRequest { width: 192, height: 192, camera: CameraSpec::LookAt { eye, target: [0.3 * along, 0.0, 0.0], fov: 80.0 }, background: Background::Color([0.0; 3]), bloom: false, ..Default::default() }]
 		};
 		let split = ClipKept::live();
-		assert!(split.shadows.split, "a live view keeps static casters apart unless ROR_STATIC_SHADOW_SPLIT=0");
+		assert!(split.shadows.split, "a live view keeps static casters apart unless R_OBJECT_STATIC_SHADOW_SPLIT=0");
 		let whole = ClipKept { shadows: KeptShadows::new(false), ..ClipKept::live() };
 		let mut kept_faces = 0;
 		// frames whose lights all held what they drew, and the faces they drew again in part

@@ -10,10 +10,10 @@ use crate::scene::Environment;
 /// Name of the default capture place, shown in Studio's title bar and the MCP's Studio list.
 pub const PLACE_NAME: &str = "r-object-capture";
 
-/// The capture place this process uses: `ROR_CAPTURE_PLACE` (e.g. `r-object-capture-pre2022` for a second
+/// The capture place this process uses: `R_OBJECT_CAPTURE_PLACE` (e.g. `r-object-capture-pre2022` for a second
 /// capture Studio running alongside the first), else [`PLACE_NAME`].
 pub fn place_name() -> String {
-	std::env::var("ROR_CAPTURE_PLACE").ok().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| PLACE_NAME.to_string())
+	std::env::var("R_OBJECT_CAPTURE_PLACE").ok().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| PLACE_NAME.to_string())
 }
 
 /// What identifies the capture Studio in the MCP's list and its window title: the place file's name

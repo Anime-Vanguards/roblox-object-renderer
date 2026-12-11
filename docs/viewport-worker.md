@@ -2,7 +2,7 @@
 
 `r-object viewport-worker [--offline]` runs a persistent JSON worker over stdin/stdout that takes one request at a time and renders Roblox `ViewportFrame` snapshots with a GPU renderer it keeps warm.
 
-[r-interface](https://github.com/Anime-Vanguards/r-interface) (`r-interface`) spawns this worker automatically to render 3D `ViewportFrame` contents inside UI previews and its desktop storybook. Build `r-object` beside an `r-interface` checkout, install `r-object` on your `PATH`, or point `RUR_VIEWPORT_WORKER` at any `r-object` binary (see `r-interface`'s `docs/viewports.md`).
+[r-interface](https://github.com/Anime-Vanguards/r-interface) (`r-interface`) spawns this worker automatically to render 3D `ViewportFrame` contents inside UI previews and its desktop storybook. Build `r-object` beside an `r-interface` checkout, install `r-object` on your `PATH`, or point `R_INTERFACE_VIEWPORT_WORKER` at any `r-object` binary (see `r-interface`'s `docs/viewports.md`).
 
 ## Wire protocol
 

@@ -1,4 +1,4 @@
-//! `ROR_TEXTURE_CODE` covers the code that makes a kept texture (build.rs, render/texels.rs): this reads
+//! `R_OBJECT_TEXTURE_CODE` covers the code that makes a kept texture (build.rs, render/texels.rs): this reads
 //! the files build.rs hashed and fails when one of them uses code that is neither hashed nor listed
 //! below as unable to change a kept file's bytes. A file left out means another build's textures
 //! standing in for this one's.
@@ -111,7 +111,7 @@ fn dependencies() -> BTreeSet<String> {
 fn left_out(sources: &[(String, String)]) -> BTreeSet<String> {
 	// r-object's own modules among them: another crate's file of the same name stands for none of them
 	let modules: BTreeSet<&str> = sources.iter().filter_map(|(file, _)| file.strip_prefix("src/")?.strip_suffix(".rs")?.rsplit('/').next()).collect();
-	let crates: BTreeSet<String> = env!("ROR_TEXTURE_CRATES").split(';').chain(["r-object-image"]).map(|name| name.replace('-', "_")).collect();
+	let crates: BTreeSet<String> = env!("R_OBJECT_TEXTURE_CRATES").split(';').chain(["r-object-image"]).map(|name| name.replace('-', "_")).collect();
 	let dependencies = dependencies();
 	let sources: Vec<Vec<String>> = sources.iter().map(|(_, source)| tokens(&code(source))).collect();
 	let defined: BTreeSet<&str> = sources.iter().flat_map(|tokens| tokens.windows(2).filter(|pair| pair[0] == "fn").map(|pair| pair[1].as_str())).collect();
@@ -188,7 +188,7 @@ fn left_out(sources: &[(String, String)]) -> BTreeSet<String> {
 }
 
 fn hashed() -> Vec<(String, String)> {
-	env!("ROR_TEXTURE_SOURCES")
+	env!("R_OBJECT_TEXTURE_SOURCES")
 		.split(';')
 		.map(|file| (file.to_string(), std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).expect(file)))
 		.collect()
@@ -197,7 +197,7 @@ fn hashed() -> Vec<(String, String)> {
 #[test]
 fn the_texture_code_covers_what_makes_a_texture() {
 	let missing = left_out(&hashed());
-	assert!(missing.is_empty(), "the code that makes a kept texture uses {missing:?}, which ROR_TEXTURE_CODE does not cover: move it into a file build.rs hashes (render/texels.rs), add its file to build.rs' list, or, only if it cannot change a kept file's bytes, name it in OUTSIDE with why");
+	assert!(missing.is_empty(), "the code that makes a kept texture uses {missing:?}, which R_OBJECT_TEXTURE_CODE does not cover: move it into a file build.rs hashes (render/texels.rs), add its file to build.rs' list, or, only if it cannot change a kept file's bytes, name it in OUTSIDE with why");
 }
 
 #[test]

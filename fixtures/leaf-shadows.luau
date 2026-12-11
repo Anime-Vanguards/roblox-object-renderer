@@ -14,7 +14,7 @@
 -- EnvironmentDiffuseScale and EnvironmentSpecularScale 0, from (0, 140, 60) looking at the origin with
 -- a field of view of 40, against r-object's render of the same:
 -- r-object render fixtures/leaf-shadows.luau --lighting-from <a place with that Lighting> --size 1600x900 --   --camera '{"mode":"lookAt","eye":[0,140,60],"target":[0,0,0],"fov":40}' --no-service --   --context '{"Phase":"sun","Mesh":"file:///<Studio>/content/avatar/compositing/CompositQuad.mesh"}'
--- (docs/rendering.md "Shadows and Transparency"; ROR_REE: the engine emulator's checkout). It returns
+-- (docs/rendering.md "Shadows and Transparency"; R_OBJECT_R_ENGINE: the engine emulator's checkout). It returns
 -- each case's name and where to read it on the floor: its shadow's middle and a lit point beside it,
 -- or the middles of a shadowed square and a hole, or the floor under a lamp.
 return function(Context)

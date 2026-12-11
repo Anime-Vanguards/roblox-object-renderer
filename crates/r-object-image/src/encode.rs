@@ -689,8 +689,8 @@ mod tests {
 	#[test]
 	#[ignore]
 	fn encode_bc4_bench() {
-		let mode = std::env::var("ROR_BC4_BENCH_MODE").unwrap_or_else(|_| "fast".into());
-		let iters: usize = std::env::var("ROR_BC4_BENCH_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
+		let mode = std::env::var("R_OBJECT_BC4_BENCH_MODE").unwrap_or_else(|_| "fast".into());
+		let iters: usize = std::env::var("R_OBJECT_BC4_BENCH_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
 		let mut seed = 0x1234_5678u32;
 		let pixels: Vec<u8> = (0..1024 * 1024 * 4)
 			.map(|_| {

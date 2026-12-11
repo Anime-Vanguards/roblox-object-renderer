@@ -17,7 +17,7 @@
 //! comma-separated), `keep` / `drop` (ParticleEmitters, Trails and Beams by Name or class, or by the
 //! dotted path their parent's ends with: only those stay / those go), `bare` (Studio's plays without the effect, 2), `warm` (plays before the counted
 //! ones, so Studio's textures are in at full resolution, 1) and `tag` (a suffix for the
-//! experiment's name). `ROR_RERENDER=1` draws r-object's side again against the stored Studio averages.
+//! experiment's name). `R_OBJECT_RERENDER=1` draws r-object's side again against the stored Studio averages.
 //! tools/analysis/exposure_metrics.py measures them.
 
 use std::collections::HashMap;
@@ -557,17 +557,17 @@ fn counts(plays: &[Play], groups: u32, group: Option<usize>, windows: usize) -> 
 }
 
 /// Runs an exposure (`calibrate::run` hands exposures here): Studio's plays (or, with
-/// `ROR_RERENDER=1`, its stored averages and frame times), r-object's drawing of every captured frame, the
+/// `R_OBJECT_RERENDER=1`, its stored averages and frame times), r-object's drawing of every captured frame, the
 /// averages per window and the whole exposure's images.
 #[cfg(windows)]
 pub fn run(renderer: &Renderer, experiment: Experiment, exposure: &Exposure, out: &Path) -> Result<()> {
 	let run = experiment.runs.first().context("exposure: no run")?;
 	let dir = out.join(&run.label);
 	std::fs::create_dir_all(&dir)?;
-	let rerender = std::env::var_os("ROR_RERENDER").is_some();
+	let rerender = std::env::var_os("R_OBJECT_RERENDER").is_some();
 	let mut bytes = experiment.model.to_rbxm()?;
 	let mut exposure = exposure.clone();
-	// `ROR_RERENDER`: the model, playback, end and windows Studio played, kept beside its averages (a
+	// `R_OBJECT_RERENDER`: the model, playback, end and windows Studio played, kept beside its averages (a
 	// later build's experiment could make them otherwise: an effect's beam ends 0.1 s sooner
 	// in main 246e325's playback, one window fewer)
 	if rerender {
@@ -613,7 +613,7 @@ pub fn run(renderer: &Renderer, experiment: Experiment, exposure: &Exposure, out
 	let windows = exposure.edges.len() + 1;
 	let record_path = dir.join("plays.json");
 	let record: Record = match session.studio.as_deref_mut() {
-		None => serde_json::from_str(&std::fs::read_to_string(&record_path).context("ROR_RERENDER: the exposure's plays.json")?)?,
+		None => serde_json::from_str(&std::fs::read_to_string(&record_path).context("R_OBJECT_RERENDER: the exposure's plays.json")?)?,
 		Some(studio) => {
 			let key = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ *byte as u64).wrapping_mul(0x100_0000_01b3));
 			let script = deferred(&timeline::runner(&exposure.timeline, &scene::load::read_bytes(&bytes)?, key, &marker, run.environment.exposure_compensation)?)?;

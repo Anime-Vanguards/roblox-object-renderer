@@ -650,7 +650,7 @@ pub fn direct_light(clock_time: f32, latitude_degrees: f32, diffuse_scale: f32) 
 /// `LightDirection`. Fitted to a game's character card images (Studio captures of the cards'
 /// ViewportFrames, shown as √min(1, x) per channel): over the 57 best-aligned cards the ambient's
 /// share 1.034 and the light's 1.001 by medians, one factor of 1.03 for both as good; with the light
-/// coming from `LightDirection` instead its share fits -0.34. `ROR_TUNE_VIEWPORT="light,ambient,
+/// coming from `LightDirection` instead its share fits -0.34. `R_OBJECT_TUNE_VIEWPORT="light,ambient,
 /// towards[,neon]"` overrides them for fits (towards -1: the light comes from `LightDirection`). A Roblox
 /// client's frames put the light alone at 1.01 (0.747 at level 21, fixtures/screen-guis.luau "vp-metal" and
 /// "vp-studs": white Plastic and SmoothPlastic faces lit by it alone 196-197 of 255, 198 at 1.03; coloured
@@ -681,7 +681,7 @@ fn viewport_tune() -> [f32; 4] {
 	static TUNE: std::sync::OnceLock<[f32; 4]> = std::sync::OnceLock::new();
 	*TUNE.get_or_init(|| {
 		let mut tuned = [VIEWPORT_LIGHT, VIEWPORT_AMBIENT, VIEWPORT_TOWARDS, VIEWPORT_NEON];
-		if let Ok(text) = std::env::var("ROR_TUNE_VIEWPORT") {
+		if let Ok(text) = std::env::var("R_OBJECT_TUNE_VIEWPORT") {
 			for (slot, value) in tuned.iter_mut().zip(text.split(',').filter_map(|part| part.trim().parse::<f32>().ok())) {
 				*slot = value;
 			}

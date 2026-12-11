@@ -3,7 +3,7 @@ after prof.luau (MicroProfiler timings through Roblox's LibMP, `require("@rbx/Li
 (scene builders), its lines printed. The measurements behind notes/occlusion.md; the case names are
 the notes'.
 
-    ROR_CAPTURE_PLACE=r-object-capture-drawcalls r-object studio open --technology future
+    R_OBJECT_CAPTURE_PLACE=r-object-capture-drawcalls r-object studio open --technology future
     python tools/occlusion_probes.py a1 b2      # Edit mode, through `r-object studio luau`
 
 A case builds in Workspace.OccProbe, with the loaded map (Workspace.RObjectCapture) moved to
@@ -22,7 +22,7 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 PROBES = HERE / "occlusion-probes"
-ROR = HERE.parent / "target" / "release" / ("r-object.exe" if os.name == "nt" else "r-object")
+R_OBJECT = HERE.parent / "target" / "release" / ("r-object.exe" if os.name == "nt" else "r-object")
 
 
 def script(case):
@@ -42,7 +42,7 @@ def main():
 		with tempfile.NamedTemporaryFile("w", suffix=".luau", delete=False, encoding="utf-8") as file:
 			file.write(script(case))
 		try:
-			subprocess.run([str(ROR), "studio", "luau", file.name], check=False)
+			subprocess.run([str(R_OBJECT), "studio", "luau", file.name], check=False)
 		finally:
 			os.unlink(file.name)
 

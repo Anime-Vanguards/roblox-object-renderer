@@ -109,14 +109,14 @@ impl System {
 	}
 }
 
-/// `ROR_TUNE_LEGACY="fire.flame.rate=50,..."` overrides a system's numbers (keys `<class>.<system>.
+/// `R_OBJECT_TUNE_LEGACY="fire.flame.rate=50,..."` overrides a system's numbers (keys `<class>.<system>.
 /// <field>`: rate, count, lifetime (both ends), lifetime0, lifetime1, speed, speed0, speed1, spread,
 /// radius, spawnx, spawny, spawnz, offset, rise, drag, brightness, emission, influence, size (scales
 /// every key), start and grow (a two-key size's first value and growth), squash, opacity (scales
 /// every key's opacity), spin, white, threshold, width, linear); the calibration fits read
 /// through it.
 fn tune(class: &str, mut system: System) -> System {
-	let Ok(list) = std::env::var("ROR_TUNE_LEGACY") else {
+	let Ok(list) = std::env::var("R_OBJECT_TUNE_LEGACY") else {
 		return system;
 	};
 	let prefix = format!("{class}.{}.", system.name);

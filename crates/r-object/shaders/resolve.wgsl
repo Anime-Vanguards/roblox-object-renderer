@@ -8,7 +8,7 @@ struct ResolveParams {
 	tint: vec4<f32>,
 	// the bloom: x its scale (a client's light to this one's), z 1 with the bloom on
 	bloom: vec4<f32>,
-	// x 1 with SunRaysEffect's rays to add, y 1 to show non-finite light in magenta (ROR_NAN_CHECK)
+	// x 1 with SunRaysEffect's rays to add, y 1 to show non-finite light in magenta (R_OBJECT_NAN_CHECK)
 	rays: vec4<f32>,
 }
 

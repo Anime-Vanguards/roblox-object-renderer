@@ -67,7 +67,7 @@ Release binaries store caches and output state in your user cache directory; sou
 Requirements:
 - **Rust 1.90+**
 - **A GPU** supporting Vulkan, Direct3D 12, or Metal
-- **Optional:** A local Roblox Player or Studio installation (it does not need to be running). `r-object` reads built-in textures, skies, avatar meshes, and fonts from it, or from the `content` folder that `ROR_ROBLOX_CONTENT` names. Without it, `r-object` still renders, but built-in skies, studs, and default particle textures will be missing.
+- **Optional:** A local Roblox Player or Studio installation (it does not need to be running). `r-object` reads built-in textures, skies, avatar meshes, and fonts from it, or from the `content` folder that `R_OBJECT_ROBLOX_CONTENT` names. Without it, `r-object` still renders, but built-in skies, studs, and default particle textures will be missing.
 - **Optional:** Roblox Studio and a local Studio MCP bridge are needed only for `--studio` exports and the parity tools (`r-object compare`, `r-object studio`, `r-object cost --check`; see [docs/parity.md](docs/parity.md)). `ffmpeg`, `r-interface`, `r-engine`, and a Roblox [Open Cloud API key](docs/assets.md#open-cloud-api-key), `.ROBLOSECURITY` cookie or [account broker](docs/assets.md#account-broker) are optional: `r-object` asks for every asset without a credential first and uses one only for an asset that needs it ([docs/assets.md](docs/assets.md#which-credential-is-tried)). See [docs/building.md](docs/building.md) for details and Cargo feature flags.
 
 ```sh

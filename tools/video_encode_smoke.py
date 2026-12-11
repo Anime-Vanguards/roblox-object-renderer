@@ -25,7 +25,7 @@ parser.add_argument("--input", type=Path, required=True)
 parser.add_argument("--out", type=Path, required=True)
 args = parser.parse_args()
 args.out.mkdir(parents=True, exist_ok=True)
-state = Path(os.environ["ROR_STATE_DIR"])
+state = Path(os.environ["R_OBJECT_STATE_DIR"])
 
 
 def run(command, **kwargs):
@@ -116,7 +116,7 @@ fn main() {
     if arguments.windows(2).any(|values| values[0] == "-c:v" && values[1] == "h264_nvenc") {
         std::process::exit(1);
     }
-    let mut command = Command::new(std::env::var("ROR_TEST_FFMPEG").unwrap());
+    let mut command = Command::new(std::env::var("R_OBJECT_TEST_FFMPEG").unwrap());
     command.args(arguments).stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
     #[cfg(windows)] { use std::os::windows::process::CommandExt; command.creation_flags(0x08000000); }
     std::process::exit(command.status().unwrap().code().unwrap_or(1));
@@ -124,7 +124,7 @@ fn main() {
 shim = args.out / "ffmpeg-shim.exe"
 run(["rustc", "-O", shim_source, "-o", shim])
 environment = os.environ.copy()
-environment.update(ROR_VIDEO_ENCODER="h264_nvenc", ROR_TEST_FFMPEG=shutil.which("ffmpeg"))
+environment.update(R_OBJECT_VIDEO_ENCODER="h264_nvenc", R_OBJECT_TEST_FFMPEG=shutil.which("ffmpeg"))
 build = f"d-encode-smoke-{os.getpid()}"
 gate()
 with (args.out / "service.log").open("wb") as log:

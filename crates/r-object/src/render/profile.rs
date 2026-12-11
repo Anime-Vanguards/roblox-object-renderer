@@ -7,7 +7,7 @@ use super::gpu::Gpu;
 
 const QUERY_COUNT: u32 = 1024;
 
-/// CPU time between marks through a view's encoding, with `ROR_PROFILE`: `profile: view cpu setup 0.012 cull 0.034 ...`.
+/// CPU time between marks through a view's encoding, with `R_OBJECT_PROFILE`: `profile: view cpu setup 0.012 cull 0.034 ...`.
 pub(super) struct Spans {
 	last: Option<std::cell::Cell<std::time::Instant>>,
 	spans: RefCell<Vec<(&'static str, f64)>>,
@@ -16,7 +16,7 @@ pub(super) struct Spans {
 
 impl Spans {
 	pub fn new() -> Self {
-		Self { last: std::env::var_os("ROR_PROFILE").map(|_| std::cell::Cell::new(std::time::Instant::now())), spans: RefCell::new(Vec::new()), note: RefCell::new(String::new()) }
+		Self { last: std::env::var_os("R_OBJECT_PROFILE").map(|_| std::cell::Cell::new(std::time::Instant::now())), spans: RefCell::new(Vec::new()), note: RefCell::new(String::new()) }
 	}
 
 	/// The time since the last mark (or the start) went to `name`.
@@ -58,7 +58,7 @@ pub(super) struct Profile {
 
 impl Profile {
 	pub fn new(gpu: &Gpu) -> Self {
-		let enabled = std::env::var("ROR_GPU_PROFILE").is_ok_and(|value| value == "1");
+		let enabled = std::env::var("R_OBJECT_GPU_PROFILE").is_ok_and(|value| value == "1");
 		let queries = (enabled && gpu.features.contains(wgpu::Features::TIMESTAMP_QUERY)).then(|| {
 			gpu.device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("GPU profile"), ty: wgpu::QueryType::Timestamp, count: QUERY_COUNT })
 		});

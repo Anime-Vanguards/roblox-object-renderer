@@ -1,4 +1,4 @@
-//! `ROR_TEXTURE_CODE`: a hash of the code that decides a kept texture file's bytes (render::texture_files
+//! `R_OBJECT_TEXTURE_CODE`: a hash of the code that decides a kept texture file's bytes (render::texture_files
 //! keeps textures on disk under it, so another build's never stand in for this one's): render/texels.rs
 //! (which image a key draws, its mips and compression, how it goes up, the file layout),
 //! render/transcode.rs (a transcode's packs joined), r-object-assets' transcode.rs (which representation
@@ -9,7 +9,7 @@
 //!
 //! And x264 with the `x264` feature (`cfg(ror_x264)`: video.rs encodes MP4s in the process; without it
 //! through ffmpeg): ror_x264.lib, which vendor/x264/build.py builds, linked from the folder
-//! `ROR_X264_LIB_DIR` names, for x86_64-pc-windows-msvc only.
+//! `R_OBJECT_X264_LIB_DIR` names, for x86_64-pc-windows-msvc only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -175,26 +175,26 @@ fn main() {
 	// fails when one of them uses code it leaves out
 	let making = ["src/render/texels.rs", "src/render/transcode.rs", "../r-object-assets/src/transcode.rs"];
 	let texels = code(&root, &[&image[..], &making.map(|file| root.join(file))].concat(), &image_crates, &manifests);
-	println!("cargo:rustc-env=ROR_TEXTURE_CODE={texels:016x}");
-	println!("cargo:rustc-env=ROR_TEXTURE_SOURCES={}", making.join(";"));
+	println!("cargo:rustc-env=R_OBJECT_TEXTURE_CODE={texels:016x}");
+	println!("cargo:rustc-env=R_OBJECT_TEXTURE_SOURCES={}", making.join(";"));
 	let hashed: BTreeSet<&str> = image_crates.keys().filter_map(|key| key.split(' ').next()).collect();
-	println!("cargo:rustc-env=ROR_TEXTURE_CRATES={}", hashed.into_iter().collect::<Vec<_>>().join(";"));
+	println!("cargo:rustc-env=R_OBJECT_TEXTURE_CRATES={}", hashed.into_iter().collect::<Vec<_>>().join(";"));
 	// a GUI image file: its pixels' premultiplying (gui_files.rs, r-object-image's) and its pieces'
 	// compression (zstd)
 	let mut gui_crates = image_crates.clone();
 	gui_crates.extend(closure(&packages, "r-object", &BTreeSet::from(["zstd".to_string()])));
 	let gui = code(&root, &[&image[..], &[root.join("src/render/gui_files.rs")]].concat(), &gui_crates, &manifests);
-	println!("cargo:rustc-env=ROR_GUI_CODE={gui:016x}");
+	println!("cargo:rustc-env=R_OBJECT_GUI_CODE={gui:016x}");
 
 	println!("cargo::rustc-check-cfg=cfg(ror_x264)");
-	println!("cargo:rerun-if-env-changed=ROR_X264_LIB_DIR");
+	println!("cargo:rerun-if-env-changed=R_OBJECT_X264_LIB_DIR");
 	let target = std::env::var("TARGET").unwrap_or_default();
 	if std::env::var_os("CARGO_FEATURE_X264").is_some() && target == "x86_64-pc-windows-msvc" {
-		let named = std::env::var_os("ROR_X264_LIB_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
-		let x264 = named.expect("the x264 feature links ror_x264.lib: build it with `python vendor/x264/build.py <x264 checkout> <nasm.exe> <folder>` and set ROR_X264_LIB_DIR to that folder (docs/building.md)");
+		let named = std::env::var_os("R_OBJECT_X264_LIB_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+		let x264 = named.expect("the x264 feature links ror_x264.lib: build it with `python vendor/x264/build.py <x264 checkout> <nasm.exe> <folder>` and set R_OBJECT_X264_LIB_DIR to that folder (docs/building.md)");
 		let lib = x264.join("ror_x264.lib");
 		rerun(&root, &lib);
-		assert!(lib.is_file(), "ROR_X264_LIB_DIR: {} holds no ror_x264.lib (vendor/x264/build.py builds it)", x264.display());
+		assert!(lib.is_file(), "R_OBJECT_X264_LIB_DIR: {} holds no ror_x264.lib (vendor/x264/build.py builds it)", x264.display());
 		if lib.is_file() {
 			println!("cargo:rustc-link-search=native={}", x264.display());
 			println!("cargo:rustc-link-lib=static=ror_x264");

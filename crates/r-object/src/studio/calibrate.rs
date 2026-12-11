@@ -177,8 +177,8 @@ pub fn run(renderer: &Renderer, experiment: Experiment, out: &Path) -> Result<()
 	let document = experiment.model.into_document();
 	let mut base_scene = scene::extract::extract(&document);
 	let bounds = base_scene.framing_bounds();
-	// ROR_RERENDER=1: r-object's side alone, against each run's studio.png from its last capture
-	let rerender = std::env::var_os("ROR_RERENDER").is_some();
+	// R_OBJECT_RERENDER=1: r-object's side alone, against each run's studio.png from its last capture
+	let rerender = std::env::var_os("R_OBJECT_RERENDER").is_some();
 	let mut studio = match super::compare::offline_studio() {
 		None if !rerender => Some(CaptureStudio::connect()?),
 		_ => None,
@@ -197,8 +197,8 @@ pub fn run(renderer: &Renderer, experiment: Experiment, out: &Path) -> Result<()
 	}
 	let (width, height) = (session.width, session.height);
 	let mut results = Vec::new();
-	// `ROR_CALIBRATE_FILTER=a,b`: only the runs whose label contains one of these
-	let filter: Vec<String> = std::env::var("ROR_CALIBRATE_FILTER").map(|text| text.split(',').map(str::to_string).filter(|part| !part.is_empty()).collect()).unwrap_or_default();
+	// `R_OBJECT_CALIBRATE_FILTER=a,b`: only the runs whose label contains one of these
+	let filter: Vec<String> = std::env::var("R_OBJECT_CALIBRATE_FILTER").map(|text| text.split(',').map(str::to_string).filter(|part| !part.is_empty()).collect()).unwrap_or_default();
 	for run in &experiment.runs {
 		if !filter.is_empty() && !filter.iter().any(|part| run.label.contains(part.as_str())) {
 			continue;
@@ -211,17 +211,17 @@ pub fn run(renderer: &Renderer, experiment: Experiment, out: &Path) -> Result<()
 			// the playback both sides play (its time and frames are the captured frame's)
 			output::write_atomic(&directory.join("playback.json"), serde_json::to_string_pretty(&timeline.playback)?.as_bytes())?;
 			let (captured, record) = if rerender {
-				let (_, _, rgba) = output::decode_png(&directory.join("studio.png")).with_context(|| format!("ROR_RERENDER: reading {}", directory.join("studio.png").display()))?;
-				let record = std::fs::read_to_string(directory.join("studio.json")).context("ROR_RERENDER: the run's studio.json")?;
+				let (_, _, rgba) = output::decode_png(&directory.join("studio.png")).with_context(|| format!("R_OBJECT_RERENDER: reading {}", directory.join("studio.png").display()))?;
+				let record = std::fs::read_to_string(directory.join("studio.json")).context("R_OBJECT_RERENDER: the run's studio.json")?;
 				(rgba, serde_json::from_str(&record)?)
 			} else {
 				let document = scene::load::read_bytes(&bytes)?;
 				let key = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ *byte as u64).wrapping_mul(0x100_0000_01b3));
 				timeline::capture(&mut session, &camera, &timeline, &document, key, run.environment.exposure_compensation)?
 			};
-			// ROR_BASELINE=playback: the model as authored, what r-object drew before playbacks
+			// R_OBJECT_BASELINE=playback: the model as authored, what r-object drew before playbacks
 			let mut scene = if baseline_has("playback") { scene::extract::extract(&scene::load::read_bytes(&bytes)?) } else { timeline::scene(&bytes, &timeline, &record)? };
-			// ROR_BASELINE=scroll: beams at rest, as before they scrolled
+			// R_OBJECT_BASELINE=scroll: beams at rest, as before they scrolled
 			if baseline_has("scroll") {
 				for beam in &mut scene.beams {
 					beam.texture_offset = 0.0;
@@ -268,7 +268,7 @@ pub fn run(renderer: &Renderer, experiment: Experiment, out: &Path) -> Result<()
 		}
 		let (captured, attempts) = if rerender {
 			let path = out.join(&run.label).join("studio.png");
-			let (_, _, rgba) = output::decode_png(&path).with_context(|| format!("ROR_RERENDER: reading {}", path.display()))?;
+			let (_, _, rgba) = output::decode_png(&path).with_context(|| format!("R_OBJECT_RERENDER: reading {}", path.display()))?;
 			(rgba, 0)
 		} else {
 			session.capture(&camera)?
@@ -291,9 +291,9 @@ pub fn run(renderer: &Renderer, experiment: Experiment, out: &Path) -> Result<()
 		}
 		let image = images.into_iter().next().context("no image")?;
 		write_comparison(&out.join(&run.label), width, height, &captured, &image.rgba, derived_images())?;
-		// `ROR_CALIBRATE_SOURCE=1`: what r-object's bloom reads, the exposed radiance x without the tone
+		// `R_OBJECT_CALIBRATE_SOURCE=1`: what r-object's bloom reads, the exposed radiance x without the tone
 		// curve, as √(x / 16) and √(x / 2) (`linear16.png`, `linear2.png`; tools/analysis/bloom_fit.py)
-		if std::env::var_os("ROR_CALIBRATE_SOURCE").is_some() {
+		if std::env::var_os("R_OBJECT_CALIBRATE_SOURCE").is_some() {
 			for scale in [16u32, 2] {
 				let request = ViewRequest { linear_scale: Some(1.0 / scale as f32), ..request.clone() };
 				let (images, _) = renderer.render(&scene, std::slice::from_ref(&request))?;
@@ -342,16 +342,16 @@ pub fn run(renderer: &Renderer, experiment: Experiment, out: &Path) -> Result<()
 	Ok(())
 }
 
-/// Whether `ROR_BASELINE` names `part` (`playback`: timeline runs draw the model as authored, each
+/// Whether `R_OBJECT_BASELINE` names `part` (`playback`: timeline runs draw the model as authored, each
 /// emitter's steady state, no trails or motion, as r-object did before playbacks; `scroll`: beams at rest).
 fn baseline_has(part: &str) -> bool {
-	std::env::var("ROR_BASELINE").is_ok_and(|list| list.split(',').any(|item| item.trim() == part))
+	std::env::var("R_OBJECT_BASELINE").is_ok_and(|list| list.split(',').any(|item| item.trim() == part))
 }
 
-/// `ROR_BASELINE=atmosphere,effects`: r-object's side of a run leaves those parts of the environment out
-/// (what r-object drew before it rendered them), for before / after numbers with `ROR_RERENDER=1`.
+/// `R_OBJECT_BASELINE=atmosphere,effects`: r-object's side of a run leaves those parts of the environment out
+/// (what r-object drew before it rendered them), for before / after numbers with `R_OBJECT_RERENDER=1`.
 fn baseline(environment: &mut Environment) {
-	let Ok(list) = std::env::var("ROR_BASELINE") else {
+	let Ok(list) = std::env::var("R_OBJECT_BASELINE") else {
 		return;
 	};
 	for item in list.split(',').map(str::trim) {
@@ -359,7 +359,7 @@ fn baseline(environment: &mut Environment) {
 			"atmosphere" => environment.atmosphere = None,
 			"effects" => environment.effects.clear(),
 			"playback" | "scroll" => {}
-			_ => eprintln!("r-object: ROR_BASELINE: unknown part {item:?} (atmosphere, effects, playback, scroll)"),
+			_ => eprintln!("r-object: R_OBJECT_BASELINE: unknown part {item:?} (atmosphere, effects, playback, scroll)"),
 		}
 	}
 }
@@ -2463,7 +2463,7 @@ pub fn bloom_wide() -> Experiment {
 
 /// The material texture's phase on blocks inside a Humanoid's model: white Brick cubes (not named as
 /// limbs) moved by whole and fractional studs along each axis, turned, and of another size, each seen
-/// head-on from -Z under flat light. Run twice (`ROR_RECAPTURE=1`): does the phase follow the part's
+/// head-on from -Z under flat light. Run twice (`R_OBJECT_RECAPTURE=1`): does the phase follow the part's
 /// position, or is it drawn per part and load?
 pub fn humanoid_phase() -> Experiment {
 	use rbx_dom_weak::InstanceBuilder;
@@ -3314,7 +3314,7 @@ pub fn material_zoom() -> Experiment {
 /// Where the texture of Foil and DiamondPlate (normal maps only), Leather, Plaster and Fabric starts
 /// on a part: white 16-stud slabs at a grid position, moved, wider, turned 90 degrees and raised,
 /// seen straight down from 30 studs, under a low sun (Foil, DiamondPlate, Fabric) and flat light
-/// (Leather, Plaster, Fabric). Run twice (`ROR_RECAPTURE=1`): an offset drawn at random per part
+/// (Leather, Plaster, Fabric). Run twice (`R_OBJECT_RECAPTURE=1`): an offset drawn at random per part
 /// changes between loads.
 pub fn material_phase() -> Experiment {
 	let materials: [(&str, u32, bool, bool); 5] = [("Foil", 1072, false, true), ("DiamondPlate", 1056, false, true), ("Leather", 2309, true, false), ("Plaster", 2310, true, false), ("Fabric", 1312, true, true)];
@@ -4102,7 +4102,7 @@ pub fn organic_builtin() -> Experiment {
 	Experiment { name: "organic-builtin".into(), model, probes: Vec::new(), runs }
 }
 
-/// Built-in Organic slabs that carry a fixed UniqueId: run twice (ROR_RECAPTURE=1 the second time),
+/// Built-in Organic slabs that carry a fixed UniqueId: run twice (R_OBJECT_RECAPTURE=1 the second time),
 /// does the pattern repeat across loads?
 pub fn organic_uniqueid() -> Experiment {
 	let mut model = ModelBuilder::new("OrganicUniqueId");

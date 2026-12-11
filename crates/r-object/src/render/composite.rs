@@ -283,11 +283,11 @@ fn sheets(layout: Layout) -> Sheets {
 }
 
 /// Pixels of the composited texture per unit of the compositing meshes: one, as Studio's (characters
-/// "r6-grid-close": 80 % within 2 at 1, 61 % at 0.5, 72 % at 2; `ROR_TUNE_COMPOSITE_SCALE` while
+/// "r6-grid-close": 80 % within 2 at 1, 61 % at 0.5, 72 % at 2; `R_OBJECT_TUNE_COMPOSITE_SCALE` while
 /// measuring).
 fn composite_scale() -> f32 {
 	static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-	*SCALE.get_or_init(|| std::env::var("ROR_TUNE_COMPOSITE_SCALE").ok().and_then(|value| value.parse().ok()).unwrap_or(1.0))
+	*SCALE.get_or_init(|| std::env::var("R_OBJECT_TUNE_COMPOSITE_SCALE").ok().and_then(|value| value.parse().ok()).unwrap_or(1.0))
 }
 
 fn load_sheet(assets: &r_object_assets::Assets, uri: &str) -> Result<Sheet> {

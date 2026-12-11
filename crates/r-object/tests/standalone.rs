@@ -15,13 +15,13 @@ fn cache_under(home: &Path) -> PathBuf {
 }
 
 /// A command with every per-user folder variable pointing at `home`, so the real ones are never
-/// touched. `state` sets `ROR_STATE_DIR`.
+/// touched. `state` sets `R_OBJECT_STATE_DIR`.
 fn defaults_command(binary: &Path, cwd: &Path, home: &Path, state: Option<&Path>) -> Command {
 	let mut command = Command::new(binary);
 	command.current_dir(cwd);
 	command.env("LOCALAPPDATA", home).env("HOME", home).env("XDG_CACHE_HOME", home);
-	command.env("ROR_STORE", "0").env("ROR_DEFAULTS_PROBE", home);
-	command.env_remove("ROR_STATE_DIR").env_remove("ROR_RUR").env_remove("RUR_HOME").env_remove("ROR_REE");
+	command.env("R_OBJECT_STORE", "0").env("R_OBJECT_DEFAULTS_PROBE", home);
+	command.env_remove("R_OBJECT_STATE_DIR").env_remove("R_OBJECT_R_INTERFACE").env_remove("R_INTERFACE_HOME").env_remove("R_OBJECT_R_ENGINE");
 	if let Some(paths) = std::env::var_os("PATH") {
 		let filtered: Vec<PathBuf> = std::env::split_paths(&paths)
 			.filter(|dir| !["r-interface", "r-interface.mjs", "r-interface.cmd", "r-interface.bat", "r-interface.exe"].iter().any(|name| dir.join(name).is_file()))
@@ -31,7 +31,7 @@ fn defaults_command(binary: &Path, cwd: &Path, home: &Path, state: Option<&Path>
 		}
 	}
 	if let Some(state) = state {
-		command.env("ROR_STATE_DIR", state);
+		command.env("R_OBJECT_STATE_DIR", state);
 	}
 	command
 }
@@ -43,26 +43,26 @@ fn run(binary: &Path, cwd: &Path, home: &Path, state: Option<&Path>, args: &[&st
 	String::from_utf8(output.stdout).unwrap()
 }
 
-/// Runs the `store_defaults_probe` in `probe` with `ROR_STORE` unset, so the probe sees the default
+/// Runs the `store_defaults_probe` in `probe` with `R_OBJECT_STORE` unset, so the probe sees the default
 /// store folder.
 fn run_store_probe(probe: &Path, cwd: &Path, home: &Path) {
 	let mut command = defaults_command(probe, cwd, home, None);
-	command.env_remove("ROR_STORE").args(["--exact", "store_defaults_probe"]);
+	command.env_remove("R_OBJECT_STORE").args(["--exact", "store_defaults_probe"]);
 	let output = command.output().unwrap();
 	// the test harness prints a failed probe's assertion on stdout
 	assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
 
 /// Runs `binary` in `cwd` on a machine with no per-user cache location: none of the variables that
-/// name one is set. `state` sets `ROR_STATE_DIR` again.
+/// name one is set. `state` sets `R_OBJECT_STATE_DIR` again.
 fn run_without_cache_location(binary: &Path, cwd: &Path, state: Option<&Path>, args: &[&str]) -> std::process::Output {
 	let mut command = Command::new(binary);
 	command.current_dir(cwd).args(args);
-	for name in ["LOCALAPPDATA", "HOME", "XDG_CACHE_HOME", "ROR_STATE_DIR"] {
+	for name in ["LOCALAPPDATA", "HOME", "XDG_CACHE_HOME", "R_OBJECT_STATE_DIR"] {
 		command.env_remove(name);
 	}
 	if let Some(state) = state {
-		command.env("ROR_STATE_DIR", state);
+		command.env("R_OBJECT_STATE_DIR", state);
 	}
 	command.output().unwrap()
 }
@@ -86,7 +86,7 @@ fn standalone_defaults_ignore_the_working_and_binary_folders() {
 	// and in the working folder, and r-interface and r-engine where a checkout's sibling folders would be.
 	std::fs::write(root.join("Cargo.lock"), "").unwrap();
 	for dir in [&bin, &cwd] {
-		std::fs::write(dir.join(".env"), "ROR_STATE_DIR=unexpected\n").unwrap();
+		std::fs::write(dir.join(".env"), "R_OBJECT_STATE_DIR=unexpected\n").unwrap();
 	}
 	for file in ["r-interface/cli/r-interface.mjs".to_string(), format!("r-engine/target/release/{}", executable("r-engine"))] {
 		let path = root.join(file);
@@ -109,17 +109,17 @@ fn standalone_defaults_ignore_the_working_and_binary_folders() {
 	let cleaned = run(&binary, &cwd, &home, None, &["clean", "--dry-run"]);
 	assert!(cleaned.contains(&state.join("out").display().to_string()));
 
-	// ROR_STATE_DIR still wins
+	// R_OBJECT_STATE_DIR still wins
 	let explicit = root.join("explicit");
 	assert!(run(&binary, &cwd, &home, Some(&explicit), &["service", "status"]).contains(&explicit.display().to_string()));
 
 	// With no per-user cache location, the commands that need the state dir fail with an ordinary
-	// error, not a panic, and `ROR_STATE_DIR` still makes them work.
+	// error, not a panic, and `R_OBJECT_STATE_DIR` still makes them work.
 	for args in [["service", "status"], ["clean", "--dry-run"]] {
 		let failed = run_without_cache_location(&binary, &cwd, None, &args);
 		assert_eq!(failed.status.code(), Some(1));
 		let error = String::from_utf8(failed.stderr).unwrap();
-		assert!(error.contains("r-object: no per-user cache directory; set ROR_STATE_DIR"), "{error}");
+		assert!(error.contains("r-object: no per-user cache directory; set R_OBJECT_STATE_DIR"), "{error}");
 		assert!(!error.contains("panicked"), "{error}");
 		assert!(run_without_cache_location(&binary, &cwd, Some(&explicit), &args).status.success());
 	}
@@ -164,14 +164,14 @@ fn standalone_defaults_ignore_the_working_and_binary_folders() {
 }
 
 // The probes below are not tests of their own: `standalone_defaults_ignore_the_working_and_binary_folders`
-// runs a copy of this test binary where each one needs it. Run normally (`ROR_DEFAULTS_PROBE` unset),
+// runs a copy of this test binary where each one needs it. Run normally (`R_OBJECT_DEFAULTS_PROBE` unset),
 // they do nothing.
 
 /// r-object's binary outside any checkout: `init_binary` takes the per-user cache, and no checkout is found.
 /// The copy sits in a folder that is not a checkout, so `current_exe()` is a standalone location.
 #[test]
 fn runtime_defaults_probe() {
-	let Some(home) = std::env::var_os("ROR_DEFAULTS_PROBE").map(PathBuf::from) else { return };
+	let Some(home) = std::env::var_os("R_OBJECT_DEFAULTS_PROBE").map(PathBuf::from) else { return };
 	r_object::output::init_binary(&std::env::current_exe().unwrap(), None).unwrap();
 	let state = cache_under(&home).join("state");
 	assert_eq!(r_object::output::checkout_dir(), None);
@@ -187,10 +187,10 @@ fn runtime_defaults_probe() {
 }
 
 /// A binary in a checkout keeps the host's store; only a standalone binary uses the platform's
-/// per-user cache. The two differ on macOS. Run with `ROR_STORE` unset.
+/// per-user cache. The two differ on macOS. Run with `R_OBJECT_STORE` unset.
 #[test]
 fn store_defaults_probe() {
-	let Some(home) = std::env::var_os("ROR_DEFAULTS_PROBE").map(PathBuf::from) else { return };
+	let Some(home) = std::env::var_os("R_OBJECT_DEFAULTS_PROBE").map(PathBuf::from) else { return };
 	r_object::output::init_binary(&std::env::current_exe().unwrap(), None).unwrap();
 	let in_checkout = r_object::output::checkout_dir().is_some();
 	// every cache variable points at `home`, so the host's cache folder is `home/r-object`
@@ -202,7 +202,7 @@ fn store_defaults_probe() {
 /// service takes the starter's lack of a checkout and the `--state-dir` it was given.
 #[test]
 fn inherited_defaults_probe() {
-	let Some(home) = std::env::var_os("ROR_DEFAULTS_PROBE").map(PathBuf::from) else { return };
+	let Some(home) = std::env::var_os("R_OBJECT_DEFAULTS_PROBE").map(PathBuf::from) else { return };
 	// the starter was in a folder with only a `Cargo.lock`, which is not an r-object checkout
 	let source = home.parent().unwrap().join("bin/r-object");
 	let chosen = home.join("chosen");
@@ -213,17 +213,17 @@ fn inherited_defaults_probe() {
 }
 
 /// A host: a program that links the library from a Cargo project that has no r-object crate. It keeps the
-/// library's defaults, that project's `.cache` (or `ROR_STATE_DIR`), and never calls `init_binary`.
+/// library's defaults, that project's `.cache` (or `R_OBJECT_STATE_DIR`), and never calls `init_binary`.
 #[test]
 fn host_defaults_probe() {
-	let Some(home) = std::env::var_os("ROR_DEFAULTS_PROBE").map(PathBuf::from) else { return };
+	let Some(home) = std::env::var_os("R_OBJECT_DEFAULTS_PROBE").map(PathBuf::from) else { return };
 	let host = home.parent().unwrap().canonicalize().unwrap();
 	assert!(!host.join("crates/r-object/Cargo.toml").exists());
 	assert_eq!(r_object::output::repo_dir(), host);
 	assert_eq!(r_object::output::checkout_of(&std::env::current_exe().unwrap()), Some(host.clone()));
 	assert_eq!(r_object::output::checkout_dir(), Some(host.clone()));
 	let state = r_object::output::state_dir();
-	let expected = std::env::var_os("ROR_STATE_DIR").map(PathBuf::from).unwrap_or_else(|| host.join(".cache"));
+	let expected = std::env::var_os("R_OBJECT_STATE_DIR").map(PathBuf::from).unwrap_or_else(|| host.join(".cache"));
 	assert_eq!(state, expected);
 	assert_eq!(r_object::output::asset_config(state, true).repo_dir, Some(host));
 }
@@ -232,7 +232,7 @@ fn host_defaults_probe() {
 /// checkout until it is set itself.
 #[test]
 fn host_setters_probe() {
-	let Some(home) = std::env::var_os("ROR_DEFAULTS_PROBE").map(PathBuf::from) else { return };
+	let Some(home) = std::env::var_os("R_OBJECT_DEFAULTS_PROBE").map(PathBuf::from) else { return };
 	let chosen = home.join("host-checkout");
 	r_object::output::set_repo_dir(chosen.clone());
 	assert_eq!(r_object::output::repo_dir(), chosen);

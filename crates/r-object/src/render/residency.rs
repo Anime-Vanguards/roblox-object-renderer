@@ -57,10 +57,10 @@ pub(super) fn give_back_id(id: u32) {
 	IDS.lock().1.push(id);
 }
 
-/// `ROR_RESIDENCY=off` holds every material map whole (the levels a view reads, measured).
+/// `R_OBJECT_RESIDENCY=off` holds every material map whole (the levels a view reads, measured).
 fn enabled() -> bool {
 	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*ENABLED.get_or_init(|| !std::env::var("ROR_RESIDENCY").is_ok_and(|value| value.eq_ignore_ascii_case("off") || value == "0"))
+	*ENABLED.get_or_init(|| !std::env::var("R_OBJECT_RESIDENCY").is_ok_and(|value| value.eq_ignore_ascii_case("off") || value == "0"))
 }
 
 /// One way a view's passes rasterise draws that read material maps: their target's size and samples.

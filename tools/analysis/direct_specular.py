@@ -32,7 +32,7 @@ ROOT = os.path.join("out", "calibrate")
 FADE = 1200.0
 # a part's colour against a texture's white
 PART = 1.02367
-ROR = dict(floor=0.089, gain=1.0, p=3.0, w=6.0, f0=0.04, rise=1.0)
+R_OBJECT = dict(floor=0.089, gain=1.0, p=3.0, w=6.0, f0=0.04, rise=1.0)
 BALLS = {272: 0.4, 256: 0.6}
 
 
@@ -189,7 +189,7 @@ def rows():
 	every = sphere_rows() + tile_rows()
 	scales = {}
 	for row in every:
-		row["scale"] = float(np.median(row["r_object"] / np.maximum(law(row, ROR), 1e-9)))
+		row["scale"] = float(np.median(row["r_object"] / np.maximum(law(row, R_OBJECT), 1e-9)))
 		scales.setdefault(row["experiment"], []).append(row["scale"])
 	reference = {experiment: float(np.median(values)) for experiment, values in scales.items()}
 	return [row for row in every if abs(row["scale"] / reference[row["experiment"]] - 1) < 0.04]
@@ -199,7 +199,7 @@ def cells(rows, predict):
 	"""(experiment, group, label, band, Studio's mean, the prediction's mean) per bin."""
 	out = []
 	for row in rows:
-		prediction = row["r_object"] * predict(row) / np.maximum(law(row, ROR), 1e-9)
+		prediction = row["r_object"] * predict(row) / np.maximum(law(row, R_OBJECT), 1e-9)
 		angle = np.degrees(np.arccos(np.clip(row["ndh"], -1, 1)))
 		step, least = (5, 200) if row["kind"] == "tile" else (10, 40)
 		for band in range(0, 90, step):
@@ -222,7 +222,7 @@ def summary(cs):
 	return f"log ratio rms {np.sqrt((r ** 2).mean()):.4f} over {len(r)} bins: " + ", ".join(parts)
 
 
-def parameters(pairs, base=ROR):
+def parameters(pairs, base=R_OBJECT):
 	p = dict(base)
 	for pair in pairs:
 		name, value = pair.split("=")

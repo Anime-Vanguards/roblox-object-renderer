@@ -45,14 +45,14 @@ const OPAQUE_SHARE: &str = include_str!("../../shaders/opaque_share.wgsl");
 /// A window's world's opaque share (`ViewImage::opaque_share`)
 pub const OPAQUE_SHARE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
-/// Load a WGSL shader from `$ROR_SHADER_DIR/<name>` when set, falling back to `embedded`.
+/// Load a WGSL shader from `$R_OBJECT_SHADER_DIR/<name>` when set, falling back to `embedded`.
 /// Lets WGSL edits take effect without rebuilding the binary.
 pub(crate) fn shader_source(name: &str, embedded: &'static str) -> std::borrow::Cow<'static, str> {
-	if let Some(dir) = std::env::var_os("ROR_SHADER_DIR").filter(|value| !value.is_empty()) {
+	if let Some(dir) = std::env::var_os("R_OBJECT_SHADER_DIR").filter(|value| !value.is_empty()) {
 		let path = std::path::Path::new(&dir).join(name);
 		match std::fs::read_to_string(&path) {
 			Ok(text) => return std::borrow::Cow::Owned(text),
-			Err(err) => eprintln!("r-object: ROR_SHADER_DIR could not read {}: {err}", path.display()),
+			Err(err) => eprintln!("r-object: R_OBJECT_SHADER_DIR could not read {}: {err}", path.display()),
 		}
 	}
 	std::borrow::Cow::Borrowed(embedded)
@@ -65,7 +65,7 @@ pub const AO_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Flo
 pub const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 /// The half-resolution depth and results of the occlusion (render::ao): half floats, as a client's are
 pub const AO_HALF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
-/// The ambient occlusion's multisampled prepass (render::ao, `samples` in ROR_TUNE_AO)
+/// The ambient occlusion's multisampled prepass (render::ao, `samples` in R_OBJECT_TUNE_AO)
 pub const AO_SAMPLES: u32 = 4;
 
 /// One of the renderer's own render pipelines, made the first time something draws with it
@@ -300,11 +300,11 @@ impl Maker {
 
 /// A pipeline (or a pass's few) being made on its device: counted as made ([`Maker`]) once the returned
 /// value is dropped, after the driver has it (a count that ran ahead had the views that ended meanwhile
-/// save the driver's cache without it, and its own views find nothing new to save). `ROR_PROFILE`:
+/// save the driver's cache without it, and its own views find nothing new to save). `R_OBJECT_PROFILE`:
 /// says then which it was and what its making took, so a run shows the pipelines it makes and what
 /// each costs (a software adapter's, and DX12's on any GPU, compile their shaders in every process).
 pub(super) fn making<'a>(made: &'a AtomicU64, label: &'a dyn std::fmt::Debug) -> Making<'a> {
-	Making { made, profile: std::env::var_os("ROR_PROFILE").is_some().then(|| (label, std::time::Instant::now())) }
+	Making { made, profile: std::env::var_os("R_OBJECT_PROFILE").is_some().then(|| (label, std::time::Instant::now())) }
 }
 
 pub(super) struct Making<'a> {
@@ -1368,9 +1368,9 @@ impl Pipelines {
 	pub fn point_shadow(&self, device: &wgpu::Device) -> &[wgpu::RenderPipeline; 4] {
 		self.point_shadow.get_or_init(|| {
 			let _making = making(&self.made, &"point light shadow");
-			// `ROR_POINT_SHADOW_FRAG_DEPTH=0`: the opaque casters keep the depth the rasteriser interpolates, no fragment
+			// `R_OBJECT_POINT_SHADOW_FRAG_DEPTH=0`: the opaque casters keep the depth the rasteriser interpolates, no fragment
 			// stage (a measurement only: it is not bit for bit the depth mesh.wgsl `point_shadow_depth` gives)
-			let frag_depth = !std::env::var("ROR_POINT_SHADOW_FRAG_DEPTH").is_ok_and(|value| value == "0");
+			let frag_depth = !std::env::var("R_OBJECT_POINT_SHADOW_FRAG_DEPTH").is_ok_and(|value| value == "0");
 			let pipeline = |cull: Option<wgpu::Face>, cutout: bool| {
 				device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 					label: Some("point light shadow"),

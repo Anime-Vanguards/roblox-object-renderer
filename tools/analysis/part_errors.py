@@ -14,7 +14,7 @@ import sys
 import numpy as np
 from PIL import Image
 
-ROR = os.path.join("target", "release", "r-object.exe")
+R_OBJECT = os.path.join("target", "release", "r-object.exe")
 
 
 def main():
@@ -30,7 +30,7 @@ def main():
 	look = [-c[5], -c[8], -c[11]]
 	camera = {"mode": "lookAt", "eye": eye, "target": [e + 10 * d for e, d in zip(eye, look)], "fov": view["fov"]}
 	out = os.path.join(".cache", "part-errors", os.path.basename(os.path.normpath(compare)))
-	subprocess.run([ROR, "render", model, *select, "--size", f"{view['width']}x{view['height']}", "--camera", json.dumps(camera), "--ids", "--out", out], check=True, capture_output=True)
+	subprocess.run([R_OBJECT, "render", model, *select, "--size", f"{view['width']}x{view['height']}", "--camera", json.dumps(camera), "--ids", "--out", out], check=True, capture_output=True)
 	ids = np.asarray(Image.open(os.path.join(out, "render.ids.png")).convert("RGB")).astype(np.int64)
 	ids = ids[..., 0] + 256 * ids[..., 1] + 65536 * ids[..., 2]
 	parts = json.load(open(os.path.join(out, "parts.json")))

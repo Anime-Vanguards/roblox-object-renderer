@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 
-ROR = os.path.join("target", "release", "r-object.exe")
+R_OBJECT = os.path.join("target", "release", "r-object.exe")
 
 
 def main():
@@ -28,7 +28,7 @@ def main():
 	rows = []
 	for source, select, name in cases:
 		out = os.path.join(out_root, name)
-		command = [ROR, "compare", source, "--out", out]
+		command = [R_OBJECT, "compare", source, "--out", out]
 		if select:
 			command += ["--select", select]
 		result = subprocess.run(command, capture_output=True, text=True)

@@ -113,7 +113,7 @@ pub(crate) struct LiveSceneEdits {
 }
 
 /// Wrapper around `Option<LiveSceneEdits>` that is transparent to `PartialEq` and `Debug` so
-/// scene equality checks (`ROR_LIVE_CHECK`, unit tests) remain completely unaffected.
+/// scene equality checks (`R_OBJECT_LIVE_CHECK`, unit tests) remain completely unaffected.
 /// Cloning a [`Scene`] drops the delta (`Self(None)`) so only direct `&Scene` borrows from
 /// `KeptWalk` can take the `LiveSceneEdits` fast path.
 #[doc(hidden)]

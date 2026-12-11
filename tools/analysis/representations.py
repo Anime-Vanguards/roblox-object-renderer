@@ -22,7 +22,7 @@ import struct
 import sys
 import tempfile
 
-STATE = os.environ.get("ROR_STATE_DIR") or ".cache"
+STATE = os.environ.get("R_OBJECT_STATE_DIR") or ".cache"
 ROBLOX = os.path.join(os.environ["LOCALAPPDATA"], "Roblox")
 KTX2_ID = b"\xabKTX 20\xbb\r\n\x1a\n"
 

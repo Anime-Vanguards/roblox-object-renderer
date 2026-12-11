@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-ROR = os.path.join("target", "release", "r-object.exe")
+R_OBJECT = os.path.join("target", "release", "r-object.exe")
 
 
 def main():
@@ -36,7 +36,7 @@ def main():
 		model, round_index = task
 		out = os.path.join(".cache", "throughput", f"{os.path.basename(model)}-{round_index}-{time.time_ns()}")
 		start = time.time()
-		result = subprocess.run([ROR, "render", model, "--size", size, "--views", "default", "--json", "--no-png", "--out", out], capture_output=True, text=True)
+		result = subprocess.run([R_OBJECT, "render", model, "--size", size, "--views", "default", "--json", "--no-png", "--out", out], capture_output=True, text=True)
 		wall = time.time() - start
 		if result.returncode != 0:
 			return model, wall, None

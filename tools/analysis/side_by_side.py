@@ -1,7 +1,7 @@
 """diff.png and side-by-side.png of comparison runs, drawn again from their studio.png and r-object.png as
 r-object draws them (`studio/compare.rs` write_comparison: diff |Studio - r-object| x 4 per channel, opaque; the
 strip Studio | r-object | diff). Calibration runs write only studio.png and r-object.png unless
-ROR_DIFF_IMAGES=1, and `r-object clean --older-than` removes old diff and side-by-side images.
+R_OBJECT_DIFF_IMAGES=1, and `r-object clean --older-than` removes old diff and side-by-side images.
 
     python tools/analysis/side_by_side.py <experiment or folder>...   # e.g. material-swatches, out/compare/r15
 

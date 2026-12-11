@@ -4,7 +4,7 @@
 //!
 //! The rule it keeps: after each take, it and the document it applies to are what resolving the whole recording anew at
 //! the latest frame gives, and what [`Resolved::apply_state`] makes of the file's document then
-//! ([`crate::scene::live::Live`] checks it frame by frame under `ROR_LIVE_CHECK`). Each piece is worked out by the code
+//! ([`crate::scene::live::Live`] checks it frame by frame under `R_OBJECT_LIVE_CHECK`). Each piece is worked out by the code
 //! that resolves a recording at once ([`effect_events`], [`StateEvents::add`], [`track_key`], [`file_timeline`]), on the
 //! new entries only: a recording's entries come in time order, so what an earlier take worked out stays as it was, and the
 //! new events go after it. Where that does not hold (an entry before the last one, an action of a kind whose effect
@@ -1859,7 +1859,7 @@ fn merge(timeline: &mut Timeline, lens: [usize; 5]) {
 fn extend(channel: &mut Channel, grid: &[f32], fast: bool) {
 	let from = channel.done;
 	// (a tween's state comes of a tween's play: [`Channel::finalize`] notes those it went through, the take's are the rest;
-	// `ROR_LIVE_HISTORY_FAST=0` looks through them all, as before)
+	// `R_OBJECT_LIVE_HISTORY_FAST=0` looks through them all, as before)
 	let tweened = channel.keyframes.is_some()
 		|| if fast {
 			channel.tweens || channel.events.get(from..).is_some_and(|new| new.iter().any(|(_, event)| matches!(event, Event::Tween(_))))

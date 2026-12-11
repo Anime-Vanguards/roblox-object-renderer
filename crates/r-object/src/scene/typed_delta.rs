@@ -1,7 +1,7 @@
 //! Typed live-frame delta ingestion for zero-copy streaming from `r_engine::record::Recorder::take_typed`
 //! into `r_object::scene::live::Live` without `.rbxm` or JSON serialization.
 //!
-//! Kill switch: `ROR_LIVE_TYPED_DELTA=0` disables typed delta ingestion and falls back to serialized
+//! Kill switch: `R_OBJECT_LIVE_TYPED_DELTA=0` disables typed delta ingestion and falls back to serialized
 //! `LiveFrame` takes.
 
 use std::collections::{BTreeMap, HashMap};
@@ -16,10 +16,10 @@ use super::load::Document;
 use super::playback::{Action, Emit, MotionKey};
 use crate::video::CameraKey;
 
-/// `ROR_LIVE_TYPED_DELTA=0` disables typed delta ingestion and falls back to serialized takes.
+/// `R_OBJECT_LIVE_TYPED_DELTA=0` disables typed delta ingestion and falls back to serialized takes.
 pub fn enabled() -> bool {
 	static ENABLED: OnceLock<bool> = OnceLock::new();
-	*ENABLED.get_or_init(|| std::env::var("ROR_LIVE_TYPED_DELTA").ok().as_deref().map(str::trim) != Some("0"))
+	*ENABLED.get_or_init(|| std::env::var("R_OBJECT_LIVE_TYPED_DELTA").ok().as_deref().map(str::trim) != Some("0"))
 }
 
 /// Whether a recording's path is in its `PlayerGui` (ScreenGuis omitted when `screen == false`).

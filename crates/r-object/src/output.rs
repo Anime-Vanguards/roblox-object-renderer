@@ -268,7 +268,7 @@ pub fn set_repo_dir(dir: PathBuf) {
 ///
 /// `source` is the executable whose checkout counts: the binary itself, or for a service (which runs
 /// a copy from its state dir) the r-object that started it. `state` is `serve --state-dir`. The state dir
-/// is that, else `ROR_STATE_DIR`, else `.cache` in the checkout, else `state/` in the per-user
+/// is that, else `R_OBJECT_STATE_DIR`, else `.cache` in the checkout, else `state/` in the per-user
 /// cache, so a standalone binary never writes beside itself or into the working folder.
 ///
 /// The only fallible step, finding the per-user cache, happens here so that the path getters stay
@@ -284,13 +284,13 @@ pub fn init_binary(source: &Path, state: Option<PathBuf>) -> Result<()> {
 	Ok(())
 }
 
-/// The absolute state dir of r-object's binary: `requested`, else `ROR_STATE_DIR`, else `.cache` in
+/// The absolute state dir of r-object's binary: `requested`, else `R_OBJECT_STATE_DIR`, else `.cache` in
 /// `checkout`, else `state/` in the per-user cache.
 fn binary_state_dir(checkout: Option<&Path>, requested: Option<PathBuf>) -> Result<PathBuf> {
 	let state = match (requested.or_else(state_dir_from_env), checkout) {
 		(Some(state), _) => state,
 		(None, Some(checkout)) => checkout.join(".cache"),
-		(None, None) => r_object_assets::store::user_cache_dir().context("no per-user cache directory; set ROR_STATE_DIR")?.join("state"),
+		(None, None) => r_object_assets::store::user_cache_dir().context("no per-user cache directory; set R_OBJECT_STATE_DIR")?.join("state"),
 	};
 	std::path::absolute(state).context("resolving the state dir")
 }
@@ -324,7 +324,7 @@ pub fn work_from(directory: &Path) -> std::io::Result<()> {
 }
 
 /// Where this process keeps its state: what [`set_state_dir`] fixed (r-object's binary does at startup, in
-/// [`init_binary`]), else `ROR_STATE_DIR`, else `.cache` in a host's [`repo_dir`].
+/// [`init_binary`]), else `R_OBJECT_STATE_DIR`, else `.cache` in a host's [`repo_dir`].
 pub fn state_dir() -> PathBuf {
 	if let Some(dir) = STATE_DIR.get() {
 		return dir.clone();
@@ -332,9 +332,9 @@ pub fn state_dir() -> PathBuf {
 	state_dir_from_env().unwrap_or_else(|| repo_dir().join(".cache"))
 }
 
-/// `ROR_STATE_DIR`, unless it is unset or empty.
+/// `R_OBJECT_STATE_DIR`, unless it is unset or empty.
 fn state_dir_from_env() -> Option<PathBuf> {
-	std::env::var_os("ROR_STATE_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from)
+	std::env::var_os("R_OBJECT_STATE_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from)
 }
 
 /// Fixes the state dir for the rest of this process, so a service's pipeline, texture and GUI caches
@@ -346,7 +346,7 @@ pub fn set_state_dir(dir: PathBuf) {
 static STATE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// The content store every build, checkout and state dir of the user shares (r_object_assets::store):
-/// `ROR_STORE` (`0`: none), else `store/` in the per-user cache; none in unit tests. r-object's binary
+/// `R_OBJECT_STORE` (`0`: none), else `store/` in the per-user cache; none in unit tests. r-object's binary
 /// uses `r_object_assets::store::standalone_dir` outside a checkout, else `default_dir` as a host does.
 /// They differ in where macOS keeps the cache. The first call decides, so r-object's binary calls
 /// [`init_binary`] before it.
@@ -380,7 +380,7 @@ pub fn other_state_dirs() -> &'static [PathBuf] {
 	DIRS.get_or_init(|| store_dir().map(|store| r_object_assets::store::state_dirs(&store, &state_dir())).unwrap_or_default())
 }
 
-/// The asset resolver's settings for `state_dir`: its downloads shared with `ROR_SHARED_STATE_DIRS`'
+/// The asset resolver's settings for `state_dir`: its downloads shared with `R_OBJECT_SHARED_STATE_DIRS`'
 /// and the content store's.
 pub fn asset_config(state_dir: PathBuf, offline: bool) -> r_object_assets::AssetConfig {
 	r_object_assets::AssetConfig { offline, repo_dir: checkout_dir(), shared: shared_state_dirs(), store: store_dir(), transcode_target: crate::render::transcode_target(), transcode_version: crate::render::transcode_version(), mesh_lods: crate::render::mesh_lods(), ..r_object_assets::AssetConfig::new(state_dir) }
@@ -411,10 +411,10 @@ pub fn write_state_file(state_dir: &Path, name: &str, bytes: &[u8]) -> Result<()
 	write_atomic(&state_dir.join(name), bytes)
 }
 
-/// `ROR_SHARED_STATE_DIRS` (paths separated by `;`, `:` off Windows): other state dirs whose
+/// `R_OBJECT_SHARED_STATE_DIRS` (paths separated by `;`, `:` off Windows): other state dirs whose
 /// downloads this one shares (`r_object_assets::AssetConfig::shared`), such as another tool's `.cache`.
 pub fn shared_state_dirs() -> Vec<PathBuf> {
-	std::env::var_os("ROR_SHARED_STATE_DIRS").map(|dirs| std::env::split_paths(&dirs).filter(|dir| !dir.as_os_str().is_empty()).collect()).unwrap_or_default()
+	std::env::var_os("R_OBJECT_SHARED_STATE_DIRS").map(|dirs| std::env::split_paths(&dirs).filter(|dir| !dir.as_os_str().is_empty()).collect()).unwrap_or_default()
 }
 
 #[cfg(test)]

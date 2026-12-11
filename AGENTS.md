@@ -18,7 +18,7 @@ cargo run -p r-object --release --example tools              # list the scan and
 target/release/r-object render fixtures/shapes.rbxmx --views iso --out out/check   # a quick render
 ```
 
-Tests that need a Studio install, the Roblox client's cache or the network skip themselves without them. Parity work (`r-object studio`, `r-object compare`, `r-object studio calibrate`) needs Roblox Studio and a Studio MCP bridge (`ROR_STUDIO_MCP`); without them, say what you could not run.
+Tests that need a Studio install, the Roblox client's cache or the network skip themselves without them. Parity work (`r-object studio`, `r-object compare`, `r-object studio calibrate`) needs Roblox Studio and a Studio MCP bridge (`R_OBJECT_STUDIO_MCP`); without them, say what you could not run.
 
 ## Layout
 

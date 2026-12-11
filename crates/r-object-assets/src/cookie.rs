@@ -1,11 +1,11 @@
 //! The Roblox account cookie (`.ROBLOSECURITY`), read at runtime from the environment or env files.
 //!
 //! Sources, first match wins: env `ROBLOX_ASSET_DELIVERY_COOKIE`, env `ROBLOSECURITY`, then the env
-//! files named by `ROR_COOKIE_ENV` and `RUR_COOKIE_ENV`, then `<repo>/.env`.
+//! files named by `R_OBJECT_COOKIE_ENV` and `R_INTERFACE_COOKIE_ENV`, then `<repo>/.env`.
 //! An env file line is `[export ]ROBLOX_ASSET_DELIVERY_COOKIE=value` or `[export ]ROBLOSECURITY=value`;
 //! values may be quoted and may carry a `.ROBLOSECURITY=` prefix; `#` starts a comment.
 //!
-//! Without a cookie in any of them, and only when env `ROR_STUDIO_COOKIE` is `1`, the account signed in to
+//! Without a cookie in any of them, and only when env `R_OBJECT_STUDIO_COOKIE` is `1`, the account signed in to
 //! Roblox Studio on this machine is the last source: its cookie as Studio keeps it (the `studiocookie` module).
 //!
 //! The value is held in [`Secret`], which has no `Display`, a redacting `Debug`, and is zeroed on
@@ -145,7 +145,7 @@ pub(crate) fn read_env_file(path: &Path) -> Option<String> {
 /// Candidate env files in order.
 pub(crate) fn env_files(repo_dir: Option<&Path>) -> Vec<PathBuf> {
 	let mut files = Vec::new();
-	for var in ["ROR_COOKIE_ENV", "RUR_COOKIE_ENV"] {
+	for var in ["R_OBJECT_COOKIE_ENV", "R_INTERFACE_COOKIE_ENV"] {
 		if let Some(path) = std::env::var_os(var).filter(|p| !p.is_empty()) {
 			files.push(PathBuf::from(path));
 		}

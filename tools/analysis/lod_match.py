@@ -1,6 +1,6 @@
 """Which LOD Studio drew in each run of `mesh-lod`: the silhouette (gray mesh against the blue sky)
 of studio.png against r-object renders of every LOD (r-object-lod<k>.png, from `examples/tools/rerender.rs` with
-ROR_TUNE_LOD=k). Prints, per run, the IoU with each LOD and the best match.
+R_OBJECT_TUNE_LOD=k). Prints, per run, the IoU with each LOD and the best match.
 
     python tools/analysis/lod_match.py [experiment, default mesh-lod] [levels, default 4]
 """

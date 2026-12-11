@@ -3,7 +3,7 @@ capture (radiance, at 32 px per stud) matched against every pack's colour map (a
 8 studs, eight orientations, wrapped) by normalised cross-correlation.
 
 Needs the packs decoded by the texture_pack example into <state dir>/material-packs (and its log;
-the state dir is ROR_STATE_DIR, else .cache).
+the state dir is R_OBJECT_STATE_DIR, else .cache).
 
     python tools/analysis/swatch_identify.py [material ...]
 """
@@ -19,7 +19,7 @@ from PIL import Image
 from tone import radiance
 
 ROOT = "out/calibrate/material-swatches"
-STATE = os.environ.get("ROR_STATE_DIR") or ".cache"
+STATE = os.environ.get("R_OBJECT_STATE_DIR") or ".cache"
 PACKS = os.path.join(STATE, "material-packs")
 PX_PER_STUD = 558.0 / (59.0 * np.tan(np.radians(10.0)))
 

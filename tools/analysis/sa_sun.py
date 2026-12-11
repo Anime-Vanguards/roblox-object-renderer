@@ -30,14 +30,14 @@ from scipy.optimize import least_squares
 
 from tone import GRID as _xs, TONED as _ys
 
-ROR = os.path.join("target", "release", "r-object.exe")
+R_OBJECT = os.path.join("target", "release", "r-object.exe")
 ROOT = os.path.join("out", "calibrate")
 LUT = np.interp((np.arange(256) / 255.0) ** 2, _ys, _xs)
 BRIGHTNESS = 2.0
 F0 = 0.039
 # Studio's display of black (radiance)
 FLOOR = 0.0006
-ROR_LAW = [0.038, 1.10, 1.0, 1.17]
+R_OBJECT_LAW = [0.038, 1.10, 1.0, 1.17]
 SPHERES = [(f"sa_r{r}", r / 255) for r in [22, 43, 61, 76, 115, 130, 149, 168, 202, 255]] + [("ball272", 0.41), ("ball256", 0.6), ("mesh272", 0.41), ("mesh256", 0.6)]
 
 
@@ -151,13 +151,13 @@ def report(data, errors):
 
 def command_fit(low="0.08"):
 	data = [b for b in bins() if b[1] >= float(low) - 1e-6 and not b[0].startswith("mesh")]
-	fit = least_squares(lambda p: [math.log(law(p, r, ndh, ndv, ndl) / s) for _, r, _, _, ndh, ndv, ndl, s in data], ROR_LAW, bounds=([0.0, 0.3, -0.5, 0.3], [0.3, 4.0, 4.0, 4.0]))
+	fit = least_squares(lambda p: [math.log(law(p, r, ndh, ndv, ndl) / s) for _, r, _, _, ndh, ndv, ndl, s in data], R_OBJECT_LAW, bounds=([0.0, 0.3, -0.5, 0.3], [0.3, 4.0, 4.0, 4.0]))
 	print(f"w {fit.x[0]:.4f} g {fit.x[1]:.4f} c {fit.x[2]:.4f} kk {fit.x[3]:.4f}")
 	report(data, fit.fun)
 
 
 def command_law(params=None):
-	p = [float(v) for v in params.split(",")] if params else ROR_LAW
+	p = [float(v) for v in params.split(",")] if params else R_OBJECT_LAW
 	data = [b for b in bins() if not b[0].startswith("mesh")]
 	print(f"law {p}")
 	report(data, [math.log(law(p, r, ndh, ndv, ndl) / s) for _, r, _, _, ndh, ndv, ndl, s in data])
@@ -170,7 +170,7 @@ def command_material():
 	for material, names in [("SmoothPlastic", ["ball272", "mesh272"]), ("Plastic", ["ball256", "mesh256"])]:
 		print(material)
 		for rough in [0.37, 0.39, 0.41, 0.43, 0.45, 0.55, 0.58, 0.60, 0.62, 0.65]:
-			errors = np.array([math.log(law(ROR_LAW, rough, ndh, ndv, ndl) / s) for name, _, _, _, ndh, ndv, ndl, s in data if name in names])
+			errors = np.array([math.log(law(R_OBJECT_LAW, rough, ndh, ndv, ndl) / s) for name, _, _, _, ndh, ndv, ndl, s in data if name in names])
 			print(f"   r {rough:.2f}: log ratio rms {math.sqrt(np.mean(errors**2)):.4f}, mean {np.mean(errors):+.4f} ({len(errors)} bins)")
 
 
@@ -181,7 +181,7 @@ def command_terms():
 	eye, look = c[:3], [-c[5], -c[8], -c[11]]
 	camera = {"mode": "lookAt", "eye": eye, "target": [e + 10 * d for e, d in zip(eye, look)], "fov": metas[0]["fov"]}
 	out = os.path.join(".cache", "sa-sun-terms")
-	subprocess.run([ROR, "render", os.path.join(directory, "model.rbxm"), "--size", "1644x1116", "--camera", json.dumps(camera), "--ids", "--out", out], check=True, capture_output=True)
+	subprocess.run([R_OBJECT, "render", os.path.join(directory, "model.rbxm"), "--size", "1644x1116", "--camera", json.dumps(camera), "--ids", "--out", out], check=True, capture_output=True)
 	ids = np.asarray(Image.open(os.path.join(out, "render.ids.png")).convert("RGB")).astype(np.int64)
 	ids = ids[..., 0] + 256 * ids[..., 1] + 65536 * ids[..., 2]
 	parts = json.load(open(os.path.join(out, "parts.json")))

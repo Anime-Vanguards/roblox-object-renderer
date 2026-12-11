@@ -1,5 +1,5 @@
 """GUI parity per calibration run, before and after: the share of pixels within 2 and 8 of 255
-(largest channel difference, as `r-object compare` reports) of r-object-before.png (ROR_NO_GUIS=1) and
+(largest channel difference, as `r-object compare` reports) of r-object-before.png (R_OBJECT_NO_GUIS=1) and
 r-object.png against studio.png, over the whole image and over the GUIs' footprint (pixels r-object's GUIs
 change, two pixels around them, and pixels where Studio differs from the image without GUIs by more
 than 24: the sky's own differences stay out). `--own` keeps only what r-object's GUIs change (and the two
@@ -7,7 +7,7 @@ pixels around it): for scenes whose other pixels already differ by more than 24 
 
     python tools/analysis/gui_metrics.py <experiment> [run filter] [--own]
 
-Make r-object-before.png first: run the experiment with ROR_NO_GUIS=1 and rename each run's r-object.png.
+Make r-object-before.png first: run the experiment with R_OBJECT_NO_GUIS=1 and rename each run's r-object.png.
 """
 
 import os

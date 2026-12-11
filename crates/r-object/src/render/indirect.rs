@@ -3,9 +3,9 @@
 //!
 //! All pipelines are lazily constructed on first use (`OnceLock`) and gated on runtime adapter
 //! capabilities (`Gpu::supports_gpu_driven()`) plus environment kill switches:
-//! - `ROR_GPU_DRIVEN=0`: disables GPU-driven indirect culling and bindless drawing.
-//! - `ROR_GPU_OCCLUDE=0`: disables GPU 256xH effect occlusion (falls back to AVX2 SIMD CPU).
-//! - `ROR_GPU_PARTICLES=0`: disables fast precomputed particle/beam paths (falls back to legacy CPU).
+//! - `R_OBJECT_GPU_DRIVEN=0`: disables GPU-driven indirect culling and bindless drawing.
+//! - `R_OBJECT_GPU_OCCLUDE=0`: disables GPU 256xH effect occlusion (falls back to AVX2 SIMD CPU).
+//! - `R_OBJECT_GPU_PARTICLES=0`: disables fast precomputed particle/beam paths (falls back to legacy CPU).
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -64,16 +64,16 @@ pub const fn bucket_sun_cutout(cascade: usize, double_sided: bool) -> usize {
 	16 + cascade * 2 + double_sided as usize
 }
 
-/// Kill switch: `ROR_GPU_DRIVEN=0` restores legacy per-draw CPU culling and bound materials.
+/// Kill switch: `R_OBJECT_GPU_DRIVEN=0` restores legacy per-draw CPU culling and bound materials.
 pub fn gpu_driven_enabled() -> bool {
 	static ON: OnceLock<bool> = OnceLock::new();
-	*ON.get_or_init(|| !std::env::var("ROR_GPU_DRIVEN").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off")))
+	*ON.get_or_init(|| !std::env::var("R_OBJECT_GPU_DRIVEN").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off")))
 }
 
-/// Kill switch: `ROR_GPU_OCCLUDE=0` disables GPU 256xH effect occlusion (uses AVX2 SIMD CPU).
+/// Kill switch: `R_OBJECT_GPU_OCCLUDE=0` disables GPU 256xH effect occlusion (uses AVX2 SIMD CPU).
 pub fn gpu_occlude_enabled() -> bool {
 	static ON: OnceLock<bool> = OnceLock::new();
-	*ON.get_or_init(|| !std::env::var("ROR_GPU_OCCLUDE").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off")))
+	*ON.get_or_init(|| !std::env::var("R_OBJECT_GPU_OCCLUDE").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off")))
 }
 
 /// A host's [`super::keep_replaced_draws`].
@@ -85,17 +85,17 @@ pub(super) fn set_keep_replaced(keep: bool) {
 }
 
 /// Whether a part prepared again (a new prepared id, as each frame a part moves gives it) forgets its old id's
-/// cached draws and occluder, which nothing looks up again. Kill switch: `ROR_KEEP_REPLACED_DRAWS=1` (or a host's
+/// cached draws and occluder, which nothing looks up again. Kill switch: `R_OBJECT_KEEP_REPLACED_DRAWS=1` (or a host's
 /// [`super::keep_replaced_draws`]) keeps them, as before: the caches then grow by every moving part's draws each frame.
 fn forget_replaced_ids() -> bool {
 	static KEEP: OnceLock<bool> = OnceLock::new();
-	!(*KEEP.get_or_init(|| std::env::var("ROR_KEEP_REPLACED_DRAWS").is_ok_and(|v| v == "1")) || KEEP_REPLACED.load(std::sync::atomic::Ordering::Relaxed))
+	!(*KEEP.get_or_init(|| std::env::var("R_OBJECT_KEEP_REPLACED_DRAWS").is_ok_and(|v| v == "1")) || KEEP_REPLACED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Kill switch: `ROR_GPU_PARTICLES=0` disables GPU particle & beam expansion.
+/// Kill switch: `R_OBJECT_GPU_PARTICLES=0` disables GPU particle & beam expansion.
 pub fn gpu_particles_enabled() -> bool {
 	static ON: OnceLock<bool> = OnceLock::new();
-	*ON.get_or_init(|| !std::env::var("ROR_GPU_PARTICLES").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off")))
+	*ON.get_or_init(|| !std::env::var("R_OBJECT_GPU_PARTICLES").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off")))
 }
 
 #[repr(C)]

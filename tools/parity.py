@@ -10,9 +10,9 @@ import os
 import subprocess
 import sys
 
-ROR = os.path.join("target", "release", "r-object.exe")
-# Studio's rigs, from the content folder r-object reads (ROR_ROBLOX_CONTENT: Studio's `content` folder)
-STUDIO_AVATAR = os.path.join(os.environ.get("ROR_ROBLOX_CONTENT", "content"), "avatar", "characterR15.rbxm")
+R_OBJECT = os.path.join("target", "release", "r-object.exe")
+# Studio's rigs, from the content folder r-object reads (R_OBJECT_ROBLOX_CONTENT: Studio's `content` folder)
+STUDIO_AVATAR = os.path.join(os.environ.get("R_OBJECT_ROBLOX_CONTENT", "content"), "avatar", "characterR15.rbxm")
 
 # name: (input, eye, look direction, fov); None: the default views (or the views named after "@")
 CLOSE_UPS = {
@@ -39,7 +39,7 @@ def main():
 		out = os.path.join("out", "compare", name)
 		report = os.path.join(out, "report.json")
 		before = pixels(report) if os.path.exists(report) else None
-		command = [ROR, "compare", source, "--out", out]
+		command = [R_OBJECT, "compare", source, "--out", out]
 		if views:
 			command += ["--views", views]
 		if eye is not None:

@@ -88,7 +88,7 @@ function where(args, held) {
 function baseEnv() {
 	const env = {};
 	for (const [key, value] of Object.entries(process.env)) {
-		if (/^(RUR|REE|ROR)_/i.test(key) || /^CARGO_/i.test(key)) continue;
+		if (/^(R_INTERFACE|R_ENGINE|R_OBJECT)_/i.test(key) || /^CARGO_/i.test(key)) continue;
 		env[key] = value;
 	}
 	return env;

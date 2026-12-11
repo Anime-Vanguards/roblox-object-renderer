@@ -370,7 +370,7 @@ pub(crate) const OCCLUDER_MIN_PIXELS: f32 = 2.0;
 /// Occluders a view rasterizes at most, those covering most of it first: every one it can (b2: 4,000
 /// occluder cubes cost four times 1,000; 472 views of ten maps matched Studio's draws best with no
 /// limit once the occluder rules were right: -0.3 %, the 64 largest +3.9 %; notes/occlusion.md).
-/// `ROR_COST_OCCLUDERS` lowers it.
+/// `R_OBJECT_COST_OCCLUDERS` lowers it.
 const OCCLUDER_BUDGET: usize = usize::MAX;
 
 /// A scene prepared for the cost model: everything that draws, the occluders and the meshes.
@@ -1099,9 +1099,9 @@ fn ranked_occluders<'a>(occluders: impl IntoIterator<Item = &'a Occluder>, culle
 	ranked
 }
 
-/// The occluders a view rasterizes at most (`ROR_COST_OCCLUDERS`, else [`OCCLUDER_BUDGET`]).
+/// The occluders a view rasterizes at most (`R_OBJECT_COST_OCCLUDERS`, else [`OCCLUDER_BUDGET`]).
 fn occluder_budget() -> usize {
-	std::env::var("ROR_COST_OCCLUDERS").ok().and_then(|value| value.parse().ok()).unwrap_or(OCCLUDER_BUDGET)
+	std::env::var("R_OBJECT_COST_OCCLUDERS").ok().and_then(|value| value.parse().ok()).unwrap_or(OCCLUDER_BUDGET)
 }
 
 /// A culler for `camera` (a view of `aspect`) with what Roblox's occlusion culling rasterizes of

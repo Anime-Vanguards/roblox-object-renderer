@@ -34,7 +34,7 @@ Search open issues before filing a new one.
    - **Local Roblox client cache:** `r-object-mesh`'s `local_cache` test (auto-skips if absent).
    - **Running Studio + MCP bridge:** not required by `cargo test`; only needed for parity work. [docs/parity.md](docs/parity.md) describes the bridge, which this repository does not include.
 4. **Optional sibling tools:**
-   - [r-interface](https://github.com/Anime-Vanguards/r-interface) for GUI rendering and [r-engine](https://github.com/Anime-Vanguards/r-engine) for `.luau` inputs, checked out beside this repo as `../r-interface` and `../r-engine` (r-engine built with `cargo build --release`), or named by `ROR_RUR` and `ROR_REE`.
+   - [r-interface](https://github.com/Anime-Vanguards/r-interface) for GUI rendering and [r-engine](https://github.com/Anime-Vanguards/r-engine) for `.luau` inputs, checked out beside this repo as `../r-interface` and `../r-engine` (r-engine built with `cargo build --release`), or named by `R_OBJECT_R_INTERFACE` and `R_OBJECT_R_ENGINE`.
    - `ffmpeg` on `PATH` for WebM, GIF, and default MP4 encoding, or the optional `x264` feature ([docs/building.md](docs/building.md)).
 5. **Analysis scripts in `tools/`:** require Python 3.10+ with `numpy`, `scipy`, `Pillow`, and `opencv-python` (`tools/perf_suite.py` also needs `psutil` and `pywin32`).
 

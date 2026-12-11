@@ -1,6 +1,6 @@
 //! `r-object video` of a ScreenGui whose properties change mid-run, drawn through r-interface and held to
 //! pixel boxes read from a Roblox client's capture of the same cells (a rendered 0.747 client;
-//! notes/render.md "NaN and infinity"). Skips without an r-interface checkout (`ROR_RUR`, `RUR_HOME` or a
+//! notes/render.md "NaN and infinity"). Skips without an r-interface checkout (`R_OBJECT_R_INTERFACE`, `R_INTERFACE_HOME` or a
 //! sibling `r-interface`).
 
 use std::path::Path;
@@ -193,9 +193,9 @@ fn a_recording_draws_each_change_from_its_moment_as_a_client_draws_it() {
 
 	let out = root.join("out");
 	let output = Command::new(env!("CARGO_BIN_EXE_r-object"))
-		.env("ROR_STATE_DIR", root.join("state"))
-		.env("ROR_STORE", "0")
-		.env_remove("ROR_NO_GUIS")
+		.env("R_OBJECT_STATE_DIR", root.join("state"))
+		.env("R_OBJECT_STORE", "0")
+		.env_remove("R_OBJECT_NO_GUIS")
 		.args(["video"])
 		.arg(&model)
 		.arg("--playback")

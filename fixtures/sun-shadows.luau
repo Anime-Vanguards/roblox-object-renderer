@@ -22,7 +22,7 @@
 -- and EnvironmentSpecularScale 0 (ShadowSoftness 0.2, and 1 for the posts), against r-object's render of the
 -- same:
 -- r-object render fixtures/sun-shadows.luau --lighting-from <a place with that Lighting> --size 1600x900 --   --camera '{"mode":"lookAt","eye":[0,55,-0.05],"target":[0,0,0],"fov":40}' --no-service --   --context '{"Phase":"patterns","Mesh":"file:///<Studio>/content/avatar/compositing/CompositQuad.mesh"}'
--- (docs/rendering.md "Sun shadows"; ROR_REE: the engine emulator's checkout). It returns each case's name
+-- (docs/rendering.md "Sun shadows"; R_OBJECT_R_ENGINE: the engine emulator's checkout). It returns each case's name
 -- and where to read it on the floor: the middles of its shadowed squares and holes, or a plate's shadow
 -- and a lit point beside it, or a post's shadow and the floor beside that.
 return function(Context)

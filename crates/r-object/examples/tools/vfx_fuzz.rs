@@ -447,7 +447,7 @@ fn scene_of(case: &Case, bare: bool) -> anyhow::Result<r_object::scene::Scene> {
 pub fn main() -> anyhow::Result<()> {
 	// non-finite light shows magenta
 	// SAFETY: before any other thread starts
-	unsafe { std::env::set_var("ROR_NAN_CHECK", "1") };
+	unsafe { std::env::set_var("R_OBJECT_NAN_CHECK", "1") };
 	let mut args = std::env::args().skip(1);
 	let cases: usize = args.next().and_then(|value| value.parse().ok()).unwrap_or(300);
 	let seed: u64 = args.next().and_then(|value| value.parse().ok()).unwrap_or(1);
@@ -501,7 +501,7 @@ pub fn main() -> anyhow::Result<()> {
 				if differ > 0 {
 					notes.push(format!("drawn differently twice: {differ} pixels"));
 				}
-				// light that is not a finite number (ROR_NAN_CHECK draws it magenta)
+				// light that is not a finite number (R_OBJECT_NAN_CHECK draws it magenta)
 				let magenta = checked.as_ref().map(|image| image.chunks(4).filter(|pixel| pixel[..3] == [255, 0, 255]).count()).unwrap_or(0);
 				if magenta > 0 {
 					notes.push(format!("{magenta} pixels of non-finite light"));

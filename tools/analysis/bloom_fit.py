@@ -5,7 +5,7 @@ Every source is a flat square, line or beam ribbon facing a camera that looks st
 plane, over a black, unlit backdrop. The fits compare displayed values (0-255): r-object's bloom-free
 source through the model below, against Studio's capture. The source is the exposed radiance x of
 r-object's render, each sample clamped as Studio clamps it: run the experiment with
-`ROR_CALIBRATE_SOURCE=1` for each run's `linear2.png` and `linear16.png`.
+`R_OBJECT_CALIBRATE_SOURCE=1` for each run's `linear2.png` and `linear16.png`.
 
     python tools/analysis/bloom_fit.py threshold   # halo onset per material (bloom-threshold)
     python tools/analysis/bloom_fit.py scales      # Neon / SmoothPlastic / beam brightness at EV -2, -1
@@ -54,7 +54,7 @@ def image(path):
 
 
 def source_x(directory):
-	"""r-object's exposed radiance without the bloom (ROR_CALIBRATE_SOURCE=1): √(x / 2) where x is under 2,
+	"""r-object's exposed radiance without the bloom (R_OBJECT_CALIBRATE_SOURCE=1): √(x / 2) where x is under 2,
 	√(x / 16) above."""
 	low = (image(os.path.join(directory, "linear2.png")) / 255.0) ** 2 * 2
 	high = (image(os.path.join(directory, "linear16.png")) / 255.0) ** 2 * 16

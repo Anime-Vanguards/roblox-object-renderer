@@ -1929,14 +1929,14 @@ fn warm_asks_the_key_one_asset_at_a_time() {
 #[test]
 fn child_processes_never_get_the_key() {
 	let mut command = std::process::Command::new("child");
-	command.env("ROBLOX_ASSET_DELIVERY_API_KEY", TEST_KEY).env("ROR_COOKIE_ENV", "cookie.env").env("ROR_STUDIO_COOKIE", "1");
+	command.env("ROBLOX_ASSET_DELIVERY_API_KEY", TEST_KEY).env("R_OBJECT_COOKIE_ENV", "cookie.env").env("R_OBJECT_STUDIO_COOKIE", "1");
 	crate::hide_api_key(&mut command);
 	let envs: Vec<(String, Option<String>)> = command.get_envs().map(|(name, value)| (name.to_string_lossy().into_owned(), value.map(|value| value.to_string_lossy().into_owned()))).collect();
 	assert!(envs.contains(&("ROBLOX_ASSET_DELIVERY_API_KEY".into(), None)), "{envs:?}");
 	// the env file's path, which names no secret, is kept as the cookie's always was
-	assert!(envs.contains(&("ROR_COOKIE_ENV".into(), Some("cookie.env".into()))));
+	assert!(envs.contains(&("R_OBJECT_COOKIE_ENV".into(), Some("cookie.env".into()))));
 	// and the switch to Studio's account, which holds none: a child that downloads reads the account itself
-	assert!(envs.contains(&("ROR_STUDIO_COOKIE".into(), Some("1".into()))));
+	assert!(envs.contains(&("R_OBJECT_STUDIO_COOKIE".into(), Some("1".into()))));
 }
 
 #[test]
@@ -2067,7 +2067,7 @@ fn account_advice_says_what_to_do() {
 	let advice = none.account_advice(&refused).unwrap();
 	assert_eq!(
 		advice,
-		"2 assets need a signed-in Roblox account, and r-object had none: r-object uses the account signed in to Roblox Studio only with ROR_STUDIO_COOKIE=1 (sign in to Studio and set it); or set ROBLOSECURITY to the account's cookie, or ROBLOX_ASSET_DELIVERY_API_KEY to an Open Cloud key (docs/assets.md)"
+		"2 assets need a signed-in Roblox account, and r-object had none: r-object uses the account signed in to Roblox Studio only with R_OBJECT_STUDIO_COOKIE=1 (sign in to Studio and set it); or set ROBLOSECURITY to the account's cookie, or ROBLOX_ASSET_DELIVERY_API_KEY to an Open Cloud key (docs/assets.md)"
 	);
 	// a refusal everyone gets, or none at all: nothing to advise
 	assert_eq!(none.account_advice(&refused[2..]), None);
@@ -2110,6 +2110,6 @@ fn old_avatar_meshes_read_the_files_they_match() {
 	assert!(matches!(error, AssetError::NoInstall(_)), "{error:?}");
 	assert_eq!(
 		error.to_string(),
-		"rbxasset://fonts/head.mesh: no Roblox Studio or Player install found to read it from (install one, or set ROR_ROBLOX_CONTENT to a Roblox content folder)"
+		"rbxasset://fonts/head.mesh: no Roblox Studio or Player install found to read it from (install one, or set R_OBJECT_ROBLOX_CONTENT to a Roblox content folder)"
 	);
 }

@@ -3,7 +3,7 @@
 // Each workload runs real `r-object` commands through the render service, as a caller does: the first command starts the
 // service, later ones share it, and the last stops it (`r-object service stop`), so the service's own memory, files and
 // exit are measured too. All of them render fixtures/shapes.rbxmx offline, on a state folder and a shared store of the
-// run's own (ROR_STATE_DIR, ROR_STORE), so "cold" means no prepared textures, GUI images, pipeline cache or GPU choice
+// run's own (R_OBJECT_STATE_DIR, R_OBJECT_STORE), so "cold" means no prepared textures, GUI images, pipeline cache or GPU choice
 // yet, and "warm" means what the cold run left.
 //
 // On a CI runner there is no GPU: r-object draws on the software adapter, and a service's first start compiles every
@@ -11,8 +11,8 @@
 // the workloads hide it (r-object asks an ffmpeg it finds for its encoders: two more processes, and more data written) and
 // every machine runs the same processes.
 //
-// Options: --r-object <exe> (default: target/release/r-object beside this checkout, or ROR_BIN); --adapter software draws on the
-// software adapter whatever GPU the machine has (ROR_BACKEND=software), as a CI runner does: the baseline's figures
+// Options: --r-object <exe> (default: target/release/r-object beside this checkout, or R_OBJECT_BIN); --adapter software draws on the
+// software adapter whatever GPU the machine has (R_OBJECT_BACKEND=software), as a CI runner does: the baseline's figures
 // are that adapter's.
 
 import fs from "node:fs";
@@ -29,7 +29,7 @@ const EXE = process.platform === "win32" ? "r-object.exe" : "r-object";
 const VIEWS = ["iso", "front", "back", "left", "right", "top"];
 
 function rObjectBinary(context) {
-	const given = context.args["r-object"] || process.env.ROR_BIN;
+	const given = context.args["r-object"] || process.env.R_OBJECT_BIN;
 	const binary = path.resolve(given || path.join(context.repo, "target", "release", EXE));
 	if (!fs.existsSync(binary)) throw new Error(`tools/resources: no r-object at ${binary} (cargo build --release, or pass --r-object <exe>)`);
 	return binary;
@@ -63,7 +63,7 @@ function crowd(rObject, fixture, out, count, size) {
 	};
 }
 
-// The environment without ffmpeg: r-object finds it through ROR_FFMPEG (not passed on), PATH, or winget's packages in
+// The environment without ffmpeg: r-object finds it through R_OBJECT_FFMPEG (not passed on), PATH, or winget's packages in
 // LOCALAPPDATA, so PATH loses every folder holding one and LOCALAPPDATA is an empty folder of the run's
 function withoutFfmpeg(context) {
 	const name = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
@@ -79,7 +79,7 @@ function adapter(context) {
 	const given = context.args.adapter;
 	if (given === undefined) return {};
 	if (given !== "software") throw new Error(`tools/resources: --adapter ${given}: only "software" is known`);
-	return { ROR_BACKEND: "software" };
+	return { R_OBJECT_BACKEND: "software" };
 }
 
 function workload({ id, title, about, fresh, requires, steps, expect }) {
@@ -97,7 +97,7 @@ function workload({ id, title, about, fresh, requires, steps, expect }) {
 			const plan = path.join(context.work, id, "plan.json");
 			fs.writeFileSync(plan, JSON.stringify({ steps: [...steps(rObject, fixture, out), { argv: [rObject, "service", "stop"], log: path.join(out, "stop.log") }] }));
 			// the service exits a moment after `r-object service stop`
-			return { argv: [context.node, context.fanout, plan], env: { ROR_STATE_DIR: state, ROR_STORE: store, ...adapter(context), ...withoutFfmpeg(context) }, folders: folders(context, id, out), out, lingerMs: 15000 };
+			return { argv: [context.node, context.fanout, plan], env: { R_OBJECT_STATE_DIR: state, R_OBJECT_STORE: store, ...adapter(context), ...withoutFfmpeg(context) }, folders: folders(context, id, out), out, lingerMs: 15000 };
 		},
 		// every still and clip it asked for is on disk
 		verify(prepared) {

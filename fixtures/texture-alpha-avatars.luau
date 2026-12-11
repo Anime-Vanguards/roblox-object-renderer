@@ -27,7 +27,7 @@
 --
 -- Measured in a Roblox client (0.747, quality level 21, LightingStyle Realistic, Technology Future) against r-object's
 -- render of the same with each view's Lighting: r-object render fixtures/texture-alpha-avatars.luau --context '{"W0":
--- ...}' --size 1644x1116 --no-service --camera ... (ROR_REE: the engine emulator's checkout; ROR_ROBLOX_CONTENT: the
+-- ...}' --size 1644x1116 --no-service --camera ... (R_OBJECT_R_ENGINE: the engine emulator's checkout; R_OBJECT_ROBLOX_CONTENT: the
 -- content the client read). Returns { Views = { { Tag, Eye, Target, Fov, Arm } }, Arms = { [name] = Lighting values },
 -- Cases = { { name, kind, x, y, z } } }: where to read each case (a card's middle, points across E's edge, a shadow's
 -- middle and a lit point beside it).

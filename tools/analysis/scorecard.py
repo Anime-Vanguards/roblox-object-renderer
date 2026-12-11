@@ -1,5 +1,5 @@
 """Scores every calibration run's r-object.png against its studio.png, and compares two such scorecards:
-which runs got better or worse between two builds (re-render with `ROR_RERENDER=1 r-object studio
+which runs got better or worse between two builds (re-render with `R_OBJECT_RERENDER=1 r-object studio
 calibrate <experiment>`, which needs no Studio, between the two snapshots).
 
     python tools/analysis/scorecard.py snapshot <out.json> [experiment prefixes...]

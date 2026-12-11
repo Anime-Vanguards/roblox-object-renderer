@@ -1421,7 +1421,7 @@ fn samples_bit_equal(a: f32, b: f32) -> bool {
 }
 
 fn fuzz_case_count(default_cases: usize) -> usize {
-	std::env::var("ROR_FUZZ_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(default_cases)
+	std::env::var("R_OBJECT_FUZZ_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(default_cases)
 }
 
 #[test]
@@ -2199,13 +2199,13 @@ fn fast_log_parser_and_parallel_place_match_serde_bit_for_bit() {
 }
 
 /// Measures `read_log` vs the original `serde_json::from_slice` + sequential `place` path on a file
-/// named by `ROR_AUDIO_BENCH_FILE` (`ROR_AUDIO_BENCH_MODE=ref|fast`, `ROR_AUDIO_BENCH_ITERS=15`).
+/// named by `R_OBJECT_AUDIO_BENCH_FILE` (`R_OBJECT_AUDIO_BENCH_MODE=ref|fast`, `R_OBJECT_AUDIO_BENCH_ITERS=15`).
 #[test]
 #[ignore]
 fn audio_read_log_bench() {
-	let path = PathBuf::from(std::env::var("ROR_AUDIO_BENCH_FILE").expect("ROR_AUDIO_BENCH_FILE"));
-	let mode = std::env::var("ROR_AUDIO_BENCH_MODE").unwrap_or_else(|_| "fast".into());
-	let iters: usize = std::env::var("ROR_AUDIO_BENCH_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
+	let path = PathBuf::from(std::env::var("R_OBJECT_AUDIO_BENCH_FILE").expect("R_OBJECT_AUDIO_BENCH_FILE"));
+	let mode = std::env::var("R_OBJECT_AUDIO_BENCH_MODE").unwrap_or_else(|_| "fast".into());
+	let iters: usize = std::env::var("R_OBJECT_AUDIO_BENCH_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
 	let run_once = || -> usize {
 		if mode == "ref" {
 			let bytes = std::fs::read(&path).unwrap();

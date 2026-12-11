@@ -1,6 +1,6 @@
 //! The account signed in to Roblox Studio on this machine: its `.ROBLOSECURITY` cookie, read from where Studio
 //! keeps it. The account's last source, after the environment and the env files (the `cookie` module), and only
-//! when env `ROR_STUDIO_COOKIE` is `1` (any other value is off).
+//! when env `R_OBJECT_STUDIO_COOKIE` is `1` (any other value is off).
 //!
 //! - Windows: the Credential Manager's generic credentials `https://www.roblox.com:RobloxStudioAuthuserid` (the
 //!   signed-in account's user id) and `https://www.roblox.com:RobloxStudioAuth.ROBLOSECURITY<user id>` (its
@@ -24,7 +24,7 @@
 use crate::cookie::Secret;
 
 /// The switch: `1` reads Studio's account, anything else does not.
-pub(crate) const SWITCH: &str = "ROR_STUDIO_COOKIE";
+pub(crate) const SWITCH: &str = "R_OBJECT_STUDIO_COOKIE";
 
 /// The Credential Manager's target names Studio's start with: `<TARGET>userid` holds the signed-in account's user
 /// id, `<TARGET>.ROBLOSECURITY<user id>` its cookie.
@@ -53,7 +53,7 @@ impl Store {
 /// What looking for Studio's cookie found.
 #[derive(Debug)]
 pub(crate) enum Lookup {
-	/// `ROR_STUDIO_COOKIE` is not `1`
+	/// `R_OBJECT_STUDIO_COOKIE` is not `1`
 	Off,
 	/// No reader on this platform (neither Windows nor macOS)
 	#[cfg_attr(windows, allow(dead_code))]
@@ -65,7 +65,7 @@ pub(crate) enum Lookup {
 }
 
 impl Lookup {
-	/// `off (set ROR_STUDIO_COOKIE=1)`, `not found`, `found (<store>)`, `unreadable: <reason>`: never a value.
+	/// `off (set R_OBJECT_STUDIO_COOKIE=1)`, `not found`, `found (<store>)`, `unreadable: <reason>`: never a value.
 	pub(crate) fn status(&self) -> String {
 		match self {
 			Lookup::Off => format!("off (set {SWITCH}=1)"),
@@ -101,7 +101,7 @@ pub(crate) fn enabled(value: Option<&std::ffi::OsStr>) -> bool {
 	value.is_some_and(|value| value == "1")
 }
 
-/// Studio's cookie when this process's `ROR_STUDIO_COOKIE` is `1` (the store is not touched otherwise).
+/// Studio's cookie when this process's `R_OBJECT_STUDIO_COOKIE` is `1` (the store is not touched otherwise).
 pub(crate) fn load() -> Lookup {
 	if !enabled(std::env::var_os(SWITCH).as_deref()) {
 		return Lookup::Off;
@@ -492,9 +492,9 @@ mod tests {
 
 	#[test]
 	fn statuses_never_hold_a_value() {
-		assert_eq!(Lookup::Off.status(), "off (set ROR_STUDIO_COOKIE=1)");
-		assert_eq!(Lookup::Off.why_not().unwrap(), "r-object uses the account signed in to Roblox Studio only with ROR_STUDIO_COOKIE=1 (sign in to Studio and set it)");
-		assert!(Lookup::NotFound.why_not().unwrap().starts_with("ROR_STUDIO_COOKIE=1 is set, but no account is signed in to Roblox Studio"));
+		assert_eq!(Lookup::Off.status(), "off (set R_OBJECT_STUDIO_COOKIE=1)");
+		assert_eq!(Lookup::Off.why_not().unwrap(), "r-object uses the account signed in to Roblox Studio only with R_OBJECT_STUDIO_COOKIE=1 (sign in to Studio and set it)");
+		assert!(Lookup::NotFound.why_not().unwrap().starts_with("R_OBJECT_STUDIO_COOKIE=1 is set, but no account is signed in to Roblox Studio"));
 		assert_eq!(Lookup::Found(Secret::new(COOKIE).unwrap(), Store::CredentialManager).why_not(), None);
 		assert_eq!(Lookup::NotFound.status(), "not found");
 		assert_eq!(Lookup::Unsupported.status(), "not available on this platform");
