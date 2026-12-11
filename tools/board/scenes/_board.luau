@@ -1,5 +1,5 @@
 -- The board's shared prelude (tools/board/README.md). Every scene builder runs board.reset(Context) first, so the Roblox
--- client and ror start a case from the same world: Lighting set to stated values with no children, and nothing in the
+-- client and r-object start a case from the same world: Lighting set to stated values with no children, and nothing in the
 -- Workspace but its Camera and Terrain. Both sides inline this file ahead of the builder, as a local `board`.
 local board = {}
 
@@ -32,7 +32,7 @@ board.MATERIAL_OVERRIDES = { "Plastic", "SmoothPlastic", "Wood", "WoodPlanks", "
 	"LeafyGrass", "Salt", "Limestone", "Pavement", "Cardboard", "Carpet", "CeramicTiles", "ClayRoofTiles",
 	"RoofShingles", "Leather", "Plaster", "Rubber" }
 
--- A base material's override (MaterialService.<Material>Name). ror's scripts write the property; a client's scripts
+-- A base material's override (MaterialService.<Material>Name). r-object's scripts write the property; a client's scripts
 -- cannot (the property is only in place files) and call SetBaseMaterialOverride. Errors when neither takes.
 function board.override(material, variant)
 	local ok = pcall(function()
@@ -87,8 +87,8 @@ function board.reset(Context)
 	pcall(function()
 		Lighting.PrioritizeLightingQuality = true
 	end)
-	-- (a client keeps the Technology a case set into the next case; ror's scripts cannot set it, so board.py gives ror
-	-- a case's Technology as a set (SET_ON_ROR) and ror draws Future without one)
+	-- (a client keeps the Technology a case set into the next case; r-object's scripts cannot set it, so board.py gives r-object
+	-- a case's Technology as a set (SET_ON_R_OBJECT) and r-object draws Future without one)
 	pcall(function()
 		(Lighting :: any).Technology = Enum.Technology.Future
 	end)
@@ -277,8 +277,8 @@ function board.world(Context)
 		local ok = pcall(function()
 			(Lighting :: any)[pair[1]] = board.value(pair[2])
 		end)
-		-- (ror's scripts cannot set Technology: on ror's side the write is skipped, and board.py gives ror the
-		-- case's Technology as a set instead (SET_ON_ROR), as it does LightingStyle)
+		-- (r-object's scripts cannot set Technology: on r-object's side the write is skipped, and board.py gives r-object the
+		-- case's Technology as a set instead (SET_ON_R_OBJECT), as it does LightingStyle)
 		local skipped = pair[1] == "LightingStyle" or pair[1] == "PrioritizeLightingQuality"
 			or (pair[1] == "Technology" and Context.side == "ror")
 		if not ok and not skipped then

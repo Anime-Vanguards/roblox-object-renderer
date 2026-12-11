@@ -1,6 +1,6 @@
 -- One board case in the rendered Roblox client (tools/board/README.md). board.py fills in the four
 -- placeholders: the case's Context and spec as Luau table literals, and the prelude's and the builder's source. The
--- job builds the scene as ror does, pins the camera, waits the case's settle frames and asks the client for
+-- job builds the scene as r-object does, pins the camera, waits the case's settle frames and asks the client for
 -- Spec.frames lossless frames Spec.gap frames apart (board.py keeps the last and checks it against the one before).
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")

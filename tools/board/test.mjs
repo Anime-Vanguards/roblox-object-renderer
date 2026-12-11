@@ -1,4 +1,4 @@
-// Tests of the scene board's page data (page.mjs) and its place in ror's parity data: node --test tools/board/test.mjs
+// Tests of the scene board's page data (page.mjs) and its place in r-object's parity data: node --test tools/board/test.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { collect, MODULES } from '../parity-page/collect.mjs';
@@ -22,7 +22,7 @@ const both = { size: 64, count: 66, crowded: 1, far: 5, mostPast: [40, 16], furt
 
 function board(cases) {
 	return {
-		schema: 1, ror: '0123456789abcdef0123456789abcdef01234567', measured: '2026-12-08T12:00:00Z',
+		schema: 1, r_object: '0123456789abcdef0123456789abcdef01234567', measured: '2026-12-08T12:00:00Z',
 		client: { build: '0.747.0.7471481', studio: 'Roblox Studio 0.747.0.7471481', flagFile: 'ab' }, rule: 'The rule.',
 		groups: [{ id: 'shapes', title: 'Part shapes' }, { id: 'mesh-parts', title: 'Mesh parts' }],
 		cases,
@@ -47,7 +47,7 @@ test('a matching scene has three results and no differing ones', () => {
 	assert.equal(r.frames.length, 1);
 });
 
-test('a scene that differs shows ror\'s figure in place of each check it fails', () => {
+test('a scene that differs shows r-object\'s figure in place of each check it fails', () => {
 	const count = caseResults(scene('shapes', 'a', { status: 'differs', tiles: crowded }));
 	assert.deepEqual(count.differ, [[1, '3 of 66 tiles hold more: up to 212 pixels past the floor where the client allows 37']]);
 	const distance = caseResults(scene('shapes', 'b', { status: 'differs', tiles: far }));
@@ -70,9 +70,9 @@ test('a scene where the client varies is also judged by its windows\' fit, a fou
 	assert.throws(() => caseResults(scene('materials', 'd', { ...varying, fit: { windows: 112, failing: 12, median: 1, worst: 3, own: 4 } })), /checks say otherwise/);
 });
 
-test('a scene ror drew no frame for fails all three checks, with the reason', () => {
-	const r = caseResults(scene('shapes', 'a', { status: 'differs', reason: 'ror drew nothing (render failed)', pastShare: undefined }));
-	assert.deepEqual(r.differ, [[0, 'ror drew nothing (render failed)'], [1, null], [2, null]]);
+test('a scene r-object drew no frame for fails all three checks, with the reason', () => {
+	const r = caseResults(scene('shapes', 'a', { status: 'differs', reason: 'r-object drew nothing (render failed)', pastShare: undefined }));
+	assert.deepEqual(r.differ, [[0, 'r-object drew nothing (render failed)'], [1, null], [2, null]]);
 });
 
 test('a verdict its checks do not bear out is refused', () => {
@@ -90,10 +90,10 @@ test('the Scenes category counts each group and lists its scenes, and says how m
 	assert.deepEqual(category.groups.map((g) => [g.name, g.match, g.total]), [['Part shapes', 1, 2], ['Mesh parts', 0, 1]]);
 	assert.deepEqual(category.groups[0].failing, [{ name: 'wedge', path: 'tools/board/groups/shapes.py', match: 2, total: 3 }]);
 	assert.deepEqual(category.groups[1].failing[0].path, 'tools/board/groups/mesh_parts.py');
-	assert.equal(category.match, 'Scenes ror draws the same as Roblox.');
+	assert.equal(category.match, 'Scenes r-object draws the same as Roblox.');
 	assert.equal(category.roblox, undefined);
 	assert.equal(category.how[0], 'The rule.');
-	assert.match(category.how[1], /^Measured on ror 0123456 against Roblox Studio 0\.747\.0\.7471481, at graphics quality 21\.$/);
+	assert.match(category.how[1], /^Measured on r-object 0123456 against Roblox Studio 0\.747\.0\.7471481, at graphics quality 21\.$/);
 	assert.match(category.how.at(-1), /^1 of the 2 scenes that differ are near the floor/);
 	assert.deepEqual(Object.keys(results), ['Part shapes', 'Mesh parts']);
 });
@@ -101,7 +101,7 @@ test('the Scenes category counts each group and lists its scenes, and says how m
 test('the rule\'s check on the client itself is stated beside it, on the scenes held out of its calibration', () => {
 	const tried = board([scene('shapes', 'block')]);
 	tried.clientCheck = { take: 3, scored: 1037, matches: 1005, near: 9, heldOut: { scored: 512, matches: 493, near: 5 } };
-	assert.equal(boardCategory(tried).category.how[2], "The rule's check, on the client itself: its take 3, scored against its other takes as ror is, matches 493 of the 512 scenes held out of the calibration (96.3 %), and 1005 of all 1037 scenes that have one (96.9 %); 9 more of them sit near the floor.");
+	assert.equal(boardCategory(tried).category.how[2], "The rule's check, on the client itself: its take 3, scored against its other takes as r-object is, matches 493 of the 512 scenes held out of the calibration (96.3 %), and 1005 of all 1037 scenes that have one (96.9 %); 9 more of them sit near the floor.");
 	delete tried.clientCheck.heldOut;
 	assert.match(boardCategory(tried).category.how[2], /matches 1005 of all 1037 scenes that have one \(96\.9 %\);/);
 });
@@ -128,12 +128,12 @@ test('a scene the client\'s frames cannot decide is listed apart with its reason
 	assert.throws(() => boardCategory(board([scene('shapes', 'block', { status: 'odd' })])), /status odd/);
 });
 
-test('ror\'s parity data puts the scenes first, and its results pass the page\'s own checks', () => {
+test('r-object\'s parity data puts the scenes first, and its results pass the page\'s own checks', () => {
 	const logs = new Map(MODULES.map(([module]) => [`render::${module}::some_test`, 'ok']));
 	const { data, results } = collect(logs, {
-		repo: 'o/ror', commit: '0123456789abcdef0123456789abcdef01234567', measured: '2026-12-08T12:00:00Z',
+		repo: 'o/r-object', commit: '0123456789abcdef0123456789abcdef01234567', measured: '2026-12-08T12:00:00Z',
 		board: board([scene('shapes', 'block'), scene('shapes', 'wedge', {
-			status: 'differs', pastShare: 0.2, tiles: crowded, frames: [frame('shapes', 'wedge', 'client'), frame('shapes', 'wedge', 'ror')],
+			status: 'differs', pastShare: 0.2, tiles: crowded, frames: [frame('shapes', 'wedge', 'client'), frame('shapes', 'wedge', 'r-object')],
 		})]),
 	});
 	assert.deepEqual(data.categories.map((c) => c.id), ['scenes', 'rendering']);
@@ -142,9 +142,9 @@ test('ror\'s parity data puts the scenes first, and its results pass the page\'s
 	assert.equal(results.categories.scenes['Part shapes'].wedge.frames.length, 2);
 });
 
-test('without a board, ror\'s parity data is the measured rules alone, with no results', () => {
+test('without a board, r-object\'s parity data is the measured rules alone, with no results', () => {
 	const logs = new Map(MODULES.map(([module]) => [`render::${module}::some_test`, 'ok']));
-	const { data, results } = collect(logs, { repo: 'o/ror', commit: '0123456789abcdef0123456789abcdef01234567' });
+	const { data, results } = collect(logs, { repo: 'o/r-object', commit: '0123456789abcdef0123456789abcdef01234567' });
 	assert.deepEqual(data.categories.map((c) => c.id), ['rendering']);
 	assert.equal(results, null);
 });

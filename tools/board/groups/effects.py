@@ -1,5 +1,5 @@
 """Fire, Smoke and Sparkles, and an Explosion's visual, which animate with randomness of their own: the client's
-takes differ from each other, so their noise floor is wide, and ror must stay inside it."""
+takes differ from each other, so their noise floor is wide, and r-object must stay inside it."""
 
 from kit import KEPT_AT, camera, case, cf, c3, e, floor, inst, lighting, part, rng, v3
 

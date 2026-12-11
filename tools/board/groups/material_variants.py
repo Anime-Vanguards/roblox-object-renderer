@@ -1,5 +1,5 @@
 """MaterialVariants: a variant by name on a part, as a material's override, StudsPerTile and MaterialPattern, with
-public uploaded maps (the two map sets ror's fixtures/variant-maps.rbxmx measured; the client fetches them over the
+public uploaded maps (the two map sets r-object's fixtures/variant-maps.rbxmx measured; the client fetches them over the
 network and builds its own pack from each map's Original upload), and a variant with local rbxasset:// maps, which the
 client does not load for a variant."""
 

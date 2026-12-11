@@ -1,6 +1,6 @@
 -- Animated textures held at a fixed moment (tools/board/README.md): the generic scene, then Context.freeze sets a
 -- property on a built instance after so many frames (a Beam's TextureSpeed to 0 holds its scroll where it got to), and
--- Context.tweens plays tweens and pauses each after so many frames. The client's capture comes later and ror is drawn
+-- Context.tweens plays tweens and pauses each after so many frames. The client's capture comes later and r-object is drawn
 -- later still (the case's time), so both show the moment the freeze or pause kept.
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")

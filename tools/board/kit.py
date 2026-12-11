@@ -3,7 +3,7 @@
 A group module in tools/board/groups/ defines TITLE (its name on the page) and cases(), a list of case dicts made with
 case() below. Values a builder turns into Roblox types are tagged dicts ({"$c3": [r, g, b]} ...), decoded by
 board.value in scenes/_board.luau. Every number a case uses is written into its Context, never drawn from a random
-generator on either side, so the client and ror build the same world.
+generator on either side, so the client and r-object build the same world.
 """
 import json
 import random
@@ -163,8 +163,8 @@ def textured(context):
 	return None
 
 
-# A case that shows GUI runs as a player sees it (README.md "GUI cases"): the client with Roblox's core scripts, ror with
-# rur. Every other case runs neither, so neither side shows any of Roblox's own GUI.
+# A case that shows GUI runs as a player sees it (README.md "GUI cases"): the client with Roblox's core scripts, r-object with
+# r-interface. Every other case runs neither, so neither side shows any of Roblox's own GUI.
 GUI_CLASSES = ("ScreenGui", "BillboardGui", "SurfaceGui")
 # The builders that make Humanoids, and whether such a Humanoid shows its name when the rig's spec does not say: Roblox's
 # default (Viewer) in scenes/character.luau, None in scenes/avatar.luau
@@ -197,8 +197,8 @@ def case(name, world=None, light=None, cam=CAM, services=None, actions=None, siz
 	`frames`: how many frames 30 apart the client takes after `settle` frames (the last is kept, and must agree with
 	the one before): 3, or 1 at night or for what never stops moving; `settle` by default puts the last at KEPT_AT. A
 	`tolerance` looser than the client's own noise needs {"reason": "..."} and is counted apart on the page. `time`: the
-	moment ror's side is drawn (render --time, seconds after the build; 0 when not given). The client's moment is its
-	capture's, so a case with motion stops it in its builder (a task that freezes it after so many frames) and has ror
+	moment r-object's side is drawn (render --time, seconds after the build; 0 when not given). The client's moment is its
+	capture's, so a case with motion stops it in its builder (a task that freezes it after so many frames) and has r-object
 	drawn past that moment. `gui`: whether the case shows GUI (shows_gui decides when not given)."""
 	if frames is None:
 		frames = 1 if at_night(light) else 3

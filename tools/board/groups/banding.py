@@ -12,7 +12,7 @@ NIGHT = lighting(ClockTime=0, Brightness=0, Ambient=c3(0, 0, 0), OutdoorAmbient=
 WALL_VIEW = camera((0, 6, 25), (0, 6, -3), 70)
 HORIZON = camera((0, 2, 0), (0, 6, -100), 70)
 GLARE = camera((20, 4, -25), (-10, 0, 12.5), 60)
-# ror renders nothing for a scene with nothing in the Workspace: a sky-only scene keeps one invisible speck below
+# r-object renders nothing for a scene with nothing in the Workspace: a sky-only scene keeps one invisible speck below
 # the camera
 SPECK = part(Size=v3(0.05, 0.05, 0.05), CFrame=cf(0, -20, 0), Transparency=1)
 

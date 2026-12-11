@@ -1,6 +1,6 @@
 // The scene board's part of the parity page (tools/board/README.md): board.json as the Scenes category of parity.json
 // and its cases' results, for tools/parity-page/collect.mjs. Each scene's results are the checks of the board's rule:
-// ror draws a frame of the client's size, and in every tile it has no more pixels past the client's noise floor than
+// r-object draws a frame of the client's size, and in every tile it has no more pixels past the client's noise floor than
 // the client's own differences allow there and is no further from the client's takes than they are from each other;
 // a scene where the client varies has a fourth, its windows' fit. Its frames are the page's pictures of it.
 
@@ -22,7 +22,7 @@ export function percent(share, digits = SHARE_DIGITS) {
 	return share === 0 ? '0 %' : `${Number((share * 100).toPrecision(digits))} %`;
 }
 
-// The case's results: the client's three lines, and ror's in place of the ones it fails
+// The case's results: the client's three lines, and r-object's in place of the ones it fails
 export function caseResults(c) {
 	const [w, h] = c.size ?? [c.frames?.[0]?.width, c.frames?.[0]?.height];
 	const lines = [
@@ -34,7 +34,7 @@ export function caseResults(c) {
 	const fit = c.fit;
 	if (fit) {
 		// (a scene where the client varies, its windows fitted at any shift: README.md "When the client varies")
-		lines.push(`Where the client varies, ror fits its takes at some shift as well as they fit each other: at most ${percent(FIT_FAILING)} of ${fit.windows} windows past ${FIT_K}x their fit + ${FIT_A}/255, median at most ${FIT_MEDIAN}x`);
+		lines.push(`Where the client varies, r-object fits its takes at some shift as well as they fit each other: at most ${percent(FIT_FAILING)} of ${fit.windows} windows past ${FIT_K}x their fit + ${FIT_A}/255, median at most ${FIT_MEDIAN}x`);
 	}
 	if (c.reason) {
 		differ.push(...lines.map((_, i) => [i, i === 0 ? c.reason : null]));
@@ -94,11 +94,11 @@ export function boardCategory(board) {
 		? [`${apart.reduce((n, [, k]) => n + k, 0)} scenes are not scored and are listed apart: ${apart.map(([status, n]) => `${n} ${UNSCORED[status][1]}`).join(', ')}.`]
 		: [];
 	// (the rule's check, tried on the client itself: how often a fresh client session passes it, on the scenes held out
-	// of the rule's calibration and on all that have that take; the most ror could expect)
+	// of the rule's calibration and on all that have that take; the most r-object could expect)
 	const cc = board.clientCheck;
 	const ho = cc?.heldOut;
 	const tried = cc
-		? [`The rule's check, on the client itself: its take ${cc.take}, scored against its other takes as ror is, matches ${ho ? `${ho.matches} of the ${ho.scored} scenes held out of the calibration (${percent(ho.matches / ho.scored, 3)}), and ` : ''}${cc.matches} of all ${cc.scored} scenes that have one (${percent(cc.matches / cc.scored, 3)}); ${cc.near} more of them sit near the floor.`]
+		? [`The rule's check, on the client itself: its take ${cc.take}, scored against its other takes as r-object is, matches ${ho ? `${ho.matches} of the ${ho.scored} scenes held out of the calibration (${percent(ho.matches / ho.scored, 3)}), and ` : ''}${cc.matches} of all ${cc.scored} scenes that have one (${percent(cc.matches / cc.scored, 3)}); ${cc.near} more of them sit near the floor.`]
 		: [];
 	// (the page says what a match is in one plain sentence; the rule, what it is measured on and its checks are behind
 	// its "How it's measured" link)
@@ -106,10 +106,10 @@ export function boardCategory(board) {
 		category: {
 			id: 'scenes',
 			name: 'Scenes',
-			match: 'Scenes ror draws the same as Roblox.',
+			match: 'Scenes r-object draws the same as Roblox.',
 			how: [
 				board.rule,
-				`Measured on ror ${board.ror.slice(0, 7)} against ${board.client.studio}, at graphics quality ${quality.size > 1 ? '21 but in the quality scenes' : [...quality][0]}.`,
+				`Measured on r-object ${board.r_object.slice(0, 7)} against ${board.client.studio}, at graphics quality ${quality.size > 1 ? '21 but in the quality scenes' : [...quality][0]}.`,
 				...tried,
 				`${near} of the ${differs.length} scenes that differ are near the floor: under 0.1 % of their pixels past it, or none more than 3/255 past it.`,
 				...notScored,

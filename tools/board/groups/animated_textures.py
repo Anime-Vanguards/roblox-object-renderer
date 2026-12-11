@@ -1,7 +1,7 @@
 """Animated textures at fixed moments: a Beam's TextureSpeed scroll held after k frames (Wrap, Stretch and Static, speeds
 either way, TextureLengths), Textures whose offsets a tween moves and a pause holds (each easing style, so the drawn
 offset tells the eased value), a Decal's transparency and colour tweened the same way, and particle flipbooks (grid
-layouts and modes) on single still particles. scenes/anim.luau holds the freezes and pauses; ror is drawn at 1.5 s,
+layouts and modes) on single still particles. scenes/anim.luau holds the freezes and pauses; r-object is drawn at 1.5 s,
 after them and before the client's capture."""
 
 from kit import camera, case, cf, c3, e, floor, inst, ns, nr, cs, part, ref, v3
@@ -80,7 +80,7 @@ def cases():
 	out.append(beam_case("beam-curved", speed=1, CurveSize0=3, CurveSize1=-3, Segments=20))
 	out.append(beam_case("beam-not-facing-camera", speed=1, FaceCamera=False))
 	out.append(beam_case("beam-light-emission", speed=1, LightEmission=1, Color=cs((1, 0.5, 0.2))))
-	# Beam left scrolling: the client's capture and ror's moment agree only to a frame, which the takes measure
+	# Beam left scrolling: the client's capture and r-object's moment agree only to a frame, which the takes measure
 	out.append(case("beam-live-scroll-0.5", scene=SCENE, world=beam_world(speed=0.5), cam=BEAM_CAM, settle=60, frames=1,
 		time=round(61 / 60, 4)))
 	out.append(case("beam-live-scroll-2", scene=SCENE, world=beam_world(speed=2), cam=BEAM_CAM, settle=60, frames=1,

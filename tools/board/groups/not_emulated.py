@@ -1,14 +1,14 @@
-"""What ror does not draw yet, kept on the board so its absence shows as failures: smooth Terrain of several materials,
+"""What r-object does not draw yet, kept on the board so its absence shows as failures: smooth Terrain of several materials,
 water and its waves."""
 
 from kit import c3, camera, case, cf, e, inst, part, v3
 
 TITLE = "Not emulated yet"
 ORDER = 99
-NOTE = "ror does not draw these yet (README: not emulated); they fail by design until it does."
+NOTE = "r-object does not draw these yet (README: not emulated); they fail by design until it does."
 
 VIEW = camera((10, 8, 14), (0, 0, 0), 55)
-# (ror refuses a script that puts nothing in the Workspace: a part behind the camera, which neither side shows)
+# (r-object refuses a script that puts nothing in the Workspace: a part behind the camera, which neither side shows)
 ANCHOR = part(Size=v3(1, 1, 1), CFrame=cf(30, 24, 42))
 
 

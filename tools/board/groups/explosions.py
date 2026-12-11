@@ -1,6 +1,6 @@
 """Explosion visuals at fixed ages. An Explosion goes off as it enters the world, at the build; the client takes one
 frame `settle` frames later (its takes catch it a frame or so apart, and its random sprites differ, which their noise
-floor measures), and ror is drawn at that moment (`time`). One age or property at a time against one scene: the
+floor measures), and r-object is drawn at that moment (`time`). One age or property at a time against one scene: the
 fireball, halo, shell, debris and ring at 3-36 frames, BlastRadius, Visible, over black and over a bright panel, near
 and far, in fog and under exposure."""
 
@@ -19,7 +19,7 @@ def boom(at=(0, 2, 0), **props):
 
 
 def one(name, age, world=None, cam=VIEW, extra=None, **kw):
-	"""An Explosion `age` frames old at the client's frame (the build's frame plus `age`), ror drawn then."""
+	"""An Explosion `age` frames old at the client's frame (the build's frame plus `age`), r-object drawn then."""
 	return case(name, world=[floor()] + (world if world is not None else [boom()]) + (extra or []), cam=cam, settle=age,
 		frames=1, time=round((age + 1) / 60, 4), **kw)
 
