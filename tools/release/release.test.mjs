@@ -7,7 +7,7 @@ import { once } from "node:events";
 import { pathToFileURL } from "node:url";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { CORRECTIONS, ROOT, REPOSITORY, corrections, sourceText } from "./common.mjs";
+import { CORRECTIONS, ROOT, REPOSITORY, corrections, renamedSection, sourceText } from "./common.mjs";
 import { version } from "./version.mjs";
 import { crc32, inspect, packageRelease, zip } from "./package.mjs";
 import { inventory, normalPackages } from "./licenses.mjs";
@@ -208,6 +208,49 @@ test("notes print a commit's corrected subject by its SHA and leave the others a
 	const text = notes({ output, tag: "v0.1.0" }, root);
 	assert.ok(text.includes("- Kept &lt;b&gt; with $(echo bad)\n- Second change\n"));
 	assert.doesNotMatch(text, /- yes\n|Not a commit here|First change/);
+});
+
+test("the first release after the rename opens with docs/renamed.md as its Renamed section, and later ones do not", (t) => {
+	const root = temporaryFolder(t);
+	writeWorkspace(root);
+	const git = (...argv) => execFileSync("git", argv, { cwd: root, encoding: "utf8" }).trim();
+	git("init", "--quiet");
+	git("config", "user.name", "Release tests");
+	git("config", "user.email", "release-test");
+	git("add", ".");
+	git("commit", "--quiet", "-m", "First change");
+	const output = path.join(root, "notes.md");
+
+	// before the file exists, no section
+	assert.doesNotMatch(notes({ output }, root), /Renamed/);
+	git("tag", "v0.0.1");
+
+	fs.mkdirSync(path.join(root, "docs"));
+	const renamed = "# Renamed\r\n\r\nold is now new.\r\n\r\n## Crates\r\n\r\n| Was | Now |\r\n|---|---|\r\n\r\n```\r\n# a comment, not a heading\r\n```\r\n";
+	fs.writeFileSync(path.join(root, "docs/renamed.md"), renamed);
+	git("add", ".");
+	git("commit", "--quiet", "-m", "Rename");
+	git("tag", "v0.1.0");
+	const text = notes({ output, tag: "v0.1.0" }, root);
+	assert.ok(text.startsWith("# r-object v0.1.0\n\n## Renamed\n\nold is now new.\n\n### Crates\n\n| Was | Now |\n"), text);
+	assert.ok(text.includes("```\n# a comment, not a heading\n```\n\n## Changes\n\n- Rename\n"));
+	assert.doesNotMatch(text, /^# Renamed/m);
+
+	// the next release counts from one that has the file: no section
+	fs.writeFileSync(path.join(root, "Cargo.toml"), '[workspace]\nmembers = ["crates/r-object"]\n[workspace.package]\nversion = "0.2.0"\n');
+	git("commit", "--quiet", "-am", "Later change");
+	git("tag", "v0.2.0");
+	const later = notes({ output, tag: "v0.2.0" }, root);
+	assert.doesNotMatch(later, /Renamed|old is now new|## Changes/);
+	assert.match(later, /- Later change/);
+});
+
+test("the committed docs/renamed.md makes a Renamed section that reads on its own in release notes", () => {
+	const section = renamedSection(undefined, ROOT);
+	assert.ok(section.startsWith("## Renamed\n\n"));
+	assert.doesNotMatch(section, /^#{1,2} (?!Renamed)/m, "its own headings sit below the section's");
+	// release notes have no folder to resolve a relative link against
+	assert.doesNotMatch(section, /\]\((?!https:\/\/)/, "a relative link");
 });
 
 test("the corrections file is JSON data of full SHAs to one-line subjects, and the committed one is valid", (t) => {

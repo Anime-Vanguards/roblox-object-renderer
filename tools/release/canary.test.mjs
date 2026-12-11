@@ -109,6 +109,26 @@ test("the canary notes print a commit's corrected subject, as a release's do", (
 	assert.doesNotMatch(text, /- yes\n/);
 });
 
+test("the canary notes open with the Renamed section until a version release has docs/renamed.md", (t) => {
+	const { root, git } = repository(t);
+	const output = path.join(root, "notes.md");
+	git("tag", "v0.0.1");
+	fs.mkdirSync(path.join(root, "docs"));
+	fs.writeFileSync(path.join(root, "docs/renamed.md"), "# Renamed\n\nold is now new.\n");
+	git("add", ".");
+	git("commit", "--quiet", "-m", "Rename");
+	const first = canary({ run: "7", built: BUILT, output }, root);
+	assert.ok(first.startsWith("A build of main at"));
+	assert.match(first, /Releases are at \S+\.\n\n## Renamed\n\nold is now new\.\n\n## 1 commit since v0\.0\.1\n/);
+
+	// the release that has the file carries the section from then on, and the canary stops
+	git("tag", "v0.1.0");
+	git("commit", "--quiet", "--allow-empty", "-m", "After it");
+	const text = canary({ run: "7", built: BUILT, output }, root);
+	assert.ok(text.startsWith("A build of main at"));
+	assert.doesNotMatch(text, /Renamed/);
+});
+
 test("the canary notes need the run and a build time", (t) => {
 	const { root } = repository(t);
 	const output = path.join(root, "notes.md");

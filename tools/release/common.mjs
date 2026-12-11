@@ -100,6 +100,43 @@ export function commitSubjects(range, root = ROOT) {
 		.filter(Boolean);
 }
 
+// Every name the rename from roblox-object-renderer (ror) to r-object changed. The first release after the rename opens
+// its notes with it: a release whose previous release tag has no such file. The canary's notes carry it while that holds.
+export const RENAMED = "docs/renamed.md";
+
+/** Whether `file` is in the tree of `rev`. */
+function treeHas(rev, file, root) {
+	try {
+		execFileSync("git", ["cat-file", "-e", `${rev}:${file}`], { cwd: root, stdio: "ignore" });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The notes' "## Renamed" section: the checkout's docs/renamed.md without its title, its headings one level down.
+ * Empty when the checkout has no such file, or when `previous` (the release the notes count from) already had one.
+ */
+export function renamedSection(previous, root = ROOT) {
+	let text;
+	try {
+		text = fs.readFileSync(path.join(root, RENAMED), "utf8");
+	} catch (error) {
+		if (error.code === "ENOENT") return "";
+		throw error;
+	}
+	if (previous && treeHas(previous, RENAMED, root)) return "";
+	const lines = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split("\n");
+	if (/^# /.test(lines[0])) lines.shift();
+	let fenced = false;
+	const body = lines.map((line) => {
+		if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+		return !fenced && /^#{1,5} /.test(line) ? `#${line}` : line;
+	});
+	return `## Renamed\n\n${body.join("\n").trim()}`;
+}
+
 /** Writes a file, making its folder first. */
 export function write(file, text) {
 	fs.mkdirSync(path.dirname(file), { recursive: true });

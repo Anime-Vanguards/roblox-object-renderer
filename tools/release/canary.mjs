@@ -1,8 +1,9 @@
 // Writes the notes of the canary prerelease: which commit of main the zips are a build of, when the passing run built
-// them, and the commits since the latest version release. Needs the full git history and the release tags.
+// them, the renamed names while the latest version release predates the rename (docs/renamed.md), and the commits
+// since the latest version release. Needs the full git history and the release tags.
 //
 //   node tools/release/canary.mjs --run <id> --built <run start, ISO 8601> --output release-notes.md [--repository <owner/name>]
-import { REPOSITORY, ROOT, commitSubjects, git, main, write } from "./common.mjs";
+import { REPOSITORY, ROOT, commitSubjects, git, main, renamedSection, write } from "./common.mjs";
 
 // Only version tags are releases; the canary tag and any other tag are not.
 const RELEASE_TAG = /^v\d+\.\d+\.\d+$/;
@@ -23,8 +24,8 @@ function day(iso) {
 	return `${time.toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 
-/** The notes as Markdown. `subjects` are the commits since `previous`, oldest first. */
-export function canaryText({ repository, commit, run, built, previous, subjects }) {
+/** The notes as Markdown. `subjects` are the commits since `previous`, oldest first; `renamed`, if any, comes before them. */
+export function canaryText({ repository, commit, run, built, previous, subjects, renamed = "" }) {
 	const repo = `https://github.com/${repository}`;
 	const short = commit.slice(0, 10);
 	// A subject is only ever text in a file, never a shell command or a workflow expression.
@@ -35,6 +36,7 @@ export function canaryText({ repository, commit, run, built, previous, subjects 
 	const sections = [
 		`A build of main at [\`${short}\`](${repo}/commit/${commit}), built ${day(built)} by [this Release run](${repo}/actions/runs/${run}), which smoke-tested it on every platform.`,
 		`This is a build of main, not a release: it may break at any time. Releases are at ${repo}/releases.`,
+		renamed,
 		previous ? `## ${count} since ${previous}` : `## ${count}, no version release yet`,
 		previous ? `[Compare ${previous}...${short}](${repo}/compare/${previous}...${commit})` : "",
 		listed.join("\n"),
@@ -52,7 +54,8 @@ export function canary(options, root = ROOT) {
 	const commit = git(["rev-parse", "HEAD"], root);
 	const previous = latestReleaseTag(commit, root);
 	const subjects = commitSubjects(previous ? `${previous}..${commit}` : commit, root);
-	const text = canaryText({ repository, commit, run: options.run, built: options.built, previous, subjects });
+	const renamed = renamedSection(previous, root);
+	const text = canaryText({ repository, commit, run: options.run, built: options.built, previous, subjects, renamed });
 	write(options.output, text);
 	return text;
 }
