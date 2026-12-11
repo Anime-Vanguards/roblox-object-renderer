@@ -7,7 +7,7 @@
 //! those crates (their features), line endings aside. Nothing else: a rebuild that changes the GPU
 //! caches, the residency's reads or an unrelated dependency keeps every texture (render::texels).
 //!
-//! And x264 with the `x264` feature (`cfg(ror_x264)`: video.rs encodes MP4s in the process; without it
+//! And x264 with the `x264` feature (`cfg(r_object_x264)`: video.rs encodes MP4s in the process; without it
 //! through ffmpeg): ror_x264.lib, which vendor/x264/build.py builds, linked from the folder
 //! `R_OBJECT_X264_LIB_DIR` names, for x86_64-pc-windows-msvc only.
 
@@ -186,7 +186,7 @@ fn main() {
 	let gui = code(&root, &[&image[..], &[root.join("src/render/gui_files.rs")]].concat(), &gui_crates, &manifests);
 	println!("cargo:rustc-env=R_OBJECT_GUI_CODE={gui:016x}");
 
-	println!("cargo::rustc-check-cfg=cfg(ror_x264)");
+	println!("cargo::rustc-check-cfg=cfg(r_object_x264)");
 	println!("cargo:rerun-if-env-changed=R_OBJECT_X264_LIB_DIR");
 	let target = std::env::var("TARGET").unwrap_or_default();
 	if std::env::var_os("CARGO_FEATURE_X264").is_some() && target == "x86_64-pc-windows-msvc" {
@@ -198,7 +198,7 @@ fn main() {
 		if lib.is_file() {
 			println!("cargo:rustc-link-search=native={}", x264.display());
 			println!("cargo:rustc-link-lib=static=ror_x264");
-			println!("cargo:rustc-cfg=ror_x264");
+			println!("cargo:rustc-cfg=r_object_x264");
 		}
 	}
 }

@@ -39,7 +39,7 @@ pub mod service;
 pub mod studio;
 pub mod video;
 pub mod viewport;
-#[cfg(ror_x264)]
+#[cfg(r_object_x264)]
 pub mod x264;
 
 /// The worker threads of each of r-object's thread pools (rayon's global pool, [`init_threads`], and the

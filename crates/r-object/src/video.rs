@@ -997,7 +997,7 @@ fn x264_arguments(width: u32, height: u32) -> Vec<String> {
 
 /// libx264's preset and CRF for an MP4, through ffmpeg or in the process ([`crate::x264`]).
 const X264_PRESET: &str = "ultrafast";
-#[cfg(ror_x264)]
+#[cfg(r_object_x264)]
 const X264_CRF: f32 = 19.0;
 
 /// `R_OBJECT_VIDEO_X264=veryfast`: the arguments before 2026-10-15 (through ffmpeg only).
@@ -1019,8 +1019,8 @@ fn x264_in_process(format: VideoFormat) -> Result<bool> {
 	}
 	let choice = std::env::var("R_OBJECT_VIDEO_ENCODER").unwrap_or_else(|_| "auto".into());
 	match choice.as_str() {
-		"auto" => Ok(cfg!(ror_x264) && !x264_veryfast()),
-		"x264" if !cfg!(ror_x264) => bail!("R_OBJECT_VIDEO_ENCODER=x264: this r-object is built without x264 (the x264 feature, vendor/x264)"),
+		"auto" => Ok(cfg!(r_object_x264) && !x264_veryfast()),
+		"x264" if !cfg!(r_object_x264) => bail!("R_OBJECT_VIDEO_ENCODER=x264: this r-object is built without x264 (the x264 feature, vendor/x264)"),
 		"x264" if x264_veryfast() => bail!("R_OBJECT_VIDEO_ENCODER=x264 takes r-object's preset: R_OBJECT_VIDEO_X264=veryfast goes through ffmpeg"),
 		"x264" => Ok(true),
 		_ => Ok(false),
@@ -1980,7 +1980,7 @@ impl Drop for PendingMp4 {
 /// Where frames go: x264 in the process into r-object's MP4, ffmpeg's stdin, r-object's animated PNG, or a folder
 /// of PNGs.
 enum Encoder {
-	#[cfg(ror_x264)]
+	#[cfg(r_object_x264)]
 	X264 { encoder: crate::x264::Encoder, mp4: crate::mp4::Mp4Writer, sei: Vec<u8>, temporary: PathBuf, target: PathBuf, defer_finish: bool },
 	Nvenc { encoder: crate::nvenc::Encoder, mp4: crate::mp4::Mp4Writer, temporary: PathBuf, target: PathBuf, defer_finish: bool },
 	Ffmpeg { child: std::process::Child, input: Option<std::fs::File>, errors: std::thread::JoinHandle<String>, temporary: PathBuf, target: PathBuf, name: String, nv12: bool },
@@ -2011,7 +2011,7 @@ impl Drop for EncoderStarted {
 				drop(writer);
 				let _ = std::fs::remove_file(&temporary);
 			}
-			#[cfg(ror_x264)]
+			#[cfg(r_object_x264)]
 			Some(Encoder::X264 { encoder, mp4, temporary, .. }) => {
 				drop((encoder, mp4));
 				let _ = std::fs::remove_file(&temporary);
@@ -2192,7 +2192,7 @@ impl Encoder {
 	/// What encodes the clip, as the summary's `encoder` names it.
 	fn name(&self) -> String {
 		match self {
-			#[cfg(ror_x264)]
+			#[cfg(r_object_x264)]
 			Encoder::X264 { .. } => "x264".into(),
 			Encoder::Nvenc { .. } => "nvenc".into(),
 			Encoder::Ffmpeg { name, .. } => name.clone(),
@@ -2204,7 +2204,7 @@ impl Encoder {
 	/// Whether it takes each frame as NV12 (an MP4's), which a [`VideoCopy`] is fed.
 	fn takes_nv12(&self) -> bool {
 		match self {
-			#[cfg(ror_x264)]
+			#[cfg(r_object_x264)]
 			Encoder::X264 { .. } => true,
 			Encoder::Nvenc { .. } => true,
 			Encoder::Ffmpeg { nv12, .. } => *nv12,
@@ -2242,7 +2242,7 @@ impl Encoder {
 				let writer = Box::new(crate::apng::Writer::create(&temporary, (width, height), frames as u32, (100, (fps * 100.0).round().clamp(1.0, 65535.0) as u16))?);
 				Ok(Encoder::Apng { writer, temporary, target })
 			}
-			#[cfg(ror_x264)]
+			#[cfg(r_object_x264)]
 			VideoFormat::Mp4 if x264_in_process(format)? => {
 				let target = out.join(format.file_name());
 				let temporary = crate::output::temporary_of(&target);
@@ -2416,7 +2416,7 @@ impl Encoder {
 		};
 		let mut pending_mp4 = None;
 		let name = match self {
-			#[cfg(ror_x264)]
+			#[cfg(r_object_x264)]
 			Encoder::X264 { mut encoder, mut mp4, sei, temporary, target, defer_finish } => {
 				let mut flush_ms = 0.0;
 				let written = (|| -> Result<Option<crate::mp4::Mp4Writer>> {
