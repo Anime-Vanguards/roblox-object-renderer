@@ -1695,6 +1695,50 @@ impl Change {
 	}
 }
 
+/// Live uploads use one tight box per occupied tile. Two distant changes
+/// must not force a write of all the unchanged texels between them.
+#[derive(Default)]
+pub(super) struct Patches {
+	pub boxes: std::collections::HashMap<[usize; 3], Change, foldhash::fast::RandomState>,
+	pub writes: usize,
+}
+
+trait RecordChange {
+	fn add(&mut self, x: usize, y: usize, z: usize);
+}
+
+impl RecordChange for Change {
+	fn add(&mut self, x: usize, y: usize, z: usize) {
+		Change::add(self, x, y, z);
+	}
+}
+
+struct Changes<'a> {
+	overall: Change,
+	patches: Option<&'a mut Patches>,
+}
+
+impl Changes<'_> {
+	fn whole(&mut self, dims: [usize; 3]) {
+		self.overall = Change::whole(dims);
+		if let Some(patches) = &mut self.patches {
+			patches.boxes.clear();
+		}
+	}
+}
+
+impl RecordChange for Changes<'_> {
+	fn add(&mut self, x: usize, y: usize, z: usize) {
+		self.overall.add(x, y, z);
+		if let Some(patches) = &mut self.patches {
+			const TILE: usize = 32;
+			let tile = [x / TILE, y / TILE, z / TILE];
+			patches.boxes.entry(tile).or_insert(Change::NONE).add(x, y, z);
+			patches.writes += 1;
+		}
+	}
+}
+
 /// A built grid, with what its next update needs when it was asked to keep that.
 pub struct GridState {
 	pub origin: Vec3,
@@ -1710,6 +1754,25 @@ pub struct GridState {
 }
 
 impl GridState {
+	pub(super) fn check(&self, scene: &Scene, sun: Option<Vec3>) {
+		let fresh = build_from(scene, None, true, sun).expect("live grid without fillers");
+		assert_eq!((self.origin, self.dims), (fresh.origin, fresh.dims));
+		assert!(self.values == fresh.values, "sky bytes differ");
+		assert!(self.sun == fresh.sun, "sun bytes differ");
+		let detail = self.detail.as_ref().unwrap();
+		let expected = fresh.detail.as_ref().unwrap();
+		assert!(same_bits(&detail.transmission, &expected.transmission), "transmission differs");
+		assert!(same_bits(&detail.entering, &expected.entering), "entering light differs");
+		assert_eq!(detail.sun_from, expected.sun_from);
+		if let Some(reference) = &expected.sun {
+			let actual = detail.sun.as_ref().unwrap();
+			assert!(same_bits(&actual.light, &reference.light), "sun light differs");
+			if let Some(own) = &reference.own {
+				assert!(same_bits(&actual.own.as_ref().unwrap().transmission, &own.transmission), "sun transmission differs");
+			}
+		}
+	}
+
 	pub fn fillers(&self) -> usize {
 		self.fillers
 	}
@@ -1745,10 +1808,19 @@ impl GridState {
 /// grid) only the voxels the changed fillers filled or fill now are combined again, and the light below them
 /// propagated again; otherwise it is built anew. `keep` keeps what the next update needs.
 pub fn build_from(scene: &Scene, previous: Option<GridState>, keep: bool, sun: Option<Vec3>) -> Option<GridState> {
+	build_grid(scene, previous, keep, sun, None)
+}
+
+pub(super) fn build_live(scene: &Scene, previous: Option<GridState>, sun: Option<Vec3>, patches: &mut Patches) -> Option<GridState> {
+	build_grid(scene, previous, true, sun, Some(patches))
+}
+
+fn build_grid(scene: &Scene, previous: Option<GridState>, keep: bool, sun: Option<Vec3>, patches: Option<&mut Patches>) -> Option<GridState> {
 	let need_keys = keep || previous.as_ref().is_some_and(|p| p.detail.is_some());
 	let mut keys = Vec::new();
 	let mut ranges = Vec::new();
-	let mut fillers = Vec::with_capacity(scene.parts.len());
+	let capacity = if patches.is_some() { previous.as_ref().map_or(0, GridState::fillers) } else { scene.parts.len() };
+	let mut fillers = Vec::with_capacity(capacity);
 	for part in &scene.parts {
 		if let Some(fill) = fill(part) {
 			if need_keys {
@@ -1768,11 +1840,11 @@ pub fn build_from(scene: &Scene, previous: Option<GridState>, keep: bool, sun: O
 	if let Some(GridState { origin, dims: kept_dims, values, sun: kept_sun, detail: Some(detail), .. }) = previous
 		&& kept_dims == dims
 	{
-		if origin == min && detail.ranges.len() == ranges.len() {
-			if let Some(state) = update(&fillers, (&keys, &ranges), (min, dims), (values, kept_sun), detail, keep, sun) {
+		if origin == min && (patches.is_some() || detail.ranges.len() == ranges.len()) {
+			if let Some(state) = update(&fillers, (&keys, &ranges), (min, dims), (values, kept_sun), detail, keep, sun, patches) {
 				return Some(state);
 			}
-		} else {
+		} else if patches.is_none() {
 			same_size = Some(Propagated { values, sun: kept_sun, detail, floors: chunk_floors(origin, kept_dims) });
 		}
 	}
@@ -2791,7 +2863,7 @@ impl SkyRows {
 
 /// The sorted voxels in `through` changed transmission. Follow the light down only as far
 /// as its floating point value changes. Equal rounded bytes alone cannot stop propagation.
-fn update_sky(through: &[u32], entering: &mut [f32], transmission: &[f32], values: &mut [u8], dims: [usize; 3], floors: &ChunkFloors, change: &mut Change) -> usize {
+fn update_sky(through: &[u32], entering: &mut [f32], transmission: &[f32], values: &mut [u8], dims: [usize; 3], floors: &ChunkFloors, change: &mut impl RecordChange) -> usize {
 	if through.is_empty() {
 		return 0;
 	}
@@ -2853,7 +2925,7 @@ fn update_sky(through: &[u32], entering: &mut [f32], transmission: &[f32], value
 	visited
 }
 
-fn update_sky_rectangle(through: &[u32], entering: &mut [f32], transmission: &[f32], values: &mut [u8], dims: [usize; 3], floors: &ChunkFloors, change: &mut Change) {
+fn update_sky_rectangle(through: &[u32], entering: &mut [f32], transmission: &[f32], values: &mut [u8], dims: [usize; 3], floors: &ChunkFloors, change: &mut impl RecordChange) {
 	let [nx, ny, nz] = dims;
 	let mut columns = vec![None; ny];
 	for &voxel in through {
@@ -2887,23 +2959,54 @@ fn update_sky_rectangle(through: &[u32], entering: &mut [f32], transmission: &[f
 	}
 }
 
-/// [`full`]'s grid from a kept one whose fillers are as many and fill the same grid: the voxels
+// Tiny edits cost more to dispatch to worker threads than to combine in place.
+const SERIAL_EDITS: usize = 8;
+const SERIAL_FILLERS: usize = 128;
+
+/// [`full`]'s grid from a kept one with the same bounds: the voxels
 /// the changed fillers covered or cover now get their transmission again ([`voxel_transmission`]),
 /// and where one changed, the light below it is propagated again over the columns it can reach (a
 /// voxel's light reads the 3 x 3 columns above it: one more column on each side per layer down), and
 /// the sun's light where it can change ([`propagate_sun_again`]): under the same sun with no transmission
-/// changed it is the kept one. `None` when the changes cover more than a layer's voxels: building anew is
-/// then as quick.
-fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>]), (min, dims): (Vec3, [usize; 3]), (mut values, kept_sun): (Vec<u8>, Option<Vec<u8>>), mut detail: Detail, keep: bool, sun: Option<Vec3>) -> Option<GridState> {
+/// changed it is the kept one. Outside live clips a change covering more than a layer returns
+/// `None` so the caller can rebuild.
+#[allow(clippy::too_many_arguments)]
+fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>]), (min, dims): (Vec3, [usize; 3]), (mut values, kept_sun): (Vec<u8>, Option<Vec<u8>>), mut detail: Detail, keep: bool, sun: Option<Vec3>, patches: Option<&mut Patches>) -> Option<GridState> {
 	let [nx, _, nz] = dims;
+	let live = patches.is_some();
+	let mut affected = Vec::new();
+	if ranges.len() != detail.ranges.len() {
+		// Align the common suffix after an insertion or deletion. Removed
+		// coverage must be revisited even when no new part replaces it.
+		let common = ranges.len().min(detail.ranges.len());
+		let prefix = (0..common).take_while(|&i| keys[ranges[i].clone()] == detail.keys[detail.ranges[i].clone()]).count();
+		let suffix = ranges.iter().rev().zip(detail.ranges.iter().rev()).take(common - prefix)
+			.take_while(|(a, b)| keys[(*a).clone()] == detail.keys[(*b).clone()]).count();
+		let old = prefix..detail.ranges.len() - suffix;
+		let inserted = ranges.len() - prefix - suffix;
+		for list in detail.filled.splice(old.clone(), std::iter::repeat_with(Vec::new).take(inserted)) {
+			affected.extend(list.into_iter().map(|(voxel, _)| voxel));
+		}
+		if let Some(own) = detail.sun.as_mut().and_then(|sun| sun.own.as_mut()) {
+			for list in own.sheets.splice(old.clone(), std::iter::repeat_n(None, inserted)).flatten() {
+				affected.extend(list.into_iter().map(|(voxel, _)| voxel));
+			}
+		}
+		detail.ranges.splice(old, std::iter::repeat_n(0..0, inserted));
+	}
 	let changed: Vec<usize> = (0..fillers.len()).filter(|&number| keys[ranges[number].clone()] != detail.keys[detail.ranges[number].clone()]).collect();
 	let top = tune().sheet;
-	let fresh: Vec<Vec<(u32, f32)>> = changed.par_iter().map(|&number| voxels(&fillers[number], min, dims, top)).collect();
+	let build = |&number: &usize| voxels(&fillers[number], min, dims, top);
+	let fresh: Vec<Vec<(u32, f32)>> = if live && changed.len() <= SERIAL_EDITS {
+		changed.iter().map(build).collect()
+	} else {
+		changed.par_iter().map(build).collect()
+	};
 	let covered: usize = changed.iter().zip(&fresh).map(|(&number, voxels)| detail.filled[number].len() + voxels.len()).sum();
-	if covered > nx * nz {
+	if !live && covered > nx * nz {
 		return None;
 	}
-	let mut affected: Vec<u32> = changed.iter().zip(&fresh).flat_map(|(&number, voxels)| detail.filled[number].iter().chain(voxels).map(|&(voxel, _)| voxel)).collect();
+	affected.extend(changed.iter().zip(&fresh).flat_map(|(&number, voxels)| detail.filled[number].iter().chain(voxels).map(|&(voxel, _)| voxel)));
 	affected.sort_unstable();
 	affected.dedup();
 	for (&number, voxels) in changed.iter().zip(fresh) {
@@ -2911,7 +3014,12 @@ fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>])
 	}
 	let transmissions: Vec<f32> = if affected.len() < 64 {
 		let all: Vec<u32> = (0..fillers.len() as u32).collect();
-		affected.par_iter().map(|&voxel| voxel_transmission(voxel, &all, fillers, &detail.filled, min, dims, top)).collect()
+		let combine = |&voxel: &u32| voxel_transmission(voxel, &all, fillers, &detail.filled, min, dims, top);
+		if live && fillers.len() <= SERIAL_FILLERS {
+			affected.iter().map(combine).collect()
+		} else {
+			affected.par_iter().map(combine).collect()
+		}
 	} else {
 		let blocks = Blocks::new(fillers, &detail.filled, min, dims);
 		affected.par_iter().map(|&voxel| voxel_transmission(voxel, blocks.near(voxel), fillers, &detail.filled, min, dims, top)).collect()
@@ -2927,7 +3035,7 @@ fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>])
 			through.push(voxel);
 		}
 	}
-	let mut change = Change::NONE;
+	let mut change = Changes { overall: Change::NONE, patches };
 	let floors = chunk_floors(min, dims);
 	if sparse_sky_enabled() {
 		update_sky(&through, &mut detail.entering, &detail.transmission, &mut values, dims, &floors, &mut change);
@@ -2946,14 +3054,14 @@ fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>])
 	// (the sun's own transmissions where sheets make them differ: those the changed fillers covered or cover now for the sun)
 	let through = match sun_detail.as_mut().map(|kept| kept.own.as_mut()) {
 		_ if !same => None,
-		Some(Some(own)) => Some(own_again(fillers, &changed, &affected, own, &detail.filled, (min, dims))),
+		Some(Some(own)) => Some(own_again(fillers, &changed, &affected, own, &detail.filled, (min, dims), live)),
 		_ if sun_from.is_some_and(|(_, differs)| differs) => None,
 		_ => Some(through),
 	};
 	let sun_values = match (sun, through, kept_sun) {
 		(None, _, kept) => {
 			if kept.is_some() {
-				change = Change::whole(dims);
+				change.whole(dims);
 			}
 			None
 		}
@@ -2967,20 +3075,25 @@ fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>])
 		(Some(sun), _, _) => {
 			let (values, kept) = sun_anew(fillers, &detail.filled, &detail.transmission, (min, dims), sun, keep);
 			sun_detail = kept;
-			change = Change::whole(dims);
+			change.whole(dims);
 			Some(values)
 		}
 	};
 	detail.sun_from = sun_from;
 	detail.sun = sun_detail;
-	Some(GridState { origin: min, dims, values, sun: sun_values, change, fillers: fillers.len(), detail: keep.then_some(detail) })
+	Some(GridState { origin: min, dims, values, sun: sun_values, change: change.overall, fillers: fillers.len(), detail: keep.then_some(detail) })
 }
 
 /// The sun's own transmissions again ([`SunOwn`]) where the `changed` fillers covered or cover now (`affected`, their
 /// sky voxels; a sheet's own for the sun), `filled` already the sky's new lists: the voxels whose transmission changed.
-fn own_again(fillers: &[Filler], changed: &[usize], affected: &[u32], own: &mut SunOwn, filled: &[Vec<(u32, f32)>], (min, dims): (Vec3, [usize; 3])) -> Vec<u32> {
+fn own_again(fillers: &[Filler], changed: &[usize], affected: &[u32], own: &mut SunOwn, filled: &[Vec<(u32, f32)>], (min, dims): (Vec3, [usize; 3]), live: bool) -> Vec<u32> {
 	let top = tune().sun_sheet;
-	let fresh: Vec<Option<Vec<(u32, f32)>>> = changed.par_iter().map(|&number| fillers[number].sheet.is_some().then(|| sun_voxels(&fillers[number], &filled[number], min, dims))).collect();
+	let build = |&number: &usize| fillers[number].sheet.is_some().then(|| sun_voxels(&fillers[number], &filled[number], min, dims));
+	let fresh: Vec<Option<Vec<(u32, f32)>>> = if live && changed.len() <= SERIAL_EDITS {
+		changed.iter().map(build).collect()
+	} else {
+		changed.par_iter().map(build).collect()
+	};
 	let mut voxels: Vec<u32> = changed.iter().zip(&fresh).flat_map(|(&number, sheet)| own.sheets[number].iter().chain(sheet).flatten().map(|&(voxel, _)| voxel)).chain(affected.iter().copied()).collect();
 	voxels.sort_unstable();
 	voxels.dedup();
@@ -2990,7 +3103,12 @@ fn own_again(fillers: &[Filler], changed: &[usize], affected: &[u32], own: &mut 
 	let lists = sun_lists(&own.sheets, filled);
 	let transmissions: Vec<f32> = if voxels.len() < 64 {
 		let all: Vec<u32> = (0..fillers.len() as u32).collect();
-		voxels.par_iter().map(|&voxel| voxel_transmission(voxel, &all, fillers, &lists, min, dims, top)).collect()
+		let combine = |&voxel: &u32| voxel_transmission(voxel, &all, fillers, &lists, min, dims, top);
+		if live && fillers.len() <= SERIAL_FILLERS {
+			voxels.iter().map(combine).collect()
+		} else {
+			voxels.par_iter().map(combine).collect()
+		}
 	} else {
 		let blocks = Blocks::new(fillers, &lists, min, dims);
 		voxels.par_iter().map(|&voxel| voxel_transmission(voxel, blocks.near(voxel), fillers, &lists, min, dims, top)).collect()
@@ -3505,7 +3623,7 @@ fn sweep([nx, ny, nz]: [usize; 3], sun: Vec3) -> Sweep {
 /// and transmission), so only the voxels one of whose neighbours changed are computed again, as [`propagate_sun`]
 /// computes them, and a change goes no further than where the light it reaches comes out the same: the values are
 /// those of the grid propagated anew, bit for bit. `change` takes the voxels whose value changed.
-fn propagate_sun_again(transmission: &[f32], through: &[u32], light: &mut [f32], values: &mut [u8], dims: [usize; 3], sun: Vec3, change: &mut Change) {
+fn propagate_sun_again(transmission: &[f32], through: &[u32], light: &mut [f32], values: &mut [u8], dims: [usize; 3], sun: Vec3, change: &mut impl RecordChange) {
 	let [nx, ny, nz] = dims;
 	let size = nx * nz;
 	let Sweep { w, step_x, step_z, xs, zs, ys } = sweep(dims, sun);
@@ -4043,6 +4161,141 @@ mod tests {
 			assert_eq!(values, bytes);
 			assert!(same_bits(&entering, &reference));
 			assert!(visited < plane, "{visited} cells visited for five isolated changes");
+		}
+	}
+
+	#[test]
+	fn resident_grid_matches_fresh_after_edits() {
+		let mut scene = Scene::default();
+		let mut seed = 0x7124_a3b5u32;
+		let mut random = || {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			seed
+		};
+		let special = |mesh_type| Geometry::Special { mesh_type, mesh: None, scale: Vec3::ONE, offset: Vec3::ZERO };
+		let kinds = [
+			Geometry::Block,
+			Geometry::Ball,
+			Geometry::Cylinder,
+			Geometry::Wedge,
+			Geometry::CornerWedge,
+			special(mesh_type::HEAD),
+			special(mesh_type::SPHERE),
+		];
+		let floor = block(Vec3::new(-24.0, -1.0, -24.0), Vec3::new(24.0, 0.0, 24.0));
+		let pillar = block(Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 36.0, 1.0));
+		scene.parts.extend([Arc::new(floor), Arc::new(pillar)]);
+		for i in 0..28 {
+			let mut part = block(Vec3::ZERO, Vec3::new(8.0, 12.0, 8.0));
+			part.geometry = kinds[i % kinds.len()].clone();
+			if i == 7 || i == 14 {
+				part.size.x = 0.25;
+				if i == 14 {
+					part.cframe.matrix3 = glam::Mat3A::from_rotation_z(0.25);
+				}
+			}
+			part.transparency = (random() % 100) as f32 * 0.01;
+			scene.parts.push(Arc::new(part));
+		}
+		let day = Some(Vec3::new(0.31, 0.73, -0.5).normalize());
+		let mut grid = build_from(&scene, None, true, day).unwrap();
+		grid.check(&scene, day);
+		let mut sun = day;
+		for step in 0..150 {
+			let pos = 2 + random() as usize % (scene.parts.len() - 2);
+			match step % 15 {
+				0..=2 => {
+					let part = Arc::make_mut(&mut scene.parts[pos]);
+					part.cframe.translation.x = (random() % 51) as f32 * 0.25 - 6.0;
+					part.cframe.matrix3 = glam::Mat3A::from_rotation_y(step as f32 * 0.13);
+				}
+				3 => {
+					Arc::make_mut(&mut scene.parts[pos]).size.y = (random() % 22) as f32 + 0.125;
+				}
+				4 | 5 => {
+					Arc::make_mut(&mut scene.parts[pos]).transparency = if step % 15 == 4 { 1.0 } else { 0.33 };
+				}
+				6 => {
+					let part = Arc::make_mut(&mut scene.parts[pos]);
+					part.cast_shadow = !part.cast_shadow;
+				}
+				7 => {
+					scene.parts.insert(pos, Arc::new(block(Vec3::ZERO, Vec3::splat(4.0))));
+				}
+				8 => {
+					scene.parts.swap(2, pos);
+				}
+				9 => {
+					scene.parts.remove(pos);
+				}
+				10 | 11 => {
+					Arc::make_mut(&mut scene.parts[1]).cframe.translation.x = if step % 15 == 10 { 39.0 } else { 0.0 };
+				}
+				12 => sun = None,
+				13 => sun = Some(Vec3::new(-0.2, 0.15, 0.45).normalize()),
+				_ => sun = day,
+			}
+			let mut patches = Patches::default();
+			grid = build_live(&scene, Some(grid), sun, &mut patches).unwrap();
+			if matches!(step % 15, 7..=9) {
+				assert_ne!(grid.change, Change::Anew, "a count or order change rebuilt the grid");
+			}
+			grid.check(&scene, sun);
+		}
+	}
+
+	#[test]
+	fn resident_grid_texture_survives_another_scene_and_a_quiet_clip() {
+		use crate::render::{gpu::Gpu, reuse::Reuse, resident_grid};
+		let gpu = Gpu::new().expect("GPU or software adapter");
+		let reuse = Reuse::default();
+		let mut scene = Scene::default();
+		let floor = block(Vec3::new(-100.0, -1.0, -12.0), Vec3::new(100.0, 0.0, 12.0));
+		let roof = block(Vec3::new(-86.0, 12.0, -6.0), Vec3::new(-78.0, 16.0, 6.0));
+		let mut other = Scene::default();
+		other.parts.push(Arc::new(roof.clone()));
+		scene.parts.extend([Arc::new(floor), Arc::new(roof.clone())]);
+		let sun = Some(Vec3::new(0.5, 0.8, 0.1).normalize());
+		let mut live = None;
+		let mut previous: Option<(Arc<crate::render::prepared::PreparedGrid>, Vec<u8>)> = None;
+		for step in 0..8 {
+			match step {
+				1 => {
+					let lease = reuse.lease(&gpu);
+					let _other = resident_grid(&gpu, &lease, &other, None, None).unwrap();
+					if std::env::var_os("R_OBJECT_TEST_GRID_EXPIRY").is_some() {
+						std::thread::sleep(std::time::Duration::from_secs(31));
+					}
+				}
+				2 => scene.parts.push(Arc::new(roof.clone())),
+				3 => Arc::make_mut(&mut scene.parts[2]).cframe.translation.x += 164.0,
+				4 => {
+					Arc::make_mut(&mut scene.parts[1]).transparency = 0.5;
+					Arc::make_mut(&mut scene.parts[2]).transparency = 0.25;
+				}
+				5 => scene.parts.swap(1, 2),
+				6 => {
+					scene.parts.remove(1);
+				}
+				_ => {}
+			}
+			let sun = if step == 7 { None } else { sun };
+			let lease = reuse.lease(&gpu);
+			let next = resident_grid(&gpu, &lease, &scene, sun, live).unwrap();
+			let fresh = resident_grid(&gpu, &lease, &scene, sun, None).unwrap();
+			let read = crate::render::reuse::read_grid;
+			let actual = read(&gpu, &next.drawn.texture);
+			assert_eq!(actual, read(&gpu, &fresh.drawn.texture));
+			if let Some((old, bytes)) = previous.take() {
+				assert_eq!(read(&gpu, &old.texture), bytes);
+				if step == 1 {
+					assert!(Arc::ptr_eq(&old, &next.drawn));
+				}
+			}
+			previous = Some((next.drawn.clone(), actual));
+			live = Some(next);
 		}
 	}
 

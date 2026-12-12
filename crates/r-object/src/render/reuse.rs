@@ -435,10 +435,29 @@ impl Drop for Lease<'_> {
 }
 
 #[cfg(test)]
+/// A light grid's texture read back: x fastest, then y, then z; the sky's visibility and the sun's light in each texel.
+pub(super) fn read_grid(gpu: &Gpu, texture: &wgpu::Texture) -> Vec<u8> {
+	let size = texture.size();
+	let row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+	let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * size.height * size.depth_or_array_layers) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+	let mut encoder = gpu.device.create_command_encoder(&Default::default());
+	encoder.copy_texture_to_buffer(
+		texture.as_image_copy(),
+		wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(size.height) } },
+		size,
+	);
+	gpu.queue.submit([encoder.finish()]);
+	readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+	gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).expect("GPU wait");
+	let mapped = readback.slice(..).get_mapped_range();
+	(0..size.height * size.depth_or_array_layers).flat_map(|line| mapped[(line * row) as usize..(line * row + size.width * 2) as usize].to_vec()).collect()
+}
+
+#[cfg(test)]
 mod tests {
 	use std::time::{Duration, Instant};
 
-	use super::{IN_USE_FOR, KEPT_FOR, Reuse};
+	use super::{IN_USE_FOR, KEPT_FOR, Reuse, read_grid};
 	use crate::render::gpu::Gpu;
 
 	fn target(width: u32) -> wgpu::TextureDescriptor<'static> {
@@ -544,24 +563,6 @@ mod tests {
 		assert_eq!(reuse.stats().0, 0);
 	}
 
-	/// A light grid's texture read back: x fastest, then y, then z; the sky's visibility and the sun's light in each texel.
-	fn read_grid(gpu: &Gpu, texture: &wgpu::Texture) -> Vec<u8> {
-		let size = texture.size();
-		let row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-		let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * size.height * size.depth_or_array_layers) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-		let mut encoder = gpu.device.create_command_encoder(&Default::default());
-		encoder.copy_texture_to_buffer(
-			texture.as_image_copy(),
-			wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(size.height) } },
-			size,
-		);
-		gpu.queue.submit([encoder.finish()]);
-		readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-		gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).expect("GPU wait");
-		let mapped = readback.slice(..).get_mapped_range();
-		(0..size.height * size.depth_or_array_layers).flat_map(|line| mapped[(line * row) as usize..(line * row + size.width * 2) as usize].to_vec()).collect()
-	}
-
 	#[test]
 	fn light_grid_voxels_arrive_in_order() {
 		let gpu = Gpu::new().expect("a GPU (or the software adapter)");
@@ -629,7 +630,7 @@ mod tests {
 			let texture = lease.texture(desc);
 			after = Some(texture.clone());
 			texture
-		}, dims, &next, Some(&next_sun), Some((&before, min, max)));
+		}, dims, &next, Some(&next_sun), Some((&before, min, max, None)));
 		assert_eq!(read_grid(&gpu, &after.unwrap()), next.iter().zip(&next_sun).flat_map(|(&sky, &sun)| [sky, sun]).collect::<Vec<u8>>());
 		assert_eq!(read_grid(&gpu, &before), values.iter().zip(&sun).flat_map(|(&sky, &sun)| [sky, sun]).collect::<Vec<u8>>(), "the one before is left as it was");
 	}

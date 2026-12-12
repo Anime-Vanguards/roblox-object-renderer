@@ -913,6 +913,7 @@ pub(super) struct LiveGpuCache {
 	pub bounds_cache: BoundsCache,
 	pub maps_ready: bool,
 	pub maps_levels_version: u64,
+	pub(super) grid: Option<Box<super::LiveGrid>>,
 	pub last_grid_sun: Option<Vec3>,
 	pub last_global_shadows: bool,
 	pub any_organic: bool,
@@ -1032,6 +1033,7 @@ impl LiveGpuCache {
 			bounds_cache,
 			maps_ready,
 			maps_levels_version: resources::levels_version(),
+			grid: None,
 			last_grid_sun,
 			last_global_shadows: scene.environment.global_shadows,
 			any_organic,
@@ -2445,7 +2447,15 @@ impl Renderer {
 		let grid_sun = (scene.environment.global_shadows && light_grid_enabled()).then(|| grid_sun_for(scene, views, bounds)).flatten();
 		let need_grid = scene.environment.global_shadows != cache.last_global_shadows || grid_sun != cache.last_grid_sun || filler_touched;
 		if need_grid {
-			let grid = (scene.environment.global_shadows && light_grid_enabled()).then(|| self.light_grid(scene, lease, grid_sun, true)).flatten();
+			let grid = if !scene.environment.global_shadows || !light_grid_enabled() {
+				cache.grid = None;
+				None
+			} else if super::resident_grid_enabled() {
+				cache.grid = super::resident_grid(&self.gpu, lease, scene, grid_sun, cache.grid.take());
+				cache.grid.as_ref().map(|grid| grid.drawn.clone())
+			} else {
+				self.light_grid(scene, lease, grid_sun, true)
+			};
 			light_grid = grid.as_ref().map(|g| (g.view.clone(), g.origin, g.size, g.sun));
 			light_grid_texture = grid.as_ref().map(|g| g.texture.clone());
 			if let Some(texture) = &light_grid_texture {

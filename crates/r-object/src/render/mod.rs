@@ -2816,11 +2816,73 @@ fn scene_key(scene: &Scene) -> Option<Arc<prepared::SceneKey>> {
 /// against 0.967 with GlobalShadows off or under Ambient).
 const LIGHT_GRID_OPEN: f32 = 0.986;
 
+fn resident_grid_enabled() -> bool {
+	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ENABLED.get_or_init(|| std::env::var("R_OBJECT_RESIDENT_GRID").as_deref() != Ok("0"))
+}
+
+/// The CPU state and its exact texture belong to one live clip. Neither can
+/// expire or be displaced by a different view in the shared preparation cache.
+struct LiveGrid {
+	state: lightgrid::GridState,
+	drawn: Arc<prepared::PreparedGrid>,
+}
+
+fn resident_grid(gpu: &Gpu, lease: &reuse::Lease, scene: &Scene, sun: Option<Vec3>, previous: Option<Box<LiveGrid>>) -> Option<Box<LiveGrid>> {
+	let (previous, drawn) = previous.map(|grid| (grid.state, grid.drawn)).unzip();
+	let mut patches = lightgrid::Patches::default();
+	let state = lightgrid::build_live(scene, previous, sun, &mut patches)?;
+	static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	if *CHECK.get_or_init(|| std::env::var("R_OBJECT_CHECK_GRID").as_deref() == Ok("1")) {
+		state.check(scene, sun);
+	}
+	static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	if *PROFILE.get_or_init(|| std::env::var_os("R_OBJECT_PROFILE_GEOMETRY").is_some()) {
+		let volume = |region: &lightgrid::Change| match region {
+			lightgrid::Change::Anew => state.values.len(),
+			lightgrid::Change::Within { min, max } => (0..3).map(|i| max[i].saturating_sub(min[i])).product(),
+		};
+		let written = if patches.boxes.is_empty() { volume(&state.change) } else { patches.boxes.values().map(volume).sum() };
+		eprintln!("profile: grid channels {} box {} upload {} boxes {} dims {:?} origin {:?} sun {:?}", patches.writes, volume(&state.change), written, patches.boxes.len(), state.dims, state.origin, sun);
+	}
+	let drawn = draw_grid(gpu, lease, &state, sun, drawn, Some(&patches))?;
+	lease.hand_out(&drawn.texture);
+	Some(Box::new(LiveGrid { state, drawn }))
+}
+
+fn draw_grid(gpu: &Gpu, lease: &reuse::Lease, state: &lightgrid::GridState, sun: Option<Vec3>, drawn: Option<Arc<prepared::PreparedGrid>>, patches: Option<&lightgrid::Patches>) -> Option<Arc<prepared::PreparedGrid>> {
+	let dims = [state.dims[0] as u32, state.dims[1] as u32, state.dims[2] as u32];
+	let size = Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32) * lightgrid::VOXEL;
+	let carried = state.sun.as_ref().and(sun);
+	// (the grid drawn from the state this one was updated from holds its values outside the change)
+	let drawn = drawn.filter(|drawn| drawn.sun == carried && state.change != lightgrid::Change::Anew);
+	Some(match drawn {
+		// (the grid drawn from a kept one of its size elsewhere: its texture at this grid's place)
+		Some(drawn) if state.change.none() && drawn.origin != state.origin => Arc::new(prepared::PreparedGrid { texture: drawn.texture.clone(), view: drawn.view.clone(), origin: state.origin, size, sun: carried, bytes: drawn.bytes }),
+		Some(drawn) if state.change.none() => drawn,
+		drawn => {
+			let from = match (&drawn, state.change) {
+				(Some(drawn), lightgrid::Change::Within { min, max }) => Some((&drawn.texture, min, max, patches)),
+				_ => None,
+			};
+			let mut texture = None;
+			let view = light_grid_texture(gpu, |desc| {
+				let made = lease.texture(desc);
+				texture = Some(made.clone());
+				made
+			}, dims, &state.values, state.sun.as_deref(), from);
+			Arc::new(prepared::PreparedGrid { texture: texture?, view, origin: state.origin, size, sun: carried, bytes: state.values.len() as u64 * 2 })
+		}
+	})
+}
+
+type GridCopy<'a> = (&'a wgpu::Texture, [usize; 3], [usize; 3], Option<&'a lightgrid::Patches>);
+
 /// The light grid's voxels as a 3D texture (RG8: the sky's visibility, the sun's light where its shadow maps are not
 /// drawn or 1; X fastest, then Y, then Z), sampled trilinearly, in a texture `make` gives (a render's lease's, or a
 /// new one). With `from` (a texture holding the grid a state was updated from and the box of voxels whose values may
-/// differ: lightgrid::Change) that texture is copied on the GPU and only the voxels in the box written over it.
-fn light_grid_texture(gpu: &Gpu, make: impl FnOnce(&wgpu::TextureDescriptor) -> wgpu::Texture, dims: [u32; 3], values: &[u8], sun: Option<&[u8]>, from: Option<(&wgpu::Texture, [usize; 3], [usize; 3])>) -> wgpu::TextureView {
+/// differ: lightgrid::Change) that texture is copied on the GPU, then patched in one box or in smaller live tiles.
+fn light_grid_texture(gpu: &Gpu, make: impl FnOnce(&wgpu::TextureDescriptor) -> wgpu::Texture, dims: [u32; 3], values: &[u8], sun: Option<&[u8]>, from: Option<GridCopy<'_>>) -> wgpu::TextureView {
 	let size = wgpu::Extent3d { width: dims[0], height: dims[1], depth_or_array_layers: dims[2] };
 	let texture = make(&wgpu::TextureDescriptor {
 		label: Some("light grid"),
@@ -2832,17 +2894,30 @@ fn light_grid_texture(gpu: &Gpu, make: impl FnOnce(&wgpu::TextureDescriptor) -> 
 		usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
 		view_formats: &[],
 	});
-	let texel = |index: usize| [values[index], sun.map_or(255, |sun| sun[index])];
-	let (min, max) = match from {
-		Some((from, min, max)) => {
+	match from {
+		Some((from, min, max, patches)) => {
 			// (submitted before the voxels are written: a queue's writes go before the next submission's commands)
 			let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("light grid kept") });
 			encoder.copy_texture_to_texture(from.as_image_copy(), texture.as_image_copy(), size);
 			gpu.queue.submit([encoder.finish()]);
-			(min, max)
+			if let Some(patches) = patches.filter(|p| !p.boxes.is_empty()) {
+				for &region in patches.boxes.values() {
+					if let lightgrid::Change::Within { min, max } = region {
+						write_grid(gpu, &texture, values, sun, min, max);
+					}
+				}
+			} else {
+				write_grid(gpu, &texture, values, sun, min, max);
+			}
 		}
-		None => ([0; 3], dims.map(|n| n as usize)),
+		None => write_grid(gpu, &texture, values, sun, [0; 3], dims.map(|n| n as usize)),
 	};
+	texture.create_view(&Default::default())
+}
+
+fn write_grid(gpu: &Gpu, texture: &wgpu::Texture, values: &[u8], sun: Option<&[u8]>, min: [usize; 3], max: [usize; 3]) {
+	let dims = [texture.width(), texture.height(), texture.depth_or_array_layers()];
+	let texel = |index: usize| [values[index], sun.map_or(255, |sun| sun[index])];
 	if (0..3).all(|axis| min[axis] < max[axis]) {
 		let [nx, ny, _] = dims.map(|n| n as usize);
 		let mut texels = Vec::with_capacity((max[0] - min[0]) * (max[1] - min[1]) * (max[2] - min[2]) * 2);
@@ -2853,13 +2928,12 @@ fn light_grid_texture(gpu: &Gpu, make: impl FnOnce(&wgpu::TextureDescriptor) -> 
 			}
 		}
 		gpu.queue.write_texture(
-			wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d { x: min[0] as u32, y: min[1] as u32, z: min[2] as u32 }, aspect: wgpu::TextureAspect::All },
+			wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: min[0] as u32, y: min[1] as u32, z: min[2] as u32 }, aspect: wgpu::TextureAspect::All },
 			&texels,
 			wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((max[0] - min[0]) as u32 * 2), rows_per_image: Some((max[1] - min[1]) as u32) },
 			wgpu::Extent3d { width: (max[0] - min[0]) as u32, height: (max[1] - min[1]) as u32, depth_or_array_layers: (max[2] - min[2]) as u32 },
 		);
 	}
-	texture.create_view(&Default::default())
 }
 
 /// A local light at full strength gives x = 1.98 · Brightness · Color^2.2 · albedo · n·l (notes/render.md
@@ -5592,7 +5666,7 @@ impl Renderer {
 					let failures = self.failures(offline_view);
 					let missing_before = stats.missing.len();
 					let any_missing_before = stats.any_missing;
-					let (mut geometry, moving, frame, remembered, offline_fallback, all_stable, skipped_missing) = self.prepare_geometry(scene, stats, neon_share, key.as_deref(), lease, views, defer_maps, last, clip)?;
+					let (mut geometry, moving, frame, remembered, offline_fallback, all_stable, skipped_missing, live_grid) = self.prepare_geometry(scene, stats, neon_share, key.as_deref(), lease, views, defer_maps, last, clip)?;
 					let had_failures = stats.missing.len() > missing_before || (stats.any_missing && !any_missing_before) || offline_fallback;
 					let retry = (had_failures && remembered).then(|| prepared::Retry::of(failures, self.failures(offline_view))).flatten();
 					let offline_only = offline_view && had_failures;
@@ -5627,7 +5701,7 @@ impl Renderer {
 						if let Some(texture) = &geometry.light_grid_texture {
 							lease.hand_out(texture);
 						}
-						let (cache, geometry) = live_gpu::LiveGpuCache::seed(
+						let (mut cache, geometry) = live_gpu::LiveGpuCache::seed(
 							&self.gpu,
 							scene,
 							geometry,
@@ -5644,6 +5718,7 @@ impl Renderer {
 							maps_ready,
 							last_grid_sun,
 						);
+						cache.grid = live_grid;
 						*clip_ref.live_cache.lock() = Some(cache);
 						(true, geometry)
 					} else {
@@ -6268,7 +6343,18 @@ impl Renderer {
 		let buffers_at = Instant::now();
 		self.memory_checkpoint("parts prepared");
 		let light_grid_start = Instant::now();
-		let grid = (scene.environment.global_shadows && light_grid_enabled()).then(|| self.light_grid(scene, lease, grid_sun_for(scene, views, bounds), clip.is_some())).flatten();
+		let mut live_grid = None;
+		let grid = if scene.environment.global_shadows && light_grid_enabled() {
+			let sun = grid_sun_for(scene, views, bounds);
+			if clip.is_some_and(|clip| clip.live_gpu) && gpu_scene::enabled() && resident_grid_enabled() {
+				live_grid = resident_grid(&self.gpu, lease, scene, sun, None);
+				live_grid.as_ref().map(|grid| grid.drawn.clone())
+			} else {
+				self.light_grid(scene, lease, sun, clip.is_some())
+			}
+		} else {
+			None
+		};
 		self.memory_checkpoint("light grid");
 		stats.light_grid_ms = light_grid_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -6318,7 +6404,7 @@ impl Renderer {
 				(Instant::now() - buffers_at).as_secs_f64() * 1000.0 - stats.light_grid_ms
 			);
 		}
-		Ok((prepared, moving, frame, remembered, offline_fallback, all_stable, skipped_missing))
+		Ok((prepared, moving, frame, remembered, offline_fallback, all_stable, skipped_missing, live_grid))
 	}
 
 	/// The pipeline cache to disk at a clip's end, its frames having left it ([`ClipKept`]).
@@ -6388,29 +6474,7 @@ impl Renderer {
 			let state = lightgrid::build_from(scene, previous, moving || clip, sun)?;
 			(moving, drawn, state)
 		};
-		let dims = [state.dims[0] as u32, state.dims[1] as u32, state.dims[2] as u32];
-		let size = Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32) * lightgrid::VOXEL;
-		let carried = state.sun.as_ref().and(sun);
-		// (the grid drawn from the state this one was updated from holds its values outside the change)
-		let drawn = drawn.flatten().filter(|drawn| drawn.sun == carried && state.change != lightgrid::Change::Anew);
-		let prepared = match drawn {
-			// (the grid drawn from a kept one of its size elsewhere: its texture at this grid's place)
-			Some(drawn) if state.change.none() && drawn.origin != state.origin => Arc::new(prepared::PreparedGrid { texture: drawn.texture.clone(), view: drawn.view.clone(), origin: state.origin, size, sun: carried, bytes: drawn.bytes }),
-			Some(drawn) if state.change.none() => drawn,
-			drawn => {
-				let from = match (&drawn, state.change) {
-					(Some(drawn), lightgrid::Change::Within { min, max }) => Some((&drawn.texture, min, max)),
-					_ => None,
-				};
-				let mut texture = None;
-				let view = light_grid_texture(&self.gpu, |desc| {
-					let made = lease.texture(desc);
-					texture = Some(made.clone());
-					made
-				}, dims, &state.values, state.sun.as_deref(), from);
-				Arc::new(prepared::PreparedGrid { texture: texture?, view, origin: state.origin, size, sun: carried, bytes: state.values.len() as u64 * 2 })
-			}
-		};
+		let prepared = draw_grid(&self.gpu, lease, &state, sun, drawn.flatten(), None)?;
 		// a moving scene's grid is not kept by its parts
 		if !moving && self.preparations.keep_grid(key, prepared.clone()) {
 			lease.hand_out(&prepared.texture);
@@ -11108,7 +11172,7 @@ type PartInput = (usize, PartMesh, PartMaterial, Vec<String>, Option<Part>);
 /// [`Renderer::prepare_geometry`]'s geometry and, in order, whether it moves, the frame's pieces, whether it
 /// was remembered, whether an offline stand-in drew, whether every part was stable and whether missing parts
 /// were skipped.
-type GeometryOutcome = (prepared::PreparedGeometry, bool, Option<prepared::FramePieces>, bool, bool, bool, bool);
+type GeometryOutcome = (prepared::PreparedGeometry, bool, Option<prepared::FramePieces>, bool, bool, bool, bool, Option<Box<LiveGrid>>);
 
 /// The sky's light for [`Renderer::upload_environment`]: its ambient cube, and what the shown haze adds to the
 /// reflected sky's ([`environment::AtmosphereSky::light_over`]) with the reflected Atmosphere.
