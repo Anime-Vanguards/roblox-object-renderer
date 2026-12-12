@@ -30,6 +30,7 @@ use super::chrome::{ChromeJob, ChromeState, ClipGuis, ahead, jobs, states};
 use super::ids::{Readback, copy_out};
 use super::pipelines::{DEPTH_FORMAT, HDR_FORMAT, LIGHTS, Maker, OUTPUT_FORMAT, SAMPLE_COUNTS, SHADOW, VOXEL_READ};
 use super::gui_files::{GUI_CHUNK, GuiImage};
+use super::gui_fit::Fit;
 use super::resources::{GpuTexture, Weighed};
 use super::{Prepared, Renderer, ViewRequest, r_interface};
 use crate::scene::Scene;
@@ -262,11 +263,25 @@ impl GuiKey {
 		})
 	}
 
+	/// The fit of its image while nothing reaches past its margins.
+	pub(super) fn fit(&self) -> Fit {
+		let [x, y] = self.margin();
+		Fit { scale: self.scale(), margins: [x, y, x, y] }
+	}
+
+	/// The fit of its image with content reaching `reach` GUI pixels past the canvas (left, top, right, bottom).
+	fn fit_reaching(&self, reach: [f32; 4]) -> Fit {
+		if self.clips { self.fit() } else { self.fit().reaching(self.canvas(), self.glyph_scale().unwrap_or(self.scale()), reach, MAX_TEXTURE as u32) }
+	}
+
+	/// The scales r-interface draws `fit` at: the image's, and the one its text is laid out at when another.
+	fn drawn_at(&self, fit: &Fit) -> (f32, Option<f32>) {
+		(fit.scale, self.glyph_scale().or((fit.scale != self.scale()).then(|| self.scale())))
+	}
+
 	/// The image's extent in canvas fractions: (left, top, right, bottom), beyond 0..1 by the margins.
 	fn extent(&self) -> [f32; 4] {
-		let [width, height] = self.canvas().map(|size| size * self.scale());
-		let [x, y] = self.margin().map(|margin| margin as f32);
-		[-x / width, -y / height, 1.0 + x / width, 1.0 + y / height]
+		self.fit().extent(self.canvas())
 	}
 
 	/// Its file in the disk cache ([`GuiImage`]'s `.gui`).
@@ -287,6 +302,8 @@ pub struct GuiTexture {
 	/// The share of the texture the canvas and its margins cover (u, v): the texture is whole device
 	/// pixels.
 	uv: [f32; 2],
+	/// How it holds the canvas.
+	fit: Fit,
 	/// Where its texture goes once dropped: a frame's own image's, after that frame is submitted
 	/// ([`GuiUploads`])
 	recycle: Option<Arc<GuiUploads>>,
@@ -685,10 +702,57 @@ impl GuiPipelines {
 
 /// The share of a GUI's texture of `width` x `height` texels its canvas and margins cover (u, v), from its top-left
 /// corner: the texture is whole device pixels, rounded up.
-fn texture_uv(key: &GuiKey, width: u32, height: u32) -> [f32; 2] {
-	let [margin_x, margin_y] = key.margin().map(|margin| 2.0 * margin as f32);
-	let [canvas_width, canvas_height] = key.canvas().map(|size| size * key.scale());
-	[((canvas_width + margin_x) / width as f32).min(1.0), ((canvas_height + margin_y) / height as f32).min(1.0)]
+fn texture_uv(key: &GuiKey, fit: &Fit, width: u32, height: u32) -> [f32; 2] {
+	let [left, top, right, bottom] = fit.margins;
+	let [canvas_width, canvas_height] = key.canvas().map(|size| size * fit.scale);
+	[((canvas_width + (left + right) as f32) / width as f32).min(1.0), ((canvas_height + (top + bottom) as f32) / height as f32).min(1.0)]
+}
+
+/// How far a GUI's ViewportFrames reach past the canvas, GUI pixels (left, top, right, bottom): r-object draws their worlds
+/// itself, r-interface's content does not hold them. One wholly past the canvas is not drawn (notes/render.md "Past the canvas").
+fn viewport_reach(gui: &Gui, key: &GuiKey) -> [f32; 4] {
+	let [width, height] = key.canvas();
+	let mut reach = [0.0f32; 4];
+	for viewport in &gui.viewports {
+		let [left, top, right, bottom] = viewport.rect_within(key.inner(), key.canvas());
+		if right > 0.0 && bottom > 0.0 && left < 1.0 && top < 1.0 {
+			for (side, past) in reach.iter_mut().zip([-left * width, -top * height, (right - 1.0) * width, (bottom - 1.0) * height]) {
+				*side = side.max(past);
+			}
+		}
+	}
+	reach
+}
+
+/// How far the content of world GUIs whose images needed more than their margins reached when last drawn, by path: the next
+/// image of such a GUI (a text changing every frame, a billboard seen from elsewhere) is drawn with that room at once
+/// rather than drawn twice. Only a guess: each image is cut to what its own content needs.
+#[derive(Default)]
+pub struct GuiReaches {
+	by_path: Mutex<HashMap<String, [f32; 4]>>,
+}
+
+impl GuiReaches {
+	/// More than this many GUIs overflowing are forgotten together.
+	const MOST: usize = 4096;
+
+	fn guess(&self, gui: &Gui, key: &GuiKey) -> Fit {
+		let reach = if key.clips { None } else { self.by_path.lock().get(&gui.path).copied() };
+		reach.map_or_else(|| key.fit(), |reach| key.fit_reaching(reach))
+	}
+
+	/// Notes what `gui`'s content reached; a GUI that fits is not kept.
+	fn note(&self, gui: &Gui, overflows: bool, reach: [f32; 4]) {
+		let mut by_path = self.by_path.lock();
+		if !overflows {
+			by_path.remove(&gui.path);
+			return;
+		}
+		if by_path.len() >= Self::MOST {
+			by_path.clear();
+		}
+		by_path.insert(gui.path.clone(), reach);
+	}
 }
 
 /// How far a SurfaceGui's image lies behind its face in the order transparent geometry blends in,
@@ -754,7 +818,49 @@ struct FramedDraw {
 	plane: [f32; 3],
 }
 
+/// Where canvas fractions lie in the uv of a GUI's quad: it spans its texture's extent, margins included, over 0..u and 0..v.
+struct QuadPlace {
+	extent: [f32; 4],
+	uv: [f32; 2],
+}
+
+impl QuadPlace {
+	fn of(draw: &GuiDraw, texture: &GuiTexture) -> Self {
+		Self { extent: texture.fit.extent(draw.key.canvas()), uv: texture.uv }
+	}
+
+	fn rect(&self, [x0, y0, x1, y1]: [f32; 4]) -> [f32; 4] {
+		let ([left, top, right, bottom], [u, v]) = (self.extent, self.uv);
+		let to_u = |fraction: f32| (fraction - left) / (right - left).max(1e-6) * u;
+		let to_v = |fraction: f32| (fraction - top) / (bottom - top).max(1e-6) * v;
+		[to_u(x0), to_v(y0), to_u(x1), to_v(y1)]
+	}
+
+	fn corner(&self, [across, down]: [f32; 2]) -> [f32; 4] {
+		let ([left, top, right, bottom], [u, v]) = (self.extent, self.uv);
+		[across / (right - left).max(1e-6) * u, down / (bottom - top).max(1e-6) * v, 0.0, 0.0]
+	}
+
+	fn pixels_across_over_down(&self, canvas: [f32; 2]) -> f32 {
+		let ([left, top, right, bottom], [u, v]) = (self.extent, self.uv);
+		((right - left) * canvas[0] / u.max(1e-6)) / ((bottom - top) * canvas[1] / v.max(1e-6)).max(1e-6)
+	}
+}
+
 impl GuiDraw {
+	/// The corners of the quad an image drawn with `fit` covers: as planned for the key's own, else further out in its plane.
+	fn corners_for(&self, fit: &Fit) -> [Vec3; 4] {
+		if *fit == self.key.fit() {
+			return self.corners;
+		}
+		let [left, top, right, bottom] = self.key.extent();
+		let [a, b, c, _] = self.corners;
+		let (across, down) = ((b - a) / (right - left), (c - a) / (bottom - top));
+		let at = |x: f32, y: f32| a + across * (x - left) + down * (y - top);
+		let [left, top, right, bottom] = fit.extent(self.key.canvas());
+		[at(left, top), at(right, top), at(left, bottom), at(right, bottom)]
+	}
+
 	/// The GUI images it draws with: the GUI's own, and what draws over each framed ViewportFrame.
 	pub(super) fn keys(&self) -> impl Iterator<Item = GuiKey> + '_ {
 		std::iter::once(self.key).chain(self.framed.iter().filter_map(|framed| framed.over))
@@ -1231,8 +1337,8 @@ pub(super) struct ViewGui {
 	/// Its window's world as this view sees it (group 2), if it is one.
 	window: Option<wgpu::BindGroup>,
 	/// Its framed ViewportFrames, each drawn over the GUI's image in turn: what draws over the frame
-	/// (group 1; none: nothing) and the frame's picture (group 2).
-	layers: Vec<(Option<Arc<GuiTexture>>, wgpu::BindGroup)>,
+	/// (group 1; none: nothing), the frame's picture (group 2), and their quad.
+	layers: Vec<(Option<Arc<GuiTexture>>, wgpu::BindGroup, std::ops::Range<u32>)>,
 	vertices: std::ops::Range<u32>,
 	pub center: Vec3,
 	pub sort_offset: f32,
@@ -1444,9 +1550,8 @@ fn world_kind(gui: &Gui) -> Option<&'static str> {
 	}
 }
 
-/// What one r-interface call draws its whole atlas at: the scale and the glyph scale ([`GuiKey`]'s 1/1024 steps; glyph
-/// scale zero: none).
-type BatchScales = (u32, u32);
+/// What one r-interface call draws its whole atlas at: the scale and the glyph scale, if any ([`GuiKey::drawn_at`]).
+type BatchScales = (f32, Option<f32>);
 
 /// A GUI image of a frame: the frame, its key, the GUI, its content and its snaps.
 type FrameImage<'a> = (usize, GuiKey, &'a Gui, &'a Arc<Vec<u8>>, &'a GuiSnaps);
@@ -1457,8 +1562,9 @@ type FrameImage<'a> = (usize, GuiKey, &'a Gui, &'a Arc<Vec<u8>>, &'a GuiSnaps);
 /// (scales, members, device pixels). A GUI's images (its own and what draws over its framed
 /// ViewportFrames, nearly the same content) go into one batch while they fit twice that: an r-interface call that
 /// finds no warm VM waiting runs in a new one, ~1 s, far more than drawing the second image (an emote's
-/// portrait, two images of 2.1 M pixels a frame: a 3 s clip made 63 more calls, 14 -> 65 s).
-fn frame_batches(guis: Vec<FrameImage<'_>>) -> Vec<(BatchScales, Members<'_>, u64)> {
+/// portrait, two images of 2.1 M pixels a frame: a 3 s clip made 63 more calls, 14 -> 65 s). `fits`: the images drawn with
+/// another fit than their key's.
+fn frame_batches<'a>(guis: Vec<FrameImage<'a>>, fits: &HashMap<GuiKey, Fit>) -> Vec<(BatchScales, Members<'a>, u64)> {
 	let mut batches: Vec<(BatchScales, Members, u64)> = Vec::new();
 	// the frame being batched and where its batches start
 	let mut current = (usize::MAX, 0);
@@ -1466,9 +1572,10 @@ fn frame_batches(guis: Vec<FrameImage<'_>>) -> Vec<(BatchScales, Members<'_>, u6
 		if frame != current.0 {
 			current = (frame, batches.len());
 		}
-		let (width, height) = r_interface::image_size(key.canvas(), key.scale(), key.margin());
+		let fit = fits.get(&key).copied().unwrap_or_else(|| key.fit());
+		let (width, height) = fit.size(key.canvas());
 		let pixels = width as u64 * height as u64;
-		let scales = (key.scale, key.glyphs);
+		let scales = key.drawn_at(&fit);
 		let fits = |batch: &BatchScales, members: &Members, total: &u64| {
 			*batch == scales && (*total + pixels <= BATCH_PIXELS || (*total + pixels <= 2 * BATCH_PIXELS && members.iter().all(|(_, other, _, _)| std::ptr::eq(*other, gui))))
 		};
@@ -1487,8 +1594,8 @@ fn frame_batches(guis: Vec<FrameImage<'_>>) -> Vec<(BatchScales, Members<'_>, u6
 /// waits on r-interface ([`Renderer::resolve_frame_guis`], [`Renderer::upload_frame_guis`]).
 pub type GuiTextures = HashMap<GuiKey, Arc<GuiTexture>>;
 
-/// One cell to premultiply out of an atlas: its key, pixel size, and top-left origin in the atlas.
-type AtlasCellSpec<'a> = (&'a GuiKey, (u32, u32), [u32; 2]);
+/// One cell to premultiply out of an atlas: its key and fit, pixel size, and top-left origin in the atlas.
+type AtlasCellSpec<'a> = ((&'a GuiKey, Fit), (u32, u32), [u32; 2]);
 
 /// Cells grouped by their source atlas texture, keeping each cell's original output index.
 type AtlasCellGroup<'a> = (&'a wgpu::Texture, Vec<(usize, AtlasCellSpec<'a>)>);
@@ -1561,7 +1668,8 @@ impl Renderer {
 				(texture, group)
 			}
 		};
-		Ok(GuiTexture { texture, group, uv: texture_uv(key, width, height), recycle: recycle.cloned() })
+		let fit = image.fit.unwrap_or_else(|| key.fit());
+		Ok(GuiTexture { texture, group, uv: texture_uv(key, &fit, width, height), fit, recycle: recycle.cloned() })
 	}
 
 	/// Encodes premultiply passes directly from `atlas` into one [`GuiTexture`] per `(key, (w, h), origin)` cell
@@ -1644,7 +1752,7 @@ impl Renderer {
 		};
 		let recycle = pool.then(|| self.gui_uploads.clone());
 		let mut made = Vec::with_capacity(cells.len());
-		for (index, &(key, (width, height), _)) in cells.iter().enumerate() {
+		for (index, &((key, fit), (width, height), _)) in cells.iter().enumerate() {
 			let reused = pool.then(|| self.gui_uploads.take_render_target(width, height)).flatten();
 			let (raw, view, group) = match reused {
 				Some((raw, view, group)) => (raw, view, group),
@@ -1689,7 +1797,7 @@ impl Renderer {
 				pass.draw(0..3, 0..1);
 			}
 			let texture = GpuTexture::whole(raw, view, width, height, [true, false, false], u64::from(width) * u64::from(height) * 4);
-			made.push(GuiTexture { texture, group, uv: texture_uv(key, width, height), recycle: recycle.clone() });
+			made.push(GuiTexture { texture, group, uv: texture_uv(key, &fit, width, height), fit, recycle: recycle.clone() });
 		}
 		Ok(made)
 	}
@@ -1706,8 +1814,8 @@ impl Renderer {
 	/// The GUI textures of images an in-process r-interface left on the GPU ([`r_interface::AtlasCell`]), in their order: each cell
 	/// premultiplied directly from its atlas into a texture of its own (shaders/gui_premultiply.wgsl: bit for bit what
 	/// [`GuiImage::from_rgba`] makes of its pixels read back), in one submission; nothing comes back to the CPU.
-	fn gui_textures_on_gpu<'a>(&self, drawn: impl IntoIterator<Item = (&'a GuiKey, &'a r_interface::Image)>) -> Result<Vec<GuiTexture>> {
-		let items: Vec<(&'a GuiKey, &'a r_interface::Image)> = drawn.into_iter().collect();
+	fn gui_textures_on_gpu<'a>(&self, drawn: impl IntoIterator<Item = ((&'a GuiKey, Fit), &'a r_interface::Image)>) -> Result<Vec<GuiTexture>> {
+		let items: Vec<((&'a GuiKey, Fit), &'a r_interface::Image)> = drawn.into_iter().collect();
 		if items.is_empty() {
 			return Ok(Vec::new());
 		}
@@ -1760,7 +1868,8 @@ impl Renderer {
 					}
 					None => match gui.solid.filter(|_| key.inset().is_none() && Arc::ptr_eq(content, &gui.content)) {
 						Some(rgba) => {
-							if let Ok(image) = GuiImage::from_rgba(1, 1, rgba.to_vec()) {
+							if let Ok(mut image) = GuiImage::from_rgba(1, 1, rgba.to_vec()) {
+								image.fit = Some(key.fit_reaching(viewport_reach(gui, &key))).filter(|fit| *fit != key.fit());
 								images.insert(key, (Arc::new(image), true));
 							} else {
 								missing.push((frame, key, gui, content, snaps));
@@ -1858,7 +1967,9 @@ impl Renderer {
 		let r_interface_start = Instant::now();
 		let (chromes, left): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, _, gui, ..)| matches!(gui.kind, GuiKind::Chrome(_)));
 		let missing: std::collections::HashSet<GuiKey> = chromes.iter().map(|&(_, key, ..)| key).collect();
-		let batches = frame_batches(left);
+		// (a GUI that needed more room than its margins when last drawn starts with it)
+		let guesses: HashMap<GuiKey, Fit> = left.iter().map(|(_, key, gui, ..)| (*key, self.gui_reaches.guess(gui, key))).filter(|(key, fit)| *fit != key.fit()).collect();
+		let batches = frame_batches(left, &guesses);
 		let offline = self.assets.offline();
 		let finished: Mutex<Vec<(GuiKey, GuiImage, bool)>> = Mutex::new(Vec::new());
 		// (an in-process r-interface's, made on the GPU)
@@ -1901,15 +2012,15 @@ impl Renderer {
 		// images as r-interface drew them, made ready for the GPU and written to the disk cache on every core (an image whose local
 		// inputs moved between key-stamp and read is drawn once without writing to disk, store, or the GPU cache); those of
 		// Roblox's own GUI while the clip has room for them there
-		let finish = |drawn: Vec<(GuiKey, &Gui, r_interface::Image)>, mut found: Vec<String>, chrome: bool| {
+		let finish = |drawn: Vec<(GuiKey, Fit, &Gui, r_interface::Image)>, mut found: Vec<String>, chrome: bool| {
 			let finishing = Instant::now();
 			// an in-process r-interface's images left on the GPU become textures there (kept on disk by no other process)
-			let (on_gpu, drawn): (Vec<_>, Vec<_>) = drawn.into_iter().partition(|(_, _, piece)| piece.texture.is_some());
+			let (on_gpu, drawn): (Vec<_>, Vec<_>) = drawn.into_iter().partition(|(.., piece)| piece.texture.is_some());
 			if !on_gpu.is_empty() {
-				match self.gui_textures_on_gpu(on_gpu.iter().map(|(key, _, piece)| (key, piece))) {
-					Ok(textures) => finished_on_gpu.lock().extend(on_gpu.iter().zip(textures).map(|((key, _, piece), texture)| (*key, texture, piece.stable))),
+				match self.gui_textures_on_gpu(on_gpu.iter().map(|(key, fit, _, piece)| ((key, *fit), piece))) {
+					Ok(textures) => finished_on_gpu.lock().extend(on_gpu.iter().zip(textures).map(|((key, .., piece), texture)| (*key, texture, piece.stable))),
 					Err(error) => {
-						for (key, gui, _) in &on_gpu {
+						for (key, _, gui, _) in &on_gpu {
 							problems.lock().push(format!("{}: making its GUI texture: {error:#}", gui.path));
 							key_errors.lock().push((*key, format!("texture on the GPU failed: {error:#}")));
 						}
@@ -1926,13 +2037,14 @@ impl Renderer {
 			}
 			let done: Vec<(GuiKey, GuiImage, bool, Option<String>)> = drawn
 				.into_par_iter()
-				.filter_map(|(key, gui, piece)| {
+				.filter_map(|(key, fit, gui, piece)| {
 					let stable = piece.stable;
 					let making = Instant::now();
 					let made = GuiImage::from_rgba(piece.width, piece.height, piece.rgba);
 					made_ns.fetch_add(making.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 					match made {
-						Ok(image) => {
+						Ok(mut image) => {
+							image.fit = (fit != key.fit()).then_some(fit);
 							let writing = Instant::now();
 							let file = directory.join(key.file_name());
 							let bytes = image.file_bytes();
@@ -1972,7 +2084,7 @@ impl Renderer {
 				let wanted: Vec<u32> = job.states.iter().map(|(_, frame)| *frame).collect();
 				let run = r_interface::ChromeRun { fixture: fixture.as_bytes(), canvas: first.key.canvas(), scale: first.key.scale(), device: chrome(first).0, frames: *frames, wanted: &wanted };
 				match r_interface::render_chrome_run(&r_interface, &run, &directory, offline) {
-					Ok((pieces, report)) => return finish(job.states.iter().zip(pieces).map(|((state, _), piece)| (state.key, state.gui, piece)).collect(), report.warnings, true),
+					Ok((pieces, report)) => return finish(job.states.iter().zip(pieces).map(|((state, _), piece)| (state.key, state.key.fit(), state.gui, piece)).collect(), report.warnings, true),
 					// each state by its own run then, as without runs
 					Err(error) if profile => eprintln!("profile: r-interface chrome run failed ({error:#}): its states one by one"),
 					Err(_) => {}
@@ -1982,54 +2094,112 @@ impl Renderer {
 				let (device, fixture) = chrome(state);
 				let request = r_interface::Chrome { fixture: fixture.as_bytes(), canvas: state.key.canvas(), scale: state.key.scale(), device };
 				match r_interface::render_chrome(&r_interface, &request, &directory, offline) {
-					Ok((image, report)) => finish(vec![(state.key, state.gui, image)], report.warnings, true),
+					Ok((image, report)) => finish(vec![(state.key, state.key.fit(), state.gui, image)], report.warnings, true),
 					Err(error) => failed(state.key, state.gui, &[], &error),
 				}
 			}
 		};
-		let draw_atlas = |members: &Members| {
-			// (one batch, one scale and glyph scale: its first member's)
-			let first = members[0].0;
+		// images drawn: those on the GPU into its cache's hands, the others made ready for it
+		let keep = |drawn: Vec<(GuiKey, Fit, &Gui, r_interface::Rendered<GuiTexture>)>, warnings: Vec<String>| {
+			let mut images = Vec::new();
+			let mut direct = Vec::new();
+			for (key, fit, gui, piece) in drawn {
+				match piece {
+					r_interface::Rendered::Direct { texture, stable } => direct.push((key, texture, stable)),
+					r_interface::Rendered::Image(image) => images.push((key, fit, gui, image)),
+				}
+			}
+			if !direct.is_empty() {
+				finished_on_gpu.lock().extend(direct);
+			}
+			if !images.is_empty() {
+				finish(images, warnings, false);
+			} else if !warnings.is_empty() {
+				problems.lock().extend(warnings);
+			}
+		};
+		// one atlas, kept; what reached past the room it had comes back, with the fit it needs and the image it has, unless
+		// this is its `last` try
+		let draw_one = |scales: BatchScales, members: &Members, fits: &HashMap<GuiKey, Fit>, last: bool| -> Result<HashMap<GuiKey, (Fit, r_interface::Rendered<GuiTexture>)>> {
+			let mut short = HashMap::new();
 			if profile {
 				let line = format!("profile: GUI atlas of {}", members.iter().map(|(key, gui, ..)| format!("{} {:?} at {}", gui.path, key.canvas(), key.scale())).collect::<Vec<_>>().join(", "));
 				eprintln!("{line}");
 			}
+			let drawn_with: Vec<Fit> = members.iter().map(|(key, ..)| fits.get(key).copied().unwrap_or_else(|| key.fit())).collect();
 			let requests: Vec<r_interface::Request> = members
 				.iter()
-				.map(|(key, gui, content, snaps)| {
+				.zip(&drawn_with)
+				.map(|((key, gui, content, snaps), fit)| {
 					let dom = (key.inset().is_none() && Arc::ptr_eq(content, &gui.content)).then(|| gui.dom.clone()).flatten();
-					r_interface::Request { content: laid_out(key, content), dom, canvas: key.canvas(), margin: key.margin(), z_index_behavior: gui.z_index_behavior, local_snaps: (*snaps).clone(), world: world_kind(gui) }
+					r_interface::Request { content: laid_out(key, content), dom, canvas: key.canvas(), margins: fit.margins, z_index_behavior: gui.z_index_behavior, local_snaps: (*snaps).clone(), world: world_kind(gui) }
 				})
 				.collect();
-			match r_interface::render_with(&r_interface, &requests, first.scale(), first.glyph_scale(), &directory, offline, |encoder, atlas, offset, sizes, cells| {
-				let spec: Vec<(&GuiKey, (u32, u32), [u32; 2])> = sizes.iter().zip(cells).enumerate().map(|(i, (&size, &(x, y)))| (&members[offset + i].0, size, [x, y])).collect();
+			let (pieces, report) = r_interface::render_with(&r_interface, &requests, scales.0, scales.1, &directory, offline, |encoder, atlas, offset, sizes, cells| {
+				let spec: Vec<AtlasCellSpec> = sizes.iter().zip(cells).enumerate().map(|(i, (&size, &(x, y)))| ((&members[offset + i].0, drawn_with[offset + i]), size, [x, y])).collect();
 				match encoder {
 					Some(encoder) => self.encode_atlas_cells(encoder, atlas, &spec),
 					None => self.gui_textures_from_atlas(atlas, &spec),
 				}
-			}) {
-				Ok((pieces, report)) => {
-					let mut images = Vec::new();
-					let mut direct = Vec::new();
-					for ((key, gui, ..), piece) in members.iter().zip(pieces) {
-						match piece {
-							r_interface::Rendered::Direct { texture, stable } => direct.push((*key, texture, stable)),
-							r_interface::Rendered::Image(image) => images.push((*key, *gui, image)),
-						}
+			})?;
+			let mut drawn = Vec::new();
+			let reaches = report.reaches.into_iter().chain(std::iter::repeat(None));
+			for ((((key, gui, ..), piece), fit), reach) in members.iter().zip(pieces).zip(&drawn_with).zip(reaches) {
+				// what its content needs: the key's own fit from an r-interface that does not say
+				let wanted = reach.map_or_else(
+					|| key.fit(),
+					|reach| {
+						let framed = viewport_reach(gui, key);
+						let reach: [f32; 4] = std::array::from_fn(|side| reach[side].max(framed[side]));
+						let wanted = key.fit_reaching(reach);
+						self.gui_reaches.note(gui, wanted != key.fit(), reach);
+						wanted
+					},
+				);
+				match piece {
+					piece if !last && !fit.holds(&wanted) => {
+						short.insert(*key, (wanted, piece));
 					}
-					if !direct.is_empty() {
-						finished_on_gpu.lock().extend(direct);
-					}
-					if !images.is_empty() {
-						finish(images, report.warnings, false);
-					} else if !report.warnings.is_empty() {
-						problems.lock().extend(report.warnings);
-					}
+					// (cut to what it needs: an image's size follows its content, not what was guessed)
+					r_interface::Rendered::Image(image) if fit.holds(&wanted) && *fit != wanted => drawn.push((*key, wanted, *gui, r_interface::Rendered::Image(image.cut(fit, &wanted, key.canvas())))),
+					piece => drawn.push((*key, *fit, *gui, piece)),
 				}
-				Err(error) => {
+			}
+			keep(drawn, report.warnings);
+			Ok(short)
+		};
+		let draw_atlas = |(scales, members, _): &(BatchScales, Members, u64)| {
+			// (a guess r-interface cannot draw is dropped: each GUI's own fit then)
+			let guessed = members.iter().any(|(key, ..)| guesses.contains_key(key));
+			let own = HashMap::new();
+			let mut first = (&guesses, draw_one(*scales, members, &guesses, false).map(|short| vec![short]));
+			if guessed && first.1.is_err() {
+				members.iter().for_each(|(_, gui, ..)| self.gui_reaches.note(gui, false, [0.0; 4]));
+				let batches = frame_batches(members.iter().map(|&(key, gui, content, snaps)| (0, key, gui, content, snaps)).collect(), &own);
+				first = (&own, batches.iter().map(|(scales, members, _)| draw_one(*scales, members, &own, false)).collect());
+			}
+			let (had, short) = match first {
+				(had, Ok(short)) => (had, short),
+				(_, Err(error)) => {
 					for (key, gui, _, snaps) in members {
 						failed(*key, gui, snaps, &error);
 					}
+					return;
+				}
+			};
+			let mut short: HashMap<GuiKey, (Fit, r_interface::Rendered<GuiTexture>)> = short.into_iter().flatten().collect();
+			if short.is_empty() {
+				return;
+			}
+			let again = members.iter().filter(|(key, ..)| short.contains_key(key)).map(|&(key, gui, content, snaps)| (0, key, gui, content, snaps)).collect();
+			let wanted: HashMap<GuiKey, Fit> = short.iter().map(|(key, (fit, _))| (*key, *fit)).collect();
+			for (scales, members, _) in frame_batches(again, &wanted) {
+				// (one r-interface cannot draw so keeps the image it has, cut at its margins as before)
+				if let Err(error) = draw_one(scales, &members, &wanted, true) {
+					let paths = members.iter().map(|(_, gui, ..)| gui.path.as_str()).collect::<Vec<_>>().join(", ");
+					members.iter().for_each(|(_, gui, ..)| self.gui_reaches.note(gui, false, [0.0; 4]));
+					let first = members.iter().filter_map(|(key, gui, ..)| Some((*key, had.get(key).copied().unwrap_or_else(|| key.fit()), *gui, short.remove(key)?.1))).collect();
+					keep(first, vec![format!("{paths}: content far past its GUI's canvas is cut ({error:#})")]);
 				}
 			}
 		};
@@ -2046,8 +2216,8 @@ impl Renderer {
 		// are thread-local on this thread: draw all batches on this thread so multi-atlas frames never spin up
 		// cold scoped worker threads)
 		if missing.is_empty() && !r_interface::world_guis_through_disk() && (batches.len() == 1 || direct_in_memory) {
-			for (_, members, _) in &batches {
-				draw_atlas(members);
+			for batch in &batches {
+				draw_atlas(batch);
 			}
 		} else {
 			std::thread::scope(|scope| {
@@ -2063,14 +2233,14 @@ impl Renderer {
 					});
 				}
 				if direct_in_memory {
-					for (_, members, _) in &batches {
-						draw_atlas(members);
+					for batch in &batches {
+						draw_atlas(batch);
 					}
 				} else {
 					for _ in 0..workers.min(batches.len()) {
 						scope.spawn(|| {
-							while let Some((_, members, _)) = batches.get(take(1)) {
-								draw_atlas(members);
+							while let Some(batch) = batches.get(take(1)) {
+								draw_atlas(batch);
 							}
 						});
 					}
@@ -2221,7 +2391,8 @@ impl Renderer {
 						(texture, group)
 					}
 				};
-				made.push((key, cached, GuiTexture { texture, group, uv: texture_uv(&key, width, height), recycle: recycle.cloned() }));
+				let fit = image.fit.unwrap_or_else(|| key.fit());
+				made.push((key, cached, GuiTexture { texture, group, uv: texture_uv(&key, &fit, width, height), fit, recycle: recycle.cloned() }));
 			}
 			for (key, cached, texture) in made {
 				let texture = if cached { self.gui_textures.get_or_load(&key, || Ok(texture)) } else { Ok(Arc::new(texture)) };
@@ -2551,20 +2722,17 @@ impl Renderer {
 			let Some(texture) = textures.get(&draw.key) else {
 				continue;
 			};
-			let [u, v] = texture.uv;
-			let uvs = [[0.0, 0.0], [u, 0.0], [0.0, v], [u, v]];
-			let vertex = |index: usize| GuiVertex { position: draw.corners[index].into(), uv: uvs[index], normal: draw.normal.into(), params: draw.params };
-			let start = vertices.len() as u32;
-			vertices.extend_from_slice(&[vertex(0), vertex(2), vertex(1), vertex(1), vertex(2), vertex(3)]);
-			// a frame's rect from canvas fractions to the quad's uv (the quad spans the texture's extent,
-			// margins included, over 0..u and 0..v)
-			let [left, top, right, bottom] = draw.key.extent();
-			let to_uv = |[x0, y0, x1, y1]: [f32; 4]| {
-				let to_u = |fraction: f32| (fraction - left) / (right - left).max(1e-6) * u;
-				let to_v = |fraction: f32| (fraction - top) / (bottom - top).max(1e-6) * v;
-				[to_u(x0), to_v(y0), to_u(x1), to_v(y1)]
+			let mut quad = |texture: &GuiTexture| {
+				let [u, v] = texture.uv;
+				let uvs = [[0.0, 0.0], [u, 0.0], [0.0, v], [u, v]];
+				let corners = draw.corners_for(&texture.fit);
+				let vertex = |index: usize| GuiVertex { position: corners[index].into(), uv: uvs[index], normal: draw.normal.into(), params: draw.params };
+				let start = vertices.len() as u32;
+				vertices.extend_from_slice(&[vertex(0), vertex(2), vertex(1), vertex(1), vertex(2), vertex(3)]);
+				start..vertices.len() as u32
 			};
-			let corner_uv = |[across, down]: [f32; 2]| [across / (right - left).max(1e-6) * u, down / (bottom - top).max(1e-6) * v, 0.0, 0.0];
+			let own = quad(texture);
+			let place = QuadPlace::of(draw, texture);
 			let world_group = |label: &str, uniform: &WindowUniform, view: &wgpu::TextureView, share: Option<&wgpu::TextureView>| {
 				let buffer = lease.buffer("gui window", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(uniform));
 				self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2580,7 +2748,8 @@ impl Renderer {
 			};
 			let shown = worlds.get(&index);
 			let window = shown.and_then(|worlds| worlds.window.as_ref()).map(|window| {
-				let uniform = WindowUniform { rect: to_uv(window.rect), tint: window.tint, corner: corner_uv(window.corner), ..Default::default() };				world_group("gui window", &uniform, &window.view, window.share_view.as_ref())
+				let uniform = WindowUniform { rect: place.rect(window.rect), tint: window.tint, corner: place.corner(window.corner), ..Default::default() };
+				world_group("gui window", &uniform, &window.view, window.share_view.as_ref())
 			});
 			// each framed ViewportFrame's picture with what draws over it, in the order the GUI draws them
 			let mut layers = Vec::new();
@@ -2589,12 +2758,18 @@ impl Renderer {
 				let Some(viewport) = scene.guis.get(draw.gui).and_then(|gui| gui.viewports.get(framed.viewport)) else {
 					continue;
 				};
-				let mut corner = corner_uv(viewport.corner_within(draw.key.inner(), draw.key.canvas()));
+				// what draws over it: its own image (a missing one, r-interface having failed, as nothing), on a quad of its own when
+				// that image holds the canvas otherwise than the GUI's
+				let over = framed.over.and_then(|key| textures.get(&key)).cloned();
+				let (place, range) = match over.as_ref().filter(|over| over.fit != texture.fit) {
+					Some(over) => (QuadPlace::of(draw, over), quad(over)),
+					None => (QuadPlace::of(draw, texture), own.clone()),
+				};
+				let mut corner = place.corner(viewport.corner_within(draw.key.inner(), draw.key.canvas()));
 				// its Rotation, and the quad's pixels per uv across over down (it turns in the canvas's pixels)
-				let canvas = draw.key.canvas();
 				corner[2] = viewport.rotation.to_radians();
-				corner[3] = ((right - left) * canvas[0] / u.max(1e-6)) / ((bottom - top) * canvas[1] / v.max(1e-6)).max(1e-6);
-				let mut uniform = WindowUniform { rect: to_uv(framed.rect), tint: viewport.tint, plane: [framed.plane[0], framed.plane[1], framed.plane[2], 0.0], mode: [1.0, 0.0, 0.0, 0.0], corner, ..Default::default() };
+				corner[3] = place.pixels_across_over_down(draw.key.canvas());
+				let mut uniform = WindowUniform { rect: place.rect(framed.rect), tint: viewport.tint, plane: [framed.plane[0], framed.plane[1], framed.plane[2], 0.0], mode: [1.0, 0.0, 0.0, 0.0], corner, ..Default::default() };
 				if let ViewportKind::Framed(crate::scene::guis::Framed { gradient: Some(gradient), .. }) = &viewport.kind {
 					uniform.mode = [1.0, gradient.colors.len() as f32, gradient.transparency.len() as f32, 0.0];
 					for (slot, (time, color)) in uniform.colors.iter_mut().zip(&gradient.colors) {
@@ -2604,10 +2779,9 @@ impl Renderer {
 						*slot = [*time, *value, 0.0, 0.0];
 					}
 				}
-				// what draws over it: its own image (a missing one, r-interface having failed, as nothing)
-				layers.push((framed.over.and_then(|key| textures.get(&key)).cloned(), world_group("gui framed", &uniform, &picture.view, None)));
+				layers.push((over, world_group("gui framed", &uniform, &picture.view, None), range));
 			}
-			out.push(ViewGui { texture: texture.clone(), window, layers, vertices: start..vertices.len() as u32, center: draw.center, sort_offset: draw.sort_offset, overlay: draw.overlay, screen: draw.screen });
+			out.push(ViewGui { texture: texture.clone(), window, layers, vertices: own, center: draw.center, sort_offset: draw.sort_offset, overlay: draw.overlay, screen: draw.screen });
 		}
 		let buffer = (!vertices.is_empty()).then(|| lease.buffer("guis", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&vertices)));
 		ViewGuis { buffer, draws: out }
@@ -2626,12 +2800,12 @@ impl Renderer {
 		self.draw_layers(pass, draw);
 	}
 
-	/// A GUI draw's framed ViewportFrames, each over what is drawn of it so far (the same quad again).
+	/// A GUI draw's framed ViewportFrames, each over what is drawn of it so far.
 	fn draw_layers(&self, pass: &mut wgpu::RenderPass<'_>, draw: &ViewGui) {
-		for (over, picture) in &draw.layers {
+		for (over, picture, vertices) in &draw.layers {
 			pass.set_bind_group(1, over.as_ref().map_or(&self.guis.no_texture, |over| &over.group), &[]);
 			pass.set_bind_group(2, picture, &[]);
-			pass.draw(draw.vertices.clone(), 0..1);
+			pass.draw(vertices.clone(), 0..1);
 		}
 	}
 
@@ -3041,8 +3215,8 @@ mod tests {
 		let cells: [([u32; 2], (u32, u32)); 3] = [([0, 0], (256, 256)), ([13, 201], (40, 59)), ([255, 0], (1, 260))];
 		let keys: Vec<GuiKey> = cells.iter().enumerate().map(|(index, (_, (w, h)))| GuiKey::new(index as u64, [*w as f32, *h as f32], 1.0, true)).collect();
 		let images: Vec<r_interface::Image> = cells.iter().map(|(at, (w, h))| r_interface::Image { width: *w, height: *h, rgba: Vec::new(), texture: Some(r_interface::AtlasCell { atlas: atlas.clone(), at: *at }), stable: true }).collect();
-		let textures = renderer.gui_textures_on_gpu(keys.iter().zip(&images)).expect("textures made");
-		let direct_spec: Vec<(&GuiKey, (u32, u32), [u32; 2])> = keys.iter().zip(&cells).map(|(key, (at, size))| (key, *size, *at)).collect();
+		let textures = renderer.gui_textures_on_gpu(keys.iter().map(|key| (key, key.fit())).zip(&images)).expect("textures made");
+		let direct_spec: Vec<AtlasCellSpec> = keys.iter().zip(&cells).map(|(key, (at, size))| ((key, key.fit()), *size, *at)).collect();
 		let direct_textures = renderer.gui_textures_from_atlas(atlas.as_ref(), &direct_spec).expect("direct textures made");
 		// what the CPU makes: r-interface's readback divides by alpha (its unpremultiply_table), GuiImage multiplies again
 		let straight = |value: u8, alpha: u8| if alpha == 0 { value } else { ((value as u32 * 255 + alpha as u32 / 2) / alpha as u32).min(255) as u8 };
@@ -3070,12 +3244,12 @@ mod tests {
 				let made = read_rgba(&gpu, &held.texture);
 				let first = made.iter().zip(&expected).position(|(made, expected)| made != expected);
 				assert!(first.is_none(), "{label} cell at {at:?}: texel {} differs: {:?} on the GPU, {:?} on the CPU", first.unwrap_or(0) / 4, &made[first.unwrap_or(0) / 4 * 4..][..4], &expected[first.unwrap_or(0) / 4 * 4..][..4]);
-				assert_eq!(candidate.uv, texture_uv(key, *w, *h), "{label} cell at {at:?}");
+				assert_eq!(candidate.uv, texture_uv(key, &key.fit(), *w, *h), "{label} cell at {at:?}");
 			}
 		}
 		// Single-cell origin (0, 0) from an oversized atlas reuses the cached bind group and recycles its output texture.
 		let single_key = GuiKey::new(999, [128.0, 128.0], 1.0, true);
-		let single_spec = [(&single_key, (128, 128), [0, 0])];
+		let single_spec = [((&single_key, single_key.fit()), (128, 128), [0, 0])];
 		let first = renderer.gui_textures_from_atlas(atlas.as_ref(), &single_spec).expect("first single cell").pop().unwrap();
 		let first_tex = first.texture.held().expect("first held").texture.clone();
 		let first_rgba = read_rgba(&gpu, &first_tex);
@@ -3201,7 +3375,7 @@ mod tests {
 			(4, big(9), &guis[7], &content, &snaps),
 			(4, big(10), &guis[8], &content, &snaps),
 		];
-		let batches = frame_batches(images);
+		let batches = frame_batches(images, &HashMap::new());
 		let contents: Vec<Vec<u64>> = batches.iter().map(|(_, members, _)| members.iter().map(|(key, _, _, _)| key.content).collect()).collect();
 		// a frame's GUIs never share a batch with another frame's, however much room is left
 		assert_eq!(contents, vec![vec![1, 3], vec![2], vec![4, 5], vec![6], vec![7], vec![8, 9], vec![10]]);
@@ -3752,6 +3926,57 @@ mod tests {
 		assert_eq!(r_interface::image_size(key.canvas(), key.scale(), key.margin()), (300 + 174, 150 + 100));
 	}
 
+	/// Content past the margins: the key and the file's name stay the GUI's own; the image's fit says the rest, and its quad
+	/// reaches out on that side alone, the canvas's pixels where they were.
+	#[test]
+	fn a_reach_moves_one_edge_of_the_quad_and_no_key() {
+		for key in [GuiKey::new(7, [120.0, 40.0], 1.5, false), GuiKey::new(7, [66.0, 41.0], 3.0, false).with_glyph_scale(1.5)] {
+			let name = key.file_name();
+			let [left, top, right, bottom] = key.extent();
+			// a canvas of 12 x 4 studs on its plane
+			let at = |x: f32, y: f32| Vec3::new(5.0 + x * 12.0, 3.0 - y * 4.0, -2.0);
+			let draw = GuiDraw {
+				gui: 0,
+				key,
+				local_snaps: Arc::from([]),
+				corners: [at(left, top), at(right, top), at(left, bottom), at(right, bottom)],
+				normal: Vec3::Z,
+				params: [0.0; 4],
+				center: Vec3::ZERO,
+				sort_offset: 0.0,
+				overlay: false,
+				screen: None,
+				framed: Vec::new(),
+				tag: None,
+			};
+			assert_eq!(draw.corners_for(&key.fit_reaching([0.0; 4])), draw.corners, "a GUI that fits: the quad as planned");
+			for side in 0..4 {
+				let mut reach = [0.0; 4];
+				reach[side] = 200.0;
+				let fit = key.fit_reaching(reach);
+				for (other, (margin, own)) in fit.margins.iter().zip(key.fit().margins).enumerate() {
+					assert_eq!(*margin > own, other == side, "side {other} for a reach on {side}");
+				}
+				assert!(fit.margins[side] as f32 >= 200.0 * key.scale());
+				let extent = fit.extent(key.canvas());
+				let corners = draw.corners_for(&fit);
+				for (corner, (x, y)) in corners.iter().zip([(0, 1), (2, 1), (0, 3), (2, 3)]) {
+					assert!(corner.distance(at(extent[x], extent[y])) < 1e-4, "side {side}: {corner}");
+				}
+				// the texture's share of the canvas is the quad's
+				let (width, height) = fit.size(key.canvas());
+				let [u, v] = texture_uv(&key, &fit, width, height);
+				let across = (corners[1] - corners[0]).length() / 12.0 * key.canvas()[0] * fit.scale;
+				let down = (corners[2] - corners[0]).length() / 4.0 * key.canvas()[1] * fit.scale;
+				assert!((across - u * width as f32).abs() < 1e-2 && (down - v * height as f32).abs() < 1e-2);
+			}
+			assert_eq!((key.file_name(), name.contains("-overflow")), (name, true));
+		}
+		// one that clips has no margins whatever it is told
+		let clips = GuiKey::new(7, [120.0, 40.0], 1.5, true);
+		assert_eq!(clips.fit_reaching([500.0; 4]), clips.fit());
+	}
+
 	#[test]
 	fn big_billboards_keep_their_proportions() {
 		// a billboard too big for a texture at the image's scale: its texture is drawn at a smaller
@@ -3953,7 +4178,7 @@ mod tests {
 		let work = dir.join("work");
 		let reqs: Vec<r_interface::Request> = draws_for_race
 			.iter()
-			.map(|d| r_interface::Request { content: scene.guis[d.gui].content.clone(), dom: None, canvas: d.key.canvas(), margin: d.key.margin(), z_index_behavior: scene.guis[d.gui].z_index_behavior, local_snaps: d.local_snaps.clone(), world: world_kind(&scene.guis[d.gui]) })
+			.map(|d| r_interface::Request { content: scene.guis[d.gui].content.clone(), dom: None, canvas: d.key.canvas(), margins: d.key.fit().margins, z_index_behavior: scene.guis[d.gui].z_index_behavior, local_snaps: d.local_snaps.clone(), world: world_kind(&scene.guis[d.gui]) })
 			.collect();
 		let (staged_race, stable_race) = r_interface::stage_local_files(&reqs, &work);
 		assert_eq!(stable_race, vec![false, false], "moving file between plan() and r-interface staging must be marked unstable");
@@ -3963,7 +4188,7 @@ mod tests {
 		let draws_settled = plan(&scene, &camera, &request);
 		let reqs_settled: Vec<r_interface::Request> = draws_settled
 			.iter()
-			.map(|d| r_interface::Request { content: scene.guis[d.gui].content.clone(), dom: None, canvas: d.key.canvas(), margin: d.key.margin(), z_index_behavior: scene.guis[d.gui].z_index_behavior, local_snaps: d.local_snaps.clone(), world: world_kind(&scene.guis[d.gui]) })
+			.map(|d| r_interface::Request { content: scene.guis[d.gui].content.clone(), dom: None, canvas: d.key.canvas(), margins: d.key.fit().margins, z_index_behavior: scene.guis[d.gui].z_index_behavior, local_snaps: d.local_snaps.clone(), world: world_kind(&scene.guis[d.gui]) })
 			.collect();
 		let (staged_a, stable_a) = r_interface::stage_local_files(&reqs_settled, &work);
 		assert_eq!(stable_a, vec![true, true], "unchanged file must be marked stable");
@@ -4150,7 +4375,7 @@ mod tests {
 		let (content, snaps): (Arc<Vec<u8>>, GuiSnaps) = (Arc::new(Vec::new()), Arc::from([]));
 		let plain = |content| GuiKey::new(content, [100.0, 100.0], SURFACE_SCALE, true);
 		let images = vec![(0, plain(1), gui, &content, &snaps), (0, plain(2).with_glyph_scale(1.0), gui, &content, &snaps), (0, plain(3), gui, &content, &snaps), (0, plain(4).with_glyph_scale(1.0), gui, &content, &snaps)];
-		let batches = frame_batches(images);
+		let batches = frame_batches(images, &HashMap::new());
 		let calls: Vec<(Option<f32>, Vec<u64>)> = batches.iter().map(|(_, members, _)| (members[0].0.glyph_scale(), members.iter().map(|(key, ..)| key.content).collect())).collect();
 		assert_eq!(calls, vec![(None, vec![1, 3]), (Some(1.0), vec![2, 4])]);
 		assert_ne!(plain(1), plain(1).with_glyph_scale(1.0));

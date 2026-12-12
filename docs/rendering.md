@@ -76,6 +76,14 @@ Public builds render clouds using a generic volumetric shader (`shaders/clouds.w
 
 `SurfaceGui`, `BillboardGui`, and `ScreenGui` subtrees are dispatched to [r-interface](https://github.com/Anime-Vanguards/r-interface), which returns rendered images that `r-object` composites onto part faces, billboard planes, or the final screen (`render::r_interface`, `render::guis`). `ViewportFrame` 3D worlds are rendered directly by `r-object`—either through the frame's own camera (using its `Ambient`, `LightColor`, and `LightDirection`, without sky light, shadows, or tone mapping) or through the main camera for portal/window setups.
 
+A `SurfaceGui` or `BillboardGui` with `ClipsDescendants` off shows what runs past its canvas, as Roblox does (measured in a 0.747 client):
+
+- An object whose own unrotated rectangle overlaps the canvas is drawn whole, on every side: a long label, a frame, an image, a stroke, a rotated bar.
+- An object lying wholly past the canvas isn't drawn, even when its stroke or text would reach back in.
+- Roblox has no limit on how far content may run. `r-object` draws a GUI as one texture of at most 2048 px a side: content that needs more is drawn at half the resolution, and what even that can't hold (about 4,000 px across) is cut.
+
+It needs an r-interface that reports how far the content reaches. With an older one, content is cut a quarter of the canvas plus 8 px past each side, and objects past the canvas are drawn.
+
 ## Drawing a scene again
 
 `Renderer::render` keeps what does not depend on the camera between calls, so a host drawing the same `Scene` again and again from a moving camera (an editor's viewport) pays for it once:

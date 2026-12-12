@@ -194,6 +194,7 @@ pub mod gpu_scene;
 pub(crate) mod live_gpu;
 pub mod guis;
 mod gui_files;
+mod gui_fit;
 mod highlights;
 mod kept_shadows;
 mod ids;
@@ -2139,6 +2140,7 @@ pub struct RendererInner {
 	/// SurfaceGui / BillboardGui content drawn by r-interface (guis.rs)
 	gui_textures: Cache<guis::GuiKey, guis::GuiTexture>,
 	gui_failures: guis::GuiFailures,
+	gui_reaches: guis::GuiReaches,
 	/// A clip's GUI uploads' staging and its frames' own GUI textures, kept between frames
 	gui_uploads: Arc<guis::GuiUploads>,
 	/// The targets and buffers of finished renders, for the renders after them (reuse.rs)
@@ -3549,6 +3551,7 @@ impl Renderer {
 				guis,
 				gui_textures: Cache::new(128 << 20),
 				gui_failures: guis::GuiFailures::default(),
+				gui_reaches: guis::GuiReaches::default(),
 				gui_uploads: Default::default(),
 				effect_bindings: Default::default(),
 				reuse,

@@ -6,6 +6,8 @@
 
 use anyhow::Result;
 
+use super::gui_fit::Fit;
+
 /// Premultiplied, one level: a GUI is read texel by texel at its 4x MSAA sample positions, as a Roblox
 /// client rasterises its content (gui.wgsl `gui_sample`, fixtures/world-guis.luau "sampling": no mips),
 /// so a mip chain would be made, kept and uploaded for nothing (a third more bytes).
@@ -35,6 +37,8 @@ pub struct GuiImage {
 	/// Each piece's end in `compressed` (a piece decompresses to GUI_CHUNK bytes, the last to the rest)
 	pub(super) ends: Vec<u32>,
 	pub(super) compressed: Vec<u8>,
+	/// The fit it was drawn with, when not its key's own (content past the key's margins)
+	pub(super) fit: Option<Fit>,
 }
 
 /// A `.gui` file: this, then width, height, levels and the number of pieces (u32, little-endian),
@@ -42,6 +46,10 @@ pub struct GuiImage {
 /// images under older `R_OBJECT_GUI_CODE` folders are never reused for GUIs referencing local files.
 const GUI_FILE_MAGIC: &[u8; 8] = b"RORGUI3\0";
 const GUI_FILE_HEADER: usize = 24;
+/// A file of an image with a fit of its own: after the header its scale (f32) and its margins (left, top, right, bottom: u32),
+/// then as the others.
+const GUI_FIT_MAGIC: &[u8; 8] = b"RORGUI4\0";
+const GUI_FIT_HEADER: usize = GUI_FILE_HEADER + 20;
 /// The decompressed bytes of a piece: a big image's pieces spread over the cores (one zstd frame each
 /// left a frame's upload waiting 3-4 ms on its largest image).
 pub(super) const GUI_CHUNK: usize = 512 << 10;
@@ -91,12 +99,14 @@ impl GuiImage {
 			compressed.extend_from_slice(&compressor.compress(piece)?);
 			ends.push(compressed.len() as u32);
 		}
-		Ok(Self { width, height, levels, ends, compressed })
+		Ok(Self { width, height, levels, ends, compressed, fit: None })
 	}
 
 	/// A `.gui` file's bytes, if it is one this build reads.
 	pub(super) fn from_file(bytes: &[u8]) -> Option<Self> {
-		if !bytes.starts_with(GUI_FILE_MAGIC) || bytes.len() < GUI_FILE_HEADER {
+		let own_fit = bytes.starts_with(GUI_FIT_MAGIC);
+		let header = if own_fit { GUI_FIT_HEADER } else { GUI_FILE_HEADER };
+		if !(own_fit || bytes.starts_with(GUI_FILE_MAGIC)) || bytes.len() < header {
 			return None;
 		}
 		let word = |at: usize| bytes.get(at..at + 4).map(|word| u32::from_le_bytes(word.try_into().unwrap()));
@@ -108,27 +118,36 @@ impl GuiImage {
 		if pieces != size.div_ceil(GUI_CHUNK) {
 			return None;
 		}
-		let data = GUI_FILE_HEADER + pieces * 4;
+		let data = header + pieces * 4;
 		let mut ends = Vec::with_capacity(pieces);
 		let mut end = 0u32;
 		for piece in 0..pieces {
-			end = end.checked_add(word(GUI_FILE_HEADER + piece * 4)?)?;
+			end = end.checked_add(word(header + piece * 4)?)?;
 			ends.push(end);
 		}
 		// all of it: a file cut short, or longer than its pieces, is not one
 		if bytes.len() != data + end as usize {
 			return None;
 		}
+		let fit = if own_fit { Some(Fit { scale: f32::from_bits(word(24)?), margins: [word(28)?, word(32)?, word(36)?, word(40)?] }) } else { None };
+		if fit.is_some_and(|fit| !(fit.scale.is_finite() && fit.scale > 0.0)) {
+			return None;
+		}
 		let compressed = bytes[data..].to_vec();
-		Some(Self { width, height, levels, ends, compressed })
+		Some(Self { width, height, levels, ends, compressed, fit })
 	}
 
 	/// What a `.gui` file holds.
 	pub(super) fn file_bytes(&self) -> Vec<u8> {
-		let mut bytes = Vec::with_capacity(GUI_FILE_HEADER + self.ends.len() * 4 + self.compressed.len());
-		bytes.extend_from_slice(GUI_FILE_MAGIC);
+		let mut bytes = Vec::with_capacity(GUI_FIT_HEADER + self.ends.len() * 4 + self.compressed.len());
+		bytes.extend_from_slice(if self.fit.is_some() { GUI_FIT_MAGIC } else { GUI_FILE_MAGIC });
 		for word in [self.width, self.height, self.levels, self.ends.len() as u32] {
 			bytes.extend_from_slice(&word.to_le_bytes());
+		}
+		if let Some(fit) = &self.fit {
+			for word in std::iter::once(fit.scale.to_bits()).chain(fit.margins) {
+				bytes.extend_from_slice(&word.to_le_bytes());
+			}
 		}
 		let mut start = 0;
 		for &end in &self.ends {
@@ -162,5 +181,34 @@ impl GuiImage {
 			target.copy_from_slice(&scratch[..written]);
 			Ok(())
 		})
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// An image of its key's own fit has the file it always had; one drawn with room of its own says so in its file.
+	#[test]
+	fn a_file_holds_the_fit_only_of_an_image_with_its_own() {
+		let pixels: Vec<u8> = (0..6 * 4 * 4).map(|value| value as u8).collect();
+		let mut image = GuiImage::from_rgba(6, 4, pixels).unwrap();
+		let plain = image.file_bytes();
+		assert!(plain.starts_with(b"RORGUI3\0"));
+		assert_eq!(plain.len(), 24 + image.ends.len() * 4 + image.compressed.len());
+		let read = GuiImage::from_file(&plain).unwrap();
+		assert_eq!((read.fit, read.file_bytes() == plain), (None, true));
+
+		image.fit = Some(Fit { scale: 0.75, margins: [1, 0, 3, 2] });
+		let own = image.file_bytes();
+		assert!(own.starts_with(b"RORGUI4\0"));
+		let read = GuiImage::from_file(&own).unwrap();
+		assert_eq!((read.width, read.height, read.fit), (6, 4, image.fit));
+		assert_eq!((&read.ends, &read.compressed), (&image.ends, &image.compressed));
+		// cut short anywhere, or with a scale that is none: not a file
+		assert!((0..own.len()).all(|length| GuiImage::from_file(&own[..length]).is_none()));
+		let mut broken = own.clone();
+		broken[24..28].copy_from_slice(&f32::NAN.to_le_bytes());
+		assert!(GuiImage::from_file(&broken).is_none());
 	}
 }

@@ -183,7 +183,7 @@ fn main() {
 	// compression (zstd)
 	let mut gui_crates = image_crates.clone();
 	gui_crates.extend(closure(&packages, "r-object", &BTreeSet::from(["zstd".to_string()])));
-	let gui = code(&root, &[&image[..], &[root.join("src/render/gui_files.rs")]].concat(), &gui_crates, &manifests);
+	let gui = code(&root, &[&image[..], &[root.join("src/render/gui_files.rs"), root.join("src/render/gui_fit.rs")]].concat(), &gui_crates, &manifests);
 	println!("cargo:rustc-env=R_OBJECT_GUI_CODE={gui:016x}");
 
 	println!("cargo::rustc-check-cfg=cfg(r_object_x264)");

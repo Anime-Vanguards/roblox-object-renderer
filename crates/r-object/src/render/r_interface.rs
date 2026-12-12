@@ -27,6 +27,7 @@ use parking_lot::Mutex;
 use rbx_dom_weak::types::{Attributes, ContentType, Enum, UDim, UDim2, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
+use super::gui_fit::Fit;
 use crate::scene::chrome::Timing;
 
 /// A path without Windows' verbatim prefix ([`crate::output::plain_path`]): r-interface.mjs runs only when
@@ -318,8 +319,8 @@ pub struct Request {
 	pub dom: Option<crate::scene::guis::GuiDom>,
 	/// Canvas size in GUI pixels.
 	pub canvas: [f32; 2],
-	/// Device pixels kept around the canvas for content that overflows it (a GUI that does not clip).
-	pub margin: [u32; 2],
+	/// Device pixels kept around the canvas for content that overflows it (a GUI that does not clip): left, top, right, bottom.
+	pub margins: [u32; 4],
 	/// `Enum.ZIndexBehavior` of the GUI.
 	pub z_index_behavior: u32,
 	/// Live local-file snapshots captured when this request's [`GuiKey`] was built.
@@ -333,6 +334,11 @@ pub struct Request {
 /// as a solid strip at 4 samples a pixel and a BillboardGui's TextScaled text by its own size rule, as a client does
 /// (r-interface docs/render.md "World GUIs"); an older r-interface ignores it ([`OLD_R_INTERFACE_WORLD`]).
 pub const WORLD_ATTRIBUTE: &str = "RInterfaceWorldGui";
+
+/// The attribute of an atlas cell's Frame that stands for the canvas of a world GUI that does not clip: an r-interface that
+/// knows it leaves out what lies wholly past the canvas, as a client does, and says how far the rest reaches
+/// ([`Report::reaches`]); an older one ignores it, and the GUI is drawn as before.
+pub const CANVAS_ATTRIBUTE: &str = "RInterfaceWorldCanvas";
 
 /// What a render's report says when the r-interface it found ignores [`WORLD_ATTRIBUTE`]: world GUIs' Path2Ds and billboards'
 /// TextScaled text are drawn as a ScreenGui's, as before.
@@ -367,6 +373,23 @@ pub struct Image {
 	pub stable: bool,
 }
 
+impl Image {
+	/// This image of a canvas drawn with `from`, cut to the smaller margins of `to` at the same scale.
+	pub(super) fn cut(mut self, from: &Fit, to: &Fit, canvas: [f32; 2]) -> Image {
+		let (width, height) = to.size(canvas);
+		let (left, top) = (from.margins[0] - to.margins[0], from.margins[1] - to.margins[1]);
+		match &mut self.texture {
+			Some(cell) => cell.at = [cell.at[0] + left, cell.at[1] + top],
+			None => {
+				let bytes = |pixels: u32| pixels as usize * 4;
+				let rows = self.rgba.chunks_exact(bytes(self.width)).skip(top as usize).take(height as usize);
+				self.rgba = rows.flat_map(|row| row[bytes(left)..bytes(left + width)].iter().copied()).collect();
+			}
+		}
+		Image { width, height, ..self }
+	}
+}
+
 /// Where a GUI's image lies in an atlas an in-process r-interface left on the GPU ([`InProcess::render_texture`]): the atlas (the
 /// premultiplied RGBA8 r-interface's frame target held) and the cell's top-left texel.
 #[derive(Clone)]
@@ -380,12 +403,48 @@ pub struct AtlasCell {
 pub struct Report {
 	pub warnings: Vec<String>,
 	pub milliseconds: f64,
+	/// How far each request's content draws past its canvas (left, top, right, bottom in GUI pixels), in their order: none of
+	/// one that clips, nor from an r-interface that does not say.
+	pub(super) reaches: Vec<Option<[f32; 4]>>,
 }
 
 /// Device pixels of a GUI's image: its canvas at `scale` and the margins on both sides.
 pub fn image_size(canvas: [f32; 2], scale: f32, margin: [u32; 2]) -> (u32, u32) {
-	let size = |value: f32, margin: u32| ((value * scale - 0.01).ceil() as u32).max(1) + 2 * margin;
-	(size(canvas[0], margin[0]), size(canvas[1], margin[1]))
+	cell_size(canvas, scale, [margin[0], margin[1], margin[0], margin[1]])
+}
+
+/// [`image_size`] with margins of their own (left, top, right, bottom).
+pub(super) fn cell_size(canvas: [f32; 2], scale: f32, [left, top, right, bottom]: [u32; 4]) -> (u32, u32) {
+	let size = |value: f32, margins: u32| ((value * scale - 0.01).ceil() as u32).max(1) + margins;
+	(size(canvas[0], left + right), size(canvas[1], top + bottom))
+}
+
+/// How far past their canvases an atlas's GUIs draw ([`CANVAS_ATTRIBUTE`]), by their index (their ScreenGui's DisplayOrder):
+/// the service's summary says (`worldReach`), else the scene's layers do (`reach`).
+fn reaches(summary: &serde_json::Value, count: usize, scene: impl FnOnce() -> Option<Vec<u8>>) -> Vec<Option<[f32; 4]>> {
+	#[derive(serde::Deserialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Layer {
+		display_order: f64,
+		#[serde(default)]
+		reach: Option<[f32; 4]>,
+	}
+	#[derive(serde::Deserialize)]
+	struct Scene {
+		#[serde(default)]
+		layers: Vec<Layer>,
+	}
+	let layers = match summary.get("worldReach").filter(|reach| !reach.is_null()) {
+		Some(told) => serde_json::from_value::<Vec<Layer>>(told.clone()).ok(),
+		None => scene().and_then(|scene| serde_json::from_slice::<Scene>(&scene).ok()).map(|scene| scene.layers),
+	};
+	let mut reaches = vec![None; count];
+	for layer in layers.into_iter().flatten() {
+		if let Some(reach) = reaches.get_mut(layer.display_order as usize).filter(|_| layer.display_order >= 0.0) {
+			*reach = layer.reach;
+		}
+	}
+	reaches
 }
 
 /// The children of a GUI root that only shape a GuiObject: under a LayerCollector they do nothing,
@@ -536,7 +595,7 @@ fn render_with_offset<T>(
 	offline: bool,
 	consume: &mut Option<DirectConsumer<'_, T>>,
 ) -> Result<(Vec<Rendered<T>>, Report)> {
-	let sizes: Vec<(u32, u32)> = requests.iter().map(|request| image_size(request.canvas, scale, request.margin)).collect();
+	let sizes: Vec<(u32, u32)> = requests.iter().map(|request| cell_size(request.canvas, scale, request.margins)).collect();
 	let (cells, width, height) = pack(&sizes, alignment(scale, glyph_scale));
 	if height > ATLAS_HEIGHT && requests.len() > 1 {
 		let (first, second) = requests.split_at(requests.len() / 2);
@@ -549,6 +608,7 @@ fn render_with_offset<T>(
 			}
 		}
 		report.milliseconds += more_report.milliseconds;
+		report.reaches.extend(more_report.reaches);
 		return Ok((images, report));
 	}
 	let slot = Slot::take();
@@ -835,18 +895,22 @@ fn atlas_dom(requests: &[Request], cells: &[(u32, u32)], (width, height): (u32, 
 				.with_property("ClipsDescendants", clips)
 		};
 		let [canvas_width, canvas_height] = request.canvas.map(f64::from);
-		let canvas = if request.margin == [0, 0] {
+		let canvas = if request.margins == [0; 4] {
 			// the canvas is the cell, clipping its content
 			let position = UDim2::new(udim(cell_x as f64 / scale, logical_width), udim(cell_y as f64 / scale, logical_height));
 			atlas.insert(screen, frame("Canvas", position, UDim2::new(udim(canvas_width, logical_width), udim(canvas_height, logical_height)), true))
 		} else {
 			// a clipping cell around a canvas that does not clip (margins on every side)
-			let (margin_x, margin_y) = (request.margin[0] as f64 / scale, request.margin[1] as f64 / scale);
-			let (cell_width, cell_height) = (canvas_width + 2.0 * margin_x, canvas_height + 2.0 * margin_y);
+			let [left, top, right, bottom] = request.margins.map(|margin| margin as f64 / scale);
+			let (cell_width, cell_height) = (canvas_width + (left + right), canvas_height + (top + bottom));
 			let position = UDim2::new(udim(cell_x as f64 / scale, logical_width), udim(cell_y as f64 / scale, logical_height));
 			let cell = atlas.insert(screen, frame("Cell", position, UDim2::new(udim(cell_width, logical_width), udim(cell_height, logical_height)), true));
-			let inner = UDim2::new(udim(margin_x, cell_width), udim(margin_y, cell_height));
-			atlas.insert(cell, frame("Canvas", inner, UDim2::new(udim(canvas_width, cell_width), udim(canvas_height, cell_height)), false))
+			let inner = UDim2::new(udim(left, cell_width), udim(top, cell_height));
+			let mut canvas = frame("Canvas", inner, UDim2::new(udim(canvas_width, cell_width), udim(canvas_height, cell_height)), false);
+			if request.world.is_some() {
+				canvas = canvas.with_property("Attributes", Attributes::new().with(CANVAS_ATTRIBUTE, Variant::Bool(true)));
+			}
+			atlas.insert(cell, canvas)
 		};
 		let gui_instance = content.get_by_ref(gui).context("GUI content")?;
 		for &child in gui_instance.children() {
@@ -923,7 +987,8 @@ fn render_atlas_in_memory_with<T>(
 	if direct {
 		let spec = AtlasSpec { width: logical_width, height: logical_height, scale, glyph_scale, roots: &empty, offline };
 		if let Some(consume) = consume.as_deref_mut()
-			&& requests.iter().all(|request| request.dom.is_some())
+			// (a GUI that does not clip goes through an atlas of its own making: its cell's margins may differ side by side)
+			&& requests.iter().all(|request| request.dom.is_some() && request.margins == [0; 4])
 		{
 			let guis: Vec<DirectGui<'_>> = requests
 				.iter()
@@ -934,7 +999,7 @@ fn render_atlas_in_memory_with<T>(
 						dom: held.dom.as_ref(),
 						root: held.root,
 						canvas: request.canvas,
-						margin: request.margin,
+						margin: [0, 0],
 						cell: [x, y],
 						z_index_behavior: request.z_index_behavior,
 						world: request.world,
@@ -1073,6 +1138,7 @@ fn render_atlas_with<T>(
 			report.warnings.push(format!("r-interface at {} {OLD_R_INTERFACE_WORLD}", r_interface.display()));
 		}
 		report_problems(summary, &mut report, "");
+		report.reaches = reaches(summary, requests.len(), || None);
 		return match drawn {
 			InMemory::Direct { textures, .. } => {
 				report.milliseconds = started.elapsed().as_secs_f64() * 1000.0;
@@ -1134,6 +1200,7 @@ fn render_atlas_with<T>(
 		report.warnings.push(format!("r-interface at {} {OLD_R_INTERFACE_WORLD}", r_interface.display()));
 	}
 	report_problems(&summary, &mut report, "");
+	report.reaches = if requests.iter().any(|request| request.world.is_some() && request.margins != [0; 4]) { reaches(&summary, requests.len(), || std::fs::read(out.join("scene.json")).ok()) } else { vec![None; requests.len()] };
 	if let Some(texture) = texture {
 		let (images, report) = atlas_cells(texture, sizes, cells, &stable, (width, height), report, started)?;
 		return Ok((images.into_iter().map(Rendered::Image).collect(), report));
@@ -1926,6 +1993,7 @@ mod direct {
 			"renderErrors": result["renderErrors"].as_array().cloned().unwrap_or_default(),
 			"glyphScale": drawn["glyphScale"],
 			"worldGuis": drawn["worldGuis"],
+			"worldReach": drawn["worldReach"],
 			"roblox": drawn["roblox"],
 			"seconds": (seconds * 1000.0).round() / 1000.0,
 			"phases": result["phases"],
@@ -2056,6 +2124,53 @@ mod direct {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// What overflows a world GUI: its cell has the room its sides ask for, its canvas is marked, and what r-interface says of
+	/// each GUI's reach comes back by the GUI's index, from the service's summary or from the scene; an older one says nothing.
+	#[test]
+	fn a_world_guis_cell_has_each_sides_room_and_its_reach_comes_back() {
+		let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+		let gui = dom.insert(dom.root_ref(), InstanceBuilder::new("BillboardGui"));
+		let mut content = Vec::new();
+		rbx_binary::to_writer(&mut content, &dom, &[gui]).unwrap();
+		let request = |margins: [u32; 4], world| Request { content: Arc::new(content.clone()), dom: None, canvas: [40.0, 20.0], margins, z_index_behavior: 1, local_snaps: Arc::from(Vec::new()), world };
+		let requests = [request([8, 4, 100, 0], Some("BillboardGui")), request([0; 4], Some("BillboardGui")), request([8, 8, 8, 8], None)];
+		assert_eq!(cell_size([40.0, 20.0], 2.0, requests[0].margins), (80 + 108, 40 + 4));
+		let (atlas, roots) = atlas_dom(&requests, &[(2, 2), (2, 60), (2, 110)], (256, 256), 2.0, &HashMap::new(), false).unwrap();
+		let child = |parent: rbx_dom_weak::types::Ref| atlas.get_by_ref(parent).and_then(|instance| atlas.get_by_ref(instance.children()[0])).unwrap();
+		// a UDim2 of `instance` in device pixels of a parent of the given size
+		let pixels = |instance: &rbx_dom_weak::Instance, name: &str, parent: [f32; 2]| match &instance.properties[&rbx_dom_weak::ustr(name)] {
+			Variant::UDim2(value) => [(value.x.scale * parent[0] + value.x.offset as f32) * 2.0, (value.y.scale * parent[1] + value.y.offset as f32) * 2.0].map(|value| (value * 100.0).round() / 100.0),
+			other => panic!("{name}: {other:?}"),
+		};
+		let cell = child(roots[0]);
+		assert_eq!((pixels(cell, "Position", [128.0; 2]), pixels(cell, "Size", [128.0; 2])), ([2.0, 2.0], [188.0, 44.0]));
+		let canvas = atlas.get_by_ref(cell.children()[0]).unwrap();
+		assert_eq!((pixels(canvas, "Position", [94.0, 22.0]), pixels(canvas, "Size", [94.0, 22.0])), ([8.0, 4.0], [80.0, 40.0]));
+		let marked = |instance: &rbx_dom_weak::Instance| matches!(instance.properties.get(&rbx_dom_weak::ustr("Attributes")), Some(Variant::Attributes(attributes)) if attributes.get(CANVAS_ATTRIBUTE) == Some(&Variant::Bool(true)));
+		assert!(marked(canvas) && !marked(cell), "the canvas of a world GUI that does not clip");
+		assert!(!marked(child(roots[1])), "none of one that clips");
+		assert!(!marked(atlas.get_by_ref(child(roots[2]).children()[0]).unwrap()), "none of another GUI");
+
+		let told = serde_json::json!({"worldReach": [{"displayOrder": 2, "reach": [1.5, 0, 0, 0]}, {"displayOrder": 0, "reach": [0, 2, 3, 4]}, {"displayOrder": 9, "reach": [1, 1, 1, 1]}]});
+		assert_eq!(reaches(&told, 3, || panic!("the summary says")), vec![Some([0.0, 2.0, 3.0, 4.0]), None, Some([1.5, 0.0, 0.0, 0.0])]);
+		let scene = br#"{"layers":[{"displayOrder":0,"world":"BillboardGui","reach":[5,0,0,0]},{"displayOrder":1,"world":"BillboardGui"}]}"#;
+		assert_eq!(reaches(&serde_json::json!({}), 2, || Some(scene.to_vec())), vec![Some([5.0, 0.0, 0.0, 0.0]), None]);
+		assert_eq!(reaches(&serde_json::json!({"worldReach": null}), 2, || None), vec![None, None]);
+	}
+
+	/// An image drawn with more room than its content needs is cut to what it needs, its canvas where it was.
+	#[test]
+	fn an_image_is_cut_to_the_margins_it_needs() {
+		let (from, to) = (Fit { scale: 1.0, margins: [3, 1, 2, 2] }, Fit { scale: 1.0, margins: [1, 0, 2, 1] });
+		let canvas = [2.0, 1.0];
+		let (width, height) = from.size(canvas);
+		let rgba: Vec<u8> = (0..height).flat_map(|y| (0..width).flat_map(move |x| [x as u8, y as u8, 0, 255])).collect();
+		let cut = Image { width, height, rgba, texture: None, stable: true }.cut(&from, &to, canvas);
+		assert_eq!((cut.width, cut.height, cut.stable), (5, 2, true));
+		let expected: Vec<u8> = (1..3u8).flat_map(|y| (2..7u8).flat_map(move |x| [x, y, 0, 255])).collect();
+		assert_eq!(cut.rgba, expected);
+	}
 
 	/// A ScreenGui laid out in the top bar's band keeps its GUI objects in a Frame of the band that draws
 	/// nothing and does not clip (a client draws what lies outside its canvas), its width to the canvas's
@@ -2201,7 +2316,7 @@ mod tests {
 		};
 		let request = |class: &str, world: Option<&'static str>, keep_dom: bool| {
 			let (bytes, gui_dom) = content(class);
-			Request { content: bytes, dom: keep_dom.then_some(gui_dom), canvas: [40.0, 20.0], margin: [0, 0], z_index_behavior: 1, local_snaps: Arc::from(Vec::new()), world }
+			Request { content: bytes, dom: keep_dom.then_some(gui_dom), canvas: [40.0, 20.0], margins: [0; 4], z_index_behavior: 1, local_snaps: Arc::from(Vec::new()), world }
 		};
 		let requests_from_bytes = [request("BillboardGui", Some("BillboardGui"), false), request("SurfaceGui", Some("SurfaceGui"), false), request("ScreenGui", None, false)];
 		let requests_from_dom = [request("BillboardGui", Some("BillboardGui"), true), request("SurfaceGui", Some("SurfaceGui"), true), request("ScreenGui", None, true)];
