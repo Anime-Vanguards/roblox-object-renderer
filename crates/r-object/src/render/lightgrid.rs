@@ -2753,6 +2753,140 @@ impl Columns {
 	}
 }
 
+fn sparse_sky_enabled() -> bool {
+	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ENABLED.get_or_init(|| std::env::var("R_OBJECT_SPARSE_SKY").as_deref() != Ok("0"))
+}
+
+/// One bit per column, one row per Z. A bit covers the column and its two X neighbours
+/// in the layer below. The three neighbouring rows are combined when reading the bits.
+struct SkyRows {
+	words: Vec<u64>,
+	stride: usize,
+}
+
+impl SkyRows {
+	fn new(nx: usize, nz: usize) -> Self {
+		let stride = nx.div_ceil(64);
+		Self { words: vec![0; stride * (nz + 2)], stride }
+	}
+
+	fn mark(&mut self, x: usize, z: usize) {
+		let word = (z + 1) * self.stride + x / 64;
+		let bit = 1u64 << (x % 64);
+		self.words[word] |= bit | (bit << 1) | (bit >> 1);
+		if bit == 1 && x != 0 {
+			self.words[word - 1] |= 1 << 63;
+		}
+		if bit == 1 << 63 && x / 64 + 1 < self.stride {
+			self.words[word + 1] |= 1;
+		}
+	}
+
+	fn below(&self, z: usize, word: usize) -> u64 {
+		let i = z * self.stride + word;
+		self.words[i] | self.words[i + self.stride] | self.words[i + 2 * self.stride]
+	}
+}
+
+/// The sorted voxels in `through` changed transmission. Follow the light down only as far
+/// as its floating point value changes. Equal rounded bytes alone cannot stop propagation.
+fn update_sky(through: &[u32], entering: &mut [f32], transmission: &[f32], values: &mut [u8], dims: [usize; 3], floors: &ChunkFloors, change: &mut Change) -> usize {
+	if through.is_empty() {
+		return 0;
+	}
+	let [nx, ny, nz] = dims;
+	let plane = nx * nz;
+	let mut above_rows = SkyRows::new(nx, nz);
+	let mut next = SkyRows::new(nx, nz);
+	let mut pending = through.iter().rev().map(|&v| v as usize).peekable();
+	let mut visited = 0;
+	let mut spread = false;
+	for y in (0..ny.saturating_sub(1)).rev() {
+		let base = (y + 1) * plane;
+		while let Some(index) = pending.next_if(|&v| v >= base) {
+			above_rows.mark(index % nx, (index - base) / nx);
+			spread = true;
+		}
+		if !spread {
+			if pending.peek().is_none() {
+				break;
+			}
+			continue;
+		}
+		let (lower, upper) = entering.split_at_mut(base);
+		let here = &mut lower[base - plane..];
+		let above = &upper[..plane];
+		let layer = &transmission[base..base + plane];
+		let on_floor = floors.layers[y + 1];
+		spread = false;
+		next.words.fill(0);
+		for z in 0..nz {
+			for word in 0..above_rows.stride {
+				let mut bits = above_rows.below(z, word);
+				while bits != 0 {
+					let x = 64 * word + bits.trailing_zeros() as usize;
+					bits &= bits - 1;
+					if x >= nx {
+						break;
+					}
+					visited += 1;
+					let light = if on_floor { floor_entering_at(above, layer, x, z, nx, nz, floors) } else { entering_at(above, layer, x, z, nx, nz) };
+					let old = &mut here[x + nx * z];
+					if old.to_bits() == light.to_bits() {
+						continue;
+					}
+					*old = light;
+					next.mark(x, z);
+					spread = true;
+					let value = visibility(light);
+					let at = &mut values[x + nx * (y + ny * z)];
+					if *at != value {
+						*at = value;
+						change.add(x, y, z);
+					}
+				}
+			}
+		}
+		std::mem::swap(&mut above_rows, &mut next);
+	}
+	visited
+}
+
+fn update_sky_rectangle(through: &[u32], entering: &mut [f32], transmission: &[f32], values: &mut [u8], dims: [usize; 3], floors: &ChunkFloors, change: &mut Change) {
+	let [nx, ny, nz] = dims;
+	let mut columns = vec![None; ny];
+	for &voxel in through {
+		let (x, rest) = (voxel as usize % nx, voxel as usize / nx);
+		Columns::add(&mut columns[rest / nz], x, rest % nz);
+	}
+	// a layer's light reads the layer above's: from the highest changed layer down
+	let mut reached: Option<Columns> = None;
+	for y in (0..ny.saturating_sub(1)).rev() {
+		reached = Columns::union(reached, columns[y + 1]).map(|columns| columns.grown(nx, nz));
+		let Some(region) = reached else {
+			continue;
+		};
+		let (lower, upper) = entering.split_at_mut(nx * nz * (y + 1));
+		let here = &mut lower[nx * nz * y..];
+		let above = &upper[..nx * nz];
+		let layer = &transmission[nx * nz * (y + 1)..nx * nz * (y + 2)];
+		let on_floor = floors.layers[y + 1];
+		for z in region.z0..region.z1 {
+			for x in region.x0..region.x1 {
+				let light = if on_floor { floor_entering_at(above, layer, x, z, nx, nz, floors) } else { entering_at(above, layer, x, z, nx, nz) };
+				here[x + nx * z] = light;
+				let value = visibility(light);
+				let at = &mut values[x + nx * (y + ny * z)];
+				if *at != value {
+					*at = value;
+					change.add(x, y, z);
+				}
+			}
+		}
+	}
+}
+
 /// [`full`]'s grid from a kept one whose fillers are as many and fill the same grid: the voxels
 /// the changed fillers covered or cover now get their transmission again ([`voxel_transmission`]),
 /// and where one changed, the light below it is propagated again over the columns it can reach (a
@@ -2761,7 +2895,7 @@ impl Columns {
 /// changed it is the kept one. `None` when the changes cover more than a layer's voxels: building anew is
 /// then as quick.
 fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>]), (min, dims): (Vec3, [usize; 3]), (mut values, kept_sun): (Vec<u8>, Option<Vec<u8>>), mut detail: Detail, keep: bool, sun: Option<Vec3>) -> Option<GridState> {
-	let [nx, ny, nz] = dims;
+	let [nx, _, nz] = dims;
 	let changed: Vec<usize> = (0..fillers.len()).filter(|&number| keys[ranges[number].clone()] != detail.keys[detail.ranges[number].clone()]).collect();
 	let top = tune().sheet;
 	let fresh: Vec<Vec<(u32, f32)>> = changed.par_iter().map(|&number| voxels(&fillers[number], min, dims, top)).collect();
@@ -2784,7 +2918,6 @@ fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>])
 	};
 	#[cfg(test)]
 	tests::UPDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-	let mut columns: Vec<Option<Columns>> = vec![None; ny];
 	// the voxels whose transmission changed
 	let mut through: Vec<u32> = Vec::new();
 	for (&voxel, transmission) in affected.iter().zip(transmissions) {
@@ -2792,36 +2925,14 @@ fn update(fillers: &[Filler], (keys, ranges): (&[u8], &[std::ops::Range<usize>])
 		if old.to_bits() != transmission.to_bits() {
 			*old = transmission;
 			through.push(voxel);
-			let (x, rest) = (voxel as usize % nx, voxel as usize / nx);
-			Columns::add(&mut columns[rest / nz], x, rest % nz);
 		}
 	}
 	let mut change = Change::NONE;
 	let floors = chunk_floors(min, dims);
-	// a layer's light reads the layer above's: from the highest changed layer down
-	let mut reached: Option<Columns> = None;
-	for y in (0..ny.saturating_sub(1)).rev() {
-		reached = Columns::union(reached, columns[y + 1]).map(|columns| columns.grown(nx, nz));
-		let Some(region) = reached else {
-			continue;
-		};
-		let (lower, upper) = detail.entering.split_at_mut(nx * nz * (y + 1));
-		let here = &mut lower[nx * nz * y..];
-		let above = &upper[..nx * nz];
-		let layer = &detail.transmission[nx * nz * (y + 1)..nx * nz * (y + 2)];
-		let on_floor = floors.layers[y + 1];
-		for z in region.z0..region.z1 {
-			for x in region.x0..region.x1 {
-				let light = if on_floor { floor_entering_at(above, layer, x, z, nx, nz, &floors) } else { entering_at(above, layer, x, z, nx, nz) };
-				here[x + nx * z] = light;
-				let value = visibility(light);
-				let at = &mut values[x + nx * (y + ny * z)];
-				if *at != value {
-					*at = value;
-					change.add(x, y, z);
-				}
-			}
-		}
+	if sparse_sky_enabled() {
+		update_sky(&through, &mut detail.entering, &detail.transmission, &mut values, dims, &floors, &mut change);
+	} else {
+		update_sky_rectangle(&through, &mut detail.entering, &detail.transmission, &mut values, dims, &floors, &mut change);
 	}
 	if keep {
 		detail.keys = keys.to_vec();
@@ -3903,6 +4014,36 @@ mod tests {
 			}
 		}
 		assert_eq!(propagate(&transmission, dims, &ChunkFloors::none(dims[1]), None), expected);
+	}
+
+	#[test]
+	fn separated_sky_changes_stop_at_an_opaque_layer() {
+		// Move light on both sides of word boundaries and at the two grid edges.
+		let dims = [193, 24, 49];
+		let [nx, ny, nz] = dims;
+		let plane = nx * nz;
+		let floors = chunk_floors(Vec3::ZERO, dims);
+		let mut transmission = vec![1.0; plane * ny];
+		transmission[plane * 18..plane * 19].fill(0.0);
+		let mut entering = vec![0.0; plane * ny];
+		let mut values = propagate(&transmission, dims, &floors, Some(&mut entering));
+		let changed = [(64, 21, 0), (0, 23, 0), (63, 23, 7), (127, 23, 33), (192, 23, 48)];
+		let through = changed.map(|(x, y, z)| (x + nx * z + plane * y) as u32);
+		for fraction in [0.0, 0.999_99, 1.0] {
+			for &v in &through {
+				transmission[v as usize] = fraction;
+			}
+			let mut reference = entering.clone();
+			let mut bytes = values.clone();
+			let mut previous = Change::NONE;
+			update_sky_rectangle(&through, &mut reference, &transmission, &mut bytes, dims, &floors, &mut previous);
+			let mut change = Change::NONE;
+			let visited = update_sky(&through, &mut entering, &transmission, &mut values, dims, &floors, &mut change);
+			assert_eq!(change, previous);
+			assert_eq!(values, bytes);
+			assert!(same_bits(&entering, &reference));
+			assert!(visited < plane, "{visited} cells visited for five isolated changes");
+		}
 	}
 
 	#[test]
