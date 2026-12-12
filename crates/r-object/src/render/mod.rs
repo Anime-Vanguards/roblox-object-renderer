@@ -53,6 +53,7 @@ pub struct ClipKept {
 	highlights_cache: Mutex<Option<live_gpu::CachedHighlights>>,
 	/// Persistent live-frame GPU scene state (`R_OBJECT_GPU_SCENE=0` disables)
 	live_cache: Mutex<Option<live_gpu::LiveGpuCache>>,
+	maps: streaming::MapStream,
 	/// Persistent per-clip live particle simulation cache (birth-time invariants + LUTs)
 	particle_sim: Mutex<particles::LiveParticleSimCache>,
 	/// Uses the persistent live-frame `GpuScene` fast path ([`ClipKept::live`])
@@ -100,6 +101,7 @@ impl ClipKept {
 			effects_fast: Mutex::default(),
 			highlights_cache: Mutex::default(),
 			live_cache: Mutex::default(),
+			maps: Default::default(),
 			particle_sim: Mutex::default(),
 			live_gpu: false,
 			stand_ins: Default::default(),
@@ -219,6 +221,7 @@ mod runs;
 mod shadow_reuse;
 pub mod r_interface;
 mod skinning;
+mod streaming;
 mod texels;
 mod texture_files;
 pub mod texture_pack;
@@ -1605,6 +1608,7 @@ impl MaterialKey {
 
 /// A part's textures and how they apply.
 struct PartMaterial {
+	streaming: bool,
 	key: MaterialKey,
 	flags: u32,
 	params: MaterialParams,
@@ -5978,7 +5982,10 @@ impl Renderer {
 		// later frames as a part whose assets loaded, not prepared again each frame)
 		let mut resolved = each_of(scene, &fresh, |_, part| {
 			let mut missing = Vec::new();
-			let material = self.part_material(part, &scene.materials, &mut missing, stand_ins);
+			let mut material = self.part_material(part, &scene.materials, &mut missing, stand_ins);
+			if let Some(clip) = clip {
+				clip.maps.stream(self, &mut material, &preloaded);
+			}
 			(material, missing, None::<(Part, String)>)
 		});
 		if scene.play {
@@ -6036,6 +6043,9 @@ impl Renderer {
 						let appearance = part.surface_appearance.as_ref().expect("key_idx set only with surface_appearance");
 						let (plain, reason) = Self::unplayable_part(part, appearance, error);
 						*material = self.part_material(&plain, &scene.materials, missing, stand_ins);
+						if let Some(clip) = clip {
+							clip.maps.stream(self, material, &preloaded);
+						}
 						*without = Some((plain, reason));
 					}
 				}
@@ -6415,6 +6425,7 @@ impl Renderer {
 		let local_keys = context.local_keys;
 		let mut out = prepared::PreparedPart {
 			id: prepared::PreparedPart::next_id(),
+			streaming: material.streaming,
 			instances: Vec::new(),
 			draws: Vec::new(),
 			main: None,
@@ -6431,7 +6442,7 @@ impl Renderer {
 		let (instances, draws, missing) = (&mut out.instances, &mut out.draws, &mut out.missing);
 		let neon_share = context.neon_share;
 		{
-			let PartMaterial { mut key, mut flags, params, studs_per_tile, emissive: emission, offset, noise_offset, noise_frequency, normal_strength, normal_falloff, lobe, albedo, far, detail, normal_linear, pack_proofs } = material;
+			let PartMaterial { mut key, mut flags, params, studs_per_tile, emissive: emission, offset, noise_offset, noise_frequency, normal_strength, normal_falloff, lobe, albedo, far, detail, normal_linear, pack_proofs, .. } = material;
 			if detail.is_some() {
 				// a detail map lies in the material's face frame, from its texture offset, maps or none
 				flags |= TEX_MATERIAL;
@@ -10471,6 +10482,7 @@ impl Renderer {
 		let shading_material = if part.material == materials::NEON && part.surface_appearance.is_some() { materials::PLASTIC } else { part.material };
 		let params = materials::params(shading_material);
 		let mut material = PartMaterial {
+			streaming: false,
 			key: MaterialKey::default(),
 			flags: 0,
 			params,

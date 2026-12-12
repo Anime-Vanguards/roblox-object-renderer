@@ -878,6 +878,13 @@ impl<K: Eq + Hash + Clone, V: Weighed> Cache<K, V> {
 		entries.insert(key, Entry { cell, last_used: tick, created: std::time::Instant::now() });
 	}
 
+	/// A failed load that a synchronous lookup would still return without starting a new load.
+	pub(super) fn failed(&self, key: &K) -> bool {
+		self.entries.lock().get(key).is_some_and(|entry| {
+			matches!(entry.cell.get(), Some(CellState::CachedErr(_))) && entry.created.elapsed() <= FAILURE_TTL
+		})
+	}
+
 	/// The loaded value for `key`, without loading it (callers that load many at once).
 	pub fn get(&self, key: &K) -> Option<Arc<V>> {
 		let tick = self.tick.fetch_add(1, Ordering::Relaxed);

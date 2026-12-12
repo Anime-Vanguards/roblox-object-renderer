@@ -32,6 +32,8 @@ static NEXT_PART_ID: AtomicU64 = AtomicU64::new(1);
 /// preparation lays them after the parts before it).
 #[derive(Clone)]
 pub(super) struct PreparedPart {
+	/// Prepared without a material map that was still loading for the window.
+	pub streaming: bool,
 	/// Monotonic identifier unique to this prepared part instance (for clip-local deduplication).
 	pub id: u64,
 	pub instances: Vec<InstanceData>,

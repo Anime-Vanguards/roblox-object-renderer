@@ -1302,6 +1302,14 @@ impl Renderer {
 		let profile = *PROFILE_GEOM.get_or_init(|| std::env::var_os("R_OBJECT_PROFILE_GEOMETRY").is_some());
 		let started = Instant::now();
 		let offline_view = self.assets.is_offline_view();
+		if clip.maps.refresh() {
+			for (pos, prepared) in cache.geometry.parts.iter().enumerate() {
+				if prepared.streaming {
+					cache.reusable[pos] = false;
+					cache.any_non_reusable = true;
+				}
+			}
+		}
 		if cache.offline_view != offline_view {
 			return Ok(None);
 		}
@@ -2147,7 +2155,8 @@ impl Renderer {
 				.iter()
 				.map(|&index| {
 					let mut missing = Vec::new();
-					let material = self.part_material(&scene.parts[index], &scene.materials, &mut missing, stand_ins);
+					let mut material = self.part_material(&scene.parts[index], &scene.materials, &mut missing, stand_ins);
+					clip.maps.stream(self, &mut material, &preloaded);
 					(material, missing, None)
 				})
 				.collect();
@@ -2195,6 +2204,7 @@ impl Renderer {
 							let appearance = part.surface_appearance.as_ref().expect("key_idx set only with surface_appearance");
 							let (plain, reason) = Self::unplayable_part(part, appearance, error);
 							*material = self.part_material(&plain, &scene.materials, missing, stand_ins);
+							clip.maps.stream(self, material, &preloaded);
 							*without = Some((plain, reason));
 						}
 					}
