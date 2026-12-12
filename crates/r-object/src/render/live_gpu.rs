@@ -2155,8 +2155,7 @@ impl Renderer {
 				.iter()
 				.map(|&index| {
 					let mut missing = Vec::new();
-					let mut material = self.part_material(&scene.parts[index], &scene.materials, &mut missing, stand_ins);
-					clip.maps.stream(self, &mut material, &preloaded);
+					let material = self.part_material(&scene.parts[index], &scene.materials, &mut missing, stand_ins, Some((&clip.maps, &preloaded)));
 					(material, missing, None)
 				})
 				.collect();
@@ -2203,8 +2202,7 @@ impl Renderer {
 							let part = &scene.parts[pos];
 							let appearance = part.surface_appearance.as_ref().expect("key_idx set only with surface_appearance");
 							let (plain, reason) = Self::unplayable_part(part, appearance, error);
-							*material = self.part_material(&plain, &scene.materials, missing, stand_ins);
-							clip.maps.stream(self, material, &preloaded);
+							*material = self.part_material(&plain, &scene.materials, missing, stand_ins, Some((&clip.maps, &preloaded)));
 							*without = Some((plain, reason));
 						}
 					}

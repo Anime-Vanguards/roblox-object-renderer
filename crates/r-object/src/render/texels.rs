@@ -465,7 +465,7 @@ enum Colour {
 }
 
 /// What [`mask_key`] puts before an EmissiveMask image's URI.
-const MASK_PREFIX: &str = "r-object-mask:";
+pub(super) const MASK_PREFIX: &str = "r-object-mask:";
 
 /// The texture key of a SurfaceAppearance's EmissiveMask image (an asset drawn as its transcode; other content as
 /// [`super::transcode::image_key`] keys it): the image's level 0 read as a single-channel map, its red box-filtered

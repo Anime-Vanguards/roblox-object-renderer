@@ -5491,7 +5491,7 @@ impl Renderer {
 	/// this renderer draws the current one. Failures are left for the render to report.
 	pub fn prefetch(&self, scene: &Scene) {
 		let _: Vec<Result<(Arc<GpuMesh>, Affine3A, bool)>> = scene.parts.par_iter().enumerate().map(|(index, part)| self.part_mesh(part).map(|drawn| self.skinned(part, drawn, scene.live.then_some(index)))).collect();
-		let materials: Vec<PartMaterial> = scene.parts.par_iter().map(|part| self.part_material(part, &scene.materials, &mut Vec::new(), None)).collect();
+		let materials: Vec<PartMaterial> = scene.parts.par_iter().map(|part| self.part_material(part, &scene.materials, &mut Vec::new(), None, None)).collect();
 		let keys: Vec<&MaterialKey> = materials.iter().map(|material| &material.key).collect::<std::collections::HashSet<_>>().into_iter().collect();
 		keys.par_iter().for_each(|key| {
 			for (uri, usage) in key.textures() {
@@ -5978,14 +5978,12 @@ impl Renderer {
 		// what the preload (and playable checks) load is held until the parts' materials hold it: past the
 		// texture cache's budget, a texture let go of before its parts were prepared was loaded again for them
 		let preloaded: Mutex<Vec<Arc<GpuTexture>>> = Mutex::default();
+		let streaming = clip.map(|clip| (&clip.maps, &preloaded));
 		// (a part drawn without its appearance in a recording of play is settled: reported, but kept for
 		// later frames as a part whose assets loaded, not prepared again each frame)
 		let mut resolved = each_of(scene, &fresh, |_, part| {
 			let mut missing = Vec::new();
-			let mut material = self.part_material(part, &scene.materials, &mut missing, stand_ins);
-			if let Some(clip) = clip {
-				clip.maps.stream(self, &mut material, &preloaded);
-			}
+			let material = self.part_material(part, &scene.materials, &mut missing, stand_ins, streaming);
 			(material, missing, None::<(Part, String)>)
 		});
 		if scene.play {
@@ -6042,10 +6040,7 @@ impl Renderer {
 						let part = &scene.parts[pos];
 						let appearance = part.surface_appearance.as_ref().expect("key_idx set only with surface_appearance");
 						let (plain, reason) = Self::unplayable_part(part, appearance, error);
-						*material = self.part_material(&plain, &scene.materials, missing, stand_ins);
-						if let Some(clip) = clip {
-							clip.maps.stream(self, material, &preloaded);
-						}
+						*material = self.part_material(&plain, &scene.materials, missing, stand_ins, streaming);
 						*without = Some((plain, reason));
 					}
 				}
@@ -10474,7 +10469,7 @@ impl Renderer {
 		(plain, format!("{}: {error} (its SurfaceAppearance cannot be generated: drawn in flat grey under its tint, as a running game does)", part.path))
 	}
 
-	fn part_material(&self, part: &Part, materials: &Materials, missing: &mut Vec<String>, stand_ins: Option<&ClipStandIns>) -> PartMaterial {
+	fn part_material(&self, part: &Part, materials: &Materials, missing: &mut Vec<String>, stand_ins: Option<&ClipStandIns>, streaming: Option<streaming::FrameMaps<'_>>) -> PartMaterial {
 		// a SurfaceAppearance turns Neon's glow off: the part is lit as Plastic is, in its appearance's
 		// maps (particle-sa-blend: an effect's dark gray Neon cones in an orange appearance read exactly as
 		// their Plastic copy, at Transparency 0 and 0.1, in AlphaMode Transparency and Overlay, white Neon
@@ -10503,6 +10498,13 @@ impl Renderer {
 		if params.shading == materials::SHADING_FORCEFIELD {
 			// a ForceField's TextureID only shows as a band sweeping through its texel values over
 			// time (forcefield-time); between sweeps, the state drawn here, it looks untextured
+			return material;
+		}
+		let waiting = |uri: &str, appearance| streaming.is_some_and(|(maps, held)| maps.pack_pending(self, uri, appearance, held));
+		if let Some(pack) = part.surface_appearance.as_ref().and_then(|appearance| appearance.texture_pack.as_ref())
+			&& waiting(pack, true)
+		{
+			material.streaming = true;
 			return material;
 		}
 		// a SurfaceAppearance pack whose layers did not load (being made, not cached offline, refused):
@@ -10658,6 +10660,10 @@ impl Renderer {
 				let maps = [variant.color_map.clone(), variant.normal_map.clone(), variant.metalness_map.clone(), variant.roughness_map.clone(), variant.emissive_mask.clone()];
 				let map_key = |index: usize, map: &str| if index == 0 { transcode::colour_map_key(map) } else { transcode::map_key(map) };
 				let pack = variant.texture_pack.as_ref().filter(|_| transcode::enabled() && maps.iter().any(Option::is_some));
+				if pack.is_some_and(|uri| waiting(uri, false)) {
+					material.streaming = true;
+					return material;
+				}
 				let listed = pack.and_then(|pack| self.texture_pack(pack).ok()).map(|xml| pack_maps(&xml));
 				let layers = pack.filter(|_| listed.as_ref().is_some_and(|listed| (0..5).any(|index| same_map(&listed[index], &maps[index])))).and_then(|pack| self.material_layers(pack, stand_ins));
 				let keys: [Option<String>; 5] = match (layers, listed) {
@@ -10717,6 +10723,10 @@ impl Renderer {
 				// CrackedLava's emissive map glows in the part colour (materials::EMISSIVE_STRENGTH)
 				material.emissive = linear(part.color) * materials::EMISSIVE_STRENGTH;
 				let pack = format!("rbxassetid://{}", textures.pack);
+				if waiting(&pack, false) {
+					material.streaming = true;
+					return material;
+				}
 				// the pack's transcoded layers, as Studio draws them; its PNGs, which match them, where
 				// the layers do not load (materials::PACKS_2022)
 				let mut maps = match transcode::enabled().then(|| self.material_layers(&pack, stand_ins)).flatten() {
@@ -10800,6 +10810,9 @@ impl Renderer {
 			material.flags |= TEX_VERTEX_TINT;
 		}
 		material.pack_proofs = pack_proofs;
+		if let Some((maps, held)) = streaming {
+			maps.stream(self, &mut material, held);
+		}
 		material
 	}
 }

@@ -12,11 +12,24 @@ use super::{ClipKept, PartMaterial, RenderStats, Renderer, Scene, ViewImage, Vie
 
 const WORKERS: usize = 3;
 const QUEUE_SIZE: usize = 128;
-type Key = (String, TextureUse);
+const HISTORY_LIMIT: usize = 4096;
+
+pub(super) type FrameMaps<'a> = (&'a MapStream, &'a Mutex<Vec<Arc<GpuTexture>>>);
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+enum Key {
+	Image(String, TextureUse),
+	Pack(String),
+}
+
+fn remote(uri: &str) -> bool {
+	matches!(r_object_assets::ContentId::parse(uri), Ok(r_object_assets::ContentId::Asset { .. }))
+}
 
 #[derive(Default)]
 struct Loads {
 	pending: Mutex<HashSet<Key>>,
+	images: Mutex<HashSet<String>>,
 	changed: AtomicBool,
 	#[cfg(test)]
 	done: parking_lot::Condvar,
@@ -27,6 +40,17 @@ pub(super) struct MapStream {
 	active: bool,
 	loads: OnceLock<Arc<Loads>>,
 	queue: OnceLock<mpsc::SyncSender<Key>>,
+}
+
+impl ClipKept {
+	/// Remote image assets requested by this window, for a later cache warmup.
+	/// Includes maps on parts which have since left the scene.
+	pub fn streamed_images(&self) -> Vec<String> {
+		let Some(loads) = self.maps.loads.get() else { return Vec::new() };
+		let mut images: Vec<_> = loads.images.lock().iter().cloned().collect();
+		images.sort_unstable();
+		images
+	}
 }
 
 impl Renderer {
@@ -65,7 +89,20 @@ impl MapStream {
 					let Ok(key) = receive.lock().recv() else { break };
 					let Some(loads) = loads.upgrade() else { break };
 					// The normal texture cache owns both the result and the retry policy for failures.
-					let _ = worker.load_whole(&key.0, key.1);
+					match &key {
+						Key::Image(uri, usage) => {
+							if let Some((r_object_assets::Transcode::Image, source)) = transcode::parse_layer_key(uri) {
+								let mut images = loads.images.lock();
+								if images.len() < HISTORY_LIMIT {
+									images.insert(source.to_owned());
+								}
+							}
+							let _ = worker.load_whole(uri, *usage);
+						}
+						Key::Pack(uri) => {
+							let _ = worker.texture_pack(uri);
+						}
+					}
 					let mut pending = loads.pending.lock();
 					pending.remove(&key);
 					loads.changed.store(true, Ordering::Release);
@@ -77,21 +114,45 @@ impl MapStream {
 		send
 	}
 
+	/// Wait for the pack description before choosing which layers to stream. A failed layer
+	/// takes the normal fallback path, including streaming the individual maps it selects.
+	pub(super) fn pack_pending(&self, renderer: &Renderer, uri: &str, appearance: bool, held: &Mutex<Vec<Arc<GpuTexture>>>) -> bool {
+		if !self.active || !remote(uri) {
+			return false;
+		}
+		let pack = uri.to_owned();
+		let layers = match renderer.packs.get(&pack) {
+			None if !renderer.packs.failed(&pack) => return self.schedule(renderer, Key::Pack(pack)),
+			_ if !transcode::enabled() => return false,
+			Some(xml) if !appearance => xml.material_maps(uri),
+			Some(xml) if xml.usage != 0 => return false,
+			_ if appearance => transcode::appearance_maps(uri),
+			_ => return false,
+		};
+		let mut waiting = false;
+		for (key, usage) in layers.textures() {
+			waiting |= self.pending(renderer, key, usage, held);
+		}
+		waiting
+	}
+
 	fn pending(&self, renderer: &Renderer, uri: &str, usage: TextureUse, held: &Mutex<Vec<Arc<GpuTexture>>>) -> bool {
-		if !matches!(transcode::parse_layer_key(uri), Some((r_object_assets::Transcode::Image, _))) {
+		let source = uri.strip_prefix(super::texels::MASK_PREFIX).unwrap_or_else(|| transcode::key_source(uri));
+		if !remote(source) {
 			return false;
 		}
 		let key = (uri.to_string(), usage);
-		if self.loads.get().is_some_and(|loads| loads.pending.lock().contains(&key)) {
+		if self.loads.get().is_some_and(|loads| loads.pending.lock().contains(&Key::Image(key.0.clone(), usage))) {
 			return true;
 		}
 		if let Some(texture) = renderer.textures.get(&key) {
 			held.lock().push(texture);
 			return false;
 		}
-		if renderer.textures.failed(&key) {
-			return false;
-		}
+		!renderer.textures.failed(&key) && self.schedule(renderer, Key::Image(key.0, usage))
+	}
+
+	fn schedule(&self, renderer: &Renderer, key: Key) -> bool {
 		let loads = self.loads.get_or_init(Default::default);
 		let queue = self.queue.get_or_init(|| Self::workers(renderer, loads));
 		let mut pending = loads.pending.lock();
@@ -148,6 +209,11 @@ mod tests {
 		if !transcode::enabled() || std::env::var("R_OBJECT_STREAM_MAPS").as_deref() == Ok("0") {
 			return;
 		}
+		draw_during_load(false);
+		draw_during_load(true);
+	}
+
+	fn draw_during_load(pack: bool) {
 		let state = std::env::temp_dir().join(format!("r-object-stream-test-{}", std::process::id()));
 		let config = r_object_assets::AssetConfig {
 			store: None,
@@ -168,12 +234,13 @@ mod tests {
 		scene.live = true;
 		scene.play = true;
 		let uri = "rbxassetid://7070709";
+		let pack_uri = "rbxassetid://7070710";
 		Arc::make_mut(&mut scene.parts[0]).surface_appearance = Some(SurfaceAppearance {
 			color_map: Some(uri.into()),
 			normal_map: None,
 			metalness_map: None,
 			roughness_map: None,
-			texture_pack: None,
+			texture_pack: pack.then(|| pack_uri.into()),
 			alpha_mode: 0,
 			color: Vec3::ONE,
 			emissive_mask: None,
@@ -188,19 +255,32 @@ mod tests {
 		}];
 		let mut kept = ClipKept::live();
 		let mut capture = ClipKept::live();
+		let image = r_object_image::Image::from_rgba8(4, 4, [240, 16, 8, 255].repeat(16));
+		let color = GpuTexture::upload(&renderer.gpu, uri, &image, TextureUse::Color).unwrap();
 		let key = (transcode::image_key(uri), TextureUse::Color);
 		// Hold the cache's one cold loader open until two frames have actually drawn. No network.
 		let (started, ready) = mpsc::channel();
 		let (release, wait) = mpsc::channel();
 		let loader = renderer.with_assets(renderer.assets.clone());
 		let load = std::thread::spawn(move || {
-			loader.textures.get_or_load_checked(&key, false, || {
+			let hold = || {
 				started.send(()).unwrap();
 				wait.recv_timeout(Duration::from_secs(60)).expect("window waited for the map");
-				let image = r_object_image::Image::from_rgba8(4, 4, [240, 16, 8, 255].repeat(16));
-				let value = GpuTexture::upload(&loader.gpu, uri, &image, TextureUse::Color).unwrap();
-				Ok(LoadOutcome { value, keep: true, offline_fallback: false })
-			}).unwrap()
+			};
+			if pack {
+				// Usage 3 makes the appearance select its own colour map once the XML arrives.
+				loader.textures.insert_cached(key, color);
+				loader.packs.get_or_load_checked(&pack_uri.to_string(), false, || {
+					hold();
+					let value = crate::render::TexturePack { usage: 3, ..Default::default() };
+					Ok(LoadOutcome { value, keep: true, offline_fallback: false })
+				}).unwrap();
+			} else {
+				loader.textures.get_or_load_checked(&key, false, || {
+					hold();
+					Ok(LoadOutcome { value: color, keep: true, offline_fallback: false })
+				}).unwrap();
+			}
 		});
 		ready.recv().unwrap();
 		let cold = renderer.render_interactive(&scene, &views, &mut kept).unwrap().0;
@@ -210,12 +290,15 @@ mod tests {
 		let loads = kept.maps.loads.get().unwrap();
 		assert_eq!(loads.pending.lock().len(), 1);
 		release.send(()).unwrap();
-		let _texture = load.join().unwrap();
+		load.join().unwrap();
 		let shot = renderer.render_kept(&scene, &views, &capture).unwrap().0;
 		{
 			let mut pending = loads.pending.lock();
 			loads.done.wait_while_for(&mut pending, |keys| !keys.is_empty(), Duration::from_secs(30));
 			assert!(pending.is_empty());
+		}
+		if !pack {
+			assert_eq!(kept.streamed_images(), [uri]);
 		}
 		let resident = renderer.render_interactive(&scene, &views, &mut kept).unwrap().0;
 		let fresh = renderer.render_kept(&scene, &views, &ClipKept::live()).unwrap().0;

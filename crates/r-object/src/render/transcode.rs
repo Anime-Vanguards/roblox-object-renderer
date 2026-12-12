@@ -346,11 +346,9 @@ impl Renderer {
 		if self.texture_pack(pack).is_ok_and(|xml| xml.usage != 0) {
 			return None;
 		}
-		let color = layer_key(Transcode::PackColor, pack);
-		let normal = layer_key(Transcode::PackNormal, pack);
-		let mr = layer_key(Transcode::PackMetalnessRoughness, pack);
-		let loaded = [(&color, TextureUse::Color), (&normal, TextureUse::Normal), (&mr, TextureUse::Scalar)].into_iter().all(|(key, usage)| self.load_texture_in(key, usage, stand_ins).is_ok());
-		loaded.then(|| MaterialKey { color: Some(color), normal: Some(normal), metalness: Some(mr.clone()), roughness: Some(mr), emissive: None, clamped: false })
+		let key = appearance_maps(pack);
+		let loaded = key.textures().all(|(uri, usage)| self.load_texture_in(uri, usage, stand_ins).is_ok());
+		loaded.then_some(key)
 	}
 
 	/// Why a SurfaceAppearance TexturePack's layers did not load ([`Renderer::pack_layers`] none: still
@@ -375,19 +373,17 @@ impl Renderer {
 	/// where the material's own values apply as with the PNGs. None unless every layer loads.
 	pub(super) fn material_layers(&self, pack: &str, stand_ins: Option<&super::ClipStandIns>) -> Option<MaterialKey> {
 		let xml = self.texture_pack(pack).ok()?;
-		let third = layer_key(Transcode::PackMetalnessRoughness, pack);
-		let listed = |map: &Option<String>| map.as_ref().map(|_| third.clone());
-		let key = MaterialKey {
-			color: xml.color.as_ref().map(|_| layer_key(Transcode::PackColor, pack)),
-			normal: xml.normal.as_ref().map(|_| layer_key(Transcode::PackNormal, pack)),
-			metalness: listed(&xml.metalness),
-			roughness: listed(&xml.roughness),
-			emissive: listed(&xml.emissive),
-			clamped: false,
-		};
+		let key = xml.material_maps(pack);
 		let loaded = key.textures().all(|(uri, usage)| self.load_texture_in(uri, usage, stand_ins).is_ok());
 		loaded.then_some(key)
 	}
+}
+
+pub(super) fn appearance_maps(pack: &str) -> MaterialKey {
+	let color = layer_key(Transcode::PackColor, pack);
+	let normal = layer_key(Transcode::PackNormal, pack);
+	let mr = layer_key(Transcode::PackMetalnessRoughness, pack);
+	MaterialKey { color: Some(color), normal: Some(normal), metalness: Some(mr.clone()), roughness: Some(mr), emissive: None, clamped: false }
 }
 
 #[cfg(test)]
