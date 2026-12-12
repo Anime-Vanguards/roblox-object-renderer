@@ -4,7 +4,7 @@ members = ["crates/r-object", "crates/r-object-mesh", "crates/r-object-image", "
 default-members = ["crates/r-object"]
 
 [workspace.package]
-version = "0.24.0"
+version = "0.25.0"
 edition = "2024"
 rust-version = "1.90"
 license = "GPL-2.0-or-later"

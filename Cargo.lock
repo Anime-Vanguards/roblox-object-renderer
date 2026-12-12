@@ -1237,7 +1237,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "r-object"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "r-object-archive"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -1289,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "r-object-assets"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "blake3",
  "flate2",
@@ -1307,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "r-object-image"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "bcdec_rs",
  "flate2",
@@ -1320,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "r-object-mesh"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "draco-core",
  "lz4_flex",
