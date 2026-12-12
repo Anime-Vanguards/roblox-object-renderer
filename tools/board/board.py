@@ -610,7 +610,9 @@ def render_case(c, r_object, out):
 	script = d / f"{c['key']}.luau"
 	ctx, place = r_object_side(c)
 	text = r_object_script(c, ctx)
-	cam = {"mode": "lookAt", "eye": c["camera"]["eye"], "target": c["camera"]["target"], "fov": c["camera"]["fov"]}
+	# The client sets Camera.FieldOfView, while --camera draws the value as given.
+	cam = {"mode": "lookAt", **c["camera"]}
+	cam["fov"] = min(max(cam["fov"], 1.0), 120.0)
 	vdir = d / c["key"]
 	args = ["--camera", json.dumps(cam), "--size", f"{c['size'][0]}x{c['size'][1]}@1", "--quality", str(c["quality"])]
 	if c.get("time") is not None:

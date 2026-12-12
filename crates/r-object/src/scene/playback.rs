@@ -1305,6 +1305,12 @@ impl Channel {
 					Event::Set(set) => {
 						if !writes {
 							value = resolved_value(set, current(&value).as_ref(), initial).or(value);
+							// Clamp after resolving a relative set so the next set starts at the limit.
+							if set.is_object() && nonfinite::is_field_of_view(self.property)
+								&& let Some(fov) = value.as_ref().and_then(nonfinite::number)
+							{
+								value = Some(nonfinite::json(nonfinite::instance_field_of_view(fov as f32) as f64));
+							}
 						}
 					}
 					Event::Tween(tween) => running = Some(Running { tween: tween.clone(), from: None, origin: previous_frame(time), delaying: tween.delay > 0.0, done: 0 }),
@@ -5108,6 +5114,31 @@ mod tests {
 	fn state_at(playback: &Playback, document: &mut Document, time: f32) -> Undo {
 		let playback = Playback { time, ..playback.clone() };
 		playback.resolve(document).unwrap().apply_state(document).unwrap()
+	}
+
+	#[test]
+	fn playback_limits_instance_field_of_view() {
+		use crate::scene::build::ModelBuilder;
+		use rbx_dom_weak::InstanceBuilder;
+		for (class, property) in [("Camera", "FieldOfView"), ("ViewportFrame", "CameraFieldOfView")] {
+			let mut model = ModelBuilder::new("Scene");
+			model.child(model.model, InstanceBuilder::new(class).with_name("View").with_property(property, 40.0f32));
+			let mut document = model.into_document();
+			let values = serde_json::json!([130, {"add": -1}, 0.5, 70, "nan", "inf", "-inf"]);
+			let actions = values.as_array().unwrap().iter().enumerate().map(|(i, value)| Action {
+				at: i as f32,
+				target: "Scene.View".into(),
+				set: [(property.into(), value.clone())].into(),
+				..Default::default()
+			}).collect();
+			let playback = Playback { actions, ..Default::default() };
+			for (i, expected) in [120.0, 119.0, 1.0, 70.0, 70.0, 120.0, 1.0].into_iter().enumerate() {
+				let time = i as f32;
+				let undo = state_at(&playback, &mut document, time);
+				assert_eq!(number(&document, "Scene.View", property), expected);
+				undo.restore(&mut document);
+			}
+		}
 	}
 
 	#[test]

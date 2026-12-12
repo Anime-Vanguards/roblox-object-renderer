@@ -287,6 +287,14 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn a_direct_camera_keeps_its_field_of_view() {
+		for fov in [0.5, 70.0, 130.0] {
+			let spec = CameraSpec::LookAt { eye: [0.0, 0.0, 1.0], target: [0.0; 3], fov };
+			assert_eq!(spec.place(None, 640, 360).fov, fov);
+		}
+	}
+
+	#[test]
 	fn a_framed_orbit_places_as_the_orbit_of_its_box() {
 		let bounds = (Vec3::new(-3.0, 0.0, -1.0), Vec3::new(5.0, 4.0, 2.0));
 		let orbit = CameraSpec::Orbit { yaw: 30.0, pitch: 20.0, distance: None, padding: 0.08, target: None, fov: 40.0 };

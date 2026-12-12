@@ -42,6 +42,8 @@ lune run tools/mesh-initial-sizes.luau rig.rbxm > mesh-initial-sizes.json
 | `--frame minX,minY,minZ,maxX,maxY,maxZ` | Frame an explicit world bounding box (useful with the union of `stats.framed` across a timeline to keep framing locked). |
 | `--camera-from <dir>` | Reuse matching named cameras from an earlier render or `r-object cost` output (with an `r-object cost` dir, omitting `--views` renders all gameplay views). |
 
+Direct camera options draw the field of view as given, so clamp a raw Roblox `Camera` value to the client's 1–120° range first.
+
 Tip: Appending `#lod=N` to a mesh URI forces LOD level `N` from that mesh file's chain.
 
 ## Image options

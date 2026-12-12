@@ -60,12 +60,21 @@ pub(crate) fn field_of_view(fov: f32) -> f32 {
 	}
 }
 
+/// Roblox limits the property on an instance. Renderer camera keys keep their finite values.
+pub(crate) fn instance_field_of_view(fov: f32) -> f32 {
+	fov.clamp(1.0, 120.0)
+}
+
+pub(super) fn is_field_of_view(property: &str) -> bool {
+	matches!(property, "FieldOfView" | "CameraFieldOfView")
+}
+
 /// What a playback's set of `property` on `instance` takes: the value itself, or `None` for one
 /// left as it was. Only GUI objects and their modifiers draw a NaN or an infinity here; a field of
 /// view is clamped as Roblox clamps it (a NaN left as it was); elsewhere (the 3D scene) the property keeps the value it
 /// had. Text that reads "nan" stays text.
 pub(crate) fn taken(instance: Option<&Instance>, property: &str, value: &Value) -> Option<Value> {
-	if !spelled(value) {
+	if !(spelled(value) || value.is_number() && is_field_of_view(property)) {
 		return Some(value.clone());
 	}
 	let Some(instance) = instance else {
@@ -76,8 +85,8 @@ pub(crate) fn taken(instance: Option<&Instance>, property: &str, value: &Value) 
 		Some(Variant::Int32(_) | Variant::Int64(_) | Variant::Enum(_) | Variant::EnumItem(_) | Variant::BrickColor(_) | Variant::Bool(_)) => return None,
 		_ => {}
 	}
-	if matches!(property, "FieldOfView" | "CameraFieldOfView") {
-		return number(value).filter(|fov| !fov.is_nan()).map(|fov| json(field_of_view(fov as f32) as f64));
+	if is_field_of_view(property) {
+		return number(value).filter(|fov| !fov.is_nan()).map(|fov| json(instance_field_of_view(fov as f32) as f64));
 	}
 	let class = instance.class.as_str();
 	(props::class_is_a(class, "GuiObject") || props::class_is_a(class, "UIBase")).then(|| value.clone())

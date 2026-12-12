@@ -1932,6 +1932,7 @@ fn frame_camera(document: &Document, frame: &Instance) -> Option<([f32; 12], f32
 		Some(camera) => (props::cframe(camera, "CFrame")?, props::f32(camera, "FieldOfView", 70.0)),
 		None => (props::cframe(frame, "CameraCFrame")?, props::f32(frame, "CameraFieldOfView", 70.0)),
 	};
+	let fov = super::nonfinite::instance_field_of_view(fov);
 	let m = cframe.matrix3;
 	let p = cframe.translation;
 	Some(([p.x, p.y, p.z, m.x_axis.x, m.y_axis.x, m.z_axis.x, m.x_axis.y, m.y_axis.y, m.z_axis.y, m.x_axis.z, m.y_axis.z, m.z_axis.z], fov))
@@ -2760,6 +2761,27 @@ mod tests {
 		let over = names(over);
 		assert!(over.iter().any(|(_, name, background)| name == "Backdrop" && *background == Some(1.0)), "{over:?}");
 		assert!(over.iter().any(|(class, name, _)| class == "ImageLabel" && name == "Eye"));
+	}
+
+	#[test]
+	fn viewport_field_of_view_is_limited_with_or_without_a_current_camera() {
+		use rbx_dom_weak::types::Variant;
+		for current in [false, true] {
+			let read = |fov: f32| {
+				let mut model = ModelBuilder::new("Scene");
+				let pose = cframe(Affine3A::from_translation(Vec3::Z));
+				let frame = model.child(model.model, InstanceBuilder::new("ViewportFrame").with_property("CameraCFrame", pose).with_property("CameraFieldOfView", if current { 40.0 } else { fov }));
+				if current {
+					let camera = model.child(frame, InstanceBuilder::new("Camera").with_property("CFrame", pose).with_property("FieldOfView", fov));
+					model.set(frame, "CurrentCamera", Variant::Ref(camera));
+				}
+				let document = model.into_document();
+				super::frame_camera(&document, document.dom.get_by_ref(frame).unwrap()).unwrap()
+			};
+			assert_eq!(read(130.0), read(120.0));
+			assert_eq!(read(0.5), read(1.0));
+			assert_eq!(read(70.0).1, 70.0);
+		}
 	}
 
 	#[test]
