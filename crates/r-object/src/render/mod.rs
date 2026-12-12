@@ -4113,16 +4113,29 @@ impl Renderer {
 	/// occlusion where its depths and normals held, the material maps' levels while the camera holds, and the
 	/// shadow maps whose casters and projection held. The same picture as [`Renderer::render`] draws.
 	pub fn render_kept(&self, scene: &Scene, views: &[ViewRequest], kept: &ClipKept) -> Result<(Vec<ViewImage>, RenderStats)> {
-		// (its GUIs on a thread of their own while the scene is prepared, a frame's longest wait (r-interface drawing an animated
-		// GUI) beside its preparation: where no view's camera is placed by the scene's bounds, which the preparation finds,
-		// and the scene is drawn as it is)
-		let ahead = !Self::draws_apart(scene) && views.iter().all(|view| view.layers_alone() || matches!(view.camera, camera::CameraSpec::CFrame { .. } | camera::CameraSpec::LookAt { .. }));
-		let (pending, mut stats) = if ahead { self.submit_views_guis_ahead(scene, views, kept)? } else { self.submit_views(scene, views, None, None, None, None, Some((kept, true)))? };
+		let (pending, mut stats) = self.submit_kept(scene, views, kept)?;
 		let images = pending.into_iter().map(|view| view.finish(&mut stats)).collect::<Result<Vec<_>>>()?;
 		if stats.room_refused > 0 {
 			self.make_room();
 		}
 		Ok((images, stats))
+	}
+
+	/// Submit the same view as `render_kept`, returning the readback for another thread.
+	/// The returned stats cover submission. The reader waits for this frame and applies any
+	/// highlights and overlays before returning its pixels.
+	pub fn capture_kept(&self, scene: &Scene, view: ViewRequest, kept: &ClipKept) -> Result<(impl FnOnce() -> Result<ViewImage> + Send + use<>, RenderStats)> {
+		let (mut pending, stats) = self.submit_kept(scene, &[view], kept)?;
+		let view = pending.pop().context("capture drew no view")?;
+		Ok((view.into_reader(stats.room_refused > 0), stats))
+	}
+
+	fn submit_kept(&self, scene: &Scene, views: &[ViewRequest], kept: &ClipKept) -> Result<(Vec<PendingView<'_>>, RenderStats)> {
+		// (its GUIs on a thread of their own while the scene is prepared, a frame's longest wait (r-interface drawing an animated
+		// GUI) beside its preparation: where no view's camera is placed by the scene's bounds, which the preparation finds,
+		// and the scene is drawn as it is)
+		let ahead = !Self::draws_apart(scene) && views.iter().all(|view| view.layers_alone() || matches!(view.camera, camera::CameraSpec::CFrame { .. } | camera::CameraSpec::LookAt { .. }));
+		if ahead { self.submit_views_guis_ahead(scene, views, kept) } else { self.submit_views(scene, views, None, None, None, None, Some((kept, true))) }
 	}
 
 	/// Starts planning and resolving `scene`'s GUIs for `views` on the dedicated GUI-ahead thread so they overlap

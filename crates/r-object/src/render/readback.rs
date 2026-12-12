@@ -90,6 +90,21 @@ struct LayerRows {
 }
 
 impl<'a> PendingView<'a> {
+	/// A capture outlives the borrow of the window. Keep a handle to its caches so
+	/// finish returns the staging buffer to the same pool, even across a teleport.
+	pub(super) fn into_reader(self, make_room: bool) -> impl FnOnce() -> Result<ViewImage> + Send + use<> {
+		let Self { renderer, image, submission, rgba, highlight, gui, ids, depth, layers, nv12, flatten } = self;
+		let owner = renderer.with_assets(renderer.assets.clone());
+		move || {
+			let view = PendingView { renderer: &owner, image, submission, rgba, highlight, gui, ids, depth, layers, nv12, flatten };
+			let image = view.finish(&mut RenderStats::default())?;
+			if make_room {
+				owner.make_room();
+			}
+			Ok(image)
+		}
+	}
+
 	pub(super) fn new(renderer: &'a Renderer, image: ViewImage, submission: Submitted, rgba: Option<ids::Readback>, highlight: Option<(ids::Readback, Vec<Highlight>)>, gui: Option<ids::Readback>, part_ids: Option<ids::PartIdsReadback>) -> Self {
 		let height = image.height;
 		let (ids, depth) = part_ids.map(|readback| (readback.ids, readback.depth)).unzip();

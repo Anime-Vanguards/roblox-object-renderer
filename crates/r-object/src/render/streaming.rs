@@ -301,7 +301,10 @@ mod tests {
 			assert_eq!(kept.streamed_images(), [uri]);
 		}
 		let resident = renderer.render_interactive(&scene, &views, &mut kept).unwrap().0;
+		let (read, _) = renderer.capture_kept(&scene, views[0].clone(), &kept).unwrap();
 		let fresh = renderer.render_kept(&scene, &views, &ClipKept::live()).unwrap().0;
+		let captured = std::thread::spawn(read).join().unwrap().unwrap();
+		assert!(captured.rgba == fresh[0].rgba, "a later frame changed the queued capture");
 		assert!(cold[0].rgba != fresh[0].rgba, "the map should change the picture");
 		assert!(shot[0].rgba == fresh[0].rgba, "synchronous capture reused the pending material");
 		assert!(resident[0].rgba == fresh[0].rgba, "completed map did not replace the pending material");
