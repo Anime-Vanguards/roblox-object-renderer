@@ -281,7 +281,7 @@ pub struct ViewRequest {
 	pub camera: CameraSpec,
 	#[serde(default)]
 	pub background: Background,
-	/// MSAA samples (1 or 4).
+	/// MSAA samples (1, 2 or 4; a device that draws no 2 draws 4).
 	#[serde(default = "default_msaa")]
 	pub msaa: u32,
 	/// Render at `supersample` times the size and average down (1-4).
@@ -1088,15 +1088,14 @@ fn view_focus(spec: &CameraSpec, camera: &camera::Camera, bounds: Option<(Vec3, 
 	}
 }
 
-/// The samples a view draws with: 4 with `msaa` 4 or more, else 1, and none past its graphics quality level's
-/// anti-aliasing (crate::quality::Quality::msaa: none at levels 1-16, 2 samples at 17 where the device draws them
-/// (`two`, else 4), 4 from 18)
+/// The samples a view draws with: the fewer of `msaa` and its graphics quality level's anti-aliasing
+/// (crate::quality::Quality::msaa: none at levels 1-16, 2 samples at 17, 4 from 18), as 1, 2 or 4; 2 where the
+/// device draws them (`two`), else 4, and 3 as 2
 pub(crate) fn view_samples(request: &ViewRequest, two: bool) -> u32 {
 	let level = request.quality.map_or(4, |level| crate::quality::Quality::new(level, false, true).msaa);
-	match level {
-		_ if request.msaa < 4 => 1,
-		2 if two => 2,
-		1 => 1,
+	match level.min(request.msaa) {
+		0 | 1 => 1,
+		2 | 3 if two => 2,
 		_ => 4,
 	}
 }

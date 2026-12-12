@@ -22,6 +22,8 @@ Send one JSON request per line on `stdin`; receive one JSON reply per line on `s
   "height": 240,
   "camera": { "mode": "cFrame", "components": [0, 5, 10, 1, 0, 0, 0, 1, 0, 0, 0, 1], "fov": 70 },
   "background": { "color": [0.1, 0.1, 0.1], "transparency": 0 },
+  "quality": 21,
+  "deviceScale": 1,
   "instances": [
     { "id": 1, "parent": 0, "class": "ViewportFrame", "name": "Frame", "properties": { ... } },
     { "id": 2, "parent": 1, "class": "Part", "name": "Block", "properties": { ... }, "references": { ... } }
@@ -32,6 +34,14 @@ Send one JSON request per line on `stdin`; receive one JSON reply per line on `s
 - **`width` / `height`:** Output size in logical GUI pixels (Studio always renders `ViewportFrame`s at logical size regardless of device DPI scale), capped at 2048 per axis.
 - **`camera`:** Any `r-object` camera object (typically `cFrame` with 12 CFrame components and `fov`).
 - **`background`:** Optional `BackgroundColor3` (`0..1`) and `BackgroundTransparency`. When provided, the render target clears to this color so anti-aliased geometry edges blend against the fill as they do in Studio, and the reply includes `"background": true`. When omitted, the background is transparent.
+- **`quality` / `deviceScale`:** Optional. The graphics quality level the frame is seen at (a whole number, 1 to 21) and the device's GUI scale (above 0, at most 8; 1 when omitted). Send the facts and `r-object` picks the edge samples Roblox uses:
+
+  | `deviceScale` | levels 1-16 | level 17 | levels 18-21 |
+  |---|---|---|---|
+  | below 2 | 1 (hard edges) | 2 | 4 |
+  | 2 and up | 4 | 4 | 4 |
+
+  With 2 or 4 samples an edge mixes in the `background` color at full strength, so a frame at `BackgroundTransparency` 1 gets a thin outline in its `BackgroundColor3`, as in Roblox. With 1 sample there is none. Without `quality`, the picture always has 4 samples, with or without `deviceScale`. A value out of range or of the wrong type fails the request. Versions that don't know these fields ignore them, so `version` stays 1.
 - **`instances`:** Ordered parent-before-child. The `ViewportFrame` comes first (carrying its own `Ambient`, `LightColor`, and `LightDirection`; no shadows, fog, or post effects, though a child `Sky` supplies reflections), followed by its descendants. Additional roots (`parent: 0`) can follow, such as `MaterialService` with `MaterialVariant`s.
   - `properties` use `rbx-dom` JSON encodings.
   - `references` map `Ref` properties to another instance's `id` (unknown IDs resolve to `nil`).

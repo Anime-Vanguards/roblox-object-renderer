@@ -59,6 +59,49 @@ pub struct Snapshot {
 	/// ([`Background::Frame`]); without it the picture is transparent.
 	#[serde(default)]
 	pub background: Option<Fill>,
+	/// The graphics quality level the frame is seen at (1-21), which sets its picture's anti-aliasing
+	/// ([`frame_samples`]). Without it the picture keeps 4 samples, whatever `device_scale` says.
+	#[serde(default)]
+	pub quality: Option<u32>,
+	/// The device's GUI scale (1 without it): from 2 every level draws 4 samples ([`frame_samples`]).
+	#[serde(default, rename = "deviceScale")]
+	pub device_scale: Option<f32>,
+}
+
+/// The largest `deviceScale` a snapshot may give.
+pub const MAX_DEVICE_SCALE: f32 = 8.0;
+
+/// The samples Roblox draws a ViewportFrame's picture with, from its graphics quality level and the
+/// device's GUI scale: from scale 2, 4 at every level; below it, the level's own anti-aliasing (none at
+/// levels 1-16, 2 samples at 17, 4 from 18, [`crate::quality::Quality::msaa`]). Measured 2026-12-12 in
+/// rendered clients of 0.747.0.7471481 (levels 1, 5, 10, 16, 17, 18 and 21 at scale 1,
+/// some of them at 1.5, 1.75 and 1.95, 1, 10, 17 and 21 at 2, 10 at 3; frames of 100 to 600 px; windows
+/// of 650 to 3200 px) and in Studio 0.750.0.7502041's edit mode (levels 1, 10, 16, 17 and 21 at scale 1,
+/// 10 and 21 at 1.5), alike at every point both measured (notes/render.md "ViewportFrames"). Nothing was
+/// measured between 1.95 and 2, so the step is taken at 2.
+pub fn frame_samples(quality: u32, device_scale: f32) -> u32 {
+	if device_scale >= 2.0 { 4 } else { crate::quality::Quality::new(quality, false, true).msaa }
+}
+
+/// The view a snapshot asks for: its size, camera and fill, with the samples [`frame_samples`] gives for
+/// its `quality` and `deviceScale`, or 4 without a `quality`.
+pub fn view_request(snapshot: &Snapshot) -> Result<ViewRequest> {
+	ensure!((1..=MAX_SIZE).contains(&snapshot.width) && (1..=MAX_SIZE).contains(&snapshot.height), "viewport dimensions must be 1..{MAX_SIZE}");
+	if let Some(quality) = snapshot.quality {
+		ensure!((1..=21).contains(&quality), "viewport quality must be 1..21, not {quality}");
+	}
+	if let Some(scale) = snapshot.device_scale {
+		ensure!(scale.is_finite() && scale > 0.0 && scale <= MAX_DEVICE_SCALE, "viewport deviceScale must be above 0 and at most {MAX_DEVICE_SCALE}, not {scale}");
+	}
+	let background = match &snapshot.background {
+		Some(fill) => Background::Frame { color: fill.color, alpha: 1.0 - fill.transparency.clamp(0.0, 1.0) },
+		None => Background::Transparent,
+	};
+	let mut view = ViewRequest { width: snapshot.width, height: snapshot.height, camera: snapshot.camera.clone(), background, bloom: false, ..Default::default() };
+	if let Some(quality) = snapshot.quality {
+		view.msaa = frame_samples(quality, snapshot.device_scale.unwrap_or(1.0));
+	}
+	Ok(view)
 }
 
 /// A ViewportFrame's fill: BackgroundColor3 (0..1) and BackgroundTransparency.
@@ -99,7 +142,7 @@ pub fn document(snapshot: &Snapshot) -> Result<(Document, Ref)> {
 /// returns the reply.
 pub fn render(renderer: &Renderer, request: &Value) -> Result<Value> {
 	let snapshot = Snapshot::deserialize(&request["viewport"]).context("reading the ViewportFrame snapshot")?;
-	ensure!((1..=MAX_SIZE).contains(&snapshot.width) && (1..=MAX_SIZE).contains(&snapshot.height), "viewport dimensions must be 1..{MAX_SIZE}");
+	let view = view_request(&snapshot)?;
 	let path = PathBuf::from(request["out"].as_str().context("missing output path")?);
 	let (document, frame) = document(&snapshot)?;
 	let frame = document.dom.get_by_ref(frame).unwrap();
@@ -110,11 +153,6 @@ pub fn render(renderer: &Renderer, request: &Value) -> Result<Value> {
 		light_direction: props::vec3(frame, "LightDirection", glam::Vec3::new(-1.0, -1.0, -1.0)),
 		sky: Environment::from_lighting(&document.dom, frame).sky,
 	});
-	let background = match &snapshot.background {
-		Some(fill) => Background::Frame { color: fill.color, alpha: 1.0 - fill.transparency.clamp(0.0, 1.0) },
-		None => Background::Transparent,
-	};
-	let view = ViewRequest { width: snapshot.width, height: snapshot.height, camera: snapshot.camera, background, bloom: false, ..Default::default() };
 	// the meshes and textures not on disk yet, many at a time (as `r-object render` does); the render then reads the disk
 	renderer.assets.warm(&crate::render::downloads(&scene), &crate::render::transcode_packs);
 	let (images, stats) = renderer.render(&scene, std::slice::from_ref(&view))?;
@@ -332,6 +370,88 @@ mod tests {
 		let mut worker = Worker::new(assets, &mut echo);
 		assert_eq!(worker.answer(r#"{"command":"echo","text":"hi"}"#), json!({ "echo": "hi" }));
 		assert!(worker.answer(r#"{"command":"other"}"#)["error"].is_string());
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// Roblox's samples by level and device scale, as measured ([`frame_samples`]).
+	#[test]
+	fn a_frames_samples_follow_its_level_and_device_scale() {
+		for scale in [1.0, 1.5, 1.95] {
+			assert_eq!([1, 5, 10, 16, 17, 18, 21].map(|level| frame_samples(level, scale)), [1, 1, 1, 1, 2, 4, 4], "scale {scale}");
+		}
+		for scale in [2.0, 3.0] {
+			assert_eq!([1, 10, 16, 17, 18, 21].map(|level| frame_samples(level, scale)), [4; 6], "scale {scale}");
+		}
+	}
+
+	/// `quality` sets the samples, at scale 1 without a `deviceScale`; without `quality` the request is the one it
+	/// always was, with or without a `deviceScale`; values out of range or of the wrong type are refused.
+	#[test]
+	fn a_snapshots_quality_and_device_scale_set_its_samples() {
+		let with = |fields: Value| {
+			let mut value = snapshot(64);
+			value.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+			value
+		};
+		let samples = |fields: Value| view_request(&parsed(with(fields))).unwrap().msaa;
+		assert_eq!([json!({ "quality": 10 }), json!({ "quality": 17 }), json!({ "quality": 18 })].map(samples), [1, 2, 4]);
+		assert_eq!([json!({ "quality": 10, "deviceScale": 1.5 }), json!({ "quality": 10, "deviceScale": 2 })].map(samples), [1, 4]);
+		let before = format!("{:?}", ViewRequest { width: 64, height: 64, camera: parsed(snapshot(64)).camera, background: Background::Frame { color: [0.0, 0.0, 1.0], alpha: 1.0 }, bloom: false, ..Default::default() });
+		for fields in [json!({}), json!({ "deviceScale": 1 }), json!({ "deviceScale": 3 })] {
+			assert_eq!(format!("{:?}", view_request(&parsed(with(fields.clone()))).unwrap()), before, "{fields}");
+		}
+		for fields in [json!({ "quality": 0 }), json!({ "quality": 22 }), json!({ "deviceScale": 0 }), json!({ "deviceScale": -1 }), json!({ "quality": 10, "deviceScale": 9 })] {
+			let error = view_request(&parsed(with(fields.clone()))).expect_err("refused").to_string();
+			assert!(error.contains(if fields["quality"] == 0 || fields["quality"] == 22 { "quality" } else { "deviceScale" }), "{fields}: {error}");
+		}
+		for fields in [json!({ "quality": "10" }), json!({ "quality": 10.5 }), json!({ "quality": -1 }), json!({ "deviceScale": "2" }), json!({ "deviceScale": [2] })] {
+			assert!(Snapshot::deserialize(&with(fields.clone())).is_err(), "{fields}");
+		}
+	}
+
+	/// A turned block's edge at BackgroundTransparency 0, 0.5 and 1, through the worker. With 1 sample every pixel is
+	/// either the fill or the block, so a see-through fill leaves no outline; with 2 or 4 the edge mixes the fill's
+	/// colour in at full strength. A picture without `quality`, and one at scale 2, is the 4-sample one byte for byte.
+	#[test]
+	fn a_frames_edge_mixes_its_fill_in_only_with_samples() {
+		let state = std::env::temp_dir().join(format!("r-object-viewport-worker-samples-{}", std::process::id()));
+		let no_install = state.join("no-roblox-install");
+		std::fs::create_dir_all(&no_install).unwrap();
+		let assets = r_object_assets::Assets::new(r_object_assets::AssetConfig { offline: true, studio_content: Some(no_install), ..r_object_assets::AssetConfig::new(&state) });
+		let mut host = ();
+		let mut worker = Worker::new(assets, &mut host);
+		let out = state.join("frame.png");
+		let mut draw = |transparency: f32, fields: Value| -> Vec<[u8; 4]> {
+			use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+			let (sin, cos) = 25f32.to_radians().sin_cos();
+			let mut value = snapshot(64);
+			value["background"]["transparency"] = json!(transparency);
+			value["instances"][1]["properties"]["CFrame"] = variant(Variant::CFrame(CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::new(Vector3::new(cos, -sin, 0.0), Vector3::new(sin, cos, 0.0), Vector3::new(0.0, 0.0, 1.0)))));
+			value.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+			let reply = worker.answer(&json!({ "viewport": value, "out": out }).to_string());
+			assert!(reply["error"].is_null(), "{reply}");
+			let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&out).unwrap())).read_info().unwrap();
+			let mut rgba = vec![0; reader.output_buffer_size().unwrap()];
+			reader.next_frame(&mut rgba).unwrap();
+			rgba.as_chunks::<4>().0.to_vec()
+		};
+		// the block is white and the fill blue, so red is the block's share of a pixel
+		let mixed = |picture: &[[u8; 4]]| {
+			let block = picture.iter().map(|pixel| pixel[0]).max().unwrap();
+			picture.iter().filter(|pixel| pixel[0] > 8 && pixel[0] < block - 8).count()
+		};
+		for transparency in [0.0, 0.5, 1.0] {
+			let four = draw(transparency, json!({}));
+			let one = draw(transparency, json!({ "quality": 10 }));
+			let two = draw(transparency, json!({ "quality": 17 }));
+			assert!(mixed(&four) > 20 && mixed(&two) > 10, "transparency {transparency}: {} and {} mixed pixels", mixed(&four), mixed(&two));
+			assert_eq!(mixed(&one), 0, "transparency {transparency}");
+			let clear = ((1.0 - transparency) * 255.0f32).round() as i32;
+			assert!(one.iter().all(|pixel| pixel[3] == 255 || (pixel[3] as i32 - clear).abs() <= 1), "transparency {transparency}");
+			for same in [json!({ "deviceScale": 1 }), json!({ "quality": 21 }), json!({ "quality": 10, "deviceScale": 2 })] {
+				assert!(draw(transparency, same.clone()) == four, "transparency {transparency}: {same}");
+			}
+		}
 		let _ = std::fs::remove_dir_all(&state);
 	}
 

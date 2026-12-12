@@ -360,6 +360,8 @@ fn a_level_draws_its_samples() {
 	assert_eq!([None, Some(21), Some(18), Some(17), Some(16), Some(1)].map(|quality| at(quality, 4, true)), [4, 4, 4, 2, 1, 1]);
 	assert_eq!(at(Some(17), 4, false), 4);
 	assert_eq!((at(Some(21), 1, true), at(Some(17), 1, true)), (1, 1));
+	// a view that asks for 2 itself (a ViewportFrame's picture at level 17)
+	assert_eq!((at(None, 2, true), at(None, 2, false), at(Some(16), 2, true)), (2, 4, 1));
 }
 
 /// A view without a level draws level 21 under its scene's LightingStyle and PrioritizeLightingQuality, as a Roblox client
